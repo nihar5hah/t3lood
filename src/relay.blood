@@ -1,0 +1,468 @@
+/// Tells the T3 Connect relay what agents do, for the owner's phone (`relay/AgentAwarenessRelay.ts`),
+/// and asks it for the webhooks it held (`relay/HeldHooksWaker.ts`).
+///
+/// One job owns all of it. It hears of changes through the mailbox `relay`: `t` and a thread, `c` to
+/// look at every thread again, `f` when the link is gone.
+namespace t3.relay
+
+const BOX: str = "relay"
+/// A completion or removal is told only when it still stands after this long: a next run often follows at once.
+const CONFIRM_MS: i64 = 5000
+/// The relay calls an activity stale ten minutes after its last word.
+const BEAT_MS: i64 = 240_000
+
+/// The link changed or publishing was switched: look at every thread again.
+pub fn catch_up() needs { t3.World } { let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("c")) }
+
+/// The link is gone, and with it what was still to be told.
+pub fn forget() needs { t3.World } { let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("f")) }
+
+/// Events were stored. Called under the writer's lock, in order.
+pub fn changed(events: Vec<t3.events.Stored>) needs { t3.events.Writing } {
+    for s in events { if matters(s.event.kind, s.payload) { let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("t${s.event.thread}")) } }
+}
+
+/// Whether an event can change what the phone shows.
+/// ponytail: a tool that ends while its run goes on costs one read of its thread; the original remembers running runs to skip it.
+fn matters(kind: str, payload: str) -> bool {
+    match kind {
+        "thread.created" => t3.doc.text(payload, "historyOrigin") != "v1_import"
+        "thread.archived" | "thread.unarchived" | "thread.deleted" | "thread.metadata-updated" | "thread.pull-request-link-updated" | "thread.pull-request-synced" | "thread.issue-synced"
+            | "thread.settled" | "thread.model-selection-updated" | "thread.provider-switched" | "run.created" | "run.updated" | "runtime-request.updated" | "subagent.updated" | "provider-thread.updated" => true
+        "turn-item.updated" => match t3.doc.text(payload, "type") {
+            "secret_request" | "link_request" | "user_message" => true
+            "command_execution" | "dynamic_tool" | "subagent" => !t3.doc.active(t3.doc.text(payload, "status"))
+            _ => false
+        }
+        _ => false
+    }
+}
+
+// ---- What a thread shows
+
+/// What waits for the user, below or in a thread.
+struct Wait { id: str, input: bool, at: str = "" }
+
+fn field(r: t3.shell_rows.Row, key: str) -> str { t3.doc.get(r.fields, key) }
+fn word(r: t3.shell_rows.Row, key: str) -> str { let raw = field(r, key); if raw == "null" { "" } else { t3.doc.unquote(raw) } }
+
+/// What a subagent or side chat waits for that only the user can give.
+fn user_wait(r: t3.shell_rows.Row) -> Option<Wait> {
+    let subagent = r.subagent && word(r, "creationSource") != "provider"
+    if r.archived || (!subagent && t3.doc.raw(field(r, "lineage"), "sideChat") != "true") { return .None }
+    let q = field(r, "pendingRuntimeRequest")
+    let kind = t3.doc.text(q, "kind")
+    let input = kind == "user_input"
+    if subagent && q != "null" && kind != "auth_refresh" && (!input || t3.doc.raw(q, "userOnly") == "true") && (word(r, "activityRunStatus").len > 0 || input) { return .Some(Wait { id: t3.doc.text(q, "id"), input, at: word(r, "updatedAt") }) }
+    let (task, at) = ("", "")
+    for t in t3.doc.items(field(r, "pendingBackgroundTasks")) {
+        if t3.doc.raw(t, "needsUserAction") != "true" { continue }
+        let (id, when) = (t3.doc.text(t, "taskId"), t3.doc.text(t, "needsUserActionAt"))
+        if task.len == 0 || std.text.cmp(when, at) is .Greater || (when == at && std.text.cmp(id, task) is .Greater) { task = id; at = when }
+    }
+    if task.len == 0 { .None } else { .Some(Wait { id: if at.len == 0 { "background:$task" } else { "background:$task@$at" }, input: true, at: word(r, "updatedAt") }) }
+}
+
+fn tasks_say(r: t3.shell_rows.Row, key: str) -> bool { for t in t3.doc.items(field(r, "pendingBackgroundTasks")) { if t3.doc.raw(t, key) == "true" { return true } }; false }
+/// Whether its background work keeps a finished thread from being done.
+fn held_open(r: t3.shell_rows.Row) -> bool {
+    for t in t3.doc.items(field(r, "pendingBackgroundTasks")) { let k = t3.doc.text(t, "kind"); if t3.doc.raw(t, "awaited") == "true" || k == "subagent" || k == "background_task" { return true } }
+    false
+}
+
+/// `starting`, `running`, `waiting_for_approval`, `waiting_for_input`, `completed`, `failed`, or "" for nothing to show.
+fn phase_of(r: t3.shell_rows.Row, child: Option<Wait>) -> str {
+    if !r.listed { return "" }
+    let kind = t3.doc.text(field(r, "pendingRuntimeRequest"), "kind")
+    if kind == "user_input" { return "waiting_for_input" }
+    if kind.len > 0 && kind != "auth_refresh" { return "waiting_for_approval" }
+    if tasks_say(r, "needsUserAction") { return "waiting_for_input" }
+    if child is .Some(w) { return if w.input { "waiting_for_input" } else { "waiting_for_approval" } }
+    let run = if word(r, "activityRunStatus").len > 0 { word(r, "activityRunStatus") } else { word(r, "status") }
+    let phase = match run { "preparing" | "starting" => "starting", "running" | "waiting" => "running", "completed" | "failed" => run.clone(), _ => return "" }
+    if phase == "completed" {
+        let watched = false
+        for t in t3.doc.items(field(r, "pendingBackgroundTasks")) { if t3.doc.text(t, "kind") == "monitor" && !t3.doc.text(t, "taskId").starts_with("pull-request-watch:") { watched = true } }
+        if held_open(r) || (watched && field(r, "latestRunBackgroundWake") == "true") { phase = "running" }
+    }
+    let done = phase == "completed" || phase == "failed"
+    if phase == "completed" && (field(r, "latestRunStopRequested") == "true" || field(r, "latestRunQuiet") == "true") { return "" }
+    // A linked environment's task reaches the user through its parent.
+    if done && field(r, "delegatedFrom").len > 0 && field(r, "delegatedFrom") != "null" { return "" }
+    if word(r, "settledOverride") == "settled" && (done || (phase == "running" && run == "completed")) && !held_open(r) { return "" }
+    phase
+}
+
+fn headline(phase: str) -> str {
+    match phase { "starting" => "Starting agent", "running" => "Agent is working", "waiting_for_approval" => "Approval needed", "waiting_for_input" => "Waiting for input", "completed" => "Agent finished", _ => "Agent failed" }
+}
+
+fn time(iso: str) -> i64 { if iso.len == 0 { 0 } else { t3.core.parse_iso(iso) } }
+
+/// Whether the thread was asleep when it completed; then nobody wants to hear of it.
+fn slept(r: t3.shell_rows.Row) -> bool {
+    let (until, since, done) = (time(word(r, "snoozedUntil")), time(word(r, "snoozedAt")), time(word(r, "latestRunCompletedAt")))
+    if done == 0 || (since > 0 && done < since) || until <= done || (std.text.parse_i64(field(r, "pendingGuestMessageCount")) ?? 0) > 0 { return false }
+    let q = field(r, "pendingRuntimeRequest")
+    q == "null" || (t3.doc.text(q, "kind") == "user_input" && since > 0 && time(t3.doc.text(q, "createdAt")) <= since)
+}
+
+/// What the relay shows for the thread; `.Null` when nothing.
+fn state_of(r: t3.shell_rows.Row, project: str, child: Option<Wait>) -> std.json.Value needs { t3.World } {
+    let phase = phase_of(r, child)
+    if phase.len == 0 || (phase == "completed" && slept(r)) { return .Null }
+    let env = t3.core.Cfg.get().environment_id.clone()
+    let at = word(r, "updatedAt")
+    if child is .Some(w) && std.text.cmp(w.at, at) is .Greater { at = w.at.clone() }
+    let detail: Option<str> = match phase { "completed" => .Some("Review the completed task."), "failed" => .Some("The agent run failed."), _ => .None }
+    t3.dom.of([
+        ("environmentId", .Some(t3.dom.of_str(env))), ("threadId", .Some(t3.dom.of_str(r.id))), ("projectTitle", .Some(t3.dom.of_str(project))), ("threadTitle", .Some(t3.dom.of_str(word(r, "title")))),
+        ("phase", .Some(t3.dom.of_str(phase))), ("headline", .Some(t3.dom.of_str(headline(phase)))), ("modelTitle", .Some(t3.dom.of_str(t3.doc.text(field(r, "modelSelection"), "model")))),
+        ("updatedAt", .Some(t3.dom.of_str(at))), ("deepLink", .Some(t3.dom.of_str("/threads/${t3.ids.enc(env)}/${t3.ids.enc(r.id)}"))), ("detail", t3.dom.some_str(detail)),
+    ])
+}
+
+/// The same, in the order the original's body has it.
+fn ordered(state: std.json.Value) -> std.json.Value {
+    if state is .Null { return .Null }
+    let out: std.json.Value = t3.dom.of([])
+    for k in ["environmentId", "threadId", "projectTitle", "threadTitle", "phase", "headline", "detail", "modelTitle", "updatedAt", "deepLink"] { if t3.shape.has(state, k) { t3.dom.set(mut out, k, t3.shape.at(state, k)) } }
+    out
+}
+
+// ---- What was told, and to whom
+
+struct Told {
+    thread: str,
+    /// What the relay has, "" when nothing was told. `null` when it was told that there is nothing.
+    says: str = "",
+    /// 0 not working, 1 told as working, 2 to be told again.
+    beat: i64 = 0,
+    wait: str = "",
+    wait_at: str = "",
+    /// When a completion or removal may be told, 0 while none waits.
+    deadline: i64 = 0,
+    completion: bool = false,
+    look_at: i64 = 0,
+    tries: i64 = 0,
+    retry_at: i64 = 0,
+    paused: bool = false,
+}
+/// A subagent or side chat that waits for the user, and when the phone first heard of it.
+struct Child { thread: str, top: str, asked: str = "", at: str = "" }
+
+struct Desk {
+    began: i64,
+    link: str = "",
+    refused: str = "",
+    paused_until: i64 = 0,
+    told: Vec<Told>,
+    children: Vec<Child>,
+    queue: Vec<str>,
+    /// Threads the relay may still show wrongly. Kept on disk: after a restart nothing else would correct them.
+    owed: Vec<str>,
+    beat_at: i64,
+    /// When to look at every thread, 0 for only when asked.
+    survey_at: i64,
+    survey_wait: i64 = 5000,
+}
+
+/// Why a thread could not be told.
+struct Failed { kind: str, wait: i64 = 0, message: str = "" }
+
+fn told(mut d: Desk, thread: str) -> u64 {
+    for i in 0..d.told.len() { if d.told[i].thread == thread { return i } }
+    d.told.push(Told { thread: thread.clone() })
+    d.told.len() - 1
+}
+fn enqueue(mut d: Desk, thread: str) { if !d.queue.contains(thread) { d.queue.push(thread.clone()) } }
+/// A change: whatever was to be retried starts over.
+fn ask(mut d: Desk, thread: str) { let i = told(mut d, thread); d.told[i].tries = 0; d.told[i].retry_at = 0; enqueue(mut d, thread) }
+fn stop_retries(mut d: Desk) { for i in 0..d.told.len() { d.told[i].tries = 0; d.told[i].retry_at = 0 } }
+/// Nothing the relay was told counts any more.
+fn reset(mut d: Desk) {
+    d.link = ""
+    for i in 0..d.told.len() { d.told[i] = Told { thread: d.told[i].thread.clone(), tries: d.told[i].tries, retry_at: d.told[i].retry_at, look_at: d.told[i].look_at, paused: d.told[i].paused } }
+}
+fn owe(mut d: Desk, thread: str, on: bool) needs { t3.World } {
+    if d.owed.contains(thread) == on { return }
+    if on { d.owed.push(thread.clone()) } else {
+        let left: Vec<str> = []
+        for t in d.owed { if t != thread { left.push(t.clone()) } }
+        d.owed = left
+    }
+    if (try t3.settings.write_secret(t3.cloud.OWED, .Some(t3.shell_rows.list_of(d.owed)))) is .Err(_) { std.sys.Stdio.eprintln("failed to save pending agent activity removals") }
+}
+fn forget_link(mut d: Desk) needs { t3.World } {
+    reset(mut d)
+    d.told = []
+    d.queue = []
+    d.owed = []
+    let _ = try t3.settings.write_secret(t3.cloud.OWED, .None)
+}
+
+fn shell(where: str, args: [t3.sqlite.Val]) -> Vec<t3.shell_rows.Row> needs { t3.World } fails { Failed } {
+    t3.shell_rows.read(t3.store.Store.reader(), where, args) catch { t3.sqlite.SqlError { .. } => fail Failed { kind: "store", message: "Could not read the thread." } }
+}
+fn thread(id: str) -> Option<t3.shell_rows.Row> needs { t3.World } fails { Failed } {
+    let v = shell(" AND t.thread_id = ?", [.Text(id.clone())])?
+    if v.len() == 0 { .None } else { .Some(v[0].clone()) }
+}
+fn project(id: str) -> Option<str> needs { t3.World } fails { Failed } {
+    t3.store.text(t3.store.Store.reader(), "select title from projection_projects where project_id = ? and deleted_at is null", [.Text(id.clone())]) catch { t3.sqlite.SqlError { .. } => fail Failed { kind: "store", message: "Could not read the project." } }
+}
+
+/// The listed thread above a subagent or side chat.
+fn top_of(r: t3.shell_rows.Row) -> str needs { t3.World } fails { Failed } {
+    let seen: Vec<str> = [r.id.clone()]
+    let at = r.clone()
+    while at.subagent || t3.doc.raw(field(at, "lineage"), "sideChat") == "true" {
+        if at.parent.len == 0 || seen.contains(at.parent) { return "" }
+        seen.push(at.parent.clone())
+        at = thread(at.parent)? ?? return ""
+    }
+    at.id.clone()
+}
+
+/// A child that starts or stops waiting changes what is told about the thread above it.
+fn track(mut d: Desk, id: str, r: Option<t3.shell_rows.Row>) needs { t3.World } fails { Failed } {
+    let known: Option<u64> = .None
+    for i in 0..d.children.len() { if d.children[i].thread == id { known = .Some(i) } }
+    let waits = if r is .Some(x) { user_wait(x) is .Some(_) } else { false }
+    if !waits {
+        if known is .Some(i) { let top = d.children[i].top.clone(); d.children = without(d.children, id); ask(mut d, top) }
+        return
+    }
+    let top = if known is .Some(i) { d.children[i].top.clone() } else if r is .Some(x) { top_of(x)? } else { "" }
+    if top.len == 0 { return }
+    if known is .None { d.children.push(Child { thread: id.clone(), top: top.clone() }) }
+    ask(mut d, top)
+}
+fn without(v: Vec<Child>, id: str) -> Vec<Child> { let out: Vec<Child> = []; for c in v { if c.thread != id { out.push(c.clone()) } }; out }
+
+/// The newest thing a child of `top` waits for, and which child.
+fn child_wait(mut d: Desk, top: str) -> (Option<Wait>, str) needs { t3.World } fails { Failed } {
+    let (best, who): (Option<Wait>, str) = (.None, "")
+    for c in d.children.clone() {
+        if c.top != top { continue }
+        let w: Option<Wait> = if thread(c.thread)? is .Some(r) { user_wait(r) } else { .None }
+        let .Some(x) = w else { d.children = without(d.children, c.thread); continue }
+        let newer = if best is .Some(b) { std.text.cmp(x.at, b.at) is .Greater } else { true }
+        if newer { best = .Some(x.clone()); who = c.thread.clone() }
+    }
+    (best, who)
+}
+
+/// Two states with the same identity need telling once.
+fn identity(state: std.json.Value, wait: str, run: str) -> str {
+    if state is .Null { return "null" }
+    let phase = t3.shape.str_at(state, "phase")
+    "${t3.shape.without(state, "updatedAt").encode()} ${if phase == "completed" || phase == "failed" { run } else { wait }}"
+}
+fn working(state: std.json.Value) -> bool { let p = t3.shape.str_at(state, "phase"); p == "starting" || p == "running" }
+fn stamped(state: std.json.Value, at: str) -> std.json.Value { t3.shape.put(state, "updatedAt", t3.dom.of_str(at)) }
+
+fn tell(link: t3.cloud.Link, id: str, state: std.json.Value) needs { t3.World } fails { Failed } {
+    let env = t3.core.Cfg.get().environment_id.clone()
+    let proof = t3.cloud.own_note("t3-env-activity+jwt", 300, t3.dom.of([("environmentId", .Some(t3.dom.of_str(env))), ("threadId", .Some(t3.dom.of_str(id))), ("state", .Some(state.clone()))]), link.issuer) catch { t3.cloud.Refused { message, .. } => fail Failed { kind: "note", message } }
+    let body = t3.dom.of([("state", .Some(ordered(state))), ("proof", .Some(t3.dom.of_str(proof)))]).encode()
+    let headers: Vec<(str, str)> = [("content-type", "application/json"), ("accept", "application/json"), ("authorization", "Bearer ${link.credential}")]
+    let a = t3.web.ask(.Post, "${link.url}/v1/environments/${t3.ids.enc(env)}/threads/${t3.ids.enc(id)}/agent-activity", headers, body, 10, 1 << 20) ?? fail Failed { kind: "relay", message: "The relay could not be reached." }
+    if a.status >= 200 && a.status < 300 { return }
+    let text = std.text.from_utf8_lossy(a.body.view_of())
+    if a.status == 401 && t3.doc.text(text, "_tag") == "RelayAuthInvalidError" && t3.doc.text(text, "reason") == "not_authorized" { fail Failed { kind: "refused" } }
+    let wait = t3.doc.int(text, "retryAfterSeconds")
+    if a.status == 429 && t3.doc.text(text, "_tag") == "RelayAgentActivityPublishRateLimitedError" && wait > 0 { fail Failed { kind: "limited", wait: if wait > 1_000_000_000 { 1_000_000_000 } else { wait } } }
+    fail Failed { kind: "relay", message: "The relay answered ${a.status}." }
+}
+
+/// Looks at one thread and tells the relay when what it shows changed.
+fn publish(mut d: Desk, id: str) needs { t3.World } fails { Failed } {
+    let link: Option<t3.cloud.Link> = if t3.cloud.publishing() { t3.cloud.link() } else { .None }
+    let .Some(to) = link else { stop_retries(mut d); reset(mut d); return }
+    if to.credential == d.refused { stop_retries(mut d); return }
+    let key = "${to.url}\n${to.issuer}\n${to.credential}"
+    if d.link != key { reset(mut d); d.link = key }
+
+    let found = thread(id)?
+    track(mut d, id, found)?
+    let i = told(mut d, id)
+    let shown = (d.told[i].says.len > 0 && d.told[i].says != "null") || d.owed.contains(id)
+    if found is .Some(r) && !r.listed && !shown { return }
+    let (state, run, wait, who, settled) = (std.json.Value.Null, "", "", "", std.json.Value.Null)
+    let fresh = false
+    if found is .Some(r) {
+        run = word(r, "latestRunId")
+        fresh = time(word(r, "latestRunCompletedAt")) > d.began
+        let title: Option<str> = if r.archived { .None } else { project(word(r, "projectId"))? }
+        if title is .Some(name) {
+            let (child, by) = child_wait(mut d, id)?
+            state = state_of(r, name, child)
+            let q = field(r, "pendingRuntimeRequest")
+            if q != "null" && t3.doc.text(q, "kind") != "auth_refresh" { wait = t3.doc.text(q, "id") }
+            if child is .Some(w) && phase_of(r, child) != phase_of(r, .None) { wait = w.id.clone(); who = by }
+            if word(r, "settledOverride") == "settled" { let open = r.clone(); t3.doc.set(mut open.fields, "settledOverride", "null"); settled = state_of(open, name, .None) }
+        }
+    }
+    let phase = t3.shape.str_at(state, "phase")
+    let says = identity(state, wait, run)
+    let done = phase == "completed" || phase == "failed"
+    if done && !shown && !fresh { return }
+    let again = d.told[i].beat == 2 && working(state) && d.told[i].says == says
+    if d.told[i].says == says && !again && !(state is .Null && d.told[i].completion) {
+        d.told[i].deadline = 0
+        d.told[i].completion = false
+        owe(mut d, id, false)
+        return
+    }
+    if (state is .Null || done) && shown { owe(mut d, id, true) }
+    let now = t3.core.now_ms()
+    if state is .Null || phase == "completed" {
+        if phase == "completed" { d.told[i].completion = true }
+        if d.told[i].deadline == 0 { d.told[i].deadline = now + CONFIRM_MS; d.told[i].look_at = now + CONFIRM_MS; return }
+        if now < d.told[i].deadline { return }
+        // Settled while it waited: the completion is told first, and its card goes after another wait.
+        if state is .Null && d.told[i].completion && t3.shape.str_at(settled, "phase") == "completed" {
+            owe(mut d, id, true)
+            tell(to, id, settled)?
+            d.told[i] = Told { thread: id.clone(), says: identity(settled, "", run), beat: d.told[i].beat, deadline: now + CONFIRM_MS, look_at: now + CONFIRM_MS }
+            return
+        }
+    } else { d.told[i].deadline = 0; d.told[i].completion = false }
+
+    // Android tells alerts apart by phase and time, so the same wait keeps the time it was first told with.
+    let same = "${t3.shape.put(t3.shape.without(state, "updatedAt"), "projectTitle", t3.dom.of_str("")).encode()} $wait"
+    if !(state is .Null) {
+        let first = ""
+        for c in d.children { if c.thread == who && c.asked == wait && wait.len > 0 { first = c.at.clone() } }
+        if first.len == 0 && d.told[i].wait.len > 0 && d.told[i].wait == same { first = d.told[i].wait_at.clone() }
+        if again { first = t3.core.now_iso() }
+        if first.len > 0 { state = stamped(state, first) }
+    }
+    tell(to, id, state)?
+    let at = t3.shape.str_at(state, "updatedAt")
+    for k in 0..d.children.len() { if d.children[k].thread == who && !(state is .Null) { d.children[k].asked = wait.clone(); d.children[k].at = at.clone() } }
+    let waiting = phase.starts_with("waiting")
+    d.told[i] = Told { thread: id.clone(), says, beat: if working(state) { 1 } else { 0 }, wait: if waiting { same } else { "" }, wait_at: if waiting { at } else { "" }, look_at: d.told[i].look_at, tries: d.told[i].tries, paused: d.told[i].paused }
+    owe(mut d, id, false)
+}
+
+fn process(mut d: Desk, id: str) needs { t3.World } {
+    let i = told(mut d, id)
+    d.told[i].retry_at = 0
+    let now = t3.core.now_ms()
+    if now < d.paused_until { d.told[i].paused = true; d.told[i].tries = 0; return }
+    let r = try publish(mut d, id)
+    let at = told(mut d, id)
+    let .Err(e) = r else { d.told[at].tries = 0; d.told[at].retry_at = 0; return }
+    match e.kind {
+        "refused" => {
+            if t3.cloud.link() is .Some(l) { d.refused = l.credential.clone() }
+            std.sys.Stdio.eprintln("T3 Connect rejected this environment's link; agent activity publishing stops until it is linked again")
+            stop_retries(mut d)
+        }
+        "limited" => {
+            d.told[at].paused = true
+            d.told[at].tries = 0
+            d.paused_until = t3.core.now_ms() + e.wait * 1000
+            std.sys.Stdio.eprintln("T3 Connect is rate limiting agent activity; pausing publishes for ${e.wait} s")
+        }
+        _ => {
+            let n = d.told[at].tries
+            if n == 0 || n == 5 { std.sys.Stdio.eprintln("agent activity publish failed: ${e.message}${if n == 5 { " Retrying every minute." } else { "" }}") }
+            d.told[at].tries = n + 1
+            d.told[at].retry_at = t3.core.now_ms() + if n >= 5 { 60_000 } else { [1000i64, 2000, 4000, 8000, 16_000][n.to_u64()] }
+        }
+    }
+}
+
+/// Threads whose work may be unfinished, and those with a run that ended after `?`.
+const LIVE: str = r#" AND t.archived_at IS NULL AND (
+t.thread_id IN (SELECT thread_id FROM orchestration_v2_projection_runs WHERE status IN ('preparing','queued','starting','running','waiting') OR completed_at > ? OR json_type(payload_json, '$.delegatedCompletion.delivery') = 'object')
+OR t.thread_id IN (SELECT thread_id FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending')
+OR t.thread_id IN (SELECT thread_id FROM orchestration_v2_projection_turn_items WHERE type IN ('command_execution','dynamic_tool','subagent','link_request') AND status NOT IN ('completed','interrupted','failed','cancelled'))
+OR t.thread_id IN (SELECT thread_id FROM orchestration_v2_projection_provider_threads WHERE json_array_length(payload_json, '$.pendingBackgroundTasks') > 0)
+OR t.thread_id IN (SELECT w.thread_id FROM orchestration_v2_projection_threads w, json_each(w.payload_json, '$.pullRequests') p WHERE json_type(p.value, '$.watch') IS NOT NULL))"#
+
+/// Looks at every thread that may show something, once the server is linked and publishes. Listed threads go first.
+fn survey(mut d: Desk) needs { t3.World } {
+    let linked = t3.cloud.link() is .Some(_)
+    if !linked || !t3.cloud.publishing() {
+        d.survey_at = t3.core.now_ms() + if linked { 5000 } else { d.survey_wait }
+        if !linked { d.survey_wait = if d.survey_wait * 2 > 60_000 { 60_000 } else { d.survey_wait * 2 } }
+        return
+    }
+    let all: Option<Vec<t3.shell_rows.Row>> = try shell(LIVE, [.Text(t3.core.iso(d.began))])
+    let .Some(rows) = all else { d.survey_at = t3.core.now_ms() + 5000; return }
+    for first in [true, false] {
+        for r in rows {
+            if r.listed != first { continue }
+            let phase = phase_of(r, .None)
+            if user_wait(r) is .Some(_) || (phase.len > 0 && ((phase != "completed" && phase != "failed") || time(word(r, "latestRunCompletedAt")) > d.began)) { ask(mut d, r.id) }
+        }
+    }
+    for t in d.owed.clone() { ask(mut d, t) }
+    d.survey_at = 0
+    d.survey_wait = 5000
+}
+
+/// The job that owns the desk.
+pub fn work() needs { t3.World } {
+    if !t3.jobs.Jobs.open(BOX) { return }
+    defer t3.jobs.Jobs.close(BOX)
+    let now = t3.core.now_ms()
+    let d = Desk { began: now, told: [], children: [], queue: [], owed: t3.doc.items(t3.settings.read_secret(t3.cloud.OWED) ?? "[]"), beat_at: now + BEAT_MS, survey_at: now + 1000 }
+    for i in 0..d.owed.len() { d.owed[i] = t3.doc.unquote(d.owed[i]) }
+    loop {
+        now = t3.core.now_ms()
+        let next = d.beat_at
+        if d.survey_at > 0 && d.survey_at < next { next = d.survey_at }
+        if d.paused_until > 0 && d.paused_until < next { next = d.paused_until }
+        for t in d.told { for x in [t.look_at, t.retry_at] { if x > 0 && x < next { next = x } } }
+        let ms = if d.queue.len() > 0 || next <= now { 1i64 } else { next - now }
+        let m = t3.jobs.Jobs.take_for(BOX, ms.to_u64())
+        while m is .Some(b) {
+            if b.len() == 0 { return }
+            let text = std.text.from_utf8_lossy(b.view_of())
+            match text[0..t3.cut.at(text, 1)] {
+                "t" => ask(mut d, text[t3.cut.at(text, 1)..text.len].clone())
+                "c" => d.survey_at = t3.core.now_ms()
+                _ => forget_link(mut d)
+            }
+            m = t3.jobs.Jobs.try_take(BOX)
+        }
+        now = t3.core.now_ms()
+        if d.survey_at > 0 && d.survey_at <= now { survey(mut d) }
+        if d.paused_until > 0 && d.paused_until <= now {
+            d.paused_until = 0
+            for i in 0..d.told.len() { if d.told[i].paused { d.told[i].paused = false; enqueue(mut d, d.told[i].thread.clone()) } }
+        }
+        for i in 0..d.told.len() {
+            let t = d.told[i].clone()
+            if t.look_at > 0 && t.look_at <= now { d.told[i].look_at = 0; enqueue(mut d, t.thread) }
+            if t.retry_at > 0 && t.retry_at <= now { d.told[i].retry_at = 0; enqueue(mut d, t.thread) }
+        }
+        if d.beat_at <= now {
+            d.beat_at = now + BEAT_MS
+            for i in 0..d.told.len() {
+                if d.told[i].beat > 0 { d.told[i].beat = 2 }
+                if d.told[i].beat > 0 || d.told[i].wait.len > 0 { let id = d.told[i].thread.clone(); ask(mut d, id) }
+            }
+        }
+        if d.queue.len() > 0 { let id = d.queue.remove(0) ?? continue; process(mut d, id) }
+    }
+}
+
+/// Asks the relay to deliver the webhooks it held while this server was away.
+pub fn wake_hooks() needs { t3.World } {
+    if !t3.cloud.holding() { return }
+    let .Some(to) = t3.cloud.link() else { return }
+    let wait = 2000i64
+    loop {
+        let r = try t3.cloud.relay(.Post, "${to.url}/v1/environments/${t3.ids.enc(t3.core.Cfg.get().environment_id)}/hooks/wake", to.credential, "", "(pending:bool)")
+        if r is .Ok(v) { if t3.shape.bool_at(v, "pending") { std.sys.Stdio.eprintln("T3 Connect is delivering held webhook requests") }; return }
+        if wait > 8000 { std.sys.Stdio.eprintln("Could not ask T3 Connect to deliver held webhook requests"); return }
+        if !t3.cloud.pause(wait) { return }
+        wait = wait * 2
+    }
+}

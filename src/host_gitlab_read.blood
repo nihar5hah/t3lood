@@ -1,0 +1,761 @@
+/// Reading merge requests through `glab api`: lists, details, checks, the conversation, diffs and what can be chosen for them.
+/// The original's `GitLabPullRequestCli` and the reading half of `GitLabPullRequestProvider`.
+namespace t3.host_gitlab
+
+const PAGE: i64 = 100
+priv const MINUTE: i64 = 60_000
+/// How many pages of a conversation are read.
+priv const TALK: i64 = 10
+priv const MIB: u64 = 1_048_576
+
+/// One request to GitLab's API; a `body` is JSON and goes through stdin, never into the arguments.
+struct Call { path: str, method: str = "", body: str = "", headers: Vec<str> = [], include: bool = false, seconds: i64 = 30, max: u64 = 1_000_000 }
+
+fn api(v: t3.forge.Via, c: Call) -> t3.forge.Ran needs { t3.World } fails { t3.forge.Failed } {
+    let args: Vec<str> = ["api", c.path.clone()]
+    if c.include { args.push("--include") }
+    if c.method != "" { args.push("--method"); args.push(c.method.clone()) }
+    // GitLab refuses JSON without the header, and `--input` sends none.
+    if c.body != "" { for x in ["--input", "-", "--header", "Content-Type: application/json"] { args.push(x.clone()) } }
+    for h in c.headers { args.push("--header"); args.push(h.clone()) }
+    glab(Run { cwd: v.cwd.clone(), host: v.host.clone(), args, stdin: c.body.clone(), seconds: c.seconds, max: c.max })?
+}
+/// An answer that is not what `op` asks for.
+fn unread(op: str) -> t3.forge.Failed { wrong(op, "GitLabMergeRequestReadError", "GitLab CLI returned an unreadable $op response.") }
+fn object(v: t3.forge.Via, op: str, path: str, kinds: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } { let o = t3.js(api(v, Call { path: path.clone() })?.out); if shaped(o, kinds) { o } else { fail unread(op) } }
+fn array(v: t3.forge.Via, op: str, path: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } { let o = t3.js(api(v, Call { path: path.clone() })?.out); if o.raw.is_array() { o } else { fail unread(op) } }
+
+fn graphql(v: t3.forge.Via, op: str, query: str, variables: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let b = t3.js("{}")
+    b.sets("query", query)
+    b.set("variables", variables)
+    let o = t3.js(api(v, Call { path: "graphql", method: "POST", body: b.json() })?.out)
+    if o.has("data") { o } else { fail unread(op) }
+}
+/// The same about one merge request.
+fn about(v: t3.forge.Via, op: str, query: str, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } { graphql(v, op, query, t3.js("{\"fullPath\":${t3.q(v.repository)},\"iid\":\"$n\"}"))? }
+
+/// What GitLab could not answer, being older or unwilling, is `without`; a tool or sign-in that does not work still fails.
+fn optional(r: Result<t3.V, t3.forge.Failed>, without: t3.V) -> t3.V fails { t3.forge.Failed } {
+    match r { .Ok(v) => v.clone(), .Err(e) => if e.kind == "missing-tool" || e.kind == "unauthenticated" || e.kind == "rate-limited" { fail e.clone() } else { without.clone() } }
+}
+
+/// `n` reads, four at a time, in their order. After a failure no more are started, so what follows it is missing.
+fn by_four(n: u64, read: (u64) -> Result<t3.V, t3.forge.Failed>) -> Vec<Result<t3.V, t3.forge.Failed>> needs { t3.World } {
+    let out: Vec<Result<t3.V, t3.forge.Failed>> = []
+    let from = 0u64
+    while from < n {
+        let end = std.num.min(from + 4, n)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<Result<t3.V, t3.forge.Failed>, std.tasks.NoError>>()
+            for k in from..end { tasks.push_linear(fork { let x: Result<t3.V, t3.forge.Failed> = read(k); x }) }
+            std.Vec.drain_with(move tasks) { move t => out.push(std.tasks.Task.join_ok(move t)) }
+        }
+        if out.any({ r => r is .Err(_) }) { break }
+        from = end
+    }
+    out
+}
+
+fn in_project(v: t3.forge.Via) -> str { "projects/${part(v.repository)}" }
+fn at(v: t3.forge.Via, n: i64) -> str { "${in_project(v)}/merge_requests/$n" }
+
+/// Reads once for all who ask at the same time and keeps the answer for `ms`, unless something was forgotten while it was being read.
+priv fn kept(key: str, ms: i64, read: (i64) -> Result<t3.V, t3.forge.Failed>) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let seen = t3.memory.Memory.add(FORGOTTEN, 0)
+    if t3.github.recall(key) is .Some(v) { return v }
+    let turn = "$key $seen"
+    t3.github.hold(turn)
+    defer { t3.github.let_go(turn) }
+    if t3.github.recall(key) is .Some(v) { return v }
+    let v = read(0)?
+    if t3.memory.Memory.add(FORGOTTEN, 0) == seen { t3.github.note(key, ms, v, 256) }
+    // Forgotten between those two.
+    if t3.memory.Memory.add(FORGOTTEN, 0) != seen { let _ = t3.memory.Memory.remove(key) }
+    v
+}
+
+/// `{} -> {viewer}`
+fn viewer(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } { let o = t3.js("{}"); o.sets("viewer", login(v)?); o }
+fn login(v: t3.forge.Via) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let name = t3.github.trimmed(object(v, "getViewerUsername", "user", "username:s?")?, "username")
+    if name == "" { fail wrong("getViewerUsername", "GitLabViewerUnavailableError", "GitLab CLI returned no username for the authenticated account.") }
+    name
+}
+
+// Lists.
+
+/// `{repository,state,involvement,viewer,limit,query?,filters?,cursor?} -> {items,truncated,continues,cursorAdvance?,resumeAfter?}`
+fn pulls(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    // Without a known version REST answers, with fewer filters.
+    let may: Option<t3.V> = try kept("gitlab:graphql-lists\t${v.host} ${v.cwd}", 60 * MINUTE, { _ => try optional(try graphql(v, "supportsGraphqlList", VERSION, t3.js("{}")), t3.js("{}")) })
+    // Where a cursor stands means something only to the API that gave it.
+    if i.has("cursor") { if i.has("cursor.resumeAfter") { return listed(v, i)? } }
+    else if may is .Some(x) && searches(x.str("data.metadata.version")) { let r = optional(try listed(v, i), t3.js_null())?; if !r.is_null() { return r } }
+    rest_list(v, i)?
+}
+/// GraphQL's list takes `search` since 17.9, the last of REST's filters it got.
+priv fn searches(version: str) -> bool {
+    let p = std.text.split(version.trim(), ".")
+    if p.len() < 2 { return false }
+    let n: Vec<i64> = []
+    for k in 0..2u64 { let d = 0u64; while d < p[k].len && std.text.is_ascii_digit(p[k].byte(d)) { d += 1 }; if d == 0 || (k == 0 && d < p[k].len) { return false }; n.push(std.text.parse_i64(p[k][0..t3.cut.at(p[k], d)]) ?? 0) }
+    n[0] > 17 || (n[0] == 17 && n[1] >= 9)
+}
+
+/// The labels a filter can hand on: every one of `labels` must be there, so only groups of one go; a comma would split a name, and None and Any mean something else.
+priv fn askable(filters: t3.V) -> (Vec<str>, Vec<str>) {
+    let (all, none): (Vec<str>, Vec<str>) = ([], [])
+    for g in t3.github.items_of(filters.get("labels")) { if g.len() == 1 && plain_label(g.item(0).text()) { all.push(g.item(0).text()) } }
+    for l in t3.github.items_of(filters.get("excludedLabels")) { if plain_label(l.text()) { none.push(l.text()) } }
+    (all, none)
+}
+priv fn plain_label(s: str) -> bool { let l = std.text.lower(s.trim()); !s.contains(",") && l != "none" && l != "any" }
+/// Whose merge requests, "" for everybody's. `me` in a filter is the reader.
+priv fn wanted_author(i: t3.V) -> str {
+    if i.str("involvement") == "authored" { return i.str("viewer") }
+    let a = i.str("filters.author").trim().clone()
+    let l = std.text.lower(a)
+    if (l == "me" || l == "@me") && i.str("viewer").trim() != "" { i.str("viewer") } else { a }
+}
+priv fn state_in(i: t3.V) -> str { if i.str("state") == "open" { "opened" } else { i.str("state") } }
+
+priv fn list_query(v: t3.forge.Via, i: t3.V, size: i64, after: str) -> (str, t3.V) {
+    let filters = i.get("filters")
+    let (all, none) = askable(filters)
+    let vars = t3.js("{\"first\":$size}")
+    vars.sets("fullPath", v.repository.trim())
+    vars.setq("after", after)
+    let (types, uses): (Vec<str>, Vec<str>) = (["$$fullPath: ID!", "$$first: Int!", "$$after: String"], ["sort: UPDATED_DESC", "first: $$first", "after: $$after"])
+    let args: Vec<(str, str, t3.V)> = [("state", "MergeRequestState", t3.js_str(state_in(i)))]
+    if wanted_author(i) != "" { args.push(("authorUsername", "String", t3.js_str(wanted_author(i)))) }
+    if i.str("involvement") == "reviewing" { args.push(("reviewerUsername", "String", i.get("viewer"))) }
+    if i.str("query").trim() != "" { args.push(("search", "String", t3.js_str(i.str("query").trim()))) }
+    if all.len() > 0 { args.push(("labels", "[String!]", texts(all))) }
+    if filters.has("draft") { args.push(("draft", "Boolean", t3.js_bool(filters.str("draft") == "only"))) }
+    if filters.str("review") == "approved" { args.push(("approvedBy", "[String!]", t3.js("[\"Any\"]"))) }
+    // Beside `reviewerUsername` GitLab would look at that reviewer alone.
+    if filters.str("review") == "changes-requested" && i.str("involvement") != "reviewing" { args.push(("reviewStates", "[MergeRequestReviewState!]", t3.js("[\"REQUESTED_CHANGES\"]"))) }
+    for (name, kind, value) in args { types.push("$$$name: $kind"); uses.push("$name: $$$name"); vars.set(name, value) }
+    if none.len() > 0 { types.push("$$notLabels: [String!]"); uses.push("not: { labels: $$notLabels }"); vars.set("notLabels", texts(none)) }
+    ("query(${std.text.join(types, ", ")}) {\n  metadata { enterprise }\n  project(fullPath: $$fullPath) {\n    mergeRequests(${std.text.join(uses, ", ")}) {\n      pageInfo { hasNextPage endCursor }\n      nodes { $LIST_FIELDS }\n    }\n  }\n}", vars)
+}
+priv fn texts(all: Vec<str>) -> t3.V { let o = t3.js("[]"); for s in all { o.push(t3.js_str(s)) }; o }
+
+/// Through GraphQL, which tells approvals and pipelines with each row.
+priv fn listed(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let limit = i.int("limit")
+    let after = i.str("cursor.resumeAfter")
+    let items: Vec<t3.V> = []
+    let advance = 0i64
+    // Pages whose every row is odd must end too.
+    let left = (limit + PAGE - 1) / PAGE + 1
+    while true {
+        let (q, vars) = list_query(v, i, std.num.max(1, std.num.min(limit - items.len().to_i64(), PAGE)), after)
+        let d = graphql(v, "listMergeRequests", q, vars)?.get("data")
+        let page = d.get("project.mergeRequests")
+        if !shaped(page, "pageInfo:o nodes:a") || !shaped(page.get("pageInfo"), "hasNextPage:b endCursor:s?") { fail unread("listMergeRequests") }
+        advance += page.get("nodes").len().to_i64()
+        for n in t3.github.nodes(page) { let r = from_graphql(n); if !r.is_null() { let x = row(r); x.merge(standing(n, d.get("metadata"))); items.push(x) } }
+        let end = t3.github.trimmed(page, "pageInfo.endCursor")
+        after = if end.len <= 128 && t3.schemas.all(end, { c => std.text.is_ascii_alnum(c) || "_.:~+-".contains(std.text.from_utf8_lossy([c])) }) { end } else { "" }
+        let more = page.bool("pageInfo.hasNextPage")
+        left -= 1
+        if !more || after == "" || items.len().to_i64() >= limit || left == 0 { return batch(items, more, advance, after) }
+    }
+    t3.js_null()
+}
+priv fn batch(items: Vec<t3.V>, more: bool, advance: i64, after: str) -> t3.V {
+    let o = t3.js("{\"continues\":true,\"truncated\":$more,\"cursorAdvance\":$advance}")
+    o.set("items", t3.github.list_of(items))
+    if after != "" { o.sets("resumeAfter", after) }
+    o
+}
+
+/// Through REST, by offset: rows of one time could repeat forever under a filter by time.
+priv fn rest_list(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let limit = i.int("limit")
+    let delivered = i.int("cursor.delivered")
+    let per = std.num.min(limit + 1, PAGE)
+    let start = delivered / per + 1
+    let filters = i.get("filters")
+    let (all, none) = askable(filters)
+    let params: Vec<(str, str)> = [("state", state_in(i))]
+    if i.str("involvement") == "authored" { params.push(("author_username", i.str("viewer"))) }
+    if i.str("involvement") == "reviewing" { params.push(("reviewer_username", i.str("viewer"))) }
+    if i.str("query").trim() != "" { params.push(("search", i.str("query").trim().clone())) }
+    if all.len() > 0 { params.push(("labels", std.text.join(all, ","))) }
+    if none.len() > 0 { params.push(("not[labels]", std.text.join(none, ","))) }
+    if i.str("involvement") != "authored" && wanted_author(i) != "" { params.push(("author_username", wanted_author(i))) }
+    if filters.has("draft") { params.push(("wip", if filters.str("draft") == "only" { "yes" } else { "no" })) }
+    if filters.str("review") == "approved" { params.push(("approved_by_usernames[]", "Any")) }
+    if filters.str("review") == "none" { params.push(("approved_by_ids[]", "None")) }
+    for p in [("order_by", "updated_at"), ("sort", "desc"), ("with_labels_details", "true"), ("per_page", "$per")] { params.push(p.clone()) }
+    let items: Vec<t3.V> = []
+    let advance = 0i64
+    let more = false
+    // ponytail: at most one page past the last wanted one, as odd rows could otherwise go on forever.
+    for page in start..(delivered + limit) / per + 2 {
+        let r = api(v, Call { path: "${in_project(v)}/merge_requests?${query(params)}&page=$page", max: 16 * MIB })?
+        if r.out.trim() == "" { more = false; break }
+        let l = t3.js(r.out)
+        if !l.raw.is_array() { fail unread("listMergeRequests") }
+        let count = l.len().to_i64()
+        let k = if page == start { delivered % per } else { 0 }
+        while k < count && items.len().to_i64() < limit { let x = l.item(k.to_u64()); if shaped(x, MERGE_REQUEST) { items.push(row(x)) }; k += 1; advance += 1 }
+        more = count == per || k < count
+        if items.len().to_i64() == limit || count < per { break }
+    }
+    let numbers: Vec<i64> = []
+    for x in items { numbers.push(x.int("number")) }
+    batch(standing_of(v, items, numbers), more, advance, "")
+}
+/// The rows with their approvals and pipelines. They were read already, so even a rate limit only leaves those out.
+priv fn standing_of(v: t3.forge.Via, items: Vec<t3.V>, numbers: Vec<i64>) -> Vec<t3.V> needs { t3.World } {
+    let known = states(v, numbers) catch { _ => return items.clone() }
+    let out: Vec<t3.V> = []
+    for x in items { let o = x.clone(); if known.has("${x.int("number")}") { o.merge(known.get("${x.int("number")}")) }; out.push(o) }
+    out
+}
+priv fn states(v: t3.forge.Via, numbers: Vec<i64>) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let out = t3.js("{}")
+    for some in by_hundred(numbers) {
+        let d = graphql(v, "getListStates", LIST_STATES, iids(v.repository, some))?.get("data")
+        if !d.defined("project") { fail unread("getListStates") }
+        for n in t3.github.nodes(d.get("project.mergeRequests")) { out.set(n.str("iid"), standing(n, d.get("metadata"))) }
+    }
+    out
+}
+priv fn by_hundred<T: Clone>(all: Vec<T>) -> Vec<Vec<T>> { let out: Vec<Vec<T>> = []; for i in 0..all.len() { if i % 100 == 0 { out.push([]) }; let last = out.len() - 1; out[last].push(all[i].clone()) }; out }
+priv fn iids(repository: str, numbers: Vec<i64>) -> t3.V { let l = t3.js("[]"); for n in numbers { l.push(t3.js_str("$n")) }; let o = t3.js("{}"); o.sets("fullPath", repository); o.set("iids", l); o }
+
+/// `{changeRequests:[{repository,number}]} -> [{repository,number,additions,deletions}]`; one GitLab has no counts for is left out.
+fn pulls_stats(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let asked: Vec<(str, Vec<i64>)> = []
+    for c in t3.github.items_of(i.get("changeRequests")) {
+        let at = asked.len()
+        for k in 0..asked.len() { if asked[k].0 == c.str("repository") { at = k } }
+        if at == asked.len() { asked.push((c.str("repository"), [])) }
+        if !asked[at].1.contains(c.int("number")) { asked[at].1.push(c.int("number")) }
+    }
+    let out = t3.js("[]")
+    for (repository, numbers) in asked { for some in by_hundred(numbers) {
+        let d = optional(try graphql(v, "listMergeRequestStats", STATS, iids(repository, some)), t3.js("{}"))?
+        let rows = t3.github.nodes(d.get("data.project.mergeRequests"))
+        for n in some { for r in rows { if r.str("iid") == "$n" && r.has("diffStatsSummary") { out.push(t3.js("{\"repository\":${t3.q(repository)},\"number\":$n,\"additions\":${r.int("diffStatsSummary.additions")},\"deletions\":${r.int("diffStatsSummary.deletions")}}")) } } }
+    } }
+    out
+}
+
+// One merge request.
+
+/// As REST tells it.
+fn merge_request(v: t3.forge.Via, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } { detail_of(object(v, "getMergeRequestDetail", "${at(v, n)}?include_diverged_commits_count=true", MERGE_REQUEST)?) }
+
+/// `checks`: with the pipeline's jobs; `edits`: with whether the reader may let maintainers push to a fork's branch.
+priv fn detail(v: t3.forge.Via, n: i64, checks: bool, edits: bool) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let r: Result<t3.V, t3.forge.Failed> = .Ok(t3.js_null())
+    let more = r.clone()
+    scope {
+        let a = fork { let x: Result<t3.V, t3.forge.Failed> = try about(v, "getLabelPermission", LABEL_PERMISSION, n); x }
+        r = try merge_request(v, n)
+        more = std.tasks.Task.join_ok(move a)
+    }
+    let d = r?
+    let own = optional(more, t3.js("{}"))?.get("data.project.mergeRequest")
+    d.setb("viewerCanEditLabels", own.bool("userPermissions.adminMergeRequest"))
+    // REST names every label here, GraphQL also tells their colours.
+    let coloured = t3.js("[]")
+    let known = t3.github.items_of(labels_of(titled(own.get("labels"))))
+    for l in t3.github.items_of(d.get("labels")) { let best = l.clone(); for k in known { if k.str("name") == l.str("name") { best = k.clone() } }; coloured.push(best) }
+    d.set("labels", coloured)
+    if d.str("state") != "open" {
+        d.setb("viewerCanDeleteBranch", optional(try about(v, "getSourceBranch", SOURCE_BRANCH, n), t3.js("{}"))?.bool("data.project.mergeRequest.userPermissions.removeSourceBranch"))
+    } else if edits && d.has("maintainerCanModify") {
+        let x = optional(try about(v, "getMaintainerEditsPermission", MAINTAINER_EDITS, n), t3.js("{}"))?.get("data")
+        let m = x.get("project.mergeRequest")
+        // Once maintainers may push they could keep themselves in, so only the author decides; and GitLab ignores it for private projects and protected branches.
+        d.setb("viewerCanEditMaintainerEdits", x.has("currentUser.username") && m.str("author.username") == x.str("currentUser.username") && m.bool("userPermissions.pushToSourceBranch") && m.has("sourceBranchProtected") && !m.bool("sourceBranchProtected") && visible(x.str("project.visibility")) && visible(m.str("sourceProject.visibility")))
+    }
+    if !checks || !d.has("headPipeline") { return d }
+    let origin = origin_of(d.str("url"))
+    let jobs = if origin == "" { t3.js_null() } else { staged(optional(try about(v, "getPipelineStageChecks", STAGES, n), t3.js("{}"))?, origin) }
+    if jobs.is_null() {
+        jobs = d.get("checks")
+        for c in bridges(optional(try array(v, "getMergeRequestDetail", "${d.str("headPipeline")}/bridges?per_page=$PAGE"), t3.js("[]"))?) { jobs.push(c) }
+    }
+    d.set("checks", jobs)
+    d
+}
+priv fn visible(s: str) -> bool { s == "public" || s == "internal" }
+
+/// The page asks for the detail and then for its checks within a second. The checkout counts too: glab takes the account from it.
+priv const DETAILS: str = "gitlab:detail\t"
+/// Counts what is forgotten: a detail that was being read meanwhile is from before it.
+priv const FORGOTTEN: str = "gitlab:forgotten"
+priv fn scope_of(v: t3.forge.Via) -> str { "$DETAILS${v.host} ${std.text.lower(v.repository)} " }
+priv fn remembered(v: t3.forge.Via, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } { kept("${scope_of(v)}$n ${v.cwd}", MINUTE, { _ => try detail(v, n, true, true) })? }
+/// Forgets what is remembered of one, or with 0 of the whole project.
+fn forget(v: t3.forge.Via, n: i64) needs { t3.World } { drop_details("${scope_of(v)}${if n == 0 { "" } else { "$n " }}") }
+priv fn drop_details(prefix: str) needs { t3.World } { let _ = t3.memory.Memory.add(FORGOTTEN, 1); for k in t3.memory.Memory.keys(prefix) { let _ = t3.memory.Memory.remove(k) } }
+/// Forgets every detail, as when a turn ended or the reader asked for everything anew.
+pub fn forget_all() needs { t3.World } { drop_details(DETAILS) }
+/// `{number} -> null; nothing remembered may answer the next read`
+fn pull_forget(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } { forget(v, i.int("number")); t3.js_null() }
+
+/// `{number} -> the detail`
+fn pull(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let n = i.int("number")
+    let (a, b): (Result<t3.V, t3.forge.Failed>, Result<t3.V, t3.forge.Failed>) = (.Ok(t3.js_null()), .Ok(t3.js_null()))
+    let d = a.clone()
+    scope {
+        let counts = fork { let x: Result<t3.V, t3.forge.Failed> = try pulls_stats(v, one(v, n)); x }
+        let methods = fork { let x: Result<t3.V, t3.forge.Failed> = try kept("gitlab:methods\t${v.host} ${v.repository} ${v.cwd}", 15 * MINUTE, { _ => try merges(v) }); x }
+        d = try remembered(v, n)
+        a = std.tasks.Task.join_ok(move counts)
+        b = std.tasks.Task.join_ok(move methods)
+    }
+    let o = counted(d?, a?)
+    o.set("mergeCapabilities", b?)
+    o.set("viewerPermissions", may(o))
+    let behind = o.int("divergedCommits")
+    o.sets("baseComparison", if !o.has("divergedCommits") { "unknown" } else if behind > 0 { "behind" } else { "up-to-date" })
+    if o.has("divergedCommits") { o.seti("behindBy", behind) }
+    o
+}
+priv fn one(v: t3.forge.Via, n: i64) -> t3.V { t3.js("{\"changeRequests\":[{\"repository\":${t3.q(v.repository)},\"number\":$n}]}") }
+/// REST has no counts of lines.
+priv fn counted(d: t3.V, stats: t3.V) -> t3.V { let o = d.clone(); if stats.len() > 0 { for k in ["additions", "deletions"] { o.seti(k, stats.item(0).int(k)) } }; o }
+priv fn merges(v: t3.forge.Via) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let p = object(v, "getProjectMergeCapabilities", "${in_project(v)}?license=false", "merge_method:s? squash_option:s?")?
+    let (m, s) = (std.text.lower(p.str("merge_method").trim()), std.text.lower(p.str("squash_option").trim()))
+    t3.js("{\"merge\":${m == "merge"},\"rebase\":${m == "rebase_merge" || m == "ff"},\"squash\":${s == "always" || s == "default_on" || s == "default_off"}}")
+}
+/// GitLab tells only whether the reader may merge; that also stands for what touches the branches. Authors may close and reopen
+/// whatever their role, and REST does not say who the reader is, so the rest is offered to everybody.
+priv fn may(d: t3.V) -> t3.V {
+    let own = t3.js(CAPABILITIES)
+    let actions = t3.js("[]")
+    let merge = d.bool("viewerCanMerge")
+    for a in t3.github.items_of(own.get("actions")) {
+        let n = a.text()
+        if if n == "delete-branch" { d.bool("viewerCanDeleteBranch") } else { merge || !(n == "merge" || n == "update-branch" || n == "enable-auto-merge" || n == "disable-auto-merge" || n == "revert") } { actions.push(a) }
+    }
+    let o = t3.js("{\"comment\":true,\"resolve\":true,\"requestReviewers\":true}")
+    o.set("actions", actions)
+    o.set("verdicts", own.get("review.verdicts"))
+    o.setb("maintainerEdits", d.bool("viewerCanEditMaintainerEdits"))
+    o.setb("labels", d.bool("viewerCanEditLabels"))
+    if merge { o.set("updateMethods", own.get("updateMethods")) }
+    o
+}
+/// `{number,includeUpdateBranch?} -> viewerPermissions`. Never from memory: a write is refused or let through on it.
+fn pull_permissions(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } { may(detail(v, i.int("number"), false, true)?) }
+/// `{number} -> {state,checks}`
+fn pull_checks(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } { remembered(v, i.int("number"))? }
+/// `{number} -> the preview`
+fn pull_preview(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } { detail(v, i.int("number"), true, false)? }
+/// `{number} -> the summary`
+fn pull_summary(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let n = i.int("number")
+    let (d, a): (Result<t3.V, t3.forge.Failed>, Result<t3.V, t3.forge.Failed>) = (.Ok(t3.js_null()), .Ok(t3.js_null()))
+    let known = t3.js("{}")
+    scope {
+        let counts = fork { let x: Result<t3.V, t3.forge.Failed> = try pulls_stats(v, one(v, n)); x }
+        let state = fork { standing_of(v, [t3.js("{\"number\":$n}")], [n]) }
+        d = try detail(v, n, true, false)
+        a = std.tasks.Task.join_ok(move counts)
+        known = std.tasks.Task.join_ok(move state)[0].clone()
+    }
+    let o = counted(d?, a?)
+    o.merge(known)
+    o
+}
+/// `{number} -> what a watch compares`
+fn pull_fingerprint(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let d = about(v, "getMergeRequestWatchFingerprint", FINGERPRINT, i.int("number"))?
+    let m = d.get("data.project.mergeRequest")
+    if m.is_null() { return m }
+    if !shaped(m, "state:s mergeStatusEnum:s? detailedMergeStatus:s? conflicts:b diffHeadSha:s? userPermissions:o headPipeline:o? userNotesCount:i? notes:o") { fail unread("getMergeRequestWatchFingerprint") }
+    print_of(m)
+}
+
+// The conversation.
+
+/// Pages of `what` until one is short: the rows, and whether some are missing.
+priv fn pages(v: t3.forge.Via, op: str, path: str, params: str) -> (Vec<t3.V>, bool) needs { t3.World } fails { t3.forge.Failed } {
+    let out: Vec<t3.V> = []
+    for page in 1..TALK + 1 {
+        let l = array(v, op, "$path?per_page=$PAGE&page=$page$params")?
+        let last = l.len().to_i64() < PAGE
+        out.push(l)
+        if last { return (out, false) }
+    }
+    (out, true)
+}
+priv fn notes(v: t3.forge.Via, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let (all, cut) = pages(v, "listNotes", "${at(v, n)}/notes", "&order_by=created_at&sort=asc")?
+    let out: Vec<t3.V> = []
+    for l in all { for c in comments_of(l) { out.push(c.clone()) } }
+    cut_list(out, cut)
+}
+priv fn discussions(v: t3.forge.Via, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let (all, cut) = pages(v, "listDiscussions", "${at(v, n)}/discussions", "")?
+    let out: Vec<t3.V> = []
+    for l in all { for c in threads_of(l) { out.push(c.clone()) } }
+    cut_list(out, cut)
+}
+priv fn cut_list(items: Vec<t3.V>, cut: bool) -> t3.V { let o = t3.js("{\"cut\":$cut}"); o.set("items", t3.github.list_of(items)); o }
+priv fn commits(v: t3.forge.Via, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } { t3.github.list_of(commits_of(array(v, "listCommits", "${at(v, n)}/commits?per_page=$PAGE&with_stats=true")?)) }
+priv fn awards(v: t3.forge.Via, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let all = t3.js("{}")
+    let next = ""
+    for _ in 0..TALK {
+        let vars = t3.js("{\"iid\":\"$n\"}")
+        vars.sets("fullPath", v.repository)
+        vars.setq("cursor", next)
+        let page = graphql(v, "listReactions", AWARDS, vars)?
+        if !page.get("data").defined("project") { fail unread("listReactions") }
+        next = awarded(page, mut all)
+        if next == "" { break }
+    }
+    all
+}
+
+/// `{number,mode?,cursor?} -> the activity`
+fn pull_activity(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let n = i.int("number")
+    let empty: Result<t3.V, t3.forge.Failed> = .Ok(t3.js_null())
+    let (said, made, talked, liked, seen) = (empty.clone(), empty.clone(), empty.clone(), empty.clone(), empty.clone())
+    scope {
+        let a = fork { let x: Result<t3.V, t3.forge.Failed> = try notes(v, n); x }
+        let b = fork { let x: Result<t3.V, t3.forge.Failed> = try commits(v, n); x }
+        let c = fork { let x: Result<t3.V, t3.forge.Failed> = try discussions(v, n); x }
+        let d = fork { let x: Result<t3.V, t3.forge.Failed> = try awards(v, n); x }
+        // Read now, not remembered: with the commits from before a push every thread would seem outdated.
+        seen = try detail(v, n, false, true)
+        said = std.tasks.Task.join_ok(move a)
+        made = std.tasks.Task.join_ok(move b)
+        talked = std.tasks.Task.join_ok(move c)
+        liked = std.tasks.Task.join_ok(move d)
+    }
+    let missing = t3.js("{\"items\":[],\"cut\":true}")
+    let notes = optional(said, missing)?
+    let commits = optional(made, t3.js("[]"))?
+    let talk = optional(talked, missing)?
+    let awards = optional(liked, t3.js("{\"reactions\":[]}"))?
+    let now = optional(seen, t3.js_null())?
+    let (url, refs) = (now.str("url"), if now.has("diffRefs") { refs_text(now.get("diffRefs")) } else { "" })
+    let (threads, overview): (Vec<t3.V>, Vec<t3.V>) = ([], [])
+    // What starts an open thread on the whole change is a finding, not just a comment.
+    let findings: Vec<str> = []
+    for t in t3.github.items_of(talk.get("items")) {
+        let o = t.clone()
+        let all: Vec<t3.V> = []
+        for c in t3.github.items_of(t.get("comments")) { all.push(dressed(c, url, awards)) }
+        o.set("comments", t3.github.list_of(all))
+        if !t.has("path") { if !t.bool("isResolved") { findings.push(all[0].str("id")) }; overview.push(o); continue }
+        o.del("refs")
+        // GitLab keeps a thread on the newest diff while its line is there, so older commits mean the code moved.
+        o.setb("isOutdated", t.has("refs") && refs != "" && t.str("refs") != refs)
+        threads.push(o)
+    }
+    let comments: Vec<t3.V> = []
+    for c in t3.github.items_of(notes.get("items")) { let o = dressed(c, url, awards); if findings.contains(o.str("id")) { o.sets("kind", "review-comment") }; comments.push(o) }
+    let o = t3.js("{\"commentCount\":${comments.len()},\"commentsTruncated\":${notes.bool("cut") || talk.bool("cut")}}")
+    o.set("reactions", awards.get("reactions"))
+    o.set("comments", t3.github.list_of(comments))
+    o.set("reviewThreads", t3.github.list_of(threads))
+    o.set("overviewThreads", t3.github.list_of(overview))
+    o.set("commits", commits)
+    o
+}
+/// A comment with its address, reactions, when it was changed and whether a bot wrote it.
+priv fn dressed(c: t3.V, url: str, awards: t3.V) -> t3.V {
+    let o = c.clone()
+    let id = c.str("id")
+    if awards.has("edited.$id") { o.sets("editedAt", awards.str("edited.$id")) }
+    if c.has("author") && awards.get("bots").defined(std.text.lower(c.str("author.login"))) { let a = c.get("author"); a.setb("isBot", true); o.set("author", a) }
+    if url != "" { o.sets("url", "$url#note_$id") }
+    o.set("reactions", if awards.has("notes.$id") { awards.get("notes.$id") } else { t3.js("[]") })
+    o
+}
+
+// Checks.
+
+priv const NOT_A_JOB: str = "This check does not identify a native GitLab job."
+/// Where a check's job is, "" for one GitLab did not run itself.
+priv fn job_of(c: t3.V) -> str { let id = c.str("nativeId"); let i = id.find("/") ?? return ""; if whole(id[0..t3.cut.at(id, i)]) && whole(id[t3.cut.at(id, i + 1)..id.len]) { "projects/${id[0..t3.cut.at(id, i)]}/jobs/${id[t3.cut.at(id, i + 1)..id.len]}" } else { "" } }
+
+/// `{checks:[{name,url,nativeId?}],tailLines} -> [{name,url,log,truncated,detail}]`
+fn check_logs(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let all = t3.github.items_of(i.get("checks"))
+    let out = by_four(all.len(), { k => try check_log(v, all[k], i.int("tailLines")) })
+    let l = t3.js("[]")
+    for r in out { l.push(r.clone()?) }
+    l
+}
+priv fn check_log(v: t3.forge.Via, c: t3.V, lines: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let path = job_of(c)
+    if path == "" { return t3.reviews_ci.row(c, .None, false, NOT_A_JOB) }
+    let r = api(v, Call { path: "$path/trace", max: 16 * MIB, seconds: 60 }) catch { e => if e.tag == COMMAND { return t3.reviews_ci.row(c, .None, false, e.detail) } else { fail e } }
+    if r.out == "" { return t3.reviews_ci.row(c, .None, false, "GitLab returned an empty log for this job.") }
+    let (log, cut) = t3.reviews_ci.tail(r.out, lines)
+    t3.reviews_ci.row(c, .Some(log), cut || r.cut, if r.cut { "The log is too large; this is from its start." } else { "" })
+}
+/// `{number,checks} -> [{name,rerun,detail}]`
+fn rerun_checks(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    forget(v, 0)
+    defer { forget(v, 0) }
+    let done = t3.js("{}")
+    let out = t3.js("[]")
+    for c in t3.github.items_of(i.get("checks")) {
+        let path = job_of(c)
+        if path != "" && !done.defined(path) { let r = try api(v, Call { path: "$path/retry", method: "POST" }); done.sets(path, match r { .Ok(_) => "", .Err(e) => if e.tag == COMMAND { e.detail.clone() } else { fail e.clone() } }) }
+        let why = if path == "" { NOT_A_JOB } else { done.get_key(path).text() }
+        out.push(t3.js("{\"name\":${t3.q(c.str("name"))},\"rerun\":${why == ""},\"detail\":${t3.qn(why)}}"))
+    }
+    out
+}
+
+// Diffs and files.
+
+fn diff_refs(v: t3.forge.Via, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let m = object(v, "getDiffRefs", at(v, n), "diff_refs:o?")?
+    if !m.has("diff_refs") { fail wrong("getDiffRefs", "GitLabDiffRefsUnavailableError", "The merge request reported no diff revisions.") }
+    let r = refs_of(m)
+    if r.is_null() { fail unread("getDiffRefs") }
+    r
+}
+
+priv fn not_a_commit() -> t3.forge.Failed { wrong("getMergeRequestDiff", "GitLabDiffCommitError", "The named commit was not a commit sha.") }
+
+/// Page `page` of the diff as `{patch,truncated,nextCursor}`, the files whose changes were held back, and whether an old GitLab gave all at once.
+fn diff_page(v: t3.forge.Via, n: i64, commit: str, page: i64) -> (t3.V, Vec<str>, bool) needs { t3.World } fails { t3.forge.Failed } {
+    // GitLab 15.7 to 17.10 fail for more than 30 files of a merge request at once.
+    let per: i64 = if commit == "" { 30 } else { PAGE }
+    let path = if commit == "" { "${at(v, n)}/diffs" } else { "${in_project(v)}/repository/commits/$commit/diff" }
+    let old = false
+    let r = api(v, Call { path: "$path?per_page=$per&page=$page", max: 8 * MIB, seconds: 60 }) catch { e => {
+        if commit != "" || page != 1 || e.kind != "not-found" || e.tag != COMMAND { fail e }
+        // Before 15.7 there was no /diffs.
+        old = true
+        api(v, Call { path: "${at(v, n)}/changes?access_raw_diffs=true", max: 8 * MIB, seconds: 60 })?
+    } }
+    let a = t3.js(r.out)
+    let files = if old { a.get("changes") } else { a.clone() }
+    // Half an answer without a word would lose the pages after it.
+    if r.cut || !files.raw.is_array() { fail unread("getMergeRequestDiff") }
+    let (patch, short, held) = patch_of(files)
+    let o = t3.js("{}")
+    o.sets("patch", ended(patch))
+    o.setb("truncated", short || (old && (a.bool("overflow") || a.str("changes_count").ends_with("+"))))
+    // Counted before reading, so that a page of odd files still goes on.
+    o.setq("nextCursor", if !old && files.len().to_i64() >= per { "${page + 1}" } else { "" })
+    (o, held, old)
+}
+
+priv fn held_back(reason: str) -> t3.forge.Failed { let e = unread("getMergeRequestDiff"); e.cause = because("Error", reason); e }
+
+/// `{number,path?,cursor?,commit?} -> {patch,truncated,nextCursor}`
+fn pull_diff(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let n = i.int("number")
+    let commit = i.str("commit")
+    if i.has("commit") && !t3.github.is_sha(commit) { fail not_a_commit() }
+    if i.has("path") {
+        // No request gives one file, so it is cut from the whole diff; since GitLab 17.9, and never for one commit.
+        if commit != "" { fail held_back("A commit's withheld files cannot be read one at a time.") }
+        let r = api(v, Call { path: "${at(v, n)}/raw_diffs", max: 32 * MIB, seconds: 60 })?
+        if r.cut { fail held_back("The diff for ${i.str("path")} is too large to load.") }
+        let own = t3.github.section(r.out, i.str("path"))
+        if own == "" { fail held_back("GitLab's diff does not include ${i.str("path")}.") }
+        let o = t3.js("{}")
+        o.sets("patch", t3.github.shortened(own, 1000))
+        o.setb("truncated", false)
+        o.setn("nextCursor")
+        return o
+    }
+    let c = i.str("cursor")
+    if i.has("cursor") && (c.len > 7 || !whole(c)) { fail wrong("getMergeRequestDiff", "GitLabDiffCursorError", "The diff cursor was not one this merge request handed out.") }
+    let page = if i.has("cursor") { std.text.parse_i64(c) ?? 1 } else { 1 }
+    let (o, held, old) = diff_page(v, n, commit, page)?
+    if commit != "" { return o }
+    if page == 1 && !old { o.setb("withheldFilesReadable", true) }
+    if held.len() == 0 { return o }
+    let known = t3.github.items_of(optional(try file_stats(v, i), t3.js("{}"))?.get("files"))
+    let told: Vec<t3.V> = []
+    for p in held { for f in known { if f.str("path") == p { told.push(f.clone()) } } }
+    if told.len() > 0 { o.set("omittedFileStats", t3.github.list_of(told)) }
+    o
+}
+
+/// `{number} -> the files and their counts`. GitLab stops listing files past its limits, but counts them all.
+fn file_stats(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let m = about(v, "getMergeRequestFileStats", FILE_STATS, i.int("number"))?.get("data.project.mergeRequest")
+    let files = m.get("diffStats")
+    let o = t3.js("{}")
+    o.set("files", if files.is_null() { t3.js("[]") } else { files.clone() })
+    o.setb("truncated", !m.has("diffStatsSummary.fileCount") || files.len().to_i64() < m.int("diffStatsSummary.fileCount"))
+    o
+}
+
+/// `{number,commit?,changeType,oldPath,newPath} -> {oldContents,newContents}`
+fn file_contents(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let kind = i.str("changeType")
+    let (base, head) = ("", "")
+    if i.has("commit") {
+        let sha = i.str("commit")
+        if !t3.github.is_sha(sha) { fail not_a_commit() }
+        let c = object(v, "getMergeRequestDiffFileContents", "${in_project(v)}/repository/commits/$sha", "id:s parent_ids:a?")?
+        base = c.get("parent_ids").item(0).text().trim().clone()
+        head = if base == "" { sha.clone() } else { c.str("id").trim().clone() }
+        // The first commit has nothing before it, which only a new file does not need.
+        if base == "" && kind != "new" { fail wrong("getMergeRequestDiffFileContents", "GitLabDiffCommitParentUnavailableError", "Commit $sha reported no parent revision.") }
+    } else { let r = diff_refs(v, i.int("number"))?; base = r.str("base_sha"); head = r.str("head_sha") }
+    let old: Result<str, t3.forge.Failed> = .Ok("")
+    let new = old.clone()
+    scope {
+        let a = fork { let x: Result<str, t3.forge.Failed> = if kind == "new" { .Ok("") } else { try file_at(v, base, i.str("oldPath")) }; x }
+        new = if kind == "deleted" { .Ok("") } else { try file_at(v, head, i.str("newPath")) }
+        old = std.tasks.Task.join_ok(move a)
+    }
+    let o = t3.js("{}")
+    o.sets("oldContents", old?)
+    o.sets("newContents", new?)
+    o
+}
+priv fn file_at(v: t3.forge.Via, revision: str, path: str) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let r = api(v, Call { path: "${in_project(v)}/repository/files/${t3.media.component(path)}/raw?ref=${t3.media.component(revision)}", max: MIB, seconds: 60 })?
+    if r.cut || r.odd || r.out.contains("\0") { fail wrong("getMergeRequestDiffFileContents", "GitLabDiffFileContentsUnavailableError", if r.cut { "The diff file '$path' exceeds the 1 MB expansion limit." } else { "The diff file '$path' is binary." }) }
+    r.out
+}
+
+/// `{number,paths} -> {revisions:{path:revision}}`: the head's blob of each, "" for a file that is gone; one GitLab did not answer for is left out.
+fn file_revisions(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let known = t3.js("{}")
+    let paths = t3.github.items_of(i.get("paths"))
+    if paths.len() > 0 {
+        let head = diff_refs(v, i.int("number"))?.str("head_sha")
+        for some in by_hundred(paths) {
+            let vars = t3.js("{}")
+            vars.sets("fullPath", v.repository)
+            vars.sets("ref", head)
+            vars.set("paths", t3.github.list_of(some))
+            let d = graphql(v, "getFileRevisions", BLOBS, vars)?
+            let blobs = d.get("data.project.repository.blobs")
+            if !blobs.has("nodes") { continue }
+            for b in t3.github.nodes(blobs) { if b.str("path") != "" && b.str("oid").trim() != "" { known.sets(b.str("path"), b.str("oid").trim()) } }
+            for p in some { if !known.defined(p.text()) { known.sets(p.text(), "") } }
+        }
+    }
+    let o = t3.js("{}")
+    o.set("revisions", known)
+    o
+}
+
+// What can be chosen.
+
+/// GitLab finds nobody by fewer than three characters, so then the first page comes and the service narrows it.
+priv fn searching(text: str) -> str { let t = text.trim(); if t3.shape.units(t) >= 3 { "&search=${t3.media.component(t)}" } else { "" } }
+priv fn users(v: t3.forge.Via, text: str) -> (Vec<t3.V>, bool) needs { t3.World } fails { t3.forge.Failed } {
+    let l = array(v, "listReviewerCandidates", "${in_project(v)}/users?per_page=$PAGE${searching(text)}")?
+    let out: Vec<t3.V> = []
+    for u in rows(l, "id:i username:s name:s? avatar_url:s?") { let p = person(u); if !p.is_null() { p.sets("id", "${u.int("id")}"); p.sets("kind", "user"); p.setb("isRequested", false); out.push(p) } }
+    (out, l.len().to_i64() >= PAGE)
+}
+priv fn chosen(name: str, items: Vec<t3.V>, cut: bool) -> t3.V { let o = t3.js("{\"truncated\":$cut}"); o.set(name, t3.github.list_of(items)); o }
+
+/// `{number,query?} -> {candidates,truncated}`. Who was asked leads, taken from the merge request: the page of users may not reach
+/// them. GitLab does not let the author review.
+fn reviewers(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let r: Result<t3.V, t3.forge.Failed> = .Ok(t3.js_null())
+    let (some, cut): (Vec<t3.V>, bool) = ([], false)
+    scope {
+        let a = fork { let x: Result<t3.V, t3.forge.Failed> = try merge_request(v, i.int("number")); x }
+        let u = try users(v, i.str("query"))
+        r = std.tasks.Task.join_ok(move a)
+        match u { .Ok(x) => { some = x.0.clone(); cut = x.1 }, .Err(e) => if r is .Ok(_) { r = .Err(e.clone()) } }
+    }
+    let m = r?
+    let out = if i.str("query").trim() == "" { t3.github.items_of(m.get("reviewerUsers")) } else { [] }
+    let first = out.len()
+    let asked: Vec<str> = []
+    for x in t3.github.items_of(m.get("reviewerIds")) { asked.push(x.json()) }
+    for u in some {
+        if (m.has("author") && u.str("login") == m.str("author.login")) || out[0..first].any({ x => x.str("id") == u.str("id") }) { continue }
+        let x = u.clone()
+        if asked.contains(x.str("id")) { x.setb("isRequested", true) }
+        out.push(x)
+    }
+    chosen("candidates", out, cut)
+}
+/// `{query?} -> {items,truncated}`
+fn authors(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let (all, cut) = users(v, i.str("query"))?
+    let out: Vec<t3.V> = []
+    for u in all { let o = u.clone(); for k in ["id", "kind", "isRequested"] { o.del(k) }; out.push(o) }
+    chosen("items", out, cut)
+}
+priv fn labels(v: t3.forge.Via, text: str) -> (Vec<t3.V>, bool) needs { t3.World } fails { t3.forge.Failed } {
+    let l = array(v, "listProjectLabels", "${in_project(v)}/labels?per_page=$PAGE&include_ancestor_groups=true${if text.trim() == "" { "" } else { "&search=${t3.media.component(text.trim())}" }}")?
+    let out: Vec<t3.V> = []
+    for x in rows(l, "name:s color:s? description:s? archived:b?") { let o = labels_of(t3.js("[${x.json()}]")).item(0); if !o.is_null() { o.setb("archived", x.bool("archived")); out.push(o) } }
+    (out, l.len().to_i64() >= PAGE)
+}
+/// `{query?} -> {items,truncated}`
+fn repository_labels(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let (all, cut) = labels(v, i.str("query"))?
+    let out: Vec<t3.V> = []
+    for x in all { let o = x.clone(); o.del("description"); o.del("archived"); out.push(o) }
+    chosen("items", out, cut)
+}
+/// `{number} -> {candidates,truncated}`. Archived ones are hidden, as GitLab does, but not those that are set: they must be there to be taken off.
+fn labels_for(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let own = t3.github.items_of(merge_request(v, i.int("number"))?.get("labels"))
+    let (all, cut) = labels(v, "")?
+    let out: Vec<t3.V> = []
+    for l in own { if !all.any({ x => x.str("name") == l.str("name") }) { let o = l.clone(); o.setn("description"); o.setb("isApplied", true); out.push(o) } }
+    for l in all {
+        let set = own.any({ x => x.str("name") == l.str("name") })
+        if l.bool("archived") && !set { continue }
+        let o = l.clone()
+        o.del("archived")
+        o.setb("isApplied", set)
+        out.push(o)
+    }
+    chosen("candidates", out, cut)
+}
+
+/// `{query?,sigil?} -> {items,truncated}`: the last changed issues and merge requests, by title for a text; no search finds a number, so that is asked for besides.
+fn references(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let text = i.str("query").trim().clone()
+    let number = text != "" && t3.schemas.all(text, { c => std.text.is_ascii_digit(c) })
+    let kinds: Vec<str> = match i.str("sigil") { "#" => ["issue"], "!" => ["change-request"], _ => ["issue", "change-request"] }
+    let asks: Vec<(str, str)> = []
+    if number { for k in kinds { asks.push((k.clone(), "iids[]=$text")) } }
+    let found = searching(text)
+    for k in kinds { asks.push((k.clone(), "order_by=updated_at&sort=desc${if number || found == "" { "" } else { "$found&in=title" }}")) }
+    let got: Vec<Result<t3.V, t3.forge.Failed>> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Result<t3.V, t3.forge.Failed>, std.tasks.NoError>>()
+        for k in 0..asks.len() { tasks.push_linear(fork { let x: Result<t3.V, t3.forge.Failed> = try array(v, "searchProjectReferences", "${in_project(v)}/${if asks[k].0 == "issue" { "issues" } else { "merge_requests" }}?${asks[k].1}&per_page=20"); x }) }
+        std.Vec.drain_with(move tasks) { move t => got.push(std.tasks.Task.join_ok(move t)) }
+    }
+    let out: Vec<t3.V> = []
+    let cut = false
+    for k in 0..got.len() {
+        // A project without issues refuses them; its merge requests still come.
+        let l = optional(got[k], t3.js("[]"))?
+        if l.len() >= 20 { cut = true }
+        let issue = asks[k].0 == "issue"
+        for x in rows(l, "iid:i title:s state:s") { if x.int("iid") > 0 { out.push(t3.js("{\"reference\":\"${if issue { "#" } else { "!" }}${x.int("iid")}\",\"kind\":\"${asks[k].0}\",\"number\":${x.int("iid")},\"title\":${t3.q(x.str("title"))},\"state\":\"${match x.str("state") { "merged" => "merged", "opened" => "open", _ => "closed" }}\"}")) } }
+    }
+    chosen("items", out, cut)
+}
+
+test "which GitLab lists through GraphQL" {
+    assert searches("17.9.1-ee") && searches("18.0") && !searches("17.8.4") && !searches("17") && !searches("v18.0")
+}
+test "where the jobs of checks are" {
+    assert job_of(t3.js("{\"nativeId\":\"12/7\"}")) == "projects/12/jobs/7" && job_of(t3.js("{\"nativeId\":\"12/7/../x\"}")) == "" && job_of(t3.js("{}")) == ""
+}

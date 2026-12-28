@@ -1,0 +1,712 @@
+/// The public list of ACP agents: finding one, putting it on this machine, and how to start it.
+namespace t3.acp_registry
+
+const URL: str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
+/// The builds this server can run; the rest of the server is made for the same machine.
+const PLATFORM: str = "${t3.here.OS}-aarch64"
+const MAX_ARCHIVE: u64 = 1_073_741_824
+
+/// Why something was not possible: a reason clients know and a text for the user.
+pub struct Refusal {
+    reason: str,
+    message: str,
+    /// More members of the error object.
+    extra: std.json.Value = .Null,
+}
+
+priv fn no<T>(reason: str, message: str) -> Result<T, Refusal> {
+    .Err(Refusal { reason: reason.clone(), message: message.clone(), extra: because(message) })
+}
+
+priv fn because(message: str) -> std.json.Value { t3.dom.of([("cause", .Some(t3.dom.of([("name", .Some(t3.dom.of_str("AcpRegistryError"))), ("message", .Some(t3.dom.of_str(message)))])))]) }
+
+pub fn failed(r: Refusal) -> t3.rpc.Reply {
+    .Fail(t3.dom.bytes(t3.dom.merge(t3.dom.of([("_tag", .Some(t3.dom.of_str("AcpRegistryOperationError"))), ("reason", .Some(t3.dom.of_str(r.reason))), ("message", .Some(t3.dom.of_str(r.message)))]), r.extra)))
+}
+
+/// An agent's settings.
+pub struct Wish { local: bool, agent: str, command: str, args: Vec<str>, method: str, build: str }
+
+pub fn wish(i: t3.instances.Instance) -> Wish {
+    let build = t3.dom.text(i.config, "distribution")
+    Wish {
+        local: t3.dom.text(i.config, "source") == "local", agent: t3.dom.text(i.config, "agentId").trim().clone(), command: t3.dom.text(i.config, "commandPath").trim().clone(),
+        args: t3.maintenance.texts(i.config, "commandArgs"), method: t3.dom.text(i.config, "authMethodId").trim().clone(), build: if build.len == 0 { "auto" } else { build },
+    }
+}
+
+// The list
+
+priv fn plain(s: str, more: str) -> bool {
+    for k in 0..s.len { if !std.text.is_ascii_alnum(s.byte(k)) && !t3.core.among(s.byte(k), more) { return false } }
+    true
+}
+
+pub fn valid_id(s: str) -> bool { s.len > 0 && s.len <= 128 && std.text.is_ascii_alnum(s.byte(0)) && plain(s, "._-") && s == std.text.ascii_lower_str(s) }
+
+priv fn short(v: std.json.Value, max: u64) -> bool { if v.as_str() is .Some(s) { t3.acp_probe.units(s) <= max } else { false } }
+
+/// Missing, or an HTTPS address without a name or password.
+priv fn address(v: std.json.Value) -> bool {
+    if v.is_null() { return true }
+    let s = v.as_str() ?? return false
+    if s.len > 2048 || !std.text.ascii_lower_str(s.trim()).starts_with("https://") { return false }
+    let u = t3.web.trusted(s) ?? return false
+    u.host.len > 0
+}
+
+priv fn strings(v: std.json.Value, count: u64, max: u64) -> bool {
+    if v.is_null() { return true }
+    if !v.is_array() || t3.dom.list(v).len() > count { return false }
+    for x in t3.dom.list(v) { if !short(x, max) { return false } }
+    true
+}
+
+priv fn launchable(d: std.json.Value) -> bool {
+    let env = t3.dom.get(d, "env")
+    for k in t3.dom.keys(env) { if t3.acp_probe.units(k) > 256 || !short(t3.dom.get(env, k), 1024) { return false } }
+    d.is_object() && (env.is_null() || env.is_object()) && strings(t3.dom.get(d, "args"), 64, 1024)
+}
+
+/// `name` and exact version of a package, from `name@1.2.3` or `name==1.2.3`; `None` when the version is not exact.
+pub fn package(spec: str, python: bool) -> Option<(str, str)> {
+    let at = 0u64
+    for k in 1..spec.len { if spec.byte(k) == 64 { at = k } }
+    let from = at + 1
+    if python { if (try spec.find("==")) is .Ok(e) { at = e; from = e + 2 } }
+    if at == 0 || spec.len > 256 { return .None }
+    let name = spec[0..t3.cut.at(spec, at)].clone()
+    let version = spec[t3.cut.at(spec, from)..spec.len].clone()
+    if version.starts_with("v") { version = version[t3.cut.at(version, 1)..version.len].clone() }
+    let scoped = !python && name.starts_with("@")
+    let core = version[0..t3.cut.at(version, version.find("-") ?? (version.find("+") ?? version.len))].clone()
+    let parts = std.text.split(core, ".")
+    for p in parts { if p.len == 0 { return .None }; for k in 0..p.len { if !std.text.is_ascii_digit(p.byte(k)) { return .None } } }
+    let slash = name.find("/") ?? 0
+    let fine = if scoped { slash > 1 && slash + 1 < name.len && !name[t3.cut.at(name, slash + 1)..name.len].contains("@") && plain(name[t3.cut.from(name, 1, slash)..t3.cut.at(name, slash)].clone(), "._~-") && plain(name[t3.cut.at(name, slash + 1)..name.len].clone(), "._~/-") && !name.contains("..") } else { std.text.is_ascii_alnum(name.byte(0)) && plain(name, "._-") }
+    if fine && parts.len() == 3 && plain(version, ".-+") { .Some((name, version)) } else { .None }
+}
+
+priv fn hex(s: str) -> bool { for k in 0..s.len { if !std.text.is_ascii_hexdigit(s.byte(k)) { return false } }; s.len == 64 }
+
+/// Whether an entry is complete and harmless enough to offer.
+priv fn sound(a: std.json.Value) -> bool {
+    let name = t3.dom.text(a, "name")
+    let version = t3.dom.text(a, "version").trim().clone()
+    let d = t3.dom.get(a, "distribution")
+    if !valid_id(t3.dom.text(a, "id")) || name.trim().len == 0 || t3.acp_probe.units(name) > 160 || version.len == 0 || version.len > 128 || !std.text.is_ascii_alnum(version.byte(0)) || !plain(version, "._+-") || !short(t3.dom.get(a, "description"), 1024) || !d.is_object() { return false }
+    if !strings(t3.dom.get(a, "authors"), 16, 256) || (t3.dom.has(a, "license") && !short(t3.dom.get(a, "license"), 128)) { return false }
+    for key in ["website", "repository", "icon"] { if !address(t3.dom.get(a, key)) { return false } }
+    let builds = t3.dom.get(d, "binary")
+    for k in t3.dom.keys(builds) {
+        let b = t3.dom.get(builds, k)
+        if !launchable(b) || !t3.dom.has(b, "archive") || !address(t3.dom.get(b, "archive")) || !short(t3.dom.get(b, "cmd"), 1024) || (t3.dom.has(b, "sha256") && !hex(t3.dom.text(b, "sha256"))) { return false }
+    }
+    for (key, python) in [("npx", false), ("uvx", true)] {
+        if !t3.dom.has(d, key) { continue }
+        let p = t3.dom.get(d, key)
+        if !launchable(p) || package(t3.dom.text(p, "package"), python) is .None { return false }
+    }
+    true
+}
+
+/// The usable agents in the list as it is published, `None` when it is not a list of agents.
+pub fn decoded(text: str) -> Option<Vec<std.json.Value>> {
+    let v = t3.dom.parse(text)
+    let all = t3.dom.get(v, "agents")
+    if t3.dom.text(v, "version").len == 0 || !all.is_array() || t3.dom.list(all).len() > 512 { return .None }
+    let out: Vec<std.json.Value> = []
+    for a in t3.dom.list(all) { if sound(a) { out.push(a.clone()) } }
+    .Some(out)
+}
+
+const KEY: str = "providers:acp-index"
+
+/// `{agents, fetchedAt, failedAt, message}`.
+priv fn kept() -> std.json.Value needs { t3.World } { if t3.memory.Memory.get(KEY) is .Some(b) { t3.dom.parse(std.text.from_utf8_lossy(b.view_of())) } else { t3.dom.parse("{}") } }
+
+priv fn age(v: std.json.Value, key: str) -> i64 needs { t3.World } { t3.core.now_ms() - (t3.dom.num(v, key) ?? 0.0).to_i64() }
+
+priv fn file() -> str needs { t3.World } { "${t3.core.Cfg.get().base}/caches/acp-registry/registry.json" }
+
+/// The list, read again when it is older than `max_age`; a failure less than `pause` ago is not tried again.
+/// When it cannot be read, what was known before is used.
+pub fn refreshed(max_age: i64, pause: i64) -> Result<Vec<std.json.Value>, Refusal> needs { t3.World } {
+    while !t3.memory.Memory.claim("providers:acp-index-lock", []) { std.sys.Clock.sleep(std.time.millis(20)) }
+    defer { let _ = t3.memory.Memory.remove("providers:acp-index-lock") }
+    let v = kept()
+    let known = t3.dom.items(v, "agents")
+    if known.len() > 0 && age(v, "fetchedAt") < max_age { return .Ok(known) }
+    let why = t3.dom.text(v, "message")
+    if why.len == 0 || age(v, "failedAt") >= pause {
+        why = "Could not fetch ACP Registry index from $URL."
+        if t3.web.get(URL, 30) is .Some(b) {
+            let text = std.text.from_utf8_lossy(b.view_of())
+            if b.len() > 1_048_576 { why = "ACP Registry index exceeds 1048576 bytes." }
+            else if decoded(text) is .Some(list) {
+                try { std.sys.Fs.make_dir_all("${t3.core.Cfg.get().base}/caches/acp-registry")?; std.sys.Fs.write_atomic(file(), std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => {} }
+                t3.memory.Memory.put(KEY, t3.dom.bytes(t3.dom.of([("agents", .Some(t3.dom.of_list(list))), ("fetchedAt", .Some(t3.dom.of_int(t3.core.now_ms())))])).view_of())
+                return .Ok(list)
+            } else { why = if t3.dom.parse(text).is_null() { "ACP Registry returned invalid JSON." } else { "ACP Registry returned an invalid index." } }
+        }
+        if known.len() == 0 { known = stored() }
+        t3.memory.Memory.put(KEY, t3.dom.bytes(t3.dom.of([("agents", .Some(t3.dom.of_list(known))), ("failedAt", .Some(t3.dom.of_int(t3.core.now_ms()))), ("message", .Some(t3.dom.of_str(why)))])).view_of())
+    }
+    if known.len() > 0 { .Ok(known) } else { no("registry_unavailable", why) }
+}
+
+priv fn stored() -> Vec<std.json.Value> needs { t3.World } { decoded((try std.sys.Fs.read_text(file())).ok() ?? "") ?? [] }
+
+/// The list as last read, from the disk after a start; only fetched when there is none.
+priv fn index() -> Result<Vec<std.json.Value>, Refusal> needs { t3.World } {
+    let v = kept()
+    let known = t3.dom.items(v, "agents")
+    if known.len() > 0 { return .Ok(known) }
+    let list = stored()
+    if list.len() == 0 { return refreshed(0, 0) }
+    t3.memory.Memory.put(KEY, t3.dom.bytes(t3.dom.of([("agents", .Some(t3.dom.of_list(list)))])).view_of())
+    .Ok(list)
+}
+
+/// Whether the list should be read again and may be.
+pub fn old() -> bool needs { t3.World } { let v = kept(); age(v, "fetchedAt") >= 900_000 && age(v, "failedAt") >= 60_000 }
+
+/// Makes the next question read the list again.
+pub fn stale() needs { t3.World } { let v = kept(); for key in ["fetchedAt", "failedAt", "message"] { t3.dom.remove(mut v, key) }; t3.memory.Memory.put(KEY, t3.dom.bytes(v).view_of()) }
+
+priv fn find(list: Vec<std.json.Value>, id: str) -> Option<std.json.Value> {
+    for a in list { if t3.dom.text(a, "id") == id { return .Some(a.clone()) } }
+    .None
+}
+
+/// `(kind, how)`: the build of an agent to use here, by preference.
+pub fn build(a: std.json.Value, wanted: str) -> Option<(str, std.json.Value)> {
+    let d = t3.dom.get(a, "distribution")
+    for kind in ["binary", "npx", "uvx"] {
+        if wanted != "auto" && wanted != kind { continue }
+        let how = if kind == "binary" { t3.dom.get(t3.dom.get(d, "binary"), PLATFORM) } else { t3.dom.get(d, kind) }
+        if how.is_object() { return .Some((kind.clone(), how)) }
+    }
+    .None
+}
+
+priv fn manager(kind: str) -> str { if kind == "npx" { "npm" } else { "uv" } }
+
+/// How well an agent fits a search, lower is better; `None` when it does not.
+pub fn fit(a: std.json.Value, query: str) -> Option<u64> {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.len == 0 { return .Some(100) }
+    let id = std.text.ascii_lower_str(t3.dom.text(a, "id"))
+    let name = std.text.ascii_lower_str(t3.dom.text(a, "name"))
+    if id == q || name == q { return .Some(0) }
+    if id.starts_with(q) || name.starts_with(q) { return .Some(10) }
+    let authors = std.text.ascii_lower_str(std.text.join(t3.maintenance.texts(a, "authors"), " "))
+    let all = "$id $name $authors ${std.text.ascii_lower_str(t3.dom.text(a, "description"))}"
+    let words: Vec<str> = []
+    let word = ""
+    for k in 0..id.len + name.len + 1 {
+        let b = if k < id.len { id.byte(k) } else if k == id.len { 32u8 } else { name.byte(k - id.len - 1) }
+        if std.text.is_ascii_alnum(b) { word = "$word${if k < id.len { id[t3.cut.from(id, k, k + 1)..t3.cut.at(id, k + 1)] } else { name[t3.cut.from(name, k - id.len - 1, t3.cut.less(k, id.len))..t3.cut.at(name, t3.cut.less(k, id.len))] }}" } else { words.push(word.clone()); word = "" }
+    }
+    words.push(word)
+    let (starts, within, by, any) = (true, true, true, true)
+    for t in std.text.split_whitespace(q) {
+        let begun = false
+        for w in words { if w.starts_with(t) { begun = true } }
+        if !begun { starts = false }
+        if !id.contains(t) && !name.contains(t) { within = false }
+        if !authors.contains(t) { by = false }
+        if !all.contains(t) { any = false }
+    }
+    if starts { .Some(20) } else if within { .Some(30) } else if by { .Some(40) } else if any { .Some(50) } else { .None }
+}
+
+pub fn search(query: str, limit: u64) -> t3.rpc.Reply needs { t3.World } {
+    let list = match refreshed(300_000, 0) { .Ok(l) => l, .Err(r) => return failed(r) }
+    let env = t3.core.Cfg.get().env
+    let (npm, uv) = (t3.instances.which("npm", env) is .Some(_), t3.instances.which("uv", env) is .Some(_))
+    let found: Vec<(u64, std.json.Value)> = []
+    for a in list {
+        let (kind, how) = build(a, "auto") ?? continue
+        let rank = fit(a, query) ?? continue
+        if (kind == "npx" && !npm) || (kind == "uvx" && !uv) { continue }
+        let shown = t3.dom.of([
+            ("id", .Some(t3.dom.get(a, "id"))), ("name", .Some(t3.dom.of_str(t3.dom.text(a, "name").trim()))), ("version", .Some(t3.dom.of_str(t3.dom.text(a, "version").trim()))), ("description", .Some(t3.dom.get(a, "description"))),
+            ("authors", .Some(if t3.dom.has(a, "authors") { t3.dom.get(a, "authors") } else { t3.dom.of_list([]) })), ("license", .Some(t3.dom.get(a, "license"))), ("website", .Some(t3.dom.get(a, "website"))),
+            ("repository", .Some(t3.dom.get(a, "repository"))), ("icon", .Some(t3.dom.get(a, "icon"))), ("distribution", .Some(t3.dom.of_str(kind))),
+            ("integrity", .Some(t3.dom.of_str(if kind == "binary" && t3.dom.has(how, "sha256") { "sha256" } else { "registry" }))),
+        ])
+        let at = found.len()
+        while at > 0 && ahead(rank, shown, found[at - 1]) { at -= 1 }
+        let _ = try found.insert(at, (rank, shown))
+    }
+    let out: Vec<std.json.Value> = []
+    for (_, a) in found { if out.len() < limit { out.push(a.clone()) } }
+    .Ok(t3.dom.bytes(t3.dom.of([("agents", .Some(t3.dom.of_list(out)))])))
+}
+
+priv fn ahead(rank: u64, a: std.json.Value, other: (u64, std.json.Value)) -> bool {
+    let (r, b) = other
+    if rank != r { return rank < r }
+    let (x, y) = (std.text.ascii_lower_str(t3.dom.text(a, "name")), std.text.ascii_lower_str(t3.dom.text(b, "name")))
+    if x != y { x < y } else { t3.dom.text(a, "id") < t3.dom.text(b, "id") }
+}
+
+// On this machine
+
+/// A program's place inside an archive, `None` when it would lead out of it.
+pub fn inside(command: str) -> Option<Vec<str>> {
+    let s = command.trim().replace("\\", "/")
+    if s.starts_with("./") { s = s[t3.cut.at(s, 2)..s.len].clone() }
+    if s.starts_with("/") || (s.len > 1 && std.text.is_ascii_alpha(s.byte(0)) && s.byte(1) == 58) { return .None }
+    let out: Vec<str> = []
+    for p in std.text.split(s, "/") { if p == "." || p == ".." { return .None }; if p.len > 0 { out.push(p.clone()) } }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+priv fn tools() -> str needs { t3.World } { "${t3.core.Cfg.get().base}/tools" }
+priv fn home_of(a: std.json.Value) -> str needs { t3.World } { "${tools()}/${t3.dom.text(a, "id")}/${t3.acp_probe.component(t3.dom.text(a, "version").trim())}" }
+priv fn there(path: str) -> bool needs { t3.World } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+/// Holds one agent's files while they change.
+priv fn hold(id: str) needs { t3.World } { while !t3.memory.Memory.claim("providers:acp-files:$id", []) { std.sys.Clock.sleep(std.time.millis(50)) } }
+priv fn let_go(id: str) needs { t3.World } { let _ = t3.memory.Memory.remove("providers:acp-files:$id") }
+
+/// One command of an installation.
+priv fn ran(argv: Vec<str>, env: Vec<str>, seconds: u64) -> Result<str, Refusal> needs { t3.World } {
+    match t3.instances.run(argv, t3.core.Cfg.get().base, env, seconds) {
+        .Done { code: 0, out, .. } => .Ok(out.clone())
+        .Done { code, err, .. } => no("install_failed", "ACP Registry install command '${argv[0]}' exited with code $code: ${t3.talk.tail(err, 1000).trim()}")
+        .TimedOut => no("install_failed", "Timed out running ACP Registry install command '${argv[0]}'.")
+        _ => no("install_failed", "Could not run ACP Registry install command '${argv[0]}'.")
+    }
+}
+
+/// The real path of a program that must lie under `root` and be a file one can run.
+priv fn proper(root: str, path: str, id: str) -> Result<str, Refusal> needs { t3.World } {
+    let (r, p) = (t3.instances.real(root), t3.instances.real(path))
+    if !p.starts_with("$r/") { return no("archive_invalid", "ACP Registry archive command resolves outside its installation directory.") }
+    let st = (try std.sys.Fs.stat(p)).ok() ?? return no("install_failed", "Could not validate cached ACP Registry agent $id.")
+    if !(st.kind is .File) || (st.mode & 73u16) == 0u16 { return no("archive_invalid", "ACP Registry archive command is not a regular executable file.") }
+    .Ok(p)
+}
+
+/// Puts a downloaded archive's content in place of `root` once it proved to hold `cmd`. `from` is the archive, `link` where it came from.
+pub fn unpack(from: str, link: str, root: str, cmd: str, id: str) -> Result<str, Refusal> needs { t3.World } {
+    let segments = inside(cmd) ?? return no("archive_invalid", "ACP Registry agent $id declares an unsafe command path '$cmd'.")
+    let inner = std.text.join(segments, "/")
+    let env = t3.core.Cfg.get().env
+    let stage = "$from.d"
+    if (try std.sys.Fs.make_dir_all(std.path.parent("$stage/$inner") ?? stage)) is .Err(_) { return no("install_failed", "Could not install ACP Registry agent $id.") }
+    let name = std.text.ascii_lower_str(link[0..t3.cut.at(link, link.find("?") ?? (link.find("#") ?? link.len))].clone())
+    let flag = if name.ends_with(".tar.gz") || name.ends_with(".tgz") { "z" } else if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") { "j" } else { "" }
+    if flag.len > 0 || name.ends_with(".zip") {
+        let listed = if flag.len > 0 { ran(["tar", "-t${flag}f", from.clone()], env, 600) } else { ran(["unzip", "-Z1", from.clone()], env, 600) }
+        let entries = match listed { .Ok(s) => s, .Err(r) => return .Err(r) }
+        for e in std.text.split(entries, "\n") {
+            let x = e.trim().clone()
+            if x.len > 0 && x != "./" && inside(x) is .None { return no("archive_invalid", "ACP Registry agent $id archive contains an unsafe path.") }
+        }
+        let done = if flag.len > 0 { ran(["tar", "-x${flag}f", from.clone(), "-C", stage.clone()], env, 1200) } else { ran(["unzip", "-q", "-o", from.clone(), "-d", stage.clone()], env, 1200) }
+        if done is .Err(r) { return .Err(r) }
+    } else if (try std.sys.Fs.rename(from, "$stage/$inner")) is .Err(_) { return no("install_failed", "Could not install ACP Registry agent $id.") }
+    if !there("$stage/$inner") { return no("archive_invalid", "ACP Registry archive for $id did not contain '$cmd'.") }
+    if !t3.instances.real("$stage/$inner").starts_with("${t3.instances.real(stage)}/") { return no("archive_invalid", "ACP Registry archive command resolves outside its installation directory.") }
+    if ran(["/bin/chmod", "755", t3.instances.real("$stage/$inner")], env, 10) is .Err(r) { return .Err(r) }
+    if proper(stage, "$stage/$inner", id) is .Err(r) { return .Err(r) }
+    let _ = try std.sys.Fs.remove_tree(root)
+    if (try std.sys.Fs.rename(stage, root)) is .Err(_) { return no("install_failed", "Could not install ACP Registry agent $id.") }
+    proper(root, "$root/$inner", id)
+}
+
+/// The program of an agent's own build, downloaded and checked first when it is not there.
+// ponytail: an archive is in memory while its checksum is taken, a gigabyte at most; hash it in pieces when agents get that big.
+priv fn binary(a: std.json.Value, how: std.json.Value) -> Result<str, Refusal> needs { t3.World } {
+    let id = t3.dom.text(a, "id")
+    let cmd = t3.dom.text(how, "cmd")
+    let segments = inside(cmd) ?? return no("archive_invalid", "ACP Registry agent $id declares an unsafe command path '$cmd'.")
+    let root = "${home_of(a)}/$PLATFORM"
+    let path = "$root/${std.text.join(segments, "/")}"
+    if there(path) { return proper(root, path, id) }
+    if (try std.sys.Fs.make_dir_all(home_of(a))) is .Err(_) { return no("install_failed", "Could not create ACP Registry cache for $id.") }
+    // Another server may install into the same folder.
+    let lock = "$root.lock"
+    if locked(lock) is .Err(r) { return .Err(r) }
+    defer { let _ = try std.sys.Fs.remove(lock) }
+    if there(path) { return proper(root, path, id) }
+    let part = "${home_of(a)}/.$id-install-${t3.core.uuid()}"
+    if (try std.sys.Fs.make_dir_all(part)) is .Err(_) { return no("install_failed", "Could not create ACP Registry cache for $id.") }
+    defer { let _ = try std.sys.Fs.remove_tree(part) }
+    let link = t3.dom.text(how, "archive")
+    let to = "$part/agent"
+    let label = "$id ${t3.dom.text(a, "version").trim()}"
+    match t3.instances.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "$MAX_ARCHIVE", "-A", "t3code", "-o", to.clone(), "--", link.clone()], part, t3.trust.curl(t3.core.Cfg.get().env), 1200) {
+        .Done { code: 0, .. } => {}
+        .Done { code: 63, .. } => return no("archive_invalid", "ACP Registry agent $id archive exceeds $MAX_ARCHIVE bytes.")
+        .TimedOut => return no("download_failed", "Timed out downloading ACP Registry agent $label.")
+        _ => return no("download_failed", "Could not download ACP Registry agent $label.")
+    }
+    if t3.dom.has(how, "sha256") {
+        let b = (try std.sys.Fs.read_regular_bounded(to, MAX_ARCHIVE)).ok() ?? return no("download_failed", "Could not save ACP Registry agent $label.")
+        if std.enc.hex_str(std.crypto.sha256(b.view_of())) != std.text.ascii_lower_str(t3.dom.text(how, "sha256")) { return no("checksum_mismatch", "ACP Registry agent $id download did not match its declared SHA-256.") }
+    }
+    unpack(to, link, root, cmd, id)
+}
+
+/// Takes a lock file, waiting half a minute; one older than five minutes was left behind.
+priv fn locked(path: str) -> Result<(), Refusal> needs { t3.World } {
+    for _ in 0..300 {
+        let fd: Option<std.os.Fd> = try std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)
+        match move fd {
+            .Some(f) => { let _ = try std.sys.Fs.close(move f); return .Ok(()) }
+            .None => {}
+        }
+        if (try std.sys.Fs.stat(path)) is .Ok(st) { if t3.core.now_ms() - st.modified.ns / 1_000_000 > 300_000 { let _ = try std.sys.Fs.remove(path); continue } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    no("install_failed", "Timed out waiting for ACP Registry install lock $path.")
+}
+
+// Packages
+
+/// A package that is there: what starts it, and the receipt the terminals and the next start read.
+priv struct Pack { a: std.json.Value, kind: str, spec: str, name: str, version: str, manager: str, root: str, env: Vec<str> }
+
+priv fn receipts() -> str needs { t3.World } { "${t3.core.Cfg.get().base}/caches/acp-registry/package-installs" }
+
+priv fn receipt_path(p: Pack) -> str needs { t3.World } {
+    let mark = std.bytes.Bytes.new()
+    mark.push_str(p.kind)
+    mark.push_byte(0u8)
+    mark.push_str(p.manager)
+    "${receipts()}/${t3.dom.text(p.a, "id")}-${std.enc.hex_str(std.crypto.sha256(mark.view_of()))[0..16]}.json"
+}
+
+/// The folder of commands a receipt names, `None` when it is not one this server would write now.
+priv fn receipt_bin(v: std.json.Value) -> Option<str> needs { t3.World } {
+    let id = t3.dom.text(v, "agentId")
+    let kind = t3.dom.text(v, "distribution")
+    let bin = t3.dom.text(v, "binDirectory")
+    let program = t3.dom.text(v, "executablePath")
+    if !valid_id(id) || (kind != "npx" && kind != "uvx") || bin != "${tools()}/$id/${t3.acp_probe.component(t3.dom.text(v, "agentVersion"))}/${if kind == "npx" { "npm" } else { "python" }}/bin" || (std.path.parent(program) ?? "") != bin || !there(program) { return .None }
+    .Some(bin)
+}
+
+priv fn manifest(root: str) -> std.json.Value needs { t3.World } {
+    let st = (try std.sys.Fs.stat("$root/package.json")).ok() ?? return .Null
+    if st.len > 1_048_576 { .Null } else { t3.dom.parse((try std.sys.Fs.read_text("$root/package.json")).ok() ?? "") }
+}
+
+/// The program a receipt still vouches for.
+priv fn vouched(p: Pack) -> Option<str> needs { t3.World } {
+    let v = t3.dom.parse((try std.sys.Fs.read_text(receipt_path(p))).ok() ?? "")
+    let _ = receipt_bin(v) ?? return .None
+    if t3.dom.text(v, "agentId") != t3.dom.text(p.a, "id") || t3.dom.text(v, "agentVersion") != t3.dom.text(p.a, "version").trim() || t3.dom.text(v, "distribution") != p.kind || t3.dom.text(v, "packageSpec") != p.spec || t3.dom.text(v, "managerPath") != p.manager { return .None }
+    if p.kind == "npx" {
+        let m = manifest(t3.dom.text(v, "packageRoot"))
+        if t3.dom.text(v, "packageVersion") != p.version || t3.dom.text(m, "name") != p.name || t3.dom.text(m, "version") != p.version { return .None }
+    }
+    .Some(t3.dom.text(v, "executablePath"))
+}
+
+/// The one absolute path a package manager printed.
+priv fn one_path(manager: str, out: str) -> Result<str, Refusal> {
+    let s = out.trim()
+    if s.starts_with("/") && !s.contains("\n") { .Ok(s.clone()) } else { no("install_failed", "ACP Registry package manager '$manager' returned an invalid global path.") }
+}
+
+/// Asks the package manager what is there; writes the receipt when it is the wanted version.
+priv fn discovered(p: Pack) -> Result<Option<str>, Refusal> needs { t3.World } {
+    let bin = ""
+    let program: Option<str> = .None
+    let more: Option<std.json.Value> = .None
+    if p.kind == "npx" {
+        let modules = one_path(p.manager, ran([p.manager.clone(), "root", "--global", "--prefix", p.root.clone()], p.env, 30)?)?
+        let prefix = one_path(p.manager, ran([p.manager.clone(), "prefix", "--global", "--prefix", p.root.clone()], p.env, 30)?)?
+        if t3.paths.resolve("/", prefix) != p.root && t3.instances.real(prefix) != t3.instances.real(p.root) { return no("install_failed", "'${p.manager}' reported global prefix $prefix instead of T3's managed prefix ${p.root}. It may be a shim that ignores --prefix; put a real npm first on PATH.") }
+        let home = "$modules/${p.name}"
+        let m = manifest(home)
+        if t3.dom.text(m, "name") != p.name || t3.dom.text(m, "version") != p.version { return .Ok(.None) }
+        let command = npm_command(t3.dom.text(p.a, "id"), p.name, t3.dom.get(m, "bin")) ?? return .Ok(.None)
+        bin = "$prefix/bin"
+        program = t3.instances.which("$bin/$command", [])
+        more = .Some(t3.dom.of_str(home))
+    } else {
+        let had = false
+        for l in std.text.split(ran([p.manager.clone(), "tool", "list"], p.env, 30)?, "\n") {
+            let w = std.text.split(l, " ")
+            if w.len() > 1 && dashed(w[0]) == dashed(p.name) && w[1].trim() == "v${p.version}" { had = true }
+        }
+        if !had { return .Ok(.None) }
+        bin = one_path(p.manager, ran([p.manager.clone(), "tool", "dir", "--bin"], p.env, 30)?)?
+        for c in [t3.dom.text(p.a, "id"), p.name.clone(), if p.name.ends_with("-acp") { p.name[0..t3.cut.at(p.name, t3.cut.less(p.name.len, 4))].clone() } else { p.name.clone() }] { if program is .None { program = t3.instances.which("$bin/$c", []) } }
+    }
+    let path = program ?? return .Ok(.None)
+    let note = t3.dom.of([
+        ("agentId", .Some(t3.dom.get(p.a, "id"))), ("agentVersion", .Some(t3.dom.of_str(t3.dom.text(p.a, "version").trim()))), ("distribution", .Some(t3.dom.of_str(p.kind))), ("packageSpec", .Some(t3.dom.of_str(p.spec))), ("managerPath", .Some(t3.dom.of_str(p.manager))),
+        ("binDirectory", .Some(t3.dom.of_str(bin))), ("executablePath", .Some(t3.dom.of_str(path))), ("packageRoot", more), ("packageVersion", .Some(t3.dom.of_str(p.version))),
+    ])
+    try { std.sys.Fs.make_dir_all(receipts())?; std.sys.Fs.write_atomic(receipt_path(p), std.bytes.of_str("${note.encode()}\n"))? } catch { std.sys.IoError { .. } => return no("install_failed", "Could not record the globally installed ACP Registry command.") }
+    .Ok(.Some(path))
+}
+
+/// The program of an agent that is a package, installed first when it is not there. Returns the program and its folder.
+priv fn packaged(a: std.json.Value, kind: str, how: std.json.Value, env: Vec<str>) -> Result<(str, str), Refusal> needs { t3.World } {
+    let id = t3.dom.text(a, "id")
+    let spec = t3.dom.text(how, "package")
+    let (name, version) = package(spec, kind == "uvx") ?? return no("unsupported_distribution", "ACP Registry agent $id has no usable package.")
+    let tool = t3.instances.which(manager(kind), env) ?? return no("runner_unavailable", "ACP Registry agent $id requires '${manager(kind)}', but it is not available on this environment's PATH.")
+    let root = "${home_of(a)}/${if kind == "npx" { "npm" } else { "python" }}"
+    let p = Pack { a: a.clone(), kind: kind.clone(), spec: spec.clone(), name, version, manager: tool.clone(), root: root.clone(), env: env.clone() }
+    if kind == "npx" { if vouched(p) is .Some(x) { return .Ok((x, "$root/bin")) } }
+    if (try std.sys.Fs.make_dir_all(root)) is .Err(_) { return no("install_failed", "Could not create the managed install directory for $id.") }
+    // Only a check stays off the network, and only uv is asked in one.
+    if kind == "npx" { t3.instances.drop(mut p.env, "MISE_OFFLINE"); t3.instances.put(mut p.env, "npm_config_prefix", root) } else { t3.instances.put(mut p.env, "UV_TOOL_DIR", root); t3.instances.put(mut p.env, "UV_TOOL_BIN_DIR", "$root/bin") }
+    if discovered(p)? is .Some(x) { return .Ok((x, "$root/bin")) }
+    let own = p.env.clone()
+    t3.instances.drop(mut own, "MISE_OFFLINE")
+    // A wrapper link may name the folder of the real tools.
+    let dir = std.path.parent(tool) ?? "/"
+    if (try std.sys.Fs.read_link(tool)) is .Ok(to) { let full = t3.paths.resolve(dir, to); if t3.maintenance.name_of(full) == t3.maintenance.name_of(tool) { dir = std.path.parent(full) ?? "/" } }
+    t3.instances.put(mut own, "PATH", "$dir:${t3.instances.get(own, "PATH") ?? ""}")
+    let done = if kind == "npx" { ran([tool.clone(), "install", "--global", spec.clone(), "--prefix", root.clone()], own, 1200) } else { ran([tool.clone(), "tool", "install", "--force", spec.clone()], own, 1200) }
+    if done is .Err(r) { return .Err(r) }
+    let x = discovered(p)? ?? return no("install_failed", "ACP Registry installed $spec, but could not resolve its global command.")
+    if kind == "npx" { prune(id) }
+    .Ok((x, "$root/bin"))
+}
+
+/// Removes npm installs of an agent that no receipt names and nothing runs; every version has a folder of its own.
+priv fn prune(id: str) needs { t3.World } {
+    let kept: Vec<str> = []
+    for f in (try std.sys.Fs.list(receipts())).ok() ?? [] {
+        let v = t3.dom.parse((try std.sys.Fs.read_text("${receipts()}/${f.name}")).ok() ?? "")
+        if t3.dom.text(v, "agentId") == id && t3.dom.text(v, "distribution") == "npx" { kept.push(t3.acp_probe.component(t3.dom.text(v, "agentVersion"))) }
+    }
+    if kept.len() == 0 { return }
+    // ponytail: "in use" is read from the command lines of what runs, which also sees a terminal and another server; an agent that hides its path would be missed.
+    let running = match t3.instances.run(["/bin/ps", "-axww", "-o", "command="], "/", [], 10) { .Done { code: 0, out, .. } => out.clone(), _ => return }
+    for v in (try std.sys.Fs.list("${tools()}/$id")).ok() ?? [] {
+        let at = "${tools()}/$id/${v.name}"
+        if kept.contains(v.name) || !there("$at/npm") || running.contains("$at/npm/") { continue }
+        let _ = try std.sys.Fs.remove_tree("$at/npm")
+        if ((try std.sys.Fs.list(at)).ok() ?? []).len() == 0 { let _ = try std.sys.Fs.remove_tree(at) }
+    }
+}
+
+/// Once at the start: an earlier run may have installed a newer version without removing the old one, and left temp files of agents behind.
+pub fn tidy() needs { t3.World } {
+    let _ = try std.sys.Fs.remove_tree(temps())
+    let ids: Vec<str> = []
+    for f in (try std.sys.Fs.list(receipts())).ok() ?? [] {
+        let v = t3.dom.parse((try std.sys.Fs.read_text("${receipts()}/${f.name}")).ok() ?? "")
+        let id = t3.dom.text(v, "agentId")
+        if valid_id(id) && !ids.contains(id) { ids.push(id) }
+    }
+    for id in ids { hold(id); prune(id); let_go(id) }
+}
+
+/// The folders of the agents installed here, which terminals put on their PATH.
+pub fn bin_directories() -> Vec<str> needs { t3.World } {
+    let out: Vec<str> = []
+    let files: Vec<str> = []
+    for f in (try std.sys.Fs.list(receipts())).ok() ?? [] { files.push(f.name.clone()) }
+    for f in t3.mcp_servers.sorted(files) { if receipt_bin(t3.dom.parse((try std.sys.Fs.read_text("${receipts()}/$f")).ok() ?? "")) is .Some(d) { if !out.contains(d) { out.push(d) } } }
+    let list = stored()
+    let agents: Vec<str> = []
+    for e in (try std.sys.Fs.list(tools())).ok() ?? [] { agents.push(e.name.clone()) }
+    for id in t3.mcp_servers.sorted(agents) {
+        let versions: Vec<str> = []
+        for v in (try std.sys.Fs.list("${tools()}/$id")).ok() ?? [] {
+            let at = versions.len()
+            while at > 0 && t3.semver.compare(v.name, versions[at - 1]) > 0 { at -= 1 }
+            let _ = try versions.insert(at, v.name.clone())
+        }
+        for v in versions {
+            let root = "${tools()}/$id/$v/$PLATFORM"
+            if !there(root) { continue }
+            let dir = root.clone()
+            for a in list { if t3.dom.text(a, "id") == id && t3.acp_probe.component(t3.dom.text(a, "version").trim()) == v { if inside(t3.dom.text(t3.dom.get(t3.dom.get(t3.dom.get(a, "distribution"), "binary"), PLATFORM), "cmd")) is .Some(segments) { dir = std.path.parent("$root/${std.text.join(segments, "/")}") ?? root.clone() } } }
+            if there(dir) && !out.contains(dir) { out.push(dir) }
+        }
+    }
+    out
+}
+
+/// Which of a package's commands is the agent.
+pub fn npm_command(id: str, name: str, bin: std.json.Value) -> Option<str> {
+    let base = name[t3.cut.at(name, (name.find("/") ?? 0) + (if name.contains("/") { 1u64 } else { 0u64 }))..name.len].clone()
+    if bin.is_str() { return .Some(base) }
+    let names: Vec<str> = []
+    let targets: Vec<str> = []
+    for k in t3.dom.keys(bin) {
+        if k.len > 128 || k.len == 0 || !std.text.is_ascii_alnum(k.byte(0)) || !plain(k, "._-") { return .None }
+        names.push(k.clone())
+        let t = t3.dom.text(bin, k)
+        if !targets.contains(t) { targets.push(t) }
+    }
+    if names.len() == 1 { return .Some(names[0].clone()) }
+    for want in [base.clone(), id.clone()] { if names.contains(want) { return .Some(want.clone()) } }
+    if targets.len() != 1 { return .None }
+    let first = names[0].clone()
+    for n in names { if n < first { first = n.clone() } }
+    .Some(first)
+}
+
+/// A Python package's name as pip compares it.
+priv fn dashed(s: str) -> str { let out = std.text.ascii_lower_str(s).replace("_", "-").replace(".", "-"); while out.contains("--") { out = out.replace("--", "-") }; out }
+
+/// Whether any version of an agent's own build is on this machine.
+priv fn some_version(id: str) -> bool needs { t3.World } {
+    for v in (try std.sys.Fs.list("${tools()}/$id")).ok() ?? [] { if there("${tools()}/$id/${v.name}/$PLATFORM") { return true } }
+    false
+}
+
+pub fn prepare(id: str) -> t3.rpc.Reply needs { t3.World } {
+    let list = match refreshed(0, 0) { .Ok(l) => l, .Err(r) => return failed(r) }
+    let a = find(list, id) ?? return refuse("agent_not_found", "ACP Registry does not contain agent '$id'.")
+    let (kind, how) = build(a, "auto") ?? return refuse("unsupported_distribution", "ACP Registry agent $id has no compatible distribution for ${t3.here.OS}-arm64.")
+    hold(id)
+    defer let_go(id)
+    if kind == "binary" {
+        if binary(a, how) is .Err(r) { return failed(r) }
+        // The settings that name the agent follow this answer; until then it must not be taken for unused.
+        t3.memory.Memory.put("providers:acp-kept:$id", "${t3.core.now_ms() + 30_000}")
+    } else if packaged(a, kind, how, t3.core.Cfg.get().env) is .Err(r) { return failed(r) }
+    .Ok(t3.dom.bytes(t3.dom.of([("agentId", .Some(t3.dom.of_str(id))), ("version", .Some(t3.dom.of_str(t3.dom.text(a, "version").trim()))), ("distribution", .Some(t3.dom.of_str(kind))), ("prepared", .Some(t3.dom.of_bool(true)))])))
+}
+
+priv fn refuse(reason: str, message: str) -> t3.rpc.Reply { failed(Refusal { reason: reason.clone(), message: message.clone(), extra: because(message) }) }
+
+/// Removes an agent's own builds unless an instance still uses it. `id` must be a `valid_id`.
+pub fn uninstall(id: str) -> t3.rpc.Reply needs { t3.World } {
+    hold(id)
+    defer let_go(id)
+    let until: i64 = 0
+    if t3.memory.Memory.get("providers:acp-kept:$id") is .Some(b) { until = std.num.parse_i64(std.text.from_utf8_lossy(b.view_of())) ?? 0 }
+    for i in t3.instances.all() { if i.driver == "acpRegistry" { let w = wish(i); if !w.local && w.agent == id { let _ = t3.memory.Memory.remove("providers:acp-kept:$id"); return told(id, false) } } }
+    if until > t3.core.now_ms() { return told(id, false) }
+    let root = "${tools()}/$id"
+    let removed = false
+    for v in (try std.sys.Fs.list(root)).ok() ?? [] {
+        let at = "$root/${v.name}"
+        for e in (try std.sys.Fs.list(at)).ok() ?? [] {
+            if !(e.name.starts_with("darwin-") || e.name.starts_with("linux-") || e.name.starts_with("windows-")) || !(e.name.contains("aarch64") || e.name.contains("x86_64")) { continue }
+            if (try std.sys.Fs.remove_tree("$at/${e.name}")) is .Err(_) { return refuse("install_failed", "Could not remove managed binaries for ACP Registry agent $id.") }
+            removed = true
+        }
+        if ((try std.sys.Fs.list(at)).ok() ?? []).len() == 0 { let _ = try std.sys.Fs.remove_tree(at) }
+    }
+    if there(root) && ((try std.sys.Fs.list(root)).ok() ?? []).len() == 0 { let _ = try std.sys.Fs.remove_tree(root) }
+    told(id, removed)
+}
+
+priv fn told(id: str, removed: bool) -> t3.rpc.Reply { .Ok(t3.dom.bytes(t3.dom.of([("agentId", .Some(t3.dom.of_str(id))), ("removed", .Some(t3.dom.of_bool(removed)))]))) }
+
+// For an instance
+
+/// Whether an instance's agent could start now.
+pub struct Look {
+    installed: bool = false,
+    version: str = "",
+    status: str = "error",
+    message: str = "",
+    docs: str = "",
+    /// Changes when the agent would be started another way.
+    mark: str = "",
+}
+
+pub fn look(i: t3.instances.Instance) -> Look needs { t3.World } {
+    let w = wish(i)
+    let unset = Look { status: "warning", message: "Select an ACP Registry agent or configure a local ACP executable before starting a thread." }
+    if w.local {
+        if w.command.len == 0 { return unset }
+        return if t3.instances.which(t3.instances.expand(w.command, t3.core.Cfg.get().home), i.env) is .Some(_) { Look { installed: true, status: "ready" } } else { Look { message: "Local ACP executable is not available on this environment's PATH." } }
+    }
+    if w.agent.len == 0 { return unset }
+    let list = match index() { .Ok(l) => l, .Err(r) => return Look { message: "Could not inspect ACP Registry agent: ${r.message}" } }
+    let a = find(list, w.agent) ?? return Look { message: "ACP Registry does not contain agent '${w.agent}'." }
+    let version = t3.dom.text(a, "version").trim().clone()
+    let none = Look { version: version.clone(), message: "ACP Registry agent '${w.agent}' has no compatible distribution for this environment." }
+    let (kind, how) = build(a, w.build) ?? return none
+    let docs = t3.dom.opt(a, "website") ?? t3.dom.text(a, "repository")
+    let good = Look { installed: true, status: "ready", version: version.clone(), docs, mark: "$version\n$kind\n${w.command}\n${how.encode()}" }
+    if w.command.len > 0 {
+        good.version = ""
+        return if t3.instances.which(t3.instances.expand(w.command, t3.core.Cfg.get().home), i.env) is .Some(_) { good } else { Look { version, message: "ACP executable '${w.command}' is not available on this environment's PATH." } }
+    }
+    if kind != "binary" { return if t3.instances.which(manager(kind), i.env) is .Some(_) { good } else { Look { version, message: "ACP executable '${manager(kind)}' is not available on this environment's PATH." } } }
+    let segments = inside(t3.dom.text(how, "cmd")) ?? return none
+    // The settings name it now.
+    let _ = t3.memory.Memory.remove("providers:acp-kept:${w.agent}")
+    let root = "${home_of(a)}/$PLATFORM"
+    let path = "$root/${std.text.join(segments, "/")}"
+    if there(path) { return match proper(root, path, w.agent) { .Ok(_) => good, .Err(r) => Look { message: "Could not inspect ACP Registry agent: ${r.message}" } } }
+    if some_version(w.agent) { return good }
+    Look { version, status: "warning", message: "ACP Registry agent '${w.agent}' has not been prepared on this environment." }
+}
+
+/// How to start an instance's agent.
+pub struct Launch {
+    argv: Vec<str>,
+    env: Vec<str>,
+    icon: str = "",
+    /// A folder for its temp files, to be removed once it stopped; "" for none.
+    temp: str = "",
+}
+
+priv fn temps() -> str needs { t3.World } { "${t3.core.Cfg.get().state}/antigravity-tmp/acp-registry" }
+
+/// What starts an instance's agent. Downloads or installs it first when needed, which can take minutes.
+pub fn launch(i: t3.instances.Instance) -> Result<Launch, Refusal> needs { t3.World } {
+    let w = wish(i)
+    let given = t3.instances.expand(w.command, t3.core.Cfg.get().home)
+    if w.local {
+        if w.command.len == 0 { return no("agent_not_configured", "Local ACP provider requires an executable.") }
+        let program = t3.instances.which(given, i.env) ?? return no("runner_unavailable", "Local ACP executable is not available on this environment's PATH.")
+        let argv: Vec<str> = [program]
+        for a in w.args { argv.push(a.clone()) }
+        return .Ok(Launch { argv, env: i.env.clone() })
+    }
+    if w.agent.len == 0 { return no("agent_not_configured", "ACP Registry provider requires a registry agent ID.") }
+    let list = match index() { .Ok(l) => l, .Err(r) => return .Err(r) }
+    let first = from_list(i, w, list, given)
+    if first is .Err(r) {
+        // The release the list names may be gone; a newer list names another.
+        if r.reason == "download_failed" { if refreshed(0, 0) is .Ok(newer) {
+            let (a, b) = (find(list, w.agent), find(newer, w.agent))
+            if a is .Some(x) && b is .Some(y) { if x.encode() != y.encode() { return from_list(i, w, newer, given) } }
+        } }
+    }
+    first
+}
+
+priv fn from_list(i: t3.instances.Instance, w: Wish, list: Vec<std.json.Value>, given: str) -> Result<Launch, Refusal> needs { t3.World } {
+    let a = find(list, w.agent) ?? return no("agent_not_found", "ACP Registry does not contain agent '${w.agent}'.")
+    let (kind, how) = build(a, w.build) ?? return no("unsupported_distribution", "ACP Registry agent ${w.agent} has no ${if w.build == "auto" { "compatible" } else { w.build }} distribution for ${t3.here.OS}-arm64.")
+    let env = i.env.clone()
+    let vars = t3.dom.get(how, "env")
+    for k in t3.dom.keys(vars) { t3.instances.put(mut env, k, t3.dom.text(vars, k)) }
+    let program = ""
+    if w.command.len > 0 { program = t3.instances.which(given, i.env) ?? return no("runner_unavailable", "ACP Registry agent ${w.agent} requires '${w.command}', but it is not available on this provider instance's PATH.") }
+    else {
+        hold(w.agent)
+        defer let_go(w.agent)
+        if kind == "binary" { program = match binary(a, how) { .Ok(p) => p, .Err(r) => return .Err(r) }; let _ = t3.memory.Memory.remove("providers:acp-kept:${w.agent}") }
+        else {
+            let (p, dir) = match packaged(a, kind, how, i.env) { .Ok(x) => x, .Err(r) => return .Err(r) }
+            program = p
+            let path = t3.instances.get(env, "PATH") ?? ""
+            t3.instances.put(mut env, "PATH", "$dir:$path")
+        }
+    }
+    let argv: Vec<str> = [program]
+    for x in t3.maintenance.texts(how, "args") { argv.push(x.clone()) }
+    // It unpacks about 140 MB into its temp folder every time and cannot remove them when it is killed.
+    let temp = if w.agent == "antigravity-acp" { "${temps()}/run-${t3.core.uuid()}" } else { "" }
+    if temp.len > 0 {
+        if (try std.sys.Fs.make_dir_all(temp)) is .Err(_) { return no("install_failed", "Could not create a temp directory for the ACP agent.") }
+        t3.instances.put(mut env, "TMPDIR", temp)
+    }
+    .Ok(Launch { argv, env, icon: t3.dom.text(a, "icon"), temp })
+}

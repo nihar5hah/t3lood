@@ -1,0 +1,301 @@
+/// The Codex adapter: runs `codex app-server` and speaks its JSON-RPC protocol.
+///
+/// One `codex.session` job owns a session and everything it knows; one `codex.reader` job hands it what the process prints.
+/// While a request waits for Codex the session goes on handling messages, so nothing here holds another thread up.
+namespace t3.codex
+
+/// Answers this module's RPC methods; `.Unknown` for any other.
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let _ = p
+    match c.tag {
+        _ => .Unknown
+    }
+}
+
+/// Answers this module's HTTP paths; `None` for any other.
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    let _ = req
+    .None
+}
+
+/// Runs this module's background job; `false` when `kind` is not its own.
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    match kind {
+        "codex.session" => { run_session(arg); true }
+        "codex.reader" => { t3.program.follow(arg); true }
+        _ => false
+    }
+}
+
+/// Runs once before the server accepts connections.
+pub fn start() needs { t3.World } {}
+
+/// Runs once a second, on one shared task: start a job for anything slow.
+pub fn tick(now: i64) needs { t3.World } { let _ = now }
+
+priv const CAPABILITIES: str = "{\"sessions\":{\"supportsMultipleProviderThreadsPerSession\":true,\"supportsModelSwitchInSession\":true,\"supportsProviderSwitchingViaHandoff\":true,\"supportsRuntimeModeSwitchInSession\":true,\"pendingRequestsSurviveRestart\":false},\"threads\":{\"canCreateEmptyThread\":true,\"canReadThreadSnapshot\":true,\"canRollbackThread\":true,\"canForkThread\":true,\"canForkFromTurn\":true,\"canForkWhileSourceRunning\":true,\"canForkFromSubagentThread\":true,\"exposesNativeThreadId\":true},\"turns\":{\"exposesNativeTurnId\":true,\"emitsTurnStarted\":true,\"emitsTurnCompleted\":true,\"supportsInterrupt\":true,\"supportsNativeResume\":true,\"supportsActiveSteering\":true,\"activeSteeringDuringCompaction\":true,\"supportsSteeringByInterruptRestart\":true,\"supportsQueuedMessages\":true,\"terminalStatusQuality\":\"strong\"},\"streaming\":{\"streamsAssistantText\":true,\"streamsReasoning\":true,\"streamsToolOutput\":true,\"streamsPlanText\":true,\"emitsMessageCompleted\":true},\"tools\":{\"exposesToolItemIds\":true,\"emitsToolStarted\":true,\"emitsToolCompleted\":true,\"emitsToolOutput\":true,\"supportsMcpTools\":true,\"supportsDynamicToolCallbacks\":true},\"approvals\":{\"supportsCommandApproval\":true,\"supportsFileReadApproval\":true,\"supportsFileChangeApproval\":true,\"supportsApplyPatchApproval\":true,\"approvalsHaveNativeRequestIds\":true,\"approvalCallbacksAreLiveOnly\":true,\"approvalsCanOriginateFromSubagents\":true},\"planning\":{\"emitsPlanUpdated\":true,\"emitsTodoList\":true,\"emitsProposedPlan\":true,\"supportsStructuredQuestions\":true,\"planDeltasHaveItemIds\":true},\"subagents\":{\"supportsSubagents\":true,\"exposesSubagentThreadIds\":true,\"emitsSubagentLifecycle\":true,\"canWaitForSubagents\":true,\"canCloseSubagents\":true,\"canForkSubagentThread\":true},\"context\":{\"acceptsSystemContext\":true,\"acceptsDeveloperContext\":true,\"acceptsSyntheticUserContext\":true,\"canGenerateSummaries\":true,\"canConsumeHandoffSummaries\":true,\"supportsDeltaHandoff\":true,\"supportsFullThreadHandoff\":true,\"maxRecommendedHandoffChars\":null},\"checkpointing\":{\"appCanCheckpointFilesystem\":true,\"supportsNestedCheckpointScopes\":true,\"providerCanRollbackConversation\":true,\"providerRollbackReturnsSnapshot\":true,\"providerCanReadConversationSnapshot\":true},\"identity\":{\"nativeThreadIds\":\"strong\",\"nativeTurnIds\":\"strong\",\"nativeItemIds\":\"strong\",\"nativeRequestIds\":\"strong\"},\"runtimePolicy\":{\"enforcement\":\"native\"}}"
+
+/// The most requests handled inside one another while they wait for Codex.
+priv const NESTED: u64 = 8
+
+priv fn run_session(id: str) needs { t3.World } {
+    let box = "session:$id"
+    if !t3.jobs.Jobs.open(box) { return }
+    let first = t3.adapter.first(box)
+    let text = std.text.from_utf8_lossy(first.view_of())
+    let reply = peek(text, "reply")
+    if peek(text, "op") != "open" { t3.jobs.Jobs.close(box); t3.adapter.answer(reply, false, std.bytes.of_str(protocol("The Codex session is not open."))); return }
+    let input = peek_raw(text, "input")
+    let r: Result<Session, Refused> = try open(id, input)
+    match move r {
+        .Err(e) => { t3.jobs.Jobs.close(box); t3.adapter.answer(reply, false, std.bytes.of_str(wrapped("open", t3.wire.with(input, [("providerSessionId", t3.wire.q(id))]), e.cause))) }
+        .Ok(s) => {
+            let live = s.clone()
+            t3.adapter.answer(reply, true, std.bytes.of_str(live.json))
+            serve(mut live)
+            finish_session(mut live)
+        }
+    }
+}
+
+priv fn open(id: str, input: str) -> Session needs { t3.World } fails { Refused } {
+    let instance = peek(peek_raw(input, "modelSelection"), "instanceId")
+    let i = t3.instances.find(instance) ?? fail Refused { cause: protocol("Provider instance '$instance' is not configured.") }
+    t3.mcp_input.shown(instance)
+    if !t3.chatgpt.managed(i) {
+        if t3.codex_home.prepare(i) is .Some(why) { fail Refused { cause: protocol(why) } }
+        return begun(id, input, i)?
+    }
+    // Without its own sign-in such a Codex must not start with the person's.
+    let r = match t3.provider_codex.runtime(i) { .Ok(x) => x, .Err(why) => fail Refused { cause: protocol(why) } }
+    let s: Result<Session, Refused> = try begun(id, input, r.i)
+    match move s {
+        .Ok(on) => { on.managed = .Some(r); on }
+        .Err(e) => { t3.provider_codex.release(r); fail e }
+    }
+}
+
+priv fn begun(id: str, input: str, i: t3.instances.Instance) -> Session needs { t3.World } fails { Refused } {
+    let selection = peek_raw(input, "modelSelection")
+    let instance = i.id.clone()
+    let env = t3.codex_rpc.environment(i)
+    let argv: Vec<str> = [i.binary.clone()]
+    for a in t3.codex_rpc.server_args(i, env) { argv.push(a.clone()) }
+    let cwd = peek(peek_raw(input, "runtimePolicy"), "cwd")
+    let at = t3.program.located(i.binary, env)
+    if at.len == 0 { fail Refused { cause: spawn_refused(argv, "ENOENT") } }
+    let command = argv.clone()
+    command[0] = at
+    let started: Result<t3.child.Child, std.os.Errno> = try t3.agent_scopes.spawn("codex", command, "", env, peek(input, "threadId"), true)
+    let child = match move started {
+        .Ok(c) => c
+        .Err(e) => fail Refused { cause: spawn_refused(argv, if e.code == 2 { "ENOENT" } else if e.code == 13 { "EACCES" } else { "errno ${e.code}" }) }
+    }
+    t3.pressure.track(child.pid, "codex", "")
+    let now = t3.wire.q(t3.core.now_iso())
+    let model = peek_raw(selection, "model")
+    let json = t3.wire.ob([
+        ("id", t3.wire.q(id)), ("driver", "\"codex\""), ("providerInstanceId", t3.wire.q(instance)), ("status", "\"ready\""), ("cwd", if cwd.len > 0 { t3.wire.q(cwd) } else { "null" }), ("model", t3.wire.or_null(model)),
+        ("capabilities", CAPABILITIES), ("createdAt", now.clone()), ("updatedAt", now.clone()), ("lastError", "null"),
+    ])
+    let s = Session { id: id.clone(), json, opened: input.clone(), instance, cwd, pid: child.pid, stdin: child.stdin }
+    t3.program.watch("codex.reader", "session:$id", child, false, true)
+    refresh(mut s)
+    let r: Result<(), Refused> = try hello(mut s)
+    if r is .Err(e) { s.closing = true; finish_session(mut s); fail Refused { cause: e.cause.clone() } }
+    s
+}
+
+priv fn spawn_refused(argv: Vec<str>, why: str) -> str {
+    t3.wire.ob([("_tag", "\"CodexAppServerSpawnError\""), ("command", t3.wire.q(std.text.join(argv, " "))), ("cause", t3.wire.q("spawn ${argv[0]} $why"))])
+}
+
+/// `initialize`, and what this version of Codex can do.
+priv fn hello(mut s: Session) needs { t3.World } fails { Refused } {
+    let r: Result<str, Refused> = try call(mut s, "initialize", t3.wire.ob([
+        ("clientInfo", t3.wire.ob([("name", "\"T3 Code\""), ("title", "\"T3 Code\""), ("version", t3.wire.q(t3.core.VERSION))])),
+        ("capabilities", "{\"experimentalApi\":true,\"optOutNotificationMethods\":[\"turn/diff/updated\"],\"extensions\":{\"io.modelcontextprotocol/ui\":{\"mimeTypes\":[\"text/html;profile=mcp-app\"]}}}"),
+    ]), 30_000)
+    let agent = ""
+    match r {
+        .Ok(v) => agent = peek(v, "userAgent")
+        .Err(e) => {
+            if peek(e.cause, "_tag") == "TimeoutError" { fail Refused { cause: t3.wire.ob([("_tag", "\"ProviderAdapterEventStreamError\""), ("driver", "\"codex\""), ("providerSessionId", t3.wire.q(s.id)), ("cause", "\"Codex app-server did not answer initialize within 30 seconds.\"")]) } }
+            if refusal(e.cause).1 != "Already initialized" { fail Refused { cause: e.cause.clone() } }
+        }
+    }
+    let (major, minor, early) = version_of(agent)
+    let why = t3.runs_instances.broken("codex", "Codex", version_text(agent))
+    if why.len > 0 { fail Refused { cause: t3.wire.ob([("_tag", "\"ProviderSetupError\""), ("instanceId", t3.wire.q(s.instance)), ("operation", "\"runtime\""), ("detail", t3.wire.q(why))]) } }
+    s.keeps_context = major > 0 || minor >= 171
+    s.steer_receipts = major > 0 || minor >= 166
+    s.late_threshold = major > 0 || minor > 163 || (minor == 163 && !early)
+    write(mut s, "{\"method\":\"initialized\"}")
+}
+
+priv fn version_text(agent: str) -> str {
+    let at = agent.find("/") ?? return ""
+    let words = std.text.split_whitespace(agent[t3.cut.at(agent, at + 1)..agent.len])
+    if words.len() == 0 { "" } else { words[0].clone() }
+}
+/// Major, minor and whether it is a pre-release, from `name/1.2.3 (…)`.
+priv fn version_of(agent: str) -> (i64, i64, bool) {
+    let v = version_text(agent)
+    let parts = std.text.split(v, ".")
+    if parts.len() < 3 { return (0, 0, false) }
+    let major: Option<i64> = try std.text.parse_i64(parts[0])
+    let minor: Option<i64> = try std.text.parse_i64(parts[1])
+    (major ?? 0, minor ?? 0, v.contains("-"))
+}
+
+priv fn serve(mut s: Session) needs { t3.World } {
+    while s.over.len == 0 {
+        if s.queue.len() > 0 {
+            let m = s.queue[0].clone()
+            let _ = try s.queue.remove(0)
+            handle(mut s, m)
+        } else { let _ = pump(mut s, NEVER) }
+        settle_late(mut s)
+    }
+}
+
+/// A request that arrived while another waits: done now when it is about another thread, else later.
+priv fn arrived(mut s: Session, message: str) needs { t3.World } {
+    if s.busy.len() == 0 || s.busy.len() >= NESTED || has(s.busy, subject(message)) { s.queue.push(message.clone()) } else { handle(mut s, message) }
+}
+
+/// The thread a request is about.
+priv fn subject(message: str) -> str {
+    let input = t3.wire.or_null(peek_raw(message, "input"))
+    for k in ["providerThread", "sourceProviderThread"] {
+        let t = peek_raw(input, k)
+        if t.len > 0 { return native_of(t) }
+    }
+    peek(input, "threadId")
+}
+
+priv fn handle(mut s: Session, message: str) needs { t3.World } {
+    let op = peek(message, "op")
+    if op == "again" { again(mut s, (int_of(message, "turn") ?? 0).to_u64()); return }
+    if op == "stray" { stray(mut s, peek(message, "thread"), peek(message, "turn")); return }
+    let reply = peek(message, "reply")
+    let about = subject(message)
+    s.busy.push(about.clone())
+    let r: Result<Option<str>, Refused> = try perform(mut s, op, message)
+    let busy = s.busy.clone()
+    let _ = drop(mut busy, about)
+    s.busy = busy
+    match r {
+        .Ok(v) => if v is .Some(body) { t3.adapter.answer(reply, true, std.bytes.of_str(body)) }
+        .Err(e) => t3.adapter.answer(reply, false, std.bytes.of_str(wrapped(op, peek_raw(message, "input"), e.cause)))
+    }
+}
+
+/// Does one request. `None` when its answer comes later.
+priv fn perform(mut s: Session, op: str, message: str) -> Option<str> needs { t3.World } fails { Refused } {
+    let input = t3.wire.or_null(peek_raw(message, "input"))
+    match op {
+        "ensure" | "ensureThread" => { return .Some(ensure(mut s, input)?) }
+        "resume" | "resumeThread" => { return .Some(resume(mut s, input)?) }
+        "turn" | "startTurn" => start_turn(mut s, read_in(input))?
+        "resumeTurn" => start_turn(mut s, read_in(t3.wire.with(input, [("message", t3.wire.with("{\"text\":\"\",\"attachments\":[],\"createdBy\":\"user\",\"creationSource\":\"server\"}", [("messageId", peek_raw(peek_raw(input, "message"), "messageId"))])), ("resume", "true")])))?
+        "steer" | "steerTurn" => if !steer(mut s, input)? { s.parked.push(message.clone()); return .None }
+        "interrupt" | "interruptTurn" => interrupt(mut s, input)?
+        "compactThread" => compact(mut s, read_in(input))?
+        "injectHistory" => { return .Some(if inject(mut s, input)? { "true" } else { "false" }) }
+        "unloadThread" => unload(mut s, input)?
+        "rollbackThread" => { return .Some(rollback(mut s, input)?) }
+        "forkThread" => { return .Some(fork(mut s, input)?) }
+        "readThreadSnapshot" => { return .Some(read_snapshot(mut s, input)?) }
+        "endRestartLoad" | "retryRestartLoad" => {
+            let native = native_of(peek_raw(input, "providerThread"))
+            if restart_of(s, native) is .Some(k) && s.restarts[k].run == peek(input, "runId") {
+                if op == "endRestartLoad" { end_load(mut s, native, true) } else if !s.restarts[k].ended { s.restarts[k].run = peek(input, "retryRunId") }
+            }
+        }
+        "applyThreadTitle" => { let native = native_of(peek_raw(input, "providerThread")); if native.len > 0 { name_thread(mut s, native, peek(input, "title")) } }
+        "applyModelSelection" => { let native = native_of(peek_raw(input, "providerThread")); if native.len > 0 { apply_tier(mut s, native, peek_raw(input, "modelSelection")) } }
+        "isThreadArchived" => { return .Some(if has(s.archived, native_of(peek_raw(input, "providerThread"))) { "true" } else { "false" }) }
+        "hasPendingBackgroundWork" => { return .Some(if has_work(s, "") { "true" } else { "false" }) }
+        "hasPendingBackgroundWorkForThread" => { return .Some(if has_work(s, peek(peek_raw(input, "providerThread"), "id")) { "true" } else { "false" }) }
+        "supportsRestartSteerReceipts" => { return .Some(if s.steer_receipts { "true" } else { "false" }) }
+        "listTools" | "callTool" | "readResource" => { app_ask(mut s, op, message)?; return .None }
+        "mcpSignIn.start" => { return .Some(sign_in(mut s, input)?) }
+        "mcpSignIn.complete" => complete_sign_in(mut s, input)?
+        "mcpSignIn.reconnect" => {
+            let r: Result<str, Refused> = try call(mut s, "config/mcpServer/reload", "", SLOW)
+            let server = peek(input, "server")
+            if r is .Err(_) { fail Refused { cause: sign_in_refused(server, "Signed in, but $server didn't reconnect. Restart the agent session to use it.") } }
+        }
+        "uploadFeedback" => {
+            let native = native_or_fail(peek_raw(input, "providerThread"))?
+            let why = peek(input, "reason")
+            return .Some(t3.wire.ob([("feedbackId", peek_raw(call(mut s, "feedback/upload", t3.wire.ob([("classification", "\"bug\""), ("includeLogs", "true"), ("reason", if why.len > 0 { t3.wire.q(why) } else { "" }), ("threadId", t3.wire.q(native))]), SLOW)?, "threadId"))]))
+        }
+        "onTurnItemDelivered" => {}
+        _ => fail Refused { cause: protocol("The Codex adapter has no operation '$op'.") }
+    }
+    .Some("null")
+}
+
+/// The adapter error an operation fails with.
+priv fn wrapped(op: str, input: str, cause: str) -> str {
+    let tag = peek(cause, "_tag")
+    if tag == "ProviderAdapterInterruptTimeoutError" || tag == "ProviderMcpSignInError" { return cause.clone() }
+    let provider = t3.wire.or_null(peek_raw(t3.wire.or_null(peek_raw(input, "providerThread")), "id"))
+    let base: Vec<(str, str)> = match op {
+        "open" => [("_tag", "\"ProviderAdapterOpenSessionError\""), ("providerSessionId", peek_raw(input, "providerSessionId"))]
+        "ensure" | "ensureThread" => [("_tag", "\"ProviderAdapterEnsureThreadError\""), ("threadId", peek_raw(input, "threadId"))]
+        "resume" | "resumeThread" => if writer_busy(cause) { [("_tag", "\"ProviderAdapterThreadInUseError\""), ("providerThreadId", provider.clone()), ("detail", t3.wire.q(IN_USE))] }
+            else { [("_tag", "\"ProviderAdapterResumeThreadError\""), ("providerSessionId", peek_raw(input, "providerSessionId")), ("providerThreadId", provider.clone())] }
+        "turn" | "startTurn" | "resumeTurn" | "compactThread" => [("_tag", "\"ProviderAdapterTurnStartError\""), ("threadId", peek_raw(input, "threadId")), ("providerThreadId", provider.clone()), ("runId", peek_raw(input, "runId"))]
+        "steer" | "steerTurn" => [("_tag", "\"ProviderAdapterSteerRunError\""), ("providerThreadId", provider.clone()), ("providerTurnId", peek_raw(input, "providerTurnId"))]
+        "interrupt" | "interruptTurn" => [("_tag", "\"ProviderAdapterInterruptError\""), ("providerThreadId", provider.clone()), ("providerTurnId", peek_raw(input, "providerTurnId"))]
+        "rollbackThread" => [("_tag", "\"ProviderAdapterRollbackThreadError\""), ("providerThreadId", provider.clone())]
+        "forkThread" => [("_tag", "\"ProviderAdapterForkThreadError\""), ("providerThreadId", t3.wire.or_null(peek_raw(t3.wire.or_null(peek_raw(input, "sourceProviderThread")), "id")))]
+        "readThreadSnapshot" => [("_tag", "\"ProviderAdapterReadThreadSnapshotError\""), ("providerThreadId", provider.clone())]
+        "uploadFeedback" => { return with_payload("Failed to upload Codex thread feedback.", cause) }
+        "mcpSignIn.start" => { return with_payload("Failed to start a Codex MCP sign-in.", cause) }
+        "listTools" | "callTool" | "readResource" => { return with_payload(app_failure(op), cause) }
+        "injectHistory" => { return t3.wire.with(protocol("Failed to inject historical context"), [("cause", cause.clone())]) }
+        "unloadThread" => { return if tag == "ProviderAdapterProtocolError" { cause.clone() } else { t3.wire.with(protocol("Failed to unload Codex thread for provider thread ${t3.wire.plain(provider) ?? ""}"), [("cause", cause.clone())]) } }
+        _ => { return if tag == "ProviderAdapterProtocolError" { cause.clone() } else { t3.wire.with(protocol("Codex refused $op."), [("cause", cause.clone())]) } }
+    }
+    t3.wire.with(t3.wire.ob(base.view_of()), [("driver", "\"codex\""), ("cause", cause.clone())])
+}
+
+/// Ends the process, gives the mailbox up and answers whoever still waits, in that order: a caller may open the session again at once.
+priv fn finish_session(mut s: Session) needs { t3.World } {
+    if s.over.len == 0 { s.over = protocol("The Codex session was closed.") }
+    let why = s.over.clone()
+    for a in s.afters.clone() { if a.kind == "answer" { app_answer(mut s, a, false, why) } }
+    let left = s.queue.clone()
+    for m in s.parked { left.push(m.clone()) }
+    if !s.pid_gone {
+        t3.child.close(s.stdin)
+        t3.child.signal(s.pid, 15)
+        let until = t3.core.now_ms() + 2_000
+        let killed = false
+        while !s.pid_gone {
+            let m = t3.jobs.Jobs.take_for("session:${s.id}", 100)
+            if m is .Some(v) {
+                let b = v.view_of()
+                if b.len > 0 && b[0] == 88 { s.pid_gone = true } else if b.len > 0 && b[0] == 123 { left.push(std.text.from_utf8_lossy(b)) }
+            }
+            if !s.pid_gone && t3.core.now_ms() > until {
+                if killed { break }
+                t3.child.signal(s.pid, 9)
+                killed = true
+                until += 2_000
+            }
+        }
+    } else { t3.child.close(s.stdin) }
+    if s.managed is .Some(r) { t3.provider_codex.release(r) }
+    while t3.jobs.Jobs.try_take("session:${s.id}") is .Some(v) { let b = v.view_of(); if b.len > 0 && b[0] == 123 { left.push(std.text.from_utf8_lossy(b)) } }
+    t3.jobs.Jobs.close("session:${s.id}")
+    for m in left {
+        let op = peek(m, "op")
+        if op == "again" || op == "stray" { continue }
+        if op == "close" { t3.adapter.answer(peek(m, "reply"), true, std.bytes.of_str("null")) } else { t3.adapter.answer(peek(m, "reply"), false, std.bytes.of_str(wrapped(op, t3.wire.or_null(peek_raw(m, "input")), why))) }
+    }
+}

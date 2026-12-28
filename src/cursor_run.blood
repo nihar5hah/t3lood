@@ -1,0 +1,591 @@
+/// Cursor's agent as events: its worker process, its turns, text, tools and subagents.
+/// The Cursor Agent SDK only runs in Node, so a worker of the original (`bin.mjs __cursor-sdk-worker`) runs it and speaks JSON lines.
+namespace t3.agents
+
+/// A stretch of text as it grows; `native` is "" when there is none.
+priv struct CuText { native: str = "", started: str = "", ordinal: i64 = 0, text: str = "", next: i64 = 0 }
+
+priv struct CuTool { id: str, call: str, place: t3.wire.Place, ordinal: i64, started: str, streamed: str = "" }
+
+priv struct CuSub {
+    id: str, call: str,
+    /// The subagent record's JSON.
+    task: str,
+    thread: str, root: str, ordinal: i64,
+    next: i64 = 100, told: bool = false, live: Vec<str> = [], said: str = "", tools: Vec<CuTool> = [], text: CuText = CuText {}, thought: CuText = CuText {},
+}
+
+priv struct CuUsage { input: i64 = 0, output: i64 = 0, read: i64 = 0, written: i64 = 0, reasoning: Option<i64> = .None }
+
+priv struct CuTurn {
+    place: t3.wire.Place = t3.wire.Place { thread: "", provider_thread: "", provider_turn: "" },
+    /// The request's own JSON.
+    input: str = "{}",
+    json: str = "", run: str = "", send: i64 = 0, run_ordinal: i64 = 0, base: i64 = 0, started: str = "", keys: Vec<(str, i64)> = [],
+    tools: Vec<CuTool> = [], subs: Vec<CuSub> = [], text: CuText = CuText {}, thought: CuText = CuText {}, reply: str = "",
+    /// What the user asked, `None` for work without a prompt. `message` is what was sent, as JSON.
+    prompt: Option<str> = .None, message: str = "\"\"", rules: Option<str> = .None,
+    compacted: bool = false, interrupted: bool = false, over: bool = true, ended: bool = false, usage: Option<CuUsage> = .None,
+}
+
+/// What the conversation of `agent` was already told.
+priv struct CuTold { agent: str = "", tools: bool = false, device: bool = false, browser: bool = false, waits: bool = false, rules: Option<str> = .None }
+
+/// A prompt whose turn was interrupted.
+priv struct CuPast { agent: str, run: str, text: str, message: str, rules: Option<str> }
+
+priv struct CuShell { id: str, provider: str, run: str, pid: str, command: str, awaited: bool = false, needs: bool = false }
+
+priv struct Cu {
+    w: Who, box: str, cwd: str, policy: str, selection: str, thread: str, json: str = "",
+    pid: i32 = 0, stdin: i32 = -1, next: i64 = 0, said: Vec<str> = [], queue: Vec<str> = [], over: bool = false,
+    /// Why the worker is gone, as an error's JSON.
+    gone: str = "",
+    agent: str = "", session: i64 = 0, home: str = "",
+    told: CuTold = CuTold {}, blocked: Vec<str> = [], past: Option<CuPast> = .None, resumed: str = "",
+    turn: CuTurn = CuTurn {}, shells: Vec<CuShell> = [], stopped: Vec<str> = [], latest: str = "", phase: str = "", starting: i64 = 0,
+    /// Steers the worker has not answered yet: its request and ours.
+    steers: Vec<(i64, str)> = [],
+    /// The provider thread as last reported.
+    shown: str = "", plans: Vec<(str, str)> = [], skills: Option<Vec<str>> = .None,
+}
+
+priv fn cu_no(s: Cu, detail: str) -> No { No { cause: refusal(s.w.driver, detail) } }
+priv fn cu_live(s: Cu) -> bool { !s.turn.over }
+
+// ---- the worker
+
+/// `CursorAgentSdkRunnerError`. `cause` is the worker's `{name, message, code, status, cause}`.
+priv fn cu_error(method: str, cause: str) -> str { ob([("_tag", "\"CursorAgentSdkRunnerError\""), ("method", q(method)), ("message", q("Cursor Agent SDK $method failed.")), ("cause", cause.clone())]) }
+priv fn cu_plain_error(message: str) -> str { ob([("name", "\"Error\""), ("message", q(message))]) }
+
+/// `cursorSdkFailureMessage`.
+priv fn cu_words_of(e: str) -> str {
+    let cause = raw(e, "cause")
+    let m = peek(cause, "message").trim().clone()
+    if m.len == 0 { return peek(e, "message") }
+    let more: Vec<str> = []
+    let code = peek(cause, "code")
+    if code.len > 0 && code != "error" && code != "unknown" && !m.contains(code) { more.push(code) }
+    if num(cause, "status") is .Some(n) { more.push("HTTP $n") }
+    "Cursor Agent SDK ${peek(e, "method")} failed: $m${if more.len() > 0 { " (${std.text.join(more, ", ")})" } else { "" }}"
+}
+
+priv fn cu_limited(cause: str) -> bool {
+    peek(cause, "name") == "RateLimitError" || num(cause, "status") == .Some(429) || matches("(?i)^(?:resource_exhausted|rate_limited(?:_changeable)?|\\w*_usage_limit|\\w*_rate_limit(?:_exceeded)?)$$", peek(cause, "code"))
+}
+
+/// The servers a team's policy blocks, when that is why it failed.
+priv fn cu_blocked(e: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = raw(e, "cause")
+    while t3.acp.is_object(at) {
+        if peek(at, "name") == "InlineMcpServersBlockedError" { for v in rows(at, "servers") { out.push(t3.wire.plain(v) ?? "") }; return out }
+        at = raw(at, "cause")
+    }
+    out
+}
+
+/// How the worker is started: `T3CODE_CURSOR_WORKER`, else the original's server beside the web client, in Node.
+priv fn cu_launch(s: Cu) -> (Vec<str>, Vec<str>) needs { t3.World } fails { No } {
+    let cfg = t3.core.Cfg.get()
+    let env = cfg.env.clone()
+    let entry = t3.program.env_of(env, "T3CODE_CURSOR_WORKER")
+    if entry.len == 0 { entry = "${cfg.client}/../bin.mjs" }
+    let kept: Vec<str> = []
+    for e in env { if !e.starts_with("ELECTRON_RUN_AS_NODE=") { kept.push(e.clone()) } }
+    kept.push("ELECTRON_RUN_AS_NODE=1")
+    let node = t3.program.located("node", kept)
+    let _ = s
+    if node.len == 0 || !(std.sys.Fs.exists(entry) ?? false) { fail No { cause: cu_error("worker.launch", cu_plain_error("Grok Build needs Node.js on the server's PATH and the T3 Code server files with the Cursor SDK. Set T3CODE_CURSOR_WORKER to that server's bin.mjs.")) } }
+    ([node, entry, "__cursor-sdk-worker"], kept)
+}
+
+// ponytail: one worker per session; the original shares one between all of them. Share it when many Cursor threads run at once.
+priv fn cu_wake(mut s: Cu) needs { t3.World } fails { No } {
+    if s.pid > 0 { return }
+    let (argv, env) = cu_launch(s)?
+    let started: Result<t3.child.Child, std.os.Errno> = try t3.agent_scopes.spawn("cursor-sdk", argv, s.cwd, env, "", true)
+    let c = match move started { .Ok(c) => c, .Err(e) => fail No { cause: cu_error("worker.spawn", cu_plain_error("spawn ${argv[0]} errno ${e.code}")) } }
+    s.pid = c.pid
+    s.stdin = c.stdin
+    s.gone = ""
+    s.agent = ""
+    t3.program.watch("agents.reader", s.box, c, false, true)
+}
+
+priv fn cu_log(s: Cu, sent: bool, frame: str) needs { t3.World } { t3.agent_log.note(s.thread, "cursor", "cursor-agent-sdk.local", s.w.session, sent, frame) }
+
+/// Sends a frame; its id is the result.
+priv fn cu_tell(mut s: Cu, kind: str, fields: [(str, str)]) -> i64 needs { t3.World } {
+    s.next += 1
+    let frame = with(ob([("id", "${s.next}"), ("type", q(kind))]), fields)
+    if s.stdin >= 0 { cu_log(s, true, frame); let _ = t3.child.write(s.stdin, std.bytes.of_str("$frame\n")) }
+    s.next
+}
+
+/// Takes one piece of mail. Lines of the worker go to `said`, requests to `queue`.
+priv fn cu_mail(mut s: Cu, ms: i64) needs { t3.World } {
+    let m = t3.jobs.Jobs.take_for(s.box, std.num.max(ms, 1).to_u64()) ?? return
+    let v = m.view_of()
+    if v.len == 0 { s.over = true; return }
+    let text = std.text.from_utf8_lossy(v)
+    match v[0] {
+        123 => s.queue.push(text)
+        76 => if v.len > 1 { cu_log(s, false, text[t3.cut.at(text, 1)..text.len]); s.said.push(text[t3.cut.at(text, 1)..text.len].clone()) }
+        88 => {
+            let end = text.find("\n") ?? text.len
+            let err = text[t3.cut.at(text, if end < text.len { end + 1 } else { end })..text.len].trim().clone()
+            s.gone = with(cu_plain_error("Cursor SDK worker exited unexpectedly${if end > 1 { " (code ${text[t3.cut.from(text, 1, end)..t3.cut.at(text, end)]})" } else { "" }}."), [("cause", if err.len > 0 { cu_plain_error(err) } else { "" })])
+            t3.child.close(s.stdin)
+            s.pid = 0
+            s.stdin = -1
+            s.agent = ""
+            s.said.push(ob([("type", "\"gone\"")]))
+        }
+        _ => {}
+    }
+}
+
+/// Asks the worker and waits; what else it says meanwhile is kept, but the phases of the prompt being sent are told at once.
+priv fn cu_ask(mut s: Cu, kind: str, fields: [(str, str)], method: str, seconds: i64) -> str needs { t3.World } fails { No } {
+    if s.pid == 0 { fail No { cause: cu_error(method, if s.gone.len > 0 { s.gone.clone() } else { cu_plain_error("Cursor SDK worker exited unexpectedly.") }) } }
+    let id = cu_tell(mut s, kind, fields)
+    let until = t3.core.now_ms() + seconds * 1000
+    let at = s.said.len()
+    while t3.core.now_ms() < until && !s.over {
+        while at < s.said.len() {
+            let m = s.said[at].clone()
+            let what = peek(m, "type")
+            if what == "gone" { fail No { cause: cu_error(method, s.gone.clone()) } }
+            if what == "startupPhase" && s.starting > 0 && num(m, "sendId") == .Some(id) { let _ = try s.said.remove(at); cu_put_phase(mut s, peek(m, "phase")); continue }
+            if what == "response" && num(m, "id") == .Some(id) {
+                let _ = try s.said.remove(at)
+                if flag(m, "ok") { return or_null(raw(m, "result")) }
+                fail No { cause: cu_error(dig(m, "error.method"), raw(raw(m, "error"), "cause")) }
+            }
+            at += 1
+        }
+        cu_mail(mut s, until - t3.core.now_ms())
+        for m in s.queue { if peek(m, "op") == "close" { fail cu_no(s, "The Grok Build session is closed.") } }
+    }
+    fail No { cause: cu_error(method, cu_plain_error("Cursor SDK worker did not answer.")) }
+}
+
+// ---- the session and its thread
+
+/// Where starting an agent stands; "" is what the state itself says.
+priv fn cu_put_phase(mut s: Cu, wanted: str) needs { t3.World } {
+    let phase = if wanted.len > 0 { wanted.clone() } else if s.turn.over && s.agent.len == 0 { "launch" } else { "" }
+    if phase == s.phase { return }
+    s.phase = phase.clone()
+    tell(s.w, "provider_session.updated", [("providerSession", with(s.json, [("startupPhase", opt(phase)), ("updatedAt", q(t3.core.now_iso()))]))])
+}
+
+priv fn cu_put_thread(mut s: Cu, provider: str, changes: [(str, str)], idle: bool) needs { t3.World } {
+    let id = peek(provider, "id")
+    let waits: Vec<str> = []
+    for c in s.shells {
+        if c.provider != id { continue }
+        waits.push(ob([("taskId", q(c.id)), ("kind", "\"command\""), ("command", q(c.command)), ("description", opt(c.command.trim())), ("awaited", if c.awaited { "true" } else { "" }), ("needsUserAction", if c.needs { "true" } else { "" })]))
+    }
+    s.shown = with(with(provider, changes), [("pendingBackgroundTasks", t3.wire.list(waits)), ("updatedAt", q(t3.core.now_iso()))])
+    tell(s.w, "provider_thread.updated", [("providerThread", s.shown.clone()), ("sessionScoped", if idle { "true" } else { "" })])
+}
+
+priv fn cu_put_shells(mut s: Cu, provider: str) needs { t3.World } { if peek(s.shown, "id") == provider { let p = s.shown.clone(); let idle = s.turn.over; cu_put_thread(mut s, p, [], idle) } }
+
+/// A command that runs on after its call.
+priv fn cu_shell(mut s: Cu, e: str) needs { t3.World } {
+    let id = peek(e, "id")
+    if peek(e, "type") == "started" {
+        let provider = peek(raw(s.turn.input, "providerThread"), "id")
+        let run = peek(s.turn.input, "runId")
+        if has(s.stopped, run) { cu_stop_shell(mut s, id); return }
+        s.shells.push(CuShell { id, provider: provider.clone(), run, pid: raw(e, "pid"), command: peek(e, "command") })
+        cu_put_shells(mut s, provider)
+        return
+    }
+    let k = s.shells.len()
+    for i in 0..s.shells.len() { if s.shells[i].id == id { k = i } }
+    if k == s.shells.len() { return }
+    let c = s.shells[k].clone()
+    let _ = try s.shells.remove(k)
+    cu_put_shells(mut s, c.provider)
+    if flag(e, "stopped") || (cu_live(s) && !s.turn.ended && peek(s.turn.input, "runId") == c.run) { return }
+    let exit = num(e, "exitCode")
+    let command = peek(e, "command")
+    let head = command.clone()
+    if std.text.char_count(command) > 200 { let at: u64 = 0; for _ in 0..200 { at += std.text.scalar_len(command.byte(at)) }; head = "${command[0..t3.cut.at(command, at)]}..." }
+    let where_ = peek(e, "outputPath")
+    let detail = "Background command completed${if exit is .Some(n) { " (exit $n)" } else { "" }}: $head${if where_.len > 0 { "\n\nOutput: $where_" } else { "" }}"
+    let outcome = if exit is .Some(n) { if n == 0 { "completed" } else { "failed" } } else { "unknown" }
+    tell(s.w, "continuation.requested", [
+        ("threadId", raw(s.turn.input, "threadId")), ("providerThreadId", q(c.provider)), ("delivery", "\"message_text\""), ("detail", q(detail)),
+        ("notification", with(t3.wire.work_notice("command", .Some(command.clone()), outcome, exit, ""), [("detail", q(command))])),
+    ])
+}
+
+priv fn cu_stop_shell(mut s: Cu, id: str) needs { t3.World } { let _ = cu_tell(mut s, "stopBackgroundShell", [("sessionId", "${s.session}"), ("shellId", q(id))]) }
+/// "" stops them all.
+priv fn cu_stop_shells(mut s: Cu, provider: str) needs { t3.World } { for c in s.shells.clone() { if provider.len == 0 || c.provider == provider { cu_stop_shell(mut s, c.id) } } }
+
+// ---- text
+
+priv fn cu_ordinal(mut s: Cu, key: str) -> i64 { let base = s.turn.base; ordinal(mut s.turn.keys, base, key) }
+
+priv fn cu_put_text(w: Who, p: t3.wire.Place, t: CuText, reasoning: bool, done: bool) needs { t3.World } {
+    if t.native.len == 0 || t.text.len == 0 { return }
+    let now = t3.core.now_iso()
+    put_text(w, p, t.native, "weak", reasoning, t.text, t.ordinal, t.started, if done { now.clone() } else { "" }, now)
+}
+
+priv fn cu_end_text(w: Who, p: t3.wire.Place, mut t: CuText, reasoning: bool) needs { t3.World } {
+    cu_put_text(w, p, t, reasoning, true)
+    t = CuText { next: t.next }
+}
+
+priv fn cu_end_texts(mut s: Cu) needs { t3.World } { cu_end_text(s.w, s.turn.place, mut s.turn.text, false); cu_end_text(s.w, s.turn.place, mut s.turn.thought, true) }
+
+/// Starts a stretch when there is none.
+priv fn cu_text_at(mut s: Cu, reasoning: bool) needs { t3.World } {
+    if (if reasoning { s.turn.thought.native.len } else { s.turn.text.native.len }) > 0 { return }
+    let n = (if reasoning { s.turn.thought.next } else { s.turn.text.next }) + 1
+    let native = "${if reasoning { "reasoning" } else { "assistant" }}:${s.turn.run}:$n"
+    let at = CuText { native: native.clone(), started: t3.core.now_iso(), ordinal: cu_ordinal(mut s, native), next: n }
+    if reasoning { s.turn.thought = at } else { s.turn.text = at }
+}
+
+priv fn cu_child(c: CuSub) -> t3.wire.Place { t3.wire.Place { thread: c.thread.clone(), node: q(c.root), provider_thread: "", provider_turn: "" } }
+
+priv fn cu_sub_text(w: Who, mut c: CuSub, reasoning: bool, text: str) needs { t3.World } {
+    let t = if reasoning { c.thought.clone() } else { c.text.clone() }
+    if t.native.len == 0 { c.next += 1; t = CuText { native: "${c.id}:${if reasoning { "reasoning" } else { "assistant" }}:${t.next + 1}", started: t3.core.now_iso(), ordinal: c.next, next: t.next + 1 } }
+    t.text.push(text)
+    cu_put_text(w, cu_child(c), t, reasoning, false)
+    if reasoning { c.thought = t } else { c.text = t }
+}
+
+priv fn cu_sub_quiet(w: Who, mut c: CuSub) needs { t3.World } { let p = cu_child(c); cu_end_text(w, p, mut c.text, false); cu_end_text(w, p, mut c.thought, true) }
+
+// ---- tools
+
+/// `unfinished` is how a tool ends that never reported its end.
+priv fn cu_put_tool(w: Who, t: CuTool, done: bool, unfinished: str) needs { t3.World } {
+    let now = t3.core.now_iso()
+    let status = if !done { "running" } else if unfinished.len > 0 { unfinished.clone() } else if cu_failed(t.call) { "failed" } else { "completed" }
+    let native_ref = ref_to(w, t.id, "strong")
+    let node = t3.wire.node_of(w.driver, t.id)
+    let end = if done { now.clone() } else { "" }
+    put_node(w, t.place, node, "tool_call", status, native_ref, t.started, end, [])
+    put_item(w, t.place, t3.wire.item_of(w.driver, t.id), node, native_ref, t.ordinal, status, t.started, end, now, cu_fields(t.call, t.streamed).view_of())
+}
+
+priv fn cu_plan(mut s: Cu, native: str) -> str needs { t3.World } {
+    let old = get(s.plans, native)
+    if old.len > 0 { return old }
+    let id = plan_id(s.w, s.turn.place.thread, s.turn.place.run)
+    set(mut s.plans, native, id)
+    id
+}
+
+/// A plan the agent proposes, or its list of things to do.
+priv fn cu_put_plan(mut s: Cu, call_id: str, call: str, done: bool) needs { t3.World } {
+    let list = peek(call, "type") == "updateTodos"
+    let native = "${if list { "todos" } else { "plan" }}:$call_id"
+    let now = t3.core.now_iso()
+    let id = cu_plan(mut s, native)
+    let n = cu_ordinal(mut s, native)
+    let p = s.turn.place.clone()
+    let node = t3.wire.node_of(s.w.driver, native)
+    let status = if done && cu_failed(call) { "failed" } else if done { "completed" } else { "running" }
+    let end = if done { now.clone() } else { "" }
+    let kind = if list { "\"todo_list\"" } else { "\"proposed_plan\"" }
+    let body = if list { ("steps", t3.wire.list(cu_steps(call))) } else { ("markdown", raw(raw(call, "args"), "plan")) }
+    let native_ref = ref_to(s.w, call_id, "strong")
+    put_node(s.w, p, node, if list { "todo_list" } else { "plan" }, status, native_ref, s.turn.started, end, [])
+    tell(s.w, "plan.updated", [("plan", ob([("id", q(id)), ("threadId", q(p.thread)), ("runId", p.run.clone()), ("nodeId", q(node)), ("kind", kind.clone()), ("status", if done { "\"active\"" } else { "\"draft\"" }), body.clone()]))])
+    put_item(s.w, p, t3.wire.item_of(s.w.driver, native), node, native_ref, n, status, s.turn.started, end, now, [("type", kind), ("planId", q(id)), body, ("streaming", if list { "" } else { yes(!done) })])
+}
+
+/// A subagent's start, news or end. `outcome` is how it ends when it never said.
+priv fn cu_put_sub(mut s: Cu, id: str, call: str, done: bool, outcome: str) needs { t3.World } {
+    let w = s.w.clone()
+    let k = s.turn.subs.len()
+    for i in 0..s.turn.subs.len() { if s.turn.subs[i].id == id { k = i } }
+    let fresh = k == s.turn.subs.len()
+    if !fresh && !done && peek(s.turn.subs[k].task, "status") != "running" { return }
+    let now = t3.core.now_iso()
+    let args = raw(call, "args")
+    let steps = if cu_good(call) { rows(cu_value(call), "conversationSteps") } else { [] }
+    let status = if outcome.len > 0 { outcome.clone() } else if done { if cu_failed(call) { "failed" } else { "completed" } } else { "running" }
+    let parts: Vec<str> = []
+    for t in cu_step_texts(steps) { if t.trim().len > 0 { parts.push(t.clone()) } }
+    let suffix = if cu_good(call) { peek(cu_value(call), "resultSuffix") } else { "" }
+    if suffix.trim().len > 0 { parts.push(suffix) }
+    let result = std.text.join(parts, "\n")
+    let p = s.turn.place.clone()
+    let node = t3.wire.node_of(w.driver, id)
+    let native_ref = ref_to(w, id, "strong")
+    if fresh {
+        let n = cu_ordinal(mut s, id)
+        s.turn.subs.push(CuSub {
+            id: id.clone(), call: call.clone(), thread: t3.wire.child_thread(w.driver, "${s.turn.run}:task:$id"), root: t3.wire.node_of(w.driver, "$id:child-root"), ordinal: n,
+            task: ob([
+                ("id", q(node)), ("threadId", q(p.thread)), ("runId", p.run.clone()), ("parentNodeId", p.node.clone()), ("origin", "\"provider_native\""), ("createdBy", "\"agent\""), ("driver", q(w.driver)), ("providerInstanceId", raw(raw(s.turn.input, "modelSelection"), "instanceId")),
+                ("providerThreadId", "null"), ("childThreadId", q(t3.wire.child_thread(w.driver, "${s.turn.run}:task:$id"))), ("nativeTaskRef", native_ref.clone()), ("prompt", raw(args, "prompt")), ("title", raw(args, "description")), ("result", "null"), ("startedAt", q(now)), ("model", "null"), ("completedAt", "null"),
+            ]),
+        })
+    }
+    let c = s.turn.subs[k].clone()
+    let model = peek(args, "model").trim().clone()
+    let end = if done { let old = peek(c.task, "completedAt"); if old.len > 0 { old } else { now.clone() } } else { "" }
+    c.call = call.clone()
+    c.task = with(c.task, [("model", opt(model)), ("status", q(status)), ("result", if result.len > 0 { q(result) } else { or_null(raw(c.task, "result")) }), ("completedAt", when(end)), ("updatedAt", q(now))])
+    let title = raw(c.task, "title")
+    let began = peek(c.task, "startedAt")
+    let child = cu_child(c)
+    if fresh {
+        let app = raw(s.turn.input, "appThread")
+        let named = t3.wire.subagent_title(peek(app, "title"), if t3.acp.is_string(title) { t3.wire.plain(title) } else { .None }, peek(args, "prompt"), s.turn.subs.len())
+        tell(w, "app_thread.created", [("appThread", t3.wire.subagent_thread(app, c.thread, node, "null", dig(s.turn.input, "modelSelection.instanceId"), raw(s.turn.input, "modelSelection"), named, now))])
+        cu_say(w, child, "$id:prompt", true, p.thread, peek(args, "prompt"), 100, now)
+    }
+    put_node(w, p, node, "subagent", status, native_ref, began, end, [])
+    put_node(w, child, c.root, "root_turn", status, native_ref, began, end, [("parentNodeId", "null")])
+    tell(w, "subagent.updated", [("subagent", c.task.clone())])
+    put_item(w, p, t3.wire.item_of(w.driver, id), node, native_ref, c.ordinal, status, began, end, now, [
+        ("title", title), ("type", "\"subagent\""), ("subagentId", q(node)), ("origin", "\"provider_native\""), ("driver", q(w.driver)), ("providerInstanceId", raw(c.task, "providerInstanceId")), ("childThreadId", q(c.thread)), ("prompt", raw(c.task, "prompt")), ("result", or_null(raw(c.task, "result"))),
+    ])
+    if done && !c.told {
+        cu_end_text(w, child, mut c.thought, true)
+        cu_end_text(w, child, mut c.text, false)
+        let saved = cu_step_calls(steps)
+        let left = if status == "interrupted" || status == "failed" || status == "cancelled" { status.clone() } else { "interrupted" }
+        for t in c.tools.clone() {
+            let own = t.clone()
+            let over = left.clone()
+            for (native, v) in saved { if native.len > 0 && "$id:child-tool:$native" == t.id { own.call = v.clone(); over = "" } }
+            cu_put_tool(w, own, true, over)
+        }
+        c.tools = []
+        for i in 0..saved.len() {
+            let (native, v) = saved[i].clone()
+            if native.len > 0 && has(c.live, native) { continue }
+            c.next += 1
+            cu_put_tool(w, CuTool { id: if native.len > 0 { "$id:child-tool:$native" } else { "$id:saved-child-tool:${i + 1}" }, call: v, place: child.clone(), ordinal: c.next, started: began.clone() }, true, "")
+        }
+        let unsaid: Vec<str> = []
+        for t in parts { if !c.said.contains(t.trim()) { unsaid.push(t.clone()) } }
+        if unsaid.len() > 0 { c.next += 1; cu_say(w, child, "$id:result", false, "", std.text.join(unsaid, "\n"), c.next, now) }
+        c.told = true
+    }
+    s.turn.subs[k] = c
+}
+
+/// One whole message in a subagent's thread.
+priv fn cu_say(w: Who, p: t3.wire.Place, native: str, user: bool, sender: str, text: str, ordinal: i64, now: str) needs { t3.World } {
+    let (message, item) = t3.wire.conversation(p, t3.wire.message_of(w.driver, native), t3.wire.item_of(w.driver, native), ref_to(w, native, "weak"), user, sender, text, ordinal, now)
+    tell(w, "message.updated", [("message", message)])
+    tell(w, "turn_item.updated", [("turnItem", with(item, [("providerThreadId", "null")]))])
+}
+
+priv fn cu_task_news(w: Who, mut c: CuSub, u: str) needs { t3.World } {
+    if peek(c.task, "status") != "running" { return }
+    match peek(u, "type") {
+        "text-delta" => { let t = peek(u, "text"); c.said.push(t); let p = cu_child(c); cu_end_text(w, p, mut c.thought, true); cu_sub_text(w, mut c, false, t) }
+        "thinking-delta" => { let p = cu_child(c); cu_end_text(w, p, mut c.text, false); cu_sub_text(w, mut c, true, peek(u, "text")) }
+        "thinking-completed" => { let p = cu_child(c); cu_end_text(w, p, mut c.thought, true) }
+        "step-completed" => cu_sub_quiet(w, mut c)
+        "tool-call-started" | "partial-tool-call" | "tool-call-completed" => {
+            let native = peek(u, "callId")
+            if !has(c.live, native) { c.live.push(native.clone()) }
+            cu_sub_quiet(w, mut c)
+            let done = peek(u, "type") == "tool-call-completed"
+            let k = c.tools.len()
+            for i in 0..c.tools.len() { if c.tools[i].id == "${c.id}:child-tool:$native" { k = i } }
+            if k == c.tools.len() {
+                c.next += 1
+                c.tools.push(CuTool { id: "${c.id}:child-tool:$native", call: raw(u, "toolCall"), place: cu_child(c), ordinal: c.next, started: t3.core.now_iso() })
+                cu_put_tool(w, c.tools[k], false, "")
+            }
+            c.tools[k].call = raw(u, "toolCall")
+            if peek(u, "type") != "tool-call-started" { cu_put_tool(w, c.tools[k], done, "") }
+            if done { let _ = try c.tools.remove(k) }
+        }
+        _ => {}
+    }
+}
+
+// ---- what the agent says
+
+priv fn cu_update(mut s: Cu, u: str) needs { t3.World } {
+    if s.turn.over { return }
+    let kind = peek(u, "type")
+    match kind {
+        "turn-ended" => {
+            s.turn.ended = true
+            let v = raw(u, "usage")
+            if t3.acp.is_object(v) {
+                let old = s.turn.usage ?? CuUsage {}
+                let more = num(v, "reasoningTokens")
+                s.turn.usage = .Some(CuUsage {
+                    input: old.input + (num(v, "inputTokens") ?? 0), output: old.output + (num(v, "outputTokens") ?? 0), read: old.read + (num(v, "cacheReadTokens") ?? 0), written: old.written + (num(v, "cacheWriteTokens") ?? 0),
+                    reasoning: if more is .None && old.reasoning is .None { .None } else { .Some((old.reasoning ?? 0) + (more ?? 0)) },
+                })
+            }
+        }
+        "step-started" | "user-message-appended" | "text-delta" | "thinking-delta" | "partial-tool-call" | "tool-call-started" | "tool-call-delta" => s.turn.ended = false
+        _ => {}
+    }
+    match kind {
+        "text-delta" => {
+            let text = peek(u, "text")
+            if s.turn.text.native.len == 0 { s.turn.reply = "" }
+            s.turn.reply.push(text)
+            cu_end_text(s.w, s.turn.place, mut s.turn.thought, true)
+            cu_text_at(mut s, false)
+            s.turn.text.text.push(text)
+            cu_put_text(s.w, s.turn.place, s.turn.text, false, false)
+        }
+        "thinking-delta" => {
+            cu_end_text(s.w, s.turn.place, mut s.turn.text, false)
+            cu_text_at(mut s, true)
+            s.turn.thought.text.push(peek(u, "text"))
+            cu_put_text(s.w, s.turn.place, s.turn.thought, true, false)
+        }
+        "thinking-completed" => cu_end_text(s.w, s.turn.place, mut s.turn.thought, true)
+        "step-completed" | "turn-ended" => cu_end_texts(mut s)
+        "tool-call-started" | "partial-tool-call" | "tool-call-completed" => { cu_end_texts(mut s); cu_tool(mut s, u, kind) }
+        "tool-call-delta" => { for i in 0..s.turn.subs.len() { if s.turn.subs[i].id == peek(u, "callId") { let c = s.turn.subs[i].clone(); cu_task_news(s.w, mut c, raw(u, "taskUpdate")); s.turn.subs[i] = c } } }
+        "summary-completed" => if !flag(u, "failed") {
+            s.turn.compacted = true
+            s.told = CuTold { agent: s.agent.clone() }
+            if s.past is .Some(p) { if p.agent == s.agent { let next = p.clone(); next.rules = .None; s.past = .Some(next) } }
+        }
+        "shell-tool-call-delta" | "shell-output-delta" => {
+            let own = kind == "shell-tool-call-delta"
+            let e = raw(u, "event")
+            let id = if own { peek(u, "callId") } else { peek(e, "toolCallId") }
+            let k = s.turn.tools.len()
+            for i in 0..s.turn.tools.len() { if peek(s.turn.tools[i].call, "type") == "shell" && (id.len == 0 || s.turn.tools[i].id == id) { k = i } }
+            if k == s.turn.tools.len() { return }
+            let chunk = if own { peek(u, "content") } else if peek(e, "case") == "stdout" || peek(e, "case") == "stderr" { dig(e, "value.data") } else { "" }
+            if chunk.len == 0 { return }
+            s.turn.tools[k].streamed.push(chunk)
+            if s.turn.tools[k].streamed.len > 524_288 { let cut = t3.wire.tail_units(s.turn.tools[k].streamed, 262_144).clone(); s.turn.tools[k].streamed = cut }
+            tell(s.w, "command_output.delta", [("threadId", q(s.turn.place.thread)), ("itemId", q(t3.wire.item_of(s.w.driver, s.turn.tools[k].id))), ("chunk", q(chunk))])
+        }
+        _ => {}
+    }
+}
+
+priv fn cu_tool(mut s: Cu, u: str, kind: str) needs { t3.World } {
+    let id = peek(u, "callId")
+    let call = raw(u, "toolCall")
+    let done = kind == "tool-call-completed"
+    match peek(call, "type") {
+        "createPlan" | "updateTodos" => { cu_put_plan(mut s, id, call, done); return }
+        "task" => { if kind != "partial-tool-call" { cu_put_sub(mut s, id, call, done, "") }; return }
+        _ => {}
+    }
+    let k = s.turn.tools.len()
+    for i in 0..s.turn.tools.len() { if s.turn.tools[i].id == id { k = i } }
+    if k == s.turn.tools.len() {
+        let n = cu_ordinal(mut s, id)
+        s.turn.tools.push(CuTool { id, call: call.clone(), place: s.turn.place.clone(), ordinal: n, started: t3.core.now_iso() })
+        cu_put_tool(s.w, s.turn.tools[k], false, "")
+    }
+    s.turn.tools[k].call = call
+    if kind != "tool-call-started" { cu_put_tool(s.w, s.turn.tools[k], done, "") }
+    if done { let _ = try s.turn.tools.remove(k) }
+}
+
+// ---- the end of a turn
+
+/// `failure` is JSON, "" for none.
+priv fn cu_finalize(mut s: Cu, status: str, failure: str) needs { t3.World } {
+    if s.turn.over { return }
+    s.turn.over = true
+    let at = t3.core.now_iso()
+    let p = s.turn.place.clone()
+    for t in s.turn.tools.clone() { cu_put_tool(s.w, t, true, if status == "completed" { "interrupted" } else { status }) }
+    s.turn.tools = []
+    for c in s.turn.subs.clone() { if peek(c.task, "status") == "running" { cu_put_sub(mut s, c.id, c.call, true, if status == "completed" { "idle" } else { status }) } }
+    cu_end_text(s.w, p, mut s.turn.thought, true)
+    cu_end_text(s.w, p, mut s.turn.text, false)
+    let own = "${s.session}"
+    let window: Result<str, No> = try cu_ask(mut s, "readContextUsage", [("sessionId", own.clone())], "agent.checkpoint.load", 30)
+    let usage = match window { .Ok(v) => if t3.acp.is_object(v) { with(v, [("updatedAt", q(at))]) } else { "" }, .Err(_) => "" }
+    let dropped = false
+    if (status == "failed" || status == "cancelled") && !s.turn.compacted && s.turn.prompt is .Some(_) {
+        let kept: Result<str, No> = try cu_ask(mut s, "runCheckpointed", [("sessionId", own), ("runId", q(s.turn.run))], "agent.run.get", 30)
+        dropped = match kept { .Ok(v) => v != "true", .Err(_) => true }
+    }
+    let more: Vec<(str, str)> = [("status", q(status)), ("completedAt", q(at)), ("tokenUsage", usage), ("promptDropped", if dropped { "true" } else { "" })]
+    if s.turn.usage is .Some(u) {
+        more.push(("turnTokenUsage", ob([
+            ("usageScope", "\"main_agent\""), ("usageStatus", if status == "completed" { "\"complete\"" } else { "\"partial\"" }), ("inputTokens", "${u.input}"), ("cachedInputTokens", "${u.read}"), ("cacheCreationTokens", "${u.written}"), ("outputTokens", "${u.output}"),
+            ("reasoningTokens", if u.reasoning is .Some(n) { "$n" } else { "" }), ("hasSubagents", yes(s.turn.subs.len() > 0)),
+        ])))
+    }
+    tell(s.w, "provider_turn.updated", [("threadId", q(p.thread)), ("providerTurn", with(s.turn.json, more.view_of()))])
+    let provider = raw(s.turn.input, "providerThread")
+    let run = s.turn.run_ordinal
+    cu_put_thread(mut s, provider, [("providerSessionId", q(s.w.session)), ("status", "\"active\""), ("firstRunOrdinal", if num(provider, "firstRunOrdinal") is .Some(_) { "" } else { "$run" }), ("lastRunOrdinal", "$run")], false)
+    let n = if status == "failed" { cu_ordinal(mut s, "terminal-failure:${p.provider_turn}") } else { 0 }
+    tell(s.w, "turn.terminal", [
+        ("providerThreadId", q(p.provider_thread)), ("providerTurnId", q(p.provider_turn)), ("runOrdinal", "$run"), ("failureItemOrdinal", if status == "failed" { "$n" } else { "" }), ("status", q(status)),
+        ("failure", if status == "failed" { or_null(failure) } else { "null" }), ("threadDisposition", "\"reusable\""), ("promptDropped", if dropped { "true" } else { "" }),
+    ])
+    if s.turn.rules is .Some(_) { if s.told.agent == s.agent || s.agent.len == 0 { s.told.rules = if status == "completed" && !s.turn.compacted { s.turn.rules.clone() } else { .None } } }
+    if status == "interrupted" { if s.turn.prompt is .Some(text) { s.past = .Some(CuPast { agent: dig(provider, "nativeThreadRef.nativeId"), run: s.turn.run.clone(), text: text.clone(), message: s.turn.message.clone(), rules: if s.turn.compacted { .None } else { s.turn.rules.clone() } }) } }
+    if s.phase.len == 0 { cu_put_phase(mut s, "") }
+}
+
+/// The run is over: `m` is the worker's `runDone`, or its end.
+priv fn cu_done(mut s: Cu, m: str) needs { t3.World } {
+    if s.turn.over { return }
+    if !flag(m, "ok") {
+        if s.turn.interrupted { cu_finalize(mut s, "interrupted", ""); return }
+        let e = if present(m, "error") { cu_error(dig(m, "error.method"), raw(raw(m, "error"), "cause")) } else { cu_error("run.wait", s.gone.clone()) }
+        let cause = raw(e, "cause")
+        cu_finalize(mut s, "failed", t3.wire.failure(cu_words_of(e), .None, if cu_limited(cause) { "usage_limit" } else { "transport_error" }, "", ""))
+        return
+    }
+    let r = raw(m, "result")
+    let error = raw(r, "error")
+    let late = s.turn.ended && peek(r, "status") == "error" && has(["Agent turn stopped after repeated resume attempts made no progress", "Connection failed repeatedly"], peek(error, "message"))
+    let said = peek(r, "result")
+    if s.turn.text.next == 0 && s.turn.prompt is .Some(_) && !late && said.len > 0 {
+        s.turn.reply.push(said)
+        cu_text_at(mut s, false)
+        s.turn.text.text.push(said)
+    }
+    let broken = cu_transport(s.turn.reply)
+    let status = if broken.len > 0 { "failed" } else if s.turn.interrupted { "interrupted" } else { match peek(r, "status") { "finished" => "completed", "cancelled" => "cancelled", _ => if late { "completed" } else { "failed" } } }
+    let code = peek(error, "code")
+    let failure = if status != "failed" { "" } else if broken.len > 0 { t3.wire.failure(broken, .None, "transport_error", "", "") }
+        else { t3.wire.failure(if present(error, "message") { peek(error, "message") } else { "Provider turn failed." }, if code.len > 0 { .Some(code) } else { .None }, if cu_limited(error) { "usage_limit" } else { "provider_error" }, "", "") }
+    cu_finalize(mut s, status, failure)
+}
+
+/// One line of the worker.
+priv fn cu_hear(mut s: Cu, m: str) needs { t3.World } {
+    match peek(m, "type") {
+        "delta" => if num(m, "sendId") == .Some(s.turn.send) { cu_update(mut s, raw(m, "update")) }
+        "runDone" => if num(m, "sendId") == .Some(s.turn.send) { cu_done(mut s, m) }
+        "backgroundShell" => if num(m, "sessionId") == .Some(s.session) { cu_shell(mut s, raw(m, "event")) }
+        "response" => cu_steered(mut s, m)
+        "gone" => {
+            for v in s.steers.clone() { answer(s.w, v.1, .Err(No { cause: cu_error("run.steer", s.gone.clone()) })) }
+            s.steers = []
+            let left = s.shells.clone()
+            s.shells = []
+            if left.len() > 0 { cu_put_shells(mut s, left[0].provider) }
+            cu_done(mut s, m)
+            if s.phase.len == 0 { cu_put_phase(mut s, "") }
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,521 @@
+/// Guest links: a person without an account follows one thread and sends messages its owner decides about.
+namespace t3.guest
+
+const TTL_MS: i64 = 86400000
+const RECHECK_MS: i64 = 30000
+const BEAT_MS: i64 = 20000
+const JSON_MAX: u64 = 65536
+const FILES_MAX: u64 = 4
+const BYTES_MAX: u64 = 10485760
+/// Images of these types load in the page; anything else downloads, so a guest's file never runs here.
+const SAFE: str = "cache-control: no-store\r\nx-content-type-options: nosniff\r\ncontent-security-policy: default-src 'none'; sandbox\r\n"
+// ponytail: streams guests may have open together. Each holds two of the server's threads.
+const STREAMS: u64 = 48
+
+struct Denied { reason: str }
+
+/// The share a request may use, checked just now.
+struct Seat { thread: t3.V, share: t3.V }
+
+struct Upload { name: str, mime: str, body: std.bytes.Bytes }
+
+fn message(reason: str) -> str {
+    match reason {
+        "inactive" => "This guest link is no longer active."
+        "used" => "This guest link was already used."
+        "busy" => "Wait for the owner to answer your earlier messages."
+        "files_busy" => "Wait for the owner to answer your earlier messages before you attach more files."
+        "invalid" => "This guest link is not valid."
+        "stale_page" => "This page is for an older guest link. Reload it to continue."
+        "unavailable" => "This item is not available."
+        "empty" => "Write a message or attach a file."
+        "too_many_files" => "Attach up to 4 files to a message."
+        "too_large" => "Attached files can total up to 10 MB per message."
+        "unsupported_file" => "This file cannot be attached. Images must be PNG, JPEG, GIF, or WebP."
+        _ => "The owner's server rejected this request."
+    }
+}
+
+fn answer(status: u16, reason: str, text: str) -> t3.server.Response {
+    t3.server.Response { status, headers: "cache-control: no-store\r\n", body: t3.json.bytes("{\"reason\":\"$reason\",\"message\":${t3.q(text)}}") }
+}
+
+fn refusal(reason: str) -> t3.server.Response {
+    let status: u16 = match reason {
+        "invalid" | "inactive" | "unavailable" => 403
+        "empty" | "too_many_files" | "too_large" | "unsupported_file" => 400
+        _ => 409
+    }
+    answer(status, reason, message(reason))
+}
+
+fn bad() -> t3.server.Response { answer(400, "invalid", "The request was not valid.") }
+fn done(more: str) -> t3.server.Response { t3.server.Response { status: 204, content_type: "", headers: "cache-control: no-store\r\n$more", body: std.bytes.Bytes.new() } }
+
+// ---- Links and sessions
+// Tokens come from the share's id, so nothing secret is stored, and a closed or replaced share ends all of its own.
+
+fn key() -> Vec<u8> needs { t3.World } fails { Denied } {
+    t3.auth.secret(t3.core.Cfg.get().state, "guest-share-signing-key") catch { _ => fail Denied { reason: "rejected" } }
+}
+
+/// The first 16 bytes of the signature: still far beyond guessing, and a short link.
+fn invite(share: str) -> str needs { t3.World } fails { Denied } {
+    let k = key()?
+    std.enc.base64_str(std.crypto.hmac_sha256(k, "guest-invite:$share")[0..16], .UrlNoPad)
+}
+
+fn on(host: str) -> bool needs { t3.World } { t3.settings.flag("guestSharingEnabled") && t3.cloud.hostname() == host }
+
+/// The share `id` of `thread` while its link works.
+fn seat(thread: str, id: str, joined: bool) -> Seat needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let t = t3.orch.thread(thread)?
+    let s = t.get("guestShare")
+    if s.is_null() || s.str("id") != id || t.has("archivedAt") || t.has("deletedAt") || t3.core.now_ms() >= t3.core.parse_iso(s.str("expiresAt")) || (joined && !s.has("guestName")) || !on(s.str("host")) { fail Denied { reason: "inactive" } }
+    Seat { thread: t, share: s }
+}
+
+fn session(req: t3.server.Request) -> Seat needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let token = t3.auth.cookie(req, "t3_guest_${t3.core.query(req.query, "share") ?? ""}") ?? ""
+    let claims = t3.js(t3.auth.unseal(key()?, token) ?? "null")
+    if claims.str("kind") != "session" || claims.str("threadId") == "" || claims.str("shareId") == "" { fail Denied { reason: "invalid" } }
+    seat(claims.str("threadId"), claims.str("shareId"), true)?
+}
+
+fn command(kind: str, s: Seat, fill: (mut t3.V) -> ()) needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let c = t3.js("{}")
+    c.sets("type", kind)
+    c.sets("commandId", "server:guest-share:${if kind.ends_with("redeem") { "redeem" } else { "submit" }}:${t3.core.uuid()}")
+    c.set("threadId", s.thread.get("id"))
+    c.set("shareId", s.share.get("id"))
+    fill(mut c)
+    let r = t3.commands.dispatch(c)?
+    if r is .Err(e) {
+        let why = e.text()
+        for reason in ["inactive", "used", "files_busy", "busy"] { if why.contains(message(reason)) { fail Denied { reason: reason.clone() } } }
+        fail Denied { reason: "rejected" }
+    }
+}
+
+fn no(reason: str) -> t3.rpc.Reply { .Fail(t3.json.bytes("{\"_tag\":\"GuestShareCreateError\",\"reason\":\"$reason\"}")) }
+
+/// `guestShare.create`: a new link for a thread. It ends the thread's earlier one.
+pub fn create(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let thread = t3.flows.asked("(threadId:n)", p)?.str("threadId")
+    if !t3.auth.has(c.session.scopes, "orchestration:read") { return t3.app.missing("orchestration:read") }
+    if !t3.settings.flag("guestSharingEnabled") { return no("disabled") }
+    let host = t3.cloud.hostname()
+    if host == "" { return no("connect_unavailable") }
+    let id = std.enc.base64_str(std.sys.Random.bytes(16) ?? return no("read_failed"), .UrlNoPad)
+    let o = t3.js("{\"type\":\"thread.guest-share.open\"}")
+    o.sets("commandId", "server:guest-share:open:${t3.core.uuid()}")
+    o.sets("threadId", thread)
+    o.sets("shareId", id)
+    o.sets("host", host)
+    o.sets("expiresAt", t3.core.iso(t3.core.now_ms() + TTL_MS))
+    if t3.commands.dispatch(o)? is .Err(_) { return no("thread_unavailable") }
+    let s = t3.orch.thread(thread)?.get("guestShare")
+    if s.str("id") != id { return no("changed") }
+    let sign = invite(id) catch { _ => return no("read_failed") }
+    let out = t3.js("{}")
+    out.sets("url", "https://$host/guest#$id.$sign")
+    out.set("share", s)
+    .Ok(out.bytes())
+}
+
+// ---- Requests
+
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    if !req.path.starts_with("/api/guest/") { return .None }
+    let path = req.path[t3.cut.at(req.path, 11)..req.path.len].clone()
+    let reads = req.method is .Get || req.method is .Head
+    if (path == "redeem" || path == "messages") != (req.method is .Post) || !(reads || req.method is .Post) { return .None }
+    if !(path is "redeem" | "messages" | "session" | "stream" | "render" | "item" | "history" | "command-output" | "attachment" | "media") { return .None }
+    .Some(match path {
+        "redeem" => redeem(req)?
+        "messages" => submit(req)?
+        "session" => { let _ = session(req)?; done("") }
+        "stream" => stream(req)?
+        "render" => named(req, "item") { id => render(session(req)?, id)? }?
+        "item" => named(req, "item") { id => item(session(req)?, id)? }?
+        "history" => named(req, "cursor") { at => history(session(req)?, req.query, at)? }?
+        "command-output" => named(req, "item") { id => output(req, session(req)?, id)? }?
+        "attachment" => named(req, "id") { id => attachment(session(req)?, id)? }?
+        _ => named(req, "path") { at => media(session(req)?, at)? }?
+    } catch {
+        Denied { reason } => refusal(reason)
+        _ => answer(500, "rejected", message("rejected"))
+    })
+}
+
+fn named(req: t3.server.Request, name: str, f: (str) -> t3.server.Response from {} fails E) -> t3.server.Response fails { E } {
+    let v = t3.core.query(req.query, name) ?? ""
+    if v == "" { bad() } else { f(v)? }
+}
+
+/// Characters that break a line or turn the text around them.
+fn hidden(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) || c == 0x61c || c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) }
+
+fn body(req: t3.server.Request) -> t3.V { if req.body().len > JSON_MAX { t3.js_null() } else { t3.js(std.text.from_utf8_lossy(req.body())) } }
+
+fn redeem(req: t3.server.Request) -> t3.server.Response needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let b = body(req)
+    let name = t3.shape.trim(b.str("name"))
+    let odd = name == "" || t3.shape.units(name) > 40 || t3.shape.trim(b.str("credential")) == ""
+    for ch in name.chars() { let c: u32 = ch; if hidden(c) || c == 0x2028 || c == 0x2029 { odd = true } }
+    if odd { return bad() }
+    let token = t3.shape.trim(b.str("credential"))
+    let dot = token.find(".") ?? fail Denied { reason: "invalid" }
+    let id = token[0..t3.cut.at(token, dot)].clone()
+    if id == "" || !std.crypto.ct_eq(std.bytes.of_str(invite(id)?), std.bytes.of_str(token[t3.cut.at(token, dot + 1)..token.len].clone())) { fail Denied { reason: "invalid" } }
+    let thread = t3.store.text(t3.store.Store.reader(), "select thread_id from orchestration_v2_projection_threads where json_extract(payload_json, '$$.guestShare.id') = ?1", [.Text(id.clone())])? ?? fail Denied { reason: "invalid" }
+    let s = seat(thread, id, false)?
+    command("thread.guest-share.redeem", s) { mut c => c.sets("guestName", name) }?
+    let _ = t3.analytics.record("feature.used", t3.js(r#"{"feature":"guest_share.join"}"#).raw)
+    let claims = t3.auth.seal(key()?, "{\"kind\":\"session\",\"threadId\":${t3.q(thread)},\"shareId\":${t3.q(id)}}")
+    done("set-cookie: t3_guest_$id=$claims; Max-Age=86400; Path=/api/guest; HttpOnly; Secure; SameSite=Strict\r\n")
+}
+
+fn submit(req: t3.server.Request) -> t3.server.Response needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let s = session(req)?
+    let share = ""
+    let text = ""
+    let files: Vec<Upload> = []
+    let form = req.header("content-type") ?? ""
+    if form.starts_with("multipart/form-data") {
+        // The server left a body of this size unread.
+        if req.head.content_length > t3.server.GUEST_BODY { fail Denied { reason: "too_large" } }
+        let f = t3.guest_form.read(form, req.body()) catch { t3.guest_form.Broken { reason } => fail Denied { reason } }
+        share = f.share.clone()
+        text = f.text.replace("\r\n", "\n")
+        if !f.whole { return bad() }
+        for u in f.files { files.push(Upload { name: u.name.clone(), mime: u.mime.clone(), body: t3.json.bytes("") }); files[files.len() - 1].body.push_bytes(req.body()[u.at..u.at + u.len]) }
+    } else {
+        let b = body(req)
+        if b.get("text").json() != t3.q(b.str("text")) { return bad() }
+        share = b.str("shareId")
+        text = b.str("text")
+    }
+    share = t3.shape.trim(share)
+    text = t3.shape.trim(text)
+    if share == "" || t3.shape.units(text) > 4000 || share != (t3.core.query(req.query, "share") ?? "") { return bad() }
+    if share != s.share.str("id") { fail Denied { reason: "stale_page" } }
+    if text == "" && files.len() == 0 { fail Denied { reason: "empty" } }
+    let paths: Vec<str> = []
+    let why = ""
+    try {
+        let kept = store(s.thread.str("id"), files, mut paths)?
+        command("thread.guest-message.submit", s) { mut c =>
+            c.sets("guestMessageId", t3.core.uuid())
+            c.sets("text", text)
+            if kept.len() > 0 { c.set("attachments", kept) }
+        }?
+    } catch { Denied { reason } => { why = reason }, _ => { why = "rejected" } }
+    if why != "" { for p in paths { t3.attachments.erase(p) }; fail Denied { reason: why } }
+    let _ = t3.analytics.record("feature.used", t3.js(if paths.len() == 0 { r#"{"feature":"guest_message.submit","variant":"text_only"}"# } else { r#"{"feature":"guest_message.submit","variant":"with_files"}"# }).raw)
+    done("")
+}
+
+/// The guest's files as the thread's attachments: they may wait longer than the sweep of unsent uploads allows.
+fn store(thread: str, files: Vec<Upload>, mut paths: Vec<str>) -> t3.V needs { t3.World } fails { Denied } {
+    let out = t3.js("[]")
+    if files.len() > FILES_MAX { fail Denied { reason: "too_many_files" } }
+    let total: u64 = 0
+    for f in files { total += f.body.len() }
+    if total > BYTES_MAX { fail Denied { reason: "too_large" } }
+    for f in files {
+        let mime = std.text.lower(f.mime[0..t3.cut.at(f.mime, f.mime.find(";") ?? f.mime.len)].trim())
+        if mime == "" { mime = "application/octet-stream" }
+        if mime == "image/jpg" { mime = "image/jpeg" }
+        let image = mime.starts_with("image/")
+        // An image must be what its type says, so that a renamed page never travels as one.
+        if f.body.len() == 0 || (image && t3.sniff.image(f.body.view_of()) != mime) { fail Denied { reason: "unsupported_file" } }
+        if t3.shape.units(mime) > 100 { mime = "application/octet-stream" }
+        let a = t3.js("{}")
+        a.sets("type", if image { "image" } else { "file" })
+        a.sets("name", safe_name(f.name, if image { "image" } else { "file" }))
+        a.sets("mimeType", mime)
+        a.seti("sizeBytes", f.body.len().to_i64())
+        out.push(a)
+    }
+    if files.len() > 0 && t3.attachments.segment(thread) == "" { fail Denied { reason: "rejected" } }
+    let kept = t3.js("[]")
+    for i in 0..files.len() {
+        let a = out.item(i)
+        let ext = if a.str("type") == "file" { t3.attachments.file_ext(a.str("name")) } else { "" }
+        a.sets("id", t3.attachments.claimed_id(thread, if ext == "" { "" } else { ext[t3.cut.at(ext, 1)..ext.len] }))
+        let path = t3.attachments.path_of(a.str("type"), a.str("id"), a.str("name"), a.str("mimeType"))
+        paths.push(path.clone())
+        let wrote = try { std.sys.Fs.make_dir_all(t3.attachments.folder())?; std.sys.Fs.write_atomic(path, files[i].body)? }
+        if wrote is .Err(_) { fail Denied { reason: "rejected" } }
+        kept.push(a)
+    }
+    kept
+}
+
+/// The name without what would break it in a header or on disk, or show it backwards.
+fn safe_name(name: str, or: str) -> str {
+    let out = ""
+    for ch in name.chars() { let c: u32 = ch; std.text.push_scalar(mut out, if hidden(c) || c == '\\' || c == '/' { 95 } else { c }) }
+    let cut = t3.feedback_scrub.head(t3.shape.trim(out), 255)
+    out = cut.0.clone()
+    if out == "" { or.clone() } else { out }
+}
+
+// ---- What the guest reads
+
+fn row_text(thread: str, id: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.text(t3.store.Store.reader(), "select payload_json from orchestration_v2_projection_turn_items where turn_item_id = ?1 and thread_id = ?2", [.Text(id.clone()), .Text(thread.clone())])? ?? ""
+}
+
+/// What the timeline shows of the threads this one was forked from.
+fn older(t: t3.V) -> Vec<t3.fold.Row> needs { t3.World } fails { Denied } {
+    if !t.has("forkedFrom") { return [] }
+    let id = t.str("id")
+    let rows = t3.read.view { db => t3.timeline.index(db, id)? } catch { _ => fail Denied { reason: "unavailable" } }
+    let out: Vec<t3.fold.Row> = []
+    for r in rows { if r.thread != id && r.rowid != 0 { out.push(r.clone()) } }
+    out
+}
+
+/// The thread an item the guest sees belongs to.
+fn home(s: Seat, id: str) -> str needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let thread = s.thread.str("id")
+    if row_text(thread, id)? != "" { return thread }
+    for r in older(s.thread)? { if r.id == id { return r.thread.clone() } }
+    fail Denied { reason: "unavailable" }
+}
+
+fn item(s: Seat, id: str) -> t3.server.Response needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let thread = home(s, id)?
+    let r = t3.threads.turn_item(std.json.Cursor.new("{\"threadId\":${t3.q(thread)},\"itemId\":${t3.q(id)}}")) catch { _ => fail Denied { reason: "unavailable" } }
+    if move r is .Ok(b) { t3.server.Response { headers: "cache-control: no-store\r\n", body: t3.json.bytes(bare(std.bytes.Bytes.into_str_lossy(move b))) } } else { fail Denied { reason: "unavailable" } }
+}
+
+fn render(s: Seat, id: str) -> t3.server.Response needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let thread = home(s, id)?
+    let raw = row_text(thread, id)?
+    if t3.doc.text(raw, "type") != "dynamic_tool" { fail Denied { reason: "unavailable" } }
+    let page = t3.doc.raw(t3.tool.compact(t3.doc.raw(raw, "output"), t3.doc.text(raw, "toolName")), "htmlRender")
+    let at = t3.doc.text(page, "attachmentId")
+    let own = if t3.attachments.parse(at) is .Some(p) { p.thread == t3.attachments.segment(thread) } else { false }
+    let path = if own { t3.attachments.find(at) ?? "" } else { "" }
+    if path == "" { fail Denied { reason: "unavailable" } }
+    // The page gets an origin of its own, so its scripts cannot act as the guest.
+    file(path, "text/html; charset=utf-8", "cache-control: no-store\r\nx-content-type-options: nosniff\r\ncontent-security-policy: sandbox allow-scripts allow-forms allow-popups allow-downloads\r\naccept-ranges: bytes\r\n", "W/") ?? fail Denied { reason: "unavailable" }
+}
+
+fn history(s: Seat, q: str, cursor: str) -> t3.server.Response needs { t3.World } fails { Denied } {
+    let id = s.thread.str("id")
+    let page = t3.read.view { db => t3.timeline.page(db, id, t3.timeline.Asked { cursor: cursor.clone() })? } catch { _ => fail Denied { reason: "unavailable" } }
+    let v = t3.snapshot.page(page, t3.snapshot.Shape { ids: t3.threads.on(q, "compactIds"), short: t3.threads.on(q, "compactItemBodies") })
+    t3.server.Response { headers: "cache-control: no-store\r\n", body: t3.json.bytes(bare(t3.doc.encode(v))) }
+}
+
+fn attachment(s: Seat, id: str) -> t3.server.Response needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let a = attached(s, id)?
+    let path = if a.is_null() { "" } else { t3.attachments.path_of(a.str("type"), a.str("id"), a.str("name"), a.str("mimeType")) }
+    let shown = a.str("type") == "image" && a.str("mimeType") is "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    let r = if shown { file(path, a.str("mimeType"), SAFE) } else { file(path, "application/octet-stream", "${SAFE}content-disposition: ${t3.media.disposition(a.str("name"))}\r\n") }
+    move r ?? fail Denied { reason: "unavailable" }
+}
+
+/// An attachment of the share's messages, but not of a dismissed one, or of the thread's.
+fn attached(s: Seat, id: str) -> t3.V needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let lists: Vec<t3.V> = []
+    let sent = s.share.get("messages")
+    for i in 0..sent.len() { if sent.item(i).str("status") != "dismissed" { lists.push(sent.item(i).get("attachments")) } }
+    for m in t3.orch.rows("select payload_json from orchestration_v2_projection_messages where thread_id = ? and instr(payload_json, ?) > 0", [.Text(s.thread.str("id")), .Text(id.clone())])? { lists.push(m.get("attachments")) }
+    for r in older(s.thread)? { if r.kind == "user_message" { let raw = row_text(r.thread, r.id)?; if raw.contains(id) { lists.push(t3.js(raw).get("attachments")) } } }
+    for l in lists { for i in 0..l.len() { if l.item(i).str("id") == id { return l.item(i) } } }
+    t3.js_null()
+}
+
+/// A picture on this machine, only when one of the agent's replies in the thread shows it.
+fn media(s: Seat, path: str) -> t3.server.Response needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let mime = match std.text.lower(path[t3.cut.at(path, (path.rfind(".") ?? path.len))..path.len]) { ".png" => "image/png", ".jpg" | ".jpeg" => "image/jpeg", ".gif" => "image/gif", ".webp" => "image/webp", _ => "" }
+    if mime == "" || !path.starts_with("/") || path.starts_with("//") { fail Denied { reason: "unavailable" } }
+    let id = s.thread.str("id")
+    // ponytail: parses every reply with a picture on each request; remember the parsed ones when long threads make it slow.
+    let texts = t3.read.view { db =>
+        let out: Vec<str> = []
+        for r in t3.timeline.index(db, id)? {
+            if r.kind != "assistant_message" { continue }
+            let text = t3.store.text(db, "select json_extract(payload_json, '$$.text') from orchestration_v2_projection_turn_items where rowid = ?1 and (payload_json like '%![%' or payload_json like '%<img%')", [.Int(r.rowid)])? ?? ""
+            if text != "" { out.push(text) }
+        }
+        out
+    } catch { _ => fail Denied { reason: "unavailable" } }
+    let shows = false
+    for t in texts { for src in t3.markup.images(t) { if on_disk(src) == path { shows = true } } }
+    if !shows { fail Denied { reason: "unavailable" } }
+    let real = t3.paths.real(path) catch { _ => fail Denied { reason: "unavailable" } }
+    let head = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(real, .ReadNonBlock) catch { _ => fail Denied { reason: "unavailable" } }
+    let _ = try std.sys.Fs.read_at(fd, 0, 12, mut head)
+    std.sys.Fs.close_quiet(move fd)
+    if t3.sniff.image(head.view_of()) != mime { fail Denied { reason: "unavailable" } }
+    file(real, mime, SAFE) ?? fail Denied { reason: "unavailable" }
+}
+
+/// The path a picture's address names, before any folder is worked out.
+fn on_disk(src: str) -> str {
+    let s = src.clone()
+    if std.text.lower(s).starts_with("file:") {
+        s = s[t3.cut.at(s, 5)..s.len].clone()
+        if s.starts_with("//") {
+            let slash = t3.filelink.find(s, "/", 2) ?? return ""
+            if slash > 2 && std.text.lower(s[t3.cut.from(s, 2, slash)..t3.cut.at(s, slash)]) != "localhost" { return "" }
+            s = s[t3.cut.at(s, slash)..s.len].clone()
+        }
+    }
+    s = s[0..t3.cut.at(s, s.find("#") ?? s.len)].clone()
+    t3.filelink.percent(s[0..t3.cut.at(s, s.find("?") ?? s.len)].clone())
+}
+
+fn file(path: str, mime: str, headers: str, weak: str = "") -> Option<t3.server.Response> needs { t3.World } {
+    let st = t3.paths.stat(path) catch { _ => return .None }
+    if !(st.kind is .File) { return .None }
+    let date = http.date_header(st.modified)
+    let tag = "$weak\"${t3.media.hex_text(st.len)}-${t3.media.hex_text((st.modified.ns / 1_000_000).to_u64())}\""
+    .Some(t3.server.Response { content_type: mime.clone(), headers: "${headers}last-modified: ${std.bytes.to_str(date[6..35]) ?? ""}\r\netag: $tag\r\n", body: std.bytes.Bytes.new(), file: .Some(t3.server.Part { path: path.clone(), at: 0, len: st.len, inode: st.inode, dev: st.dev }) })
+}
+
+// ---- A guest sees that a file changed, never the text of the change
+
+fn bare(v: str) -> str {
+    if !v.contains("\"diffStr\"") && !v.contains("\"oldStr\"") && !v.contains("\"newStr\"") { return v.clone() }
+    let f = t3.doc.fields(v)
+    let hit = false
+    for i in 0..f.len() {
+        let k = f[i].key.clone()
+        if k == "type" && f[i].raw == "\"file_change\"" { hit = true }
+        if k == "item" || k == "event" || k == "payload" || k == "projection" { f[i].raw = bare(f[i].raw) }
+        if k == "items" || k == "turnItems" || k == "visibleTurnItems" { f[i].raw = t3.item.list(t3.doc.items(f[i].raw).map(|x| bare(x))) }
+    }
+    if hit { for k in ["diffStr", "oldStr", "newStr"] { t3.doc.drop(mut f, k) } }
+    t3.doc.encode(f)
+}
+
+// ---- Live
+
+fn stream(req: t3.server.Request) -> t3.server.Response needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let s = session(req)?
+    let p = t3.js("{\"acceptBoundedSnapshot\":true}")
+    p.set("threadId", s.thread.get("id"))
+    for (name, field) in [("compactTurnItems", "acceptCompactTurnItems"), ("dedupeBodies", "acceptDedupedBodies"), ("compactIds", "acceptCompactIds"), ("textDeltas", "acceptTextDeltas"), ("compactItemBodies", "acceptCompactItemBodies"), ("pruneOffWindowMessages", "acceptPrunedOffWindowMessages")] {
+        if t3.threads.on(req.query, name) { p.setb(field, true) }
+    }
+    follow(req, s, "orchestration.subscribeThread", p)?
+}
+
+fn output(req: t3.server.Request, s: Seat, id: str) -> t3.server.Response needs { t3.World } fails { Denied, t3.sqlite.SqlError } {
+    let p = t3.js("{}")
+    p.sets("threadId", home(s, id)?)
+    p.sets("itemId", id)
+    follow(req, s, "orchestration.subscribeCommandOutput", p)?
+}
+
+/// Answers with a stream the owner's client could open too, passed on by a job of its own.
+fn follow(req: t3.server.Request, s: Seat, tag: str, p: t3.V) -> t3.server.Response needs { t3.World } fails { Denied } {
+    let r = t3.server.Response { content_type: "text/event-stream", headers: "cache-control: no-store, no-transform\r\nx-accel-buffering: no\r\n", body: std.bytes.Bytes.new() }
+    if req.method is .Head { return r }
+    let box = "guest:${t3.core.uuid()}"
+    if t3.jobs.Jobs.names("guest:").len() >= STREAMS || !t3.jobs.Jobs.open(box) { return answer(503, "busy", "Too many guests are here right now. Try again soon.") }
+    let slot = t3.hub.Hub.open(1) ?? { t3.jobs.Jobs.close(box); return answer(503, "busy", "Too many guests are here right now. Try again soon.") }
+    let opened: Option<t3.rpc.Reply> = try t3.threads.rpc(t3.rpc.Call { slot, rid: "1", tag: tag.clone(), session: t3.rpc.Session {} }, std.json.Cursor.new(p.json()))
+    let live = if move opened is .Some(x) { x is .Stream } else { false }
+    if !live {
+        t3.hub.Hub.close(slot)
+        t3.jobs.Jobs.close(box)
+        fail Denied { reason: if tag == "orchestration.subscribeThread" { "inactive" } else { "unavailable" } }
+    }
+    // The share may have ended before the subscription began, and then no event would ever say so.
+    let now_is: Option<t3.V> = try t3.orch.thread(s.thread.str("id"))
+    let t = now_is ?? t3.js_null()
+    if gone(t, s.share.str("id")) {
+        t3.hub.Hub.close(slot)
+        t3.jobs.Jobs.close(box)
+        fail Denied { reason: "inactive" }
+    }
+    let a = t3.js("{}")
+    a.sets("box", box)
+    a.seti("slot", slot.to_i64())
+    a.setb("whole", tag == "orchestration.subscribeThread")
+    a.set("thread", s.thread.get("id"))
+    a.set("share", s.share.get("id"))
+    a.set("host", s.share.get("host"))
+    a.seti("until", t3.core.parse_iso(s.share.str("expiresAt")))
+    if a.bool("whole") { r.body.push_str(event(view(t))) }
+    r.stream = box
+    t3.jobs.Jobs.start("guest.follow", a.json())
+    r
+}
+
+fn event(json: str) -> str { "data: $json\n\n" }
+
+/// The share as its guest sees it.
+fn view(t: t3.V) -> str needs { t3.World } {
+    let s = t.get("guestShare")
+    let v = t3.js("{}")
+    v.set("shareId", s.get("id"))
+    v.set("title", t.get("title"))
+    v.set("guestName", s.get("guestName"))
+    v.set("expiresAt", s.get("expiresAt"))
+    v.set("messages", s.get("messages"))
+    let picked = t.get("modelSelection")
+    let m = t3.js("{\"driver\":null}")
+    m.set("name", picked.get("model"))
+    for p in t3.provider_store.all() {
+        if t3.shape.str_at(p, "instanceId") != picked.str("instanceId") { continue }
+        m.sets("driver", t3.shape.str_at(p, "driver"))
+        for x in t3.shape.elements(t3.shape.at(p, "models")) ?? [] {
+            if t3.shape.str_at(x, "slug") != picked.str("model") { continue }
+            m.sets("name", t3.shape.str_at(x, "name"))
+            for k in ["shortName", "subProvider"] { if t3.shape.has(x, k) { m.sets(k, t3.shape.str_at(x, k)) } }
+        }
+        break
+    }
+    v.set("model", m)
+    "{\"type\":\"view\",\"view\":${v.json()}}"
+}
+
+/// Passes one stream on until it ends, the guest leaves, or the link stops working.
+pub fn pass_on(arg: str) needs { t3.World } {
+    let a = t3.js(arg)
+    let box = a.str("box")
+    let slot = a.int("slot").to_u64()
+    let whole = a.bool("whole")
+    defer { let _ = t3.jobs.Jobs.post(box, []) }
+    defer t3.hub.Hub.close(slot)
+    defer { let _ = t3.hub.Hub.unsubscribe(slot, "1") }
+    let check = t3.core.now_ms() + RECHECK_MS
+    let beat = t3.core.now_ms()
+    loop {
+        let now = t3.core.now_ms()
+        if t3.jobs.Jobs.stopped() { return }
+        if now >= a.int("until") { if whole { let _ = say(box, "{\"type\":\"ended\"}") }; return }
+        if now >= check { if !on(a.str("host")) { return }; check = now + RECHECK_MS }
+        if now >= beat { if !t3.jobs.Jobs.post(box, std.bytes.of_str(": ping\n\n")) { return }; beat = now + BEAT_MS }
+        if !whole {
+            // The thread's own stream says when the share ends; a command's does not.
+            let t: Option<t3.V> = try t3.orch.thread(a.str("thread"))
+            if t is .Some(x) { if gone(x, a.str("share")) { return } }
+        }
+        let frame = std.bytes.Bytes.into_str_lossy(t3.hub.Hub.next_within(slot, 1000) ?? continue)
+        if t3.doc.text(frame, "_tag") != "Chunk" { return }
+        t3.hub.Hub.ack(slot, "1")
+        for v in t3.doc.items(t3.doc.raw(frame, "values")) {
+            if !whole { if !say(box, v) { return }; continue }
+            let e = t3.doc.raw(v, "event")
+            let kind = if t3.doc.text(v, "kind") == "event" { t3.doc.text(e, "type") } else { "" }
+            let now_is = if kind is "thread.guest-share-updated" | "thread.metadata-updated" | "thread.model-selection-updated" | "thread.provider-switched" { t3.js(t3.doc.raw(e, "payload")) } else { t3.js_null() }
+            if kind == "thread.archived" || kind == "thread.deleted" || (!now_is.is_null() && gone(now_is, a.str("share"))) { let _ = say(box, "{\"type\":\"ended\"}"); return }
+            if !say(box, "{\"type\":\"thread\",\"item\":${bare(v)}}") { return }
+            if !now_is.is_null() && now_is.has("guestShare.guestName") { if !say(box, view(now_is)) { return } }
+        }
+    }
+}
+
+fn gone(t: t3.V, share: str) -> bool { t.has("archivedAt") || t.has("deletedAt") || t.get("guestShare").str("id") != share }
+fn say(box: str, json: str) -> bool needs { t3.jobs.Jobs } { t3.jobs.Jobs.post(box, std.bytes.of_str(event(json))) }

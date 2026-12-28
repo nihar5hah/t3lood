@@ -1,0 +1,686 @@
+/// Diffs for review: uncommitted work, a branch against its base, or one commit.
+namespace t3.review
+
+priv const PATCH_MAX: u64 = 120_000
+priv const FILE_MAX: u64 = 1_048_576
+pub const META_MAX: u64 = 16_777_216
+priv const COMMITS: u64 = 100
+pub const UNTRACKED_FILES: u64 = 5000
+pub const UNTRACKED_BYTES: u64 = 268_435_456
+priv const KEEP_MS: i64 = 30_000
+
+pub struct Span {
+    /// What the branch is compared with; "" when there is nothing to compare with.
+    base: str,
+    merge: str,
+}
+
+/// Where the branch left its base. `wanted` names another base; "" picks the usual one.
+pub fn span(cwd: str, branch: str, wanted: str) -> Span needs { t3.World } fails { t3.git.Failed } {
+    let base: t3.refs.Base = t3.refs.Base { label: "", full: "" }
+    if wanted.len > 0 {
+        base = t3.refs.comparison(cwd, wanted) ?? t3.refs.Base { label: wanted.clone(), full: if !wanted.starts_with("refs/") && t3.refs.has(cwd, "refs/heads/$wanted") { "refs/heads/$wanted" } else { wanted.clone() } }
+    } else if branch.len > 0 {
+        base = t3.refs.base_of(cwd, branch, t3.refs.remotes(cwd), true) ?? base
+    }
+    if base.full.len == 0 { return Span { base: "", merge: "HEAD" } }
+    let args: Vec<str> = ["merge-base", "--end-of-options", base.full.clone(), "HEAD"]
+    let r = t3.git.run("GitVcsDriver.resolveReviewMergeBase", cwd, args, t3.git.Options { any_exit: true })?
+    let merge = t3.git.text(r).trim()
+    if r.code == 0 && merge.len > 0 { return Span { base: base.label.clone(), merge } }
+    if wanted.len == 0 && !t3.git.holds(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]) { return Span { base: "", merge: "HEAD" } }
+    let e = t3.git.bad("GitVcsDriver.resolveReviewMergeBase", cwd, args.len(), r, "Could not find a common commit between '${base.label}' and HEAD.")
+    e.no_len = true
+    e.reason = ""
+    fail e
+}
+
+pub struct Index {
+    /// The folder holding a private index that knows the untracked files; "" when none is needed.
+    dir: str = "",
+    /// Some files were left out.
+    omitted: bool = false,
+    /// Why the untracked files cannot be shown; "" when they can.
+    why: str = "",
+}
+
+pub fn index_env(i: Index) -> Vec<(str, str)> {
+    let v: Vec<(str, str)> = []
+    if i.dir.len > 0 { v.push(("GIT_INDEX_FILE", "${i.dir}/index")) }
+    v
+}
+
+pub fn drop_index(i: Index) needs { t3.World } { if i.dir.len > 0 { let _ = try std.sys.Fs.remove_tree(i.dir) } }
+
+/// A copy of the index of the checkout at `cwd` with its untracked files added by name only, so
+/// that diffs show them. `only` limits it to one path.
+pub fn untracked(cwd: str, paths: Vec<str>, only: str, partial: bool) -> Index needs { t3.World } fails { t3.git.Failed } {
+    let args = t3.git.hard(["ls-files", "--others", "--exclude-standard", "-z", "--"])
+    for p in paths { args.push(p.clone()) }
+    let r: Result<t3.git.Out, t3.git.Failed> = try t3.git.run("GitVcsDriver.review.listUntracked", cwd, args, t3.git.Options { max: META_MAX })
+    let list: Vec<str> = []
+    match r {
+        .Ok(o) => { for f in t3.git.split0(o.out.view_of()) { if only.len == 0 || f == only || f == "$only/" { list.push(f.clone()) } } }
+        .Err(e) => return Index { why: "Could not list untracked files: ${e.detail}" }
+    }
+    if list.len() == 0 { return Index {} }
+    if list.len() > UNTRACKED_FILES { return Index { why: "Too many untracked files to count." } }
+    let deleted: Set<str> = Set.new<str>()
+    let d: Option<t3.git.Out> = try t3.git.run("GitVcsDriver.review.stagedDeletions", cwd, t3.git.hard(["diff", "--cached", "--no-renames", "--name-only", "--diff-filter=D", "-z", "HEAD", "--"]), t3.git.Options { max: META_MAX })
+    if d is .Some(o) { for f in t3.git.split0(o.out.view_of()) { let _ = deleted.insert(f.clone()) } }
+    let sized: Vec<(u64, str)> = []
+    for f in list {
+        if deleted.contains(f) { continue }
+        // A nested repository without commits cannot be indexed.
+        if f.ends_with("/") && !t3.git.holds(std.path.join(cwd, f), ["rev-parse", "--verify", "--quiet", "HEAD"]) { continue }
+        let st = std.sys.Fs.lstat(std.path.join(cwd, f)) catch { std.sys.IoError { .. } => continue }
+        sized.push((if st.kind is .File { st.len } else { 0 }, f.clone()))
+    }
+    sized.sort_by({ a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal } })
+    let names = ""
+    let bytes: u64 = 0
+    let taken: u64 = 0
+    for (size, f) in sized {
+        bytes += size
+        if bytes > UNTRACKED_BYTES { break }
+        names.push(f)
+        names.push("\0")
+        taken += 1
+    }
+    let omitted = taken < sized.len()
+    if omitted && !partial { return Index { omitted, why: "Untracked files are too large to count." } }
+    if taken == 0 { return Index { omitted } }
+    let i = Index { dir: t3.git.scratch("t3code-review-index-") catch { std.sys.IoError { .. } => fail t3.git.Failed { op: "GitVcsDriver.prepareReviewIndex", command: "git diff", cwd: cwd.clone(), detail: "Could not prepare the review index." } }, omitted }
+    let _ = try t3.git.copy_index("GitVcsDriver.review.expandSplitIndex", cwd, "${i.dir}/index")
+    let flat: Vec<str> = ["-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never"]
+    let add = flat.clone()
+    for a in ["-c", "core.preloadIndex=false", "--literal-pathspecs", "add", "--sparse", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"] { add.push(a.clone()) }
+    let done: Option<t3.git.Out> = try t3.git.run("GitVcsDriver.review.addUntracked", cwd, t3.git.hard(add), t3.git.Options { env: index_env(i), stdin: names })
+    if done is .None {
+        drop_index(i)
+        return Index { why: "Untracked files changed while they were being counted." }
+    }
+    i
+}
+
+pub struct FileStat {
+    path: str,
+    was: str = "",
+    kind: str = "",
+    added: i64 = 0,
+    removed: i64 = 0,
+    /// Git's `--raw` line: old mode, new mode, old id, new id, status.
+    raw: str = "",
+    /// Stays the same exactly as long as the file's patch does; "" when that is not known.
+    mark: str = "",
+}
+
+/// Reads `--raw --numstat -z` or plain `--numstat -z` output.
+pub fn numstat(b: [u8]) -> Vec<FileStat> {
+    let f = t3.git.split0(b)
+    let kinds: Map<str, str> = Map.new<str, str>()
+    let links: Set<str> = Set.new<str>()
+    let raws: Map<str, str> = Map.new<str, str>()
+    let out: Vec<FileStat> = []
+    let i: u64 = 0
+    while i < f.len() {
+        let x = f[i].clone()
+        if x.starts_with(":") {
+            let p = std.text.split(x[t3.cut.at(x, 1)..x.len].clone(), " ")
+            let status = p[p.len() - 1].clone()
+            if status.starts_with("R") || status.starts_with("C") { i += 1 }
+            i += 1
+            if i >= f.len() { break }
+            kinds.insert(f[i].clone(), if status.starts_with("A") { "new" } else if status.starts_with("D") { "deleted" } else if status == "R100" { "rename-pure" } else if status.starts_with("R") { "rename-changed" } else { "change" })
+            raws.insert(f[i].clone(), x[t3.cut.at(x, 1)..x.len].clone())
+            if link(p[0]) && p.len() > 1 && link(p[1]) { let _ = links.insert(f[i].clone()) }
+            i += 1
+            continue
+        }
+        let c = std.text.split(x, "\t")
+        i += 1
+        if c.len() < 3 { continue }
+        let path = x[t3.cut.at(x, c[0].len + c[1].len + 2)..x.len].clone()
+        let was = ""
+        if path.len == 0 {
+            if i + 1 >= f.len() { break }
+            was = f[i].clone()
+            path = f[i + 1].clone()
+            i += 2
+        }
+        let flat = c[0] == "-" || (!links.contains(path) && binary(path))
+        out.push(FileStat {
+            kind: kinds.lookup(path) ?? "",
+            raw: raws.lookup(path) ?? "",
+            added: if flat { 0 } else { std.text.parse_i64(c[0]) ?? 0 },
+            removed: if flat { 0 } else { std.text.parse_i64(c[1]) ?? 0 },
+            was, path,
+        })
+    }
+    out
+}
+
+/// Gives each file its mark: what Git compares, with the attributes that decide how it shows it. Clients keep a
+/// patch they loaded as long as its mark stays.
+// ponytail: leaves out Git's settings (`diff.*`); add them if patches go stale after `git config`.
+priv fn mark(root: str, disk: bool, mut files: Vec<FileStat>) needs { t3.World } {
+    let ask = ""
+    let paths = ""
+    let bytes: u64 = 0
+    let hashed: Vec<u64> = []
+    let now: Map<str, str> = Map.new<str, str>()
+    for i in 0..files.len() {
+        let f = files[i].clone()
+        paths.push("${f.path}\0")
+        if f.was.len > 0 { paths.push("${f.was}\0") }
+        let m = std.text.split(f.raw, " ")
+        if m.len() < 5 || m[1] == "000000" || !(zeros(m[3]) || (disk && m[4] == "A")) { continue }
+        let full = std.path.join(root, f.path)
+        if m[1] == "120000" {
+            let to: Option<str> = try std.sys.Fs.read_link(full)
+            if to is .Some(l) { now.insert(f.path.clone(), "link-${t3.git.sha(std.bytes.of_str(l))}") }
+        } else if m[1].starts_with("100") && !f.path.contains("\n") && !f.path.starts_with("\"") {
+            let st = std.sys.Fs.lstat(full) catch { std.sys.IoError { .. } => continue }
+            bytes += st.len
+            if bytes > UNTRACKED_BYTES { break }
+            ask.push("${f.path}\n")
+            hashed.push(i)
+        }
+    }
+    if hashed.len() > 0 {
+        let o: Option<t3.git.Out> = try t3.git.run("GitVcsDriver.getReviewDiffPreview.hash", root, t3.git.hard(["hash-object", "--stdin-paths"]), t3.git.Options { max: META_MAX, stdin: ask })
+        if o is .Some(r) {
+            let ids = std.text.split(t3.git.text(r).trim(), "\n")
+            if ids.len() == hashed.len() { for k in 0..ids.len() { now.insert(files[hashed[k]].path.clone(), ids[k].clone()) } }
+        }
+    }
+    let o: Option<t3.git.Out> = if paths.len > 0 { try t3.git.run("GitVcsDriver.getReviewDiffPreview.attributes", root, t3.git.hard(["check-attr", "-z", "--stdin", "-a"]), t3.git.Options { max: META_MAX, stdin: paths }) } else { .None }
+    let .Some(r) = o else { return }
+    let how: Map<str, str> = Map.new<str, str>()
+    let a = t3.git.split0(r.out.view_of())
+    for k in 0..a.len() / 3 { how.insert(a[k * 3].clone(), "${how.lookup(a[k * 3]) ?? ""}${a[k * 3 + 1]}=${a[k * 3 + 2]}\n") }
+    for i in 0..files.len() {
+        let f = files[i].clone()
+        let m = std.text.split(f.raw, " ")
+        if m.len() < 5 || (m[1] == "160000" && (disk || zeros(m[3]))) { continue }
+        let id = now.lookup(f.path) ?? (if m[1] == "000000" || !(zeros(m[3]) || (disk && m[4] == "A")) { m[3].clone() } else { "" })
+        if id.len == 0 { continue }
+        let shown = t3.git.sha(std.bytes.of_str("${how.lookup(f.path) ?? ""}\n${how.lookup(f.was) ?? ""}"))
+        files[i].mark = "${m[0]}:${m[1]}:${short(m[2])}:${short(id)}-${short(shown)}:${m[4]}"
+    }
+}
+
+priv fn zeros(id: str) -> bool { id.replace("0", "").len == 0 }
+priv fn short(id: str) -> str { let from: u64 = if id.starts_with("link-") { 5 } else { 0 }; id[0..t3.cut.at(id, from + 16)].clone() }
+
+/// A patch read after `before` was marked may show something newer: only marks that still hold stay.
+priv fn confirm(mut before: Vec<FileStat>, after: Vec<FileStat>) {
+    let still: Set<str> = Set.new<str>()
+    for f in after { let _ = still.insert("${f.path}\0${f.was}\0${f.mark}") }
+    for i in 0..before.len() { if !still.contains("${before[i].path}\0${before[i].was}\0${before[i].mark}") { before[i].mark = "" } }
+}
+
+/// Symlinks and submodules hold paths and commit ids, whatever they are called.
+priv fn link(mode: str) -> bool { mode == "120000" || mode == "160000" || mode == "000000" }
+
+priv const BINARY: str = " pdf zip jar tar gz tgz dmg sqlite sqlite3 docx xlsx pptx odt ods odp epub ttf otf woff woff2 apng avif bmp heic heif gif ico jfif jpeg jpg png tif tiff webp mp4 m4v mov webm mkv avi ogv 3gp mp3 wav ogg oga flac aac m4a opus aiff weba "
+
+/// Formats whose lines mean nothing, even when Git takes them for text.
+pub fn binary(path: str) -> bool {
+    let dot = path.rfind(".") ?? return false
+    let ext = std.text.ascii_lower_str(path[t3.cut.at(path, dot + 1)..path.len].clone())
+    ext.len > 0 && !ext.contains(" ") && BINARY.contains(" $ext ")
+}
+
+/// Replaces the hunks of binary formats with the line Git prints for files it detects itself.
+pub fn collapse(patch: str) -> str {
+    let any = false
+    for l in std.text.split(patch, "\n") { if l.starts_with("--- ") || l.starts_with("+++ ") { if binary(token(l[t3.cut.at(l, 4)..l.len].clone()).replace("\"", "")) { any = true; break } } }
+    if !any { return patch.clone() }
+    let cut = patch.ends_with(t3.git.CUT)
+    let body = if cut { patch[0..t3.cut.at(patch, t3.cut.less(patch.len, t3.git.CUT.len))].clone() } else { patch.clone() }
+    let lines = std.text.split(body, "\n")
+    let out = std.bytes.Bytes.new()
+    let head = false
+    let skip = false
+    for i in 0..lines.len() {
+        let l = lines[i].clone()
+        if l.starts_with("diff --git ") { head = true; skip = false }
+        else if skip { continue }
+        else if head && (l.ends_with(" 120000") || l.ends_with(" 160000")) && (l.starts_with("index ") || l.starts_with("new file mode") || l.starts_with("deleted file mode")) { head = false }
+        else if l.starts_with("@@") { head = false }
+        else if head && l.starts_with("--- ") && i + 1 < lines.len() && lines[i + 1].starts_with("+++ ") {
+            let old = token(l[t3.cut.at(l, 4)..l.len].clone())
+            let new = token(lines[i + 1][t3.cut.at(lines[i + 1], 4)..lines[i + 1].len].clone())
+            if binary((if new == "/dev/null" { old.clone() } else { new.clone() }).replace("\"", "")) {
+                if out.len() > 0 { out.push_byte(10) }
+                out.push_str("Binary files $old and $new differ")
+                skip = true
+                continue
+            }
+        }
+        if i > 0 { out.push_byte(10) }
+        out.push_str(l)
+    }
+    if skip && body.ends_with("\n") { out.push_byte(10) }
+    if cut { out.push_str(t3.git.CUT) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn token(s: str) -> str { if s.ends_with("\t") { s[0..t3.cut.at(s, t3.cut.less(s.len, 1))].clone() } else { s.clone() } }
+
+pub struct Ask {
+    cwd: str,
+    base: str = "",
+    merge: str = "",
+    commit: str = "",
+    quiet_space: bool = false,
+    source: str = "",
+    tracked_only: bool = false,
+    token: str = "",
+    delta: bool = false,
+    metadata: bool = false,
+    marks: bool = false,
+    file: str = "",
+    was: str = "",
+    file_source: str = "",
+    file_kind: str = "",
+}
+
+priv fn hex_id(s: str) -> bool {
+    if s.len != 40 && s.len != 64 { return false }
+    for i in 0..s.len { let c = s.byte(i); if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) { return false } }
+    true
+}
+
+pub fn parse(p: std.json.Cursor) -> Ask fails { std.json.Bad } {
+    let a = Ask {
+        cwd: p.field("cwd")?.as_str()?, base: p.str_or("baseRef", "")?, merge: p.str_or("mergeBase", "")?, commit: p.str_or("commitSha", "")?.trim(),
+        quiet_space: p.bool_or("ignoreWhitespace", false)?, source: p.str_or("sourceKind", "")?, tracked_only: p.bool_or("trackedOnly", false)?,
+        token: p.str_or("completionToken", "")?, delta: p.bool_or("completionDelta", false)?, metadata: p.bool_or("metadataOnly", false)?, marks: p.bool_or("includeFileFingerprints", false)?,
+    }
+    if a.merge.len > 0 && a.merge != "HEAD" && !hex_id(a.merge) { let _ = p.field("mergeBase")?.as_null()? }
+    if p.opt_field("file")? is .Some(f) {
+        a.file = f.field("path")?.as_str()?
+        let _ = f.field("previousPath")?
+        a.was = f.str_or("previousPath", "")?
+        a.file_source = f.field("sourceKind")?.as_str()?
+        a.file_kind = f.str_or("changeType", "")?
+    }
+    a
+}
+
+struct Diff {
+    patch: str = "",
+    cut: bool = false,
+    files: Vec<FileStat> = [],
+    /// `false` when only part of the diff could be read, so no file list is sent.
+    whole: bool = true,
+}
+
+priv fn plain(a: Ask) -> Vec<str> {
+    let v = t3.git.hard(["-c", "diff.suppressBlankEmpty=false", "diff", "--find-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"])
+    if a.quiet_space { v.push("--ignore-all-space") }
+    v
+}
+
+priv fn with(head: Vec<str>, more: Vec<str>, paths: Vec<str>) -> Vec<str> {
+    let v = head.clone()
+    for x in more { v.push(x.clone()) }
+    v.push("--")
+    for x in paths { v.push(x.clone()) }
+    v
+}
+
+priv fn empty_tree(cwd: str) -> str needs { t3.World } { t3.git.ask(cwd, ["hash-object", "-t", "tree", "/dev/null"]) }
+
+priv fn stats(cwd: str, a: Ask, ref: str, paths: Vec<str>, i: Index) -> Vec<FileStat> needs { t3.World } fails { t3.git.Failed } {
+    let args = with(plain(a), ["--raw", "--no-abbrev", "--numstat", "-z", ref.clone()], paths)
+    let s = t3.git.run("GitVcsDriver.getReviewDiffPreview.stat", cwd, args, t3.git.Options { max: META_MAX, env: index_env(i), any_exit: true })?
+    if s.code != 0 { fail t3.git.Failed { op: "GitVcsDriver.getReviewDiffPreview.stat", command: "git diff --numstat", cwd: cwd.clone(), code: s.code, detail: "Could not read complete diff statistics." } }
+    let files = numstat(s.out.view_of())
+    if a.marks { mark(cwd, true, mut files) }
+    files
+}
+
+priv fn read(cwd: str, a: Ask, from: str, paths: Vec<str>, i: Index) -> Diff needs { t3.World } fails { t3.git.Failed } {
+    if from.len == 0 { return Diff {} }
+    let ref = if from == "HEAD" && !t3.git.holds(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]) { empty_tree(cwd) } else { from.clone() }
+    let whole = i.why.len == 0 && !i.omitted
+    let files: Vec<FileStat> = []
+    if whole {
+        files = stats(cwd, a, ref, paths, i)?
+        if (a.metadata && a.file.len == 0) || files.len() == 0 { return Diff { files } }
+    }
+    let max = if a.file.len > 0 { FILE_MAX } else { PATCH_MAX }
+    let r = t3.git.run("GitVcsDriver.getReviewDiffPreview.patch", cwd, with(plain(a), ["--patch", ref.clone()], paths), t3.git.Options { max, cut: true, env: index_env(i) })?
+    if a.marks && a.file.len > 0 { let after: Option<Vec<FileStat>> = try stats(cwd, a, ref, paths, i); confirm(mut files, after ?? []) }
+    Diff { patch: collapse(t3.git.text(r)), cut: r.cut || !whole, files, whole }
+}
+
+pub fn put_files(mut b: std.bytes.Bytes, files: Vec<FileStat>) {
+    t3.json.arr(mut b)
+    for f in files {
+        t3.json.obj(mut b)
+        t3.json.kstr(mut b, "path", f.path)
+        t3.json.key(mut b, "previousPath")
+        if f.was.len > 0 { t3.json.str(mut b, f.was) } else { t3.json.null(mut b) }
+        if f.kind.len > 0 { t3.json.kstr(mut b, "changeType", f.kind) }
+        t3.json.kint(mut b, "additions", f.added)
+        t3.json.kint(mut b, "deletions", f.removed)
+        if f.mark.len > 0 { t3.json.kstr(mut b, "fingerprint", f.mark) }
+        t3.json.end_obj(mut b)
+    }
+    t3.json.end_arr(mut b)
+}
+
+priv fn hash(d: Diff) -> str {
+    let b = std.bytes.Bytes.new()
+    t3.json.arr(mut b)
+    t3.json.str(mut b, d.patch)
+    put_files(mut b, d.files)
+    t3.json.end_arr(mut b)
+    t3.git.sha(b.view_of())
+}
+
+struct Source {
+    id: str,
+    kind: str,
+    title: str,
+    subject: str = "",
+    /// "" is `null`.
+    base: str,
+    head: str,
+    merge: str = "",
+}
+
+priv fn put_source(mut b: std.bytes.Bytes, s: Source, d: Diff, deferred: bool) {
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "id", s.id)
+    t3.json.kstr(mut b, "kind", s.kind)
+    t3.json.kstr(mut b, "title", s.title)
+    if s.subject.len > 0 { t3.json.kstr(mut b, "commitSubject", s.subject) }
+    t3.json.key(mut b, "baseRef")
+    if s.base.len > 0 { t3.json.str(mut b, s.base) } else { t3.json.null(mut b) }
+    t3.json.key(mut b, "headRef")
+    if s.head.len > 0 { t3.json.str(mut b, s.head) } else { t3.json.null(mut b) }
+    if s.merge.len > 0 { t3.json.kstr(mut b, "mergeBase", s.merge) }
+    t3.json.kstr(mut b, "diff", d.patch)
+    t3.json.kstr(mut b, "diffHash", hash(d))
+    t3.json.kbool(mut b, "truncated", d.cut)
+    if deferred && d.whole { t3.json.kbool(mut b, "patchesDeferred", true) }
+    if d.whole { t3.json.key(mut b, "files"); put_files(mut b, d.files) }
+    t3.json.end_obj(mut b)
+}
+
+priv fn open(a: Ask) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "cwd", a.cwd)
+    t3.json.kstr(mut b, "generatedAt", t3.core.now_iso())
+    t3.json.key(mut b, "sources")
+    t3.json.arr(mut b)
+    b
+}
+
+struct Commit { sha: str, parent: str }
+
+priv fn lost(cwd: str, detail: str) -> t3.git.Failed { t3.git.Failed { op: "GitVcsDriver.reviewCommit", command: "git cat-file", cwd: cwd.clone(), detail: detail.clone() } }
+
+priv fn commit_of(cwd: str, sha: str) -> Commit needs { t3.World } fails { t3.git.Failed } {
+    if !hex_id(sha) { fail lost(cwd, "Selected commit is invalid or no longer available.") }
+    let local = t3.git.Options { any_exit: true, env: [("GIT_NO_LAZY_FETCH", "1")] }
+    let r = t3.git.run("GitVcsDriver.reviewCommit.parents", cwd, ["cat-file", "commit", sha.clone()], local)?
+    if r.code != 0 { fail lost(cwd, "Selected commit is invalid or no longer available.") }
+    let lines = std.text.split(t3.git.text(r), "\n")
+    let parent = if lines.len() > 1 && lines[1].starts_with("parent ") { lines[1][t3.cut.at(lines[1], 7)..lines[1].len].clone() } else { "" }
+    if parent.len == 0 { return Commit { sha: std.text.ascii_lower_str(sha), parent: empty_tree(cwd) } }
+    if !t3.git.holds(cwd, ["cat-file", "-e", "$parent^{commit}"]) { fail lost(cwd, "Selected commit's parent is not available locally.") }
+    Commit { sha: std.text.ascii_lower_str(sha), parent }
+}
+
+// ponytail: cuts at a character, not at a whole grapheme.
+priv fn subject(s: str) -> str { if s.len <= 300 { s.clone() } else { s[0..t3.cut.at(s, s.floor_char_boundary(300))].clone() } }
+
+pub fn preview(a: Ask) -> std.bytes.Bytes needs { t3.World } fails { t3.git.Failed } {
+    inside("ReviewService.getDiffPreview", "diff preview", a.cwd)?
+    let b = open(a)
+    let r = t3.refs.repo(a.cwd)?
+    let root = if r is .Some(x) { x.root.clone() } else { "" }
+    if root.len == 0 { b.push_str("]}"); return b }
+    if a.source.len > 0 && a.file.len > 0 && a.file_source != a.source { fail t3.git.Failed { op: "GitVcsDriver.getReviewDiffPreview", command: "git diff", cwd: a.cwd.clone(), detail: "Review source selectors must agree." } }
+    let paths: Vec<str> = []
+    if a.file.len > 0 { paths.push(":(top,literal)${a.file}") }
+    if a.was.len > 0 { paths.push(":(top,literal)${a.was}") }
+    if a.commit.len > 0 || a.file_source == "commit" {
+        if a.commit.len == 0 || (a.file.len > 0 && a.file_source != "commit") { fail lost(root, "Selected commit request is invalid.") }
+        let c = commit_of(root, a.commit)?
+        let head = plain(a)
+        head.push("--ignore-submodules=none")
+        let s = t3.git.run("GitVcsDriver.getReviewDiffPreview.commitStat", root, with(head, ["--raw", "--no-abbrev", "--numstat", "-z", c.parent.clone(), c.sha.clone()], paths), t3.git.Options { max: META_MAX })?
+        let d = Diff { files: numstat(s.out.view_of()) }
+        if a.marks { mark(root, false, mut d.files) }
+        if !a.metadata || a.file.len > 0 {
+            let o = t3.git.run("GitVcsDriver.getReviewDiffPreview.commitPatch", root, with(head, ["--patch", c.parent.clone(), c.sha.clone()], paths), t3.git.Options { max: if a.file.len > 0 { FILE_MAX } else { PATCH_MAX }, cut: true })?
+            d.patch = collapse(t3.git.text(o))
+            d.cut = o.cut
+            if a.marks && a.file.len > 0 { let after = d.files.clone(); mark(root, false, mut after); confirm(mut d.files, after) }
+        }
+        let m = t3.git.ask(root, ["show", "-s", "--no-notes", "--no-show-signature", "--encoding=UTF-8", "--format=%s", c.sha.clone()])
+        put_source(mut b, Source { id: c.sha.clone(), kind: "commit", title: "Commit ${c.sha[0..t3.cut.at(c.sha, 7)]}", subject: subject(std.text.split(m, "\n")[0]).trim(), base: c.parent.clone(), head: c.sha.clone() }, d, a.metadata && a.file.len == 0)
+        b.push_str("]}")
+        return b
+    }
+    let kind = if a.file.len > 0 { a.file_source.clone() } else { a.source.clone() }
+    let branch = if kind == "working-tree" { "" } else { t3.refs.current(root) }
+    let dirty_from = if kind == "branch-range" { "" } else { "HEAD" }
+    let s = if kind == "working-tree" { Span { base: a.base.clone(), merge: "" } } else if a.file.len > 0 && a.merge.len > 0 { Span { base: a.base.clone(), merge: a.merge.clone() } } else { span(root, branch, a.base)? }
+    let i = if a.tracked_only { Index {} } else { untracked(root, paths, a.file, true)? }
+    let dirty = Diff {}
+    let base = Diff {}
+    let failed: Option<t3.git.Failed> = .None
+    let r1: Result<Diff, t3.git.Failed> = try read(root, a, dirty_from, paths, i)
+    match r1 {
+        .Ok(d) => { dirty = d }
+        .Err(e) => { failed = .Some(e) }
+    }
+    if s.merge == dirty_from { base = dirty.clone() } else if failed is .None {
+        let r2: Result<Diff, t3.git.Failed> = try read(root, a, s.merge, paths, i)
+        match r2 {
+            .Ok(d) => { base = d }
+            .Err(e) => { failed = .Some(e) }
+        }
+    }
+    drop_index(i)
+    if failed is .Some(e) { fail e }
+    let first = Source { id: "working-tree", kind: "working-tree", title: "Uncommitted", base: "HEAD", head: "" }
+    let second = Source { id: "branch-range", kind: "branch-range", title: if s.base.len > 0 { "Changes vs ${s.base}" } else { "Changes" }, base: s.base.clone(), head: if branch.len > 0 { branch.clone() } else { "HEAD" }, merge: s.merge.clone() }
+    let deferred = a.metadata && a.file.len == 0
+    let all: Vec<(Source, Diff)> = []
+    if a.source != "branch-range" { all.push((first, dirty)) }
+    if a.source != "working-tree" { all.push((second, base)) }
+    if a.token.len > 0 && !a.tracked_only {
+        // The complete read after a quick one: say only what it adds.
+        let seen = t3.memory.Memory.get("vcs:review:${a.token}")
+        let _ = t3.memory.Memory.remove("vcs:review:${a.token}")
+        if a.delta && seen is .Some(text) {
+            if added(all, std.text.from_utf8_lossy(text.view_of()), a) is .Some(more) {
+                let any = false
+                for (x, d) in more { if d.files.len() > 0 { any = true }; if any { let _ = x } }
+                if !any { b.push_str("],\"completionMode\":\"unchanged\"}"); return b }
+                if a.metadata {
+                    for (x, d) in more { put_source(mut b, x, d, deferred) }
+                    b.push_str("],\"completionMode\":\"append-files\"}")
+                    return b
+                }
+            }
+        }
+    }
+    for (x, d) in all { put_source(mut b, x, d, deferred) }
+    t3.json.end_arr(mut b)
+    if a.tracked_only {
+        t3.json.kbool(mut b, "incomplete", true)
+        let whole = true
+        for (_, d) in all { if !d.whole { whole = false } }
+        if whole {
+            let id = t3.core.uuid()
+            let m = std.bytes.Bytes.new()
+            m.push_str("${t3.core.now_ms() + KEEP_MS}\n${key(a)}\n")
+            for (x, d) in all { for f in d.files { m.push_str(line_of(x.kind, f)); m.push_byte(10) } }
+            t3.memory.Memory.put("vcs:review:$id", m.view_of())
+            forget()
+            t3.json.kstr(mut b, "completionToken", id)
+        }
+    }
+    t3.json.end_obj(mut b)
+    b
+}
+
+priv fn key(a: Ask) -> str { std.json.encode("${a.cwd} ${a.base} ${a.source} ${a.quiet_space} ${a.metadata} ${a.marks}") }
+priv fn line_of(kind: str, f: FileStat) -> str { std.json.encode("$kind ${f.path} ${f.was} ${f.kind} ${f.added} ${f.removed} ${f.mark}") }
+
+/// Drops remembered quick previews nobody completed.
+priv fn forget() needs { t3.World } {
+    for k in t3.memory.Memory.keys("vcs:review:") {
+        let .Some(v) = t3.memory.Memory.get(k) else { continue }
+        let t = std.text.from_utf8_lossy(v.view_of())
+        if (std.text.parse_i64(std.text.split(t, "\n")[0]) ?? 0) < t3.core.now_ms() { let _ = t3.memory.Memory.remove(k) }
+    }
+}
+
+/// The files in `all` that the remembered preview did not have, or `None` when one it had changed.
+priv fn added(all: Vec<(Source, Diff)>, seen: str, a: Ask) -> Option<Vec<(Source, Diff)>> needs { t3.World } {
+    let lines = std.text.split(seen, "\n")
+    if lines.len() < 2 || lines[1] != key(a) || (std.text.parse_i64(lines[0]) ?? 0) < t3.core.now_ms() { return .None }
+    let left: Set<str> = Set.new<str>()
+    for l in lines[2..lines.len()] { if l.len > 0 { let _ = left.insert(l.clone()) } }
+    let out: Vec<(Source, Diff)> = []
+    for (x, d) in all {
+        if !d.whole { return .None }
+        let more = Diff { patch: d.patch.clone(), cut: d.cut }
+        for f in d.files { if !left.remove(line_of(x.kind, f)) { more.files.push(f.clone()) } }
+        out.push((x.clone(), more))
+    }
+    if left.len() > 0 { .None } else { .Some(out) }
+}
+
+/// Refuses folders outside the server's own, its projects and their worktrees.
+pub fn inside(op: str, what: str, cwd: str) needs { t3.World } fails { t3.git.Failed } {
+    let real = std.sys.Fs.resolve(cwd) ?? std.path.normalize(cwd)
+    let c = t3.core.Cfg.get()
+    let roots: Vec<str> = [c.cwd.clone(), "${c.base}/worktrees"]
+    let sql = "select coalesce(json_group_array(p), '[]') from (select workspace_root p from projection_projects where deleted_at is null union select json_extract(payload_json, '$.worktreePath') from orchestration_v2_projection_threads where deleted_at is null and json_valid(payload_json) and json_extract(payload_json, '$.worktreePath') is not null)"
+    let known: Option<str> = t3.store.text(t3.store.Store.reader(), sql, []) catch { t3.sqlite.SqlError { .. } => .None }
+    let _ = try {
+        let doc = t3.json.bytes(known ?? "[]")
+        let list = std.json.Cursor.new(doc.view_of())
+        while list.next_elem()? is .Some(e) { roots.push(e.as_str()?) }
+    }
+    for r in roots {
+        let at = std.sys.Fs.resolve(r) ?? r.clone()
+        if at.len > 1 && (real == at || real.starts_with("$at/")) { return }
+    }
+    fail t3.git.Failed { tag: "VcsRepositoryDetectionError", op: op.clone(), cwd: cwd.clone(), detail: "Review $what cwd must stay within the configured workspace root." }
+}
+
+pub fn commits(cwd: str, wanted: str) -> std.bytes.Bytes needs { t3.World } fails { t3.git.Failed } {
+    inside("ReviewService.getBranchCommits", "commit list", cwd)?
+    let b = std.bytes.Bytes.new()
+    let r = t3.refs.repo(cwd)?
+    let root = if r is .Some(x) { x.root.clone() } else { "" }
+    if root.len == 0 || !t3.git.holds(root, ["rev-parse", "--verify", "--quiet", "HEAD"]) { b.push_str("{\"commits\":[],\"truncated\":false}"); return b }
+    let s = span(root, t3.refs.current(root), wanted)?
+    let o = t3.git.run("GitVcsDriver.getReviewBranchCommits", root, ["log", "-z", "--no-notes", "--no-show-signature", "--encoding=UTF-8", "--format=%H%x00%s%x00%cI", "--max-count=${COMMITS + 1}", "${s.merge}..HEAD"], t3.git.Options { max: 262_144, cut: true })?
+    let f = t3.git.split0(o.out.view_of())
+    let n = f.len() / 3
+    if o.cut && n > 0 && f.len() % 3 == 0 { n -= 1 }
+    if o.cut && n == 0 { fail lost(root, "Branch commit metadata exceeds the response limit.") }
+    t3.json.obj(mut b)
+    t3.json.key(mut b, "commits")
+    t3.json.arr(mut b)
+    for i in 0..(if n > COMMITS { COMMITS } else { n }) {
+        t3.json.obj(mut b)
+        t3.json.kstr(mut b, "sha", f[i * 3])
+        t3.json.kstr(mut b, "subject", subject(f[i * 3 + 1]))
+        t3.json.kstr(mut b, "committedAt", f[i * 3 + 2])
+        t3.json.end_obj(mut b)
+    }
+    t3.json.end_arr(mut b)
+    t3.json.kbool(mut b, "truncated", o.cut || n > COMMITS)
+    t3.json.end_obj(mut b)
+    b
+}
+
+priv fn file_error(cwd: str, stage: str, detail: str) -> t3.git.Failed {
+    t3.git.Failed { op: "GitVcsDriver.getReviewDiffFileContents.workingTree.$stage", command: stage.clone(), cwd: cwd.clone(), detail: detail.clone() }
+}
+
+priv fn at_revision(cwd: str, rev: str, path: str) -> str needs { t3.World } fails { t3.git.Failed } {
+    let o = t3.git.run("GitVcsDriver.getReviewDiffFileContents.revision", cwd, ["show", "--end-of-options", "$rev:$path"], t3.git.Options { max: FILE_MAX })?
+    for x in o.out.view_of() { if x == 0 { fail t3.git.Failed { op: "GitVcsDriver.getReviewDiffFileContents", cwd: cwd.clone(), detail: "Cannot expand binary file '$path'." } } }
+    t3.git.text(o)
+}
+
+/// The file as it is on disk, never one outside the repository.
+// ponytail: `$Id$` keywords are not collapsed; add it if someone reviews RCS-style files.
+priv fn on_disk(cwd: str, root: str, path: str) -> str needs { t3.World } fails { t3.git.Failed } {
+    let full = std.path.normalize(std.path.join(root, path))
+    if !full.starts_with("$root/") { fail file_error(cwd, "path.resolve", "Diff file '$path' resolves outside the review workspace.") }
+    let real = std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => fail file_error(cwd, "fs.realPath", "Could not resolve diff file '$path'.") }
+    if !((try std.sys.Fs.exists(real)) is .Ok(true)) { fail file_error(cwd, "fs.realPath", "Could not resolve diff file '$path'.") }
+    let home = std.sys.Fs.resolve(root) ?? root.clone()
+    if !real.starts_with("$home/") { fail file_error(cwd, "fs.realPath", "Diff file '$path' resolves outside the review workspace.") }
+    let state = std.sys.Fs.resolve(t3.core.Cfg.get().state) ?? t3.core.Cfg.get().state
+    if real.starts_with("$state/") { fail file_error(cwd, "fs.realPath", "Diff file '$path' is not available.") }
+    let st = std.sys.Fs.stat(real) catch { std.sys.IoError { .. } => fail file_error(cwd, "fs.stat", "Could not inspect diff file '$path'.") }
+    if !(st.kind is .File) { fail file_error(cwd, "fs.stat", "Diff path '$path' is not a file.") }
+    if st.len > FILE_MAX { fail file_error(cwd, "fs.stat", "Diff file '$path' exceeds the 1 MB expansion limit.") }
+    let bytes = std.sys.Fs.read(real) catch { std.sys.IoError { .. } => fail file_error(cwd, "fs.readFile", "Could not read diff file '$path'.") }
+    for x in bytes { if x == 0 { fail file_error(cwd, "fs.readFile", "Cannot expand binary file '$path'.") } }
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub struct File {
+    cwd: str,
+    source: str,
+    kind: str,
+    base: str,
+    head: str,
+    old_path: str,
+    new_path: str,
+}
+
+pub fn parse_file(p: std.json.Cursor) -> File fails { std.json.Bad } {
+    File {
+        cwd: p.field("cwd")?.as_str()?, source: p.field("sourceKind")?.as_str()?, kind: p.field("changeType")?.as_str()?,
+        base: p.str_or("baseRef", "")?, head: p.str_or("headRef", "")?, old_path: p.field("oldPath")?.as_str()?, new_path: p.field("newPath")?.as_str()?,
+    }
+}
+
+/// `review.getDiffFileContents`: both sides of one file.
+pub fn contents(f: File) -> std.bytes.Bytes needs { t3.World } fails { t3.git.Failed } {
+    let cwd = f.cwd.clone()
+    inside("ReviewService.getDiffFileContents", "diff file contents", cwd)?
+    let r = t3.refs.repo(cwd)?
+    let root = if r is .Some(x) { x.root.clone() } else { "" }
+    if root.len == 0 { fail t3.git.Failed { tag: "VcsUnsupportedOperationError", op: "ReviewService.getDiffFileContents", detail: "Unchanged diff expansion currently requires a Git repository." } }
+    let old = ""
+    let new = ""
+    if f.source == "commit" {
+        if f.head.len == 0 { fail t3.git.Failed { op: "GitVcsDriver.getReviewDiffFileContents", cwd: cwd.clone(), detail: "Selected commit is no longer available." } }
+        let c = commit_of(cwd, f.head)?
+        if f.base != c.parent { fail t3.git.Failed { op: "GitVcsDriver.getReviewDiffFileContents", cwd: cwd.clone(), detail: "Selected commit changed. Refresh the comparison." } }
+        if f.kind != "new" { old = at_revision(cwd, c.parent, f.old_path)? }
+        if f.kind != "deleted" { new = at_revision(cwd, c.sha, f.new_path)? }
+    } else {
+        let rev = if f.source == "working-tree" { if f.base.len > 0 { f.base.clone() } else { "HEAD" } } else { span(cwd, "", f.base)?.merge }
+        if f.kind != "deleted" { new = on_disk(cwd, root, f.new_path)? }
+        if f.kind != "new" { old = at_revision(cwd, rev, f.old_path)? }
+    }
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "oldContents", old)
+    t3.json.kstr(mut b, "newContents", new)
+    t3.json.end_obj(mut b)
+    b
+}

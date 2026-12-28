@@ -1,0 +1,170 @@
+/// Cuts a 16 kHz recording for a dictation model: leaves out silence, and splits a long one at its pauses.
+namespace t3.voice_pauses
+
+priv const RATE: i64 = 16_000
+/// Samples the silence model looks at at once.
+pub const FRAME: i64 = 512
+
+pub struct Speech {
+    priv filter: bool,
+    priv streaming: bool,
+    priv onset: i64,
+    priv prefill: i64,
+    priv tail: i64,
+    priv bounded: bool,
+    priv most: i64,
+    priv least: i64,
+    priv target: f64,
+    /// 32-bit float samples.
+    priv pcm: std.bytes.Bytes,
+    priv probs: Vec<f64> = [],
+    priv keep: Vec<bool> = [],
+    priv start: i64 = 0,
+    priv stream_at: i64 = 0,
+    priv in_speech: bool = false,
+    priv heard: i64 = 0,
+    priv hangover: i64 = 0,
+}
+
+/// `long_form` models take a recording of any length; `most_ms` is the model's own limit, 0 for none.
+pub fn new(filter: bool, streaming: bool, long_form: bool, most_ms: i64) -> Speech {
+    // Half of what the model takes: long speech would run into its limit on output.
+    let most = std.num.min(40 * RATE, if most_ms > 0 { std.num.max(1i64, most_ms * RATE / 2000) } else { 40 * RATE })
+    Speech {
+        filter, streaming, prefill: frames(450), onset: frames(60), tail: frames(if streaming { 1650 } else { 450 }), bounded: !streaming && !long_form,
+        most, least: std.num.min(5 * RATE, most / 4), target: std.f64.min(30.0 * RATE.to_f64(), most.to_f64() * 0.75), pcm: std.bytes.Bytes.new(),
+    }
+}
+priv fn frames(ms: i64) -> i64 { (ms * RATE / 1000 + FRAME - 1) / FRAME }
+
+pub fn Speech.append(mut s: Speech, pcm: [u8]) { s.pcm.push_bytes(pcm) }
+pub fn Speech.samples(s: Speech) -> i64 { (s.pcm.len() / 4).to_i64() }
+/// Everything heard so far.
+pub fn Speech.audio(s: Speech) -> Vec<u8> { s.raw(0, s.samples()) }
+priv fn Speech.raw(s: Speech, from: i64, to: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(s.pcm.view_of()[from.to_u64() * 4..to.to_u64() * 4])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Takes how likely each next frame is speech; `false` when they do not go on where the last ones ended.
+pub fn Speech.score(mut s: Speech, first: i64, scores: Vec<f64>) -> bool {
+    if first != s.probs.len().to_i64() || scores.any({ p => !(p >= 0.0 && p <= 1.0) }) { return false }
+    for p in scores {
+        let i = s.probs.len().to_i64()
+        s.probs.push(p)
+        s.keep.push(false)
+        let voiced = p > 0.3
+        if !s.in_speech && voiced {
+            s.heard += 1
+            if s.heard >= s.onset {
+                s.in_speech = true
+                s.hangover = s.tail
+                s.heard = 0
+                for j in std.num.max(0i64, i - s.prefill)..i + 1 { s.keep[j.to_u64()] = true }
+            }
+        } else if s.in_speech && voiced {
+            s.hangover = s.tail
+            s.keep[i.to_u64()] = true
+        } else if s.in_speech && s.hangover > 0 {
+            s.hangover -= 1
+            s.keep[i.to_u64()] = true
+        } else {
+            s.in_speech = false
+            s.heard = 0
+        }
+    }
+    true
+}
+
+priv fn Speech.kept(s: Speech, frame: i64) -> bool { if frame.to_u64() < s.keep.len() { s.keep[frame.to_u64()] } else { false } }
+
+/// The samples from `from` to `to`, without the frames that are silence.
+priv fn Speech.read(s: Speech, from: i64, to: i64) -> Vec<u8> {
+    if from >= to { return [] }
+    if !s.filter { return s.raw(from, to) }
+    let b = std.bytes.Bytes.new()
+    let at = from
+    while at < to {
+        let end = std.num.min(to, (at / FRAME + 1) * FRAME)
+        if s.kept(at / FRAME) { b.push_bytes(s.pcm.view_of()[at.to_u64() * 4..end.to_u64() * 4]) }
+        at = end
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The middles of the pauses between words, with how many seconds each takes.
+priv fn Speech.pauses(s: Speech, samples: i64, last: bool) -> Vec<(i64, f64)> {
+    let said: Vec<(i64, i64)> = []
+    let from: i64 = -1
+    let quiet: i64 = -1
+    for i in 0..s.probs.len() {
+        let at = i.to_i64() * FRAME
+        if s.probs[i] >= 0.5 {
+            quiet = -1
+            if from < 0 { from = at }
+        } else if s.probs[i] < 0.35 && from >= 0 {
+            if quiet < 0 { quiet = at }
+            if at - quiet >= RATE / 10 {
+                if quiet - from > RATE / 4 { said.push((from, quiet)) }
+                from = -1
+                quiet = -1
+            }
+        }
+    }
+    if from >= 0 && samples - from > RATE / 4 { said.push((from, samples)) }
+    let out: Vec<(i64, f64)> = []
+    let end: i64 = 0
+    for (a, b) in said {
+        if a > end { out.push(((end + a) / 2, (a - end).to_f64() / RATE.to_f64())) }
+        end = b
+    }
+    // The middle of a pause that is still open can move.
+    if last && samples > end { out.push(((end + samples) / 2, (samples - end).to_f64() / RATE.to_f64())) }
+    out
+}
+
+/// The pieces that are ready to be written down; all that is left when `last`.
+pub fn Speech.take(mut s: Speech, last: bool) -> Vec<Vec<u8>> {
+    let samples = std.num.min(s.samples(), s.probs.len().to_i64() * FRAME)
+    let count = s.probs.len().to_i64()
+    // Keeps a very short word that stopped before it counted as speech.
+    if last && s.heard > 0 { for i in std.num.max(0i64, count - 1 - s.prefill)..count { s.keep[i.to_u64()] = true } }
+    let out: Vec<Vec<u8>> = []
+    if s.streaming {
+        let piece = s.read(s.stream_at, samples)
+        let end = s.stream_at
+        for i in s.stream_at / FRAME..count { if !s.filter || s.kept(i) { end = std.num.min(samples, (i + 1) * FRAME) } }
+        s.stream_at = std.num.max(end, std.num.max(0i64, samples - s.prefill * FRAME))
+        if piece.len() > 0 { out.push(piece) }
+        return out
+    }
+    let ahead = if last { 0i64 } else { std.num.max(s.least, (s.prefill + s.onset) * FRAME) }
+    if s.bounded && samples - s.start > s.most + ahead {
+        let pauses = s.pauses(samples, last)
+        while samples - s.start > s.most + ahead {
+            let best: Option<(i64, f64)> = .None
+            let spare: Option<(i64, f64)> = .None
+            for (cut, gap) in pauses {
+                let at = cut - s.start
+                if at < s.least || at > s.most { continue }
+                let off = (at.to_f64() - s.target) / RATE.to_f64()
+                let worth = std.f64.min(gap, 1.0) - std.f64.abs(off) * (if off > 0.0 { 0.1 } else { 0.05 })
+                if better(spare, worth) { spare = .Some((cut, worth)) }
+                if samples - cut >= s.least && better(best, worth) { best = .Some((cut, worth)) }
+            }
+            let left = samples - s.start
+            let (cut, _) = best ?? spare ?? (s.start + if left < s.most + s.least { left / 2 } else { s.most }, 0.0)
+            let piece = s.read(s.start, cut)
+            if piece.len() > 0 { out.push(piece) }
+            s.start = cut
+        }
+    }
+    if last && samples > s.start {
+        let piece = s.read(s.start, samples)
+        if piece.len() > 0 { out.push(piece) }
+        s.start = samples
+    }
+    out
+}
+priv fn better(than: Option<(i64, f64)>, worth: f64) -> bool { if than is .Some((_, w)) { worth > w } else { true } }

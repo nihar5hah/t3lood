@@ -1,0 +1,371 @@
+/// T3's own sign-in to MCP servers that ask for one: discovery, the browser step with PKCE, tokens
+/// in the secret store and their renewal. Secrets never reach logs, messages or clients.
+namespace t3.mcp_oauth
+
+const MARGIN: i64 = 300_000
+
+pub fn url(s: t3.mcp_servers.Server) -> str { if t3.dom.text(s.transport, "type") == "http" { t3.dom.text(s.transport, "url") } else { "" } }
+
+priv fn key(s: t3.mcp_servers.Server) -> str {
+    let h = std.crypto.sha256(std.bytes.of_str("${s.name}\u{0}${url(s)}"))
+    "mcp-client-oauth-${std.enc.hex_str(h)[0..32]}"
+}
+
+priv fn file(k: str) -> str needs { t3.World } { "${t3.core.Cfg.get().state}/secrets/$k.bin" }
+
+priv fn same(a: str, b: str) -> bool { bare(a) == bare(b) }
+priv fn bare(s: str) -> str { if s.ends_with("/") { s[0..t3.cut.at(s, t3.cut.less(s.len, 1))].clone() } else { s.clone() } }
+
+/// The address as the URL standard writes it: a bare host gets its slash.
+priv fn canonical(text: str) -> Option<str> {
+    let u = t3.web.trusted(text) ?? return .None
+    .Some("${t3.web.origin(u)}${u.target}")
+}
+
+priv fn origin_of(text: str) -> str { if t3.web.trusted(text) is .Some(u) { t3.web.origin(u) } else { "" } }
+
+priv fn client(s: t3.mcp_servers.Server) -> std.json.Value { t3.dom.get(s.transport, "oauth") }
+priv fn client_secret(s: t3.mcp_servers.Server) -> str { t3.dom.text(t3.dom.get(client(s), "clientSecret"), "value") }
+
+priv fn issuer_allowed(s: t3.mcp_servers.Server, issuer: str) -> bool {
+    if t3.dom.opt(client(s), "issuer") is .Some(pinned) { return same(pinned, issuer) }
+    client_secret(s).len == 0 || origin_of(issuer) == origin_of(url(s))
+}
+
+priv fn endpoint_trusted(s: t3.mcp_servers.Server, issuer: str, endpoint: str) -> bool {
+    if t3.dom.opt(client(s), "tokenEndpoint") is .Some(pinned) { return (canonical(pinned) ?? "") == endpoint }
+    client_secret(s).len == 0 || origin_of(endpoint) == origin_of(issuer)
+}
+
+/// Whether a token or a started sign-in still fits how the server is set up. Both keep `configuredClient`, `clientId`, `issuer` and `tokenEndpoint`.
+priv fn fits(s: t3.mcp_servers.Server, g: std.json.Value) -> bool {
+    let issuer = t3.dom.text(g, "issuer")
+    if !endpoint_trusted(s, issuer, t3.dom.text(g, "tokenEndpoint")) { return false }
+    if !t3.dom.flag(g, "configuredClient") { return !client(s).is_object() }
+    t3.dom.text(client(s), "clientId") == t3.dom.text(g, "clientId") && issuer_allowed(s, issuer)
+}
+
+priv fn ask(method: http.Method, at: str, headers: Vec<(str, str)>, body: str, seconds: u64 = 15) -> Option<(u16, std.json.Value)> needs { t3.World } {
+    let list = headers.clone()
+    list.push(("Accept", "application/json"))
+    let a = t3.web.send(method, at, list, body, seconds, 262_144) ?? return .None
+    .Some((a.status, t3.dom.parse(std.text.from_utf8_lossy(a.body.view_of()))))
+}
+
+/// How long the next request of a lookup may take when the whole must end by `until`, 0 when it is over.
+priv fn seconds(until: i64) -> u64 needs { std.sys.Clock } { std.num.clamp((until - t3.core.now_ms() + 999) / 1000, 0, 15).to_u64() }
+
+priv fn metadata(at: str, until: i64) -> std.json.Value needs { t3.World } {
+    let s = seconds(until)
+    if s == 0 { return .Null }
+    let (status, v) = ask(.Get, at, [], "", s) ?? return .Null
+    if status == 200 && v.is_object() { v } else { .Null }
+}
+
+/// `{issuer, authorizationEndpoint, tokenEndpoint, registrationEndpoint?, scopes, basicAuth}`, `Null` when the server offers no sign-in. Kept for ten minutes.
+/// `until` is when to give up.
+priv fn discover(at: str, until: i64 = 9_000_000_000_000_000) -> std.json.Value needs { t3.World } {
+    let k = "providers:mcp-oauth:$at"
+    if t3.memory.Memory.get(k) is .Some(b) {
+        let v = t3.dom.parse(std.text.from_utf8_lossy(b.view_of()))
+        if t3.core.now_ms().to_f64() - (t3.dom.num(v, "at") ?? 0.0) < 600_000.0 { return t3.dom.get(v, "value") }
+    }
+    let u = t3.web.trusted(at) ?? return .Null
+    let v = found(at, u, until)
+    t3.memory.Memory.put(k, t3.dom.bytes(t3.dom.of([("at", .Some(t3.dom.of_int(t3.core.now_ms()))), ("value", .Some(v.clone()))])).view_of())
+    v
+}
+
+priv fn path_of(u: http.Url) -> str { let p = std.text.split(u.target, "?")[0].clone(); if p == "/" { "" } else { p } }
+
+priv fn found(at: str, u: http.Url, until: i64) -> std.json.Value needs { t3.World } {
+    let base = t3.web.origin(u)
+    let resource = metadata("$base/.well-known/oauth-protected-resource${path_of(u)}", until)
+    if resource.is_null() { resource = metadata("$base/.well-known/oauth-protected-resource", until) }
+    if resource.is_null() { if challenged(at, base, until) is .Some(named) { resource = metadata(named, until) } }
+    if t3.dom.opt(resource, "resource") is .Some(named) { if !same(named, at) { return .Null } }
+    let servers = t3.dom.items(resource, "authorization_servers")
+    let named = if servers.len() > 0 { servers[0].as_str() ?? base } else { base }
+    let iu = t3.web.trusted(named) ?? return .Null
+    let issuer = canonical(named) ?? return .Null
+    let ibase = t3.web.origin(iu)
+    let ipath = path_of(iu)
+    let auth = metadata("$ibase/.well-known/oauth-authorization-server$ipath", until)
+    if auth.is_null() { auth = metadata("$ibase/.well-known/openid-configuration$ipath", until) }
+    if auth.is_null() && ipath.len > 0 { auth = metadata("$ibase$ipath/.well-known/openid-configuration", until) }
+    if !same(t3.dom.text(auth, "issuer"), issuer) { return .Null }
+    let authorize = canonical(t3.dom.text(auth, "authorization_endpoint")) ?? return .Null
+    let token = canonical(t3.dom.text(auth, "token_endpoint")) ?? return .Null
+    let scopes: Vec<str> = []
+    for x in t3.dom.items(resource, "scopes_supported") { if x.as_str() is .Some(y) { scopes.push(y.clone()) } }
+    let methods: Vec<str> = []
+    for x in t3.dom.items(auth, "token_endpoint_auth_methods_supported") { methods.push(x.as_str() ?? "") }
+    t3.dom.of([
+        ("issuer", .Some(t3.dom.of_str(issuer))), ("authorizationEndpoint", .Some(t3.dom.of_str(authorize))), ("tokenEndpoint", .Some(t3.dom.of_str(token))),
+        ("registrationEndpoint", t3.dom.some_str(canonical(t3.dom.text(auth, "registration_endpoint")))), ("scopes", .Some(t3.agent_launch.strings(scopes))),
+        ("basicAuth", .Some(t3.dom.of_bool(!t3.dom.has(auth, "token_endpoint_auth_methods_supported") || (methods.contains("client_secret_basic") && !methods.contains("client_secret_post"))))),
+    ])
+}
+
+/// The metadata address a refusal names, when it is on the same site.
+priv fn challenged(at: str, base: str, until: i64) -> Option<str> needs { t3.World } {
+    let s = seconds(until)
+    if s == 0 { return .None }
+    let a = t3.web.begin(.Get, at, [], "", s, 0, { _ => true }) ?? return .None
+    let line = a.headers.get("www-authenticate") ?? ""
+    let from = (std.text.ascii_lower_str(line).find("resource_metadata=\"") ?? return .None) + 19
+    let rest = line[t3.cut.at(line, from)..line.len].clone()
+    let named = rest[0..t3.cut.at(rest, rest.find("\"") ?? return .None)].clone()
+    if a.status == 401 && origin_of(named) == base { .Some(named) } else { .None }
+}
+
+/// The stored token, `Null` when there is none for this address and client.
+priv fn stored(s: t3.mcp_servers.Server) -> std.json.Value needs { t3.World } {
+    let v = t3.dom.parse(if t3.memory.Memory.get("providers:mcp-unsaved:${key(s)}") is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { t3.instances.secret(key(s)) })
+    if t3.dom.opt(v, "accessToken") is .Some(_) && t3.dom.text(v, "url") == url(s) && fits(s, v) { v } else { .Null }
+}
+
+/// Writes a secret so that only this user can read it.
+pub fn save(k: str, v: std.json.Value) -> bool needs { t3.World } {
+    let to = file(k)
+    let part = "$to.${t3.core.uuid()}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o600) catch { std.sys.IoError { .. } => return false }
+    let ok = (try std.sys.Fs.write_all(fd, t3.dom.bytes(v).view_of())) is .Ok(_)
+    std.sys.Fs.close_quiet(move fd)
+    if ok && (try std.sys.Fs.rename(part, to)) is .Ok(_) { return true }
+    let _ = try std.sys.Fs.remove(part)
+    false
+}
+
+pub fn holds(s: t3.mcp_servers.Server) -> bool needs { t3.World } {
+    let v = stored(s)
+    v.is_object() && (t3.dom.has(v, "refreshToken") || !t3.dom.has(v, "expiresAt") || (t3.dom.num(v, "expiresAt") ?? 0.0) > t3.core.now_ms().to_f64())
+}
+
+/// Keeps everyone else from the server's stored sign-in until `unlock`.
+priv fn lock(k: str) needs { t3.World } { while !t3.memory.Memory.claim("providers:mcp-oauth-lock:$k", []) { std.sys.Clock.sleep(std.time.millis(20)) } }
+priv fn unlock(k: str) needs { t3.World } { let _ = t3.memory.Memory.remove("providers:mcp-oauth-lock:$k") }
+
+priv fn forget(k: str) needs { t3.World } {
+    let _ = t3.memory.Memory.remove("providers:mcp-unsaved:$k")
+    let _ = try std.sys.Fs.remove(file(k))
+}
+
+/// Stores a renewed sign-in. The old one may be over already, so one that cannot be saved stays in memory.
+priv fn keep(k: str, v: std.json.Value) needs { t3.World } {
+    if save(k, v) { let _ = t3.memory.Memory.remove("providers:mcp-unsaved:$k") } else { t3.memory.Memory.put("providers:mcp-unsaved:$k", t3.dom.bytes(v).view_of()) }
+}
+
+/// Notes when the sign-in should be renewed next, though nothing asks for it: `due` says which are.
+priv fn plan(k: str, s: t3.mcp_servers.Server, v: std.json.Value, after: i64) needs { t3.World } {
+    let ends = t3.dom.num(v, "expiresAt")
+    if t3.dom.has(v, "refreshToken") && ends is .Some(e) {
+        t3.memory.Memory.put("providers:mcp-fresh:$k", t3.dom.bytes(t3.dom.of([("at", .Some(t3.dom.of_num(std.num.max(t3.cut.safe(e.to_i64()) - MARGIN, after).to_f64()))), ("name", .Some(t3.dom.of_str(s.name))), ("transport", .Some(s.transport.clone()))])).view_of())
+    } else { let _ = t3.memory.Memory.remove("providers:mcp-fresh:$k") }
+}
+
+pub fn due(now: i64) -> Vec<str> needs { t3.World } {
+    let out: Vec<str> = []
+    for k in t3.memory.Memory.keys("providers:mcp-fresh:") {
+        let v = t3.dom.parse(std.text.from_utf8_lossy((t3.memory.Memory.get(k) ?? continue).view_of()))
+        if (t3.dom.num(v, "at") ?? 0.0) > now.to_f64() { continue }
+        // Not again before this try had its time.
+        t3.dom.set(mut v, "at", t3.dom.of_int(now + 60_000))
+        t3.memory.Memory.put(k, t3.dom.bytes(v).view_of())
+        out.push(k.clone())
+    }
+    out
+}
+
+/// Renews one of `due`.
+pub fn refresh(k: str) needs { t3.World } {
+    let v = t3.dom.parse(std.text.from_utf8_lossy((t3.memory.Memory.get(k) ?? return).view_of()))
+    let _ = token(t3.mcp_servers.Server { name: t3.dom.text(v, "name"), transport: t3.dom.get(v, "transport") }, "")
+}
+
+/// A token that is good for a while, renewed when it is about to end. `refused` is one the server just rejected. `None` when signed out.
+pub fn token(s: t3.mcp_servers.Server, refused: str) -> Option<str> needs { t3.World } {
+    let k = key(s)
+    lock(k)
+    defer unlock(k)
+    let v = current(k, s, refused)
+    plan(k, s, v, t3.core.now_ms() + 60_000)
+    t3.dom.opt(v, "accessToken")
+}
+
+priv fn current(k: str, s: t3.mcp_servers.Server, refused: str) -> std.json.Value needs { t3.World } {
+    let v = stored(s)
+    if !v.is_object() { return .Null }
+    if t3.memory.Memory.get("providers:mcp-unsaved:$k") is .Some(_) { keep(k, v) }
+    let rejected = refused.len > 0 && refused == t3.dom.text(v, "accessToken")
+    let ends = t3.dom.num(v, "expiresAt")
+    if !rejected && (if ends is .Some(e) { e - t3.core.now_ms().to_f64() > MARGIN.to_f64() } else { true }) { return v }
+    let renew = t3.dom.opt(v, "refreshToken") ?? {
+        if !rejected && (ends ?? 0.0) > t3.core.now_ms().to_f64() { return v }
+        forget(k)
+        return .Null
+    }
+    let secret = t3.dom.opt(v, "issuedClientSecret") ?? if t3.dom.flag(v, "configuredClient") { client_secret(s) } else { "" }
+    match grant(s, t3.dom.text(v, "tokenEndpoint"), [("grant_type", "refresh_token"), ("refresh_token", renew), ("resource", t3.dom.text(v, "resource"))], t3.dom.text(v, "clientId"), secret, t3.dom.flag(v, "basicAuth")) {
+        .Ok(got) => {
+            let next = v.clone()
+            t3.dom.remove(mut next, "expiresAt")
+            next = t3.dom.merge(next, got)
+            keep(k, next)
+            next
+        }
+        .Err((_, final)) => {
+            if !rejected && (ends ?? 0.0) > t3.core.now_ms().to_f64() { return v }
+            if final { forget(k) }
+            .Null
+        }
+    }
+}
+
+/// "signed-in", "signed-out", "no-sign-in" or "unreachable", which is also what a server is that takes over ten seconds.
+pub fn status(s: t3.mcp_servers.Server) -> str needs { t3.World } {
+    if token(s, "") is .Some(_) { return "signed-in" }
+    let until = t3.core.now_ms() + 10_000
+    if discover(url(s), until).is_object() { return "signed-out" }
+    let left = seconds(until)
+    if left > 0 { if t3.web.send(.Head, url(s), [], "", left, 262_144) is .Some(_) { return "no-sign-in" } }
+    let _ = t3.memory.Memory.remove("providers:mcp-oauth:${url(s)}")
+    "unreachable"
+}
+
+pub fn escaped(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || c == 45 || c == 95 || c == 46 || c == 42 { out.push_byte(c) } else if c == 32 { out.push_byte(43) } else { out.push_byte(37); out.push_str(std.text.ascii_upper_str(std.enc.hex_str(std.bytes.of_str(s)[i..i + 1]))) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn form(fields: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for (k, v) in fields { if out.len > 0 { out.push("&") }; out.push(escaped(k)); out.push("="); out.push(escaped(v)) }
+    out
+}
+
+/// `{accessToken, refreshToken?, expiresAt?}`, or the message and whether the grant is over for good.
+priv fn grant(s: t3.mcp_servers.Server, endpoint: str, fields: Vec<(str, str)>, id: str, secret: str, basic: bool) -> Result<std.json.Value, (str, bool)> needs { t3.World } {
+    let all = fields.clone()
+    all.push(("client_id", id.clone()))
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    if secret.len > 0 { if basic { headers.push(("Authorization", "Basic ${std.enc.base64_str(std.bytes.of_str("${t3.ids.enc(id)}:${t3.ids.enc(secret)}"), .Standard)}")) } else { all.push(("client_secret", secret.clone())) } }
+    let (status, v) = ask(.Post, endpoint, headers, form(all)) ?? return .Err(("Couldn't reach ${s.name}'s sign-in server.", false))
+    if status == 200 && t3.dom.opt(v, "access_token") is .Some(access) {
+        let ends = t3.dom.num(v, "expires_in")
+        return .Ok(t3.dom.of([
+            ("accessToken", .Some(t3.dom.of_str(access))), ("refreshToken", t3.dom.some_str(t3.dom.opt(v, "refresh_token"))),
+            ("expiresAt", if ends is .Some(n) { .Some(t3.dom.of_num(t3.core.now_ms().to_f64() + n * 1000.0)) } else { .None }),
+        ]))
+    }
+    let sent = t3.dom.text(v, "error")
+    let known: Vec<str> = ["invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope", "access_denied", "server_error", "temporarily_unavailable"]
+    if sent == "invalid_client" { return .Err(("${s.name} didn't accept the client. Check its client ID and secret.", false)) }
+    let why = if known.contains(sent) { " ($sent)" } else { "" }
+    .Err(("${s.name} didn't accept the sign-in$why. Start again.", (status == 400 || status == 401) && sent == "invalid_grant"))
+}
+
+priv fn random(n: u64) -> Option<str> needs { t3.World } { let b = (try std.sys.Random.bytes(n)).ok() ?? return .None; .Some(std.enc.base64_str(b.view_of(), .UrlNoPad)) }
+
+/// The address to open in a browser. `Err` is a message for the user and whether the server is not trusted with the sign-in.
+pub fn start(s: t3.mcp_servers.Server) -> Result<str, (str, bool)> needs { t3.World } {
+    let at = url(s)
+    if at.len == 0 { return .Err(("${s.name} runs locally; it has no sign-in.", false)) }
+    let outs = "providers:mcp-signouts:${key(s)}"
+    let seen = t3.memory.Memory.add(outs, 0)
+    let d = discover(at)
+    if !d.is_object() { return .Err(("${s.name} doesn't offer an OAuth sign-in.", false)) }
+    let distrust = "${s.name} sends its sign-in to a server it doesn't trust. Set its OAuth issuer and token endpoint to trust them."
+    let issuer = t3.dom.text(d, "issuer")
+    if !endpoint_trusted(s, issuer, t3.dom.text(d, "tokenEndpoint")) { return .Err((distrust, true)) }
+    let (state, verifier, pick) = (random(16) ?? "", random(32) ?? "", (try std.sys.Random.bytes(2)).ok() ?? [])
+    if state.len == 0 || verifier.len == 0 || pick.len() < 2 { return .Err(("Couldn't start the sign-in to ${s.name}.", false)) }
+    let redirect = "http://127.0.0.1:${20000u64 + (pick[0].to_u64() * 256u64 + pick[1].to_u64()) % 40001u64}/callback"
+    let id = t3.dom.text(client(s), "clientId")
+    let configured = id.len > 0
+    let issued: Option<str> = .None
+    if configured { if !issuer_allowed(s, issuer) { return .Err((distrust, true)) } }
+    else if t3.dom.opt(d, "registrationEndpoint") is .Some(register) {
+        let body = "{\"client_name\":\"T3 Code\",\"redirect_uris\":[\"$redirect\"],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+        let (_, v) = ask(.Post, register, [("Content-Type", "application/json")], body) ?? return .Err(("Couldn't reach ${s.name}'s sign-in server.", false))
+        id = t3.dom.opt(v, "client_id") ?? return .Err(("${s.name} didn't register T3 Code as a client.", false))
+        issued = t3.dom.opt(v, "client_secret")
+    } else { return .Err(("${s.name} needs a client you register with it. Add its client ID (and secret) to the server.", false)) }
+    let scopes: str = ""
+    for x in t3.dom.items(d, "scopes") { if scopes.len > 0 { scopes.push(" ") }; scopes.push(x.as_str() ?? "") }
+    let fields: Vec<(str, str)> = [("response_type", "code"), ("client_id", id.clone()), ("redirect_uri", redirect.clone()), ("state", state.clone()), ("code_challenge", std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)), ("code_challenge_method", "S256"), ("resource", at.clone())]
+    if scopes.len > 0 { fields.push(("scope", scopes)) }
+    let authorize = t3.dom.text(d, "authorizationEndpoint")
+    if t3.web.trusted(authorize) is .Some(u) { if u.host.ends_with("google.com") { fields.push(("access_type", "offline")); fields.push(("prompt", "consent")) } }
+    if t3.memory.Memory.add(outs, 0) != seen { return .Err(("Start the sign-in to ${s.name} again.", false)) }
+    t3.memory.Memory.put("providers:mcp-pending:${key(s)}", t3.dom.bytes(t3.dom.of([
+        ("startedAt", .Some(t3.dom.of_int(t3.core.now_ms()))), ("configuredClient", .Some(t3.dom.of_bool(configured))), ("state", .Some(t3.dom.of_str(state))), ("verifier", .Some(t3.dom.of_str(verifier))),
+        ("redirect", .Some(t3.dom.of_str(redirect))), ("clientId", .Some(t3.dom.of_str(id))), ("issuedClientSecret", t3.dom.some_str(issued)), ("issuer", .Some(t3.dom.of_str(issuer))),
+        ("tokenEndpoint", .Some(t3.dom.get(d, "tokenEndpoint"))), ("basicAuth", .Some(t3.dom.get(d, "basicAuth"))), ("url", .Some(t3.dom.of_str(at))),
+    ])).view_of())
+    .Ok("$authorize${if authorize.contains("?") { "&" } else { "?" }}${form(fields)}")
+}
+
+/// What a user pasted as an address; without a scheme it is a plain one.
+pub fn pasted_url(pasted: str) -> Option<str> {
+    let text = t3.shape.trim(pasted)
+    if !text.contains("://") { text = "http://$text" }
+    let lower = std.text.ascii_lower_str(text)
+    if !lower.starts_with("http://") && !lower.starts_with("https://") { return if lower.starts_with("://") { .None } else { .Some(text) } }
+    let u = (try http.parse_url(text)).ok() ?? return .None
+    if u.host.len == 0 || u.host.contains(" ") { return .None }
+    .Some("${t3.web.origin(u)}${u.target}")
+}
+
+/// Finishes with the address the browser went to. `Err` is a message for the user.
+pub fn complete(s: t3.mcp_servers.Server, pasted: str) -> Result<bool, str> needs { t3.World } {
+    let k = "providers:mcp-pending:${key(s)}"
+    let raw = t3.memory.Memory.get(k)
+    let p = if raw is .Some(b) { t3.dom.parse(std.text.from_utf8_lossy(b.view_of())) } else { std.json.Value.Null }
+    let again = "Start the sign-in to ${s.name} again."
+    if !p.is_object() || t3.core.now_ms().to_f64() - (t3.dom.num(p, "startedAt") ?? 0.0) > 600_000.0 || t3.dom.text(p, "url") != url(s) || !fits(s, p) { let _ = t3.memory.Memory.remove(k); return .Err(again) }
+    let u = (try http.parse_url(pasted_url(pasted) ?? "")).ok() ?? return .Err("That isn't an address. Paste the whole address from your browser.")
+    let cut = u.target.find("?") ?? u.target.len
+    let query = if cut < u.target.len { std.text.split(u.target[t3.cut.at(u.target, cut + 1)..u.target.len].clone(), "#")[0].clone() } else { "" }
+    let pairs = http.Form.parse(query)
+    if "${t3.web.origin(u)}${u.target[0..t3.cut.at(u.target, cut)]}" != t3.dom.text(p, "redirect") || (http.Form.get_cloned(pairs, "state") ?? "") != t3.dom.text(p, "state") {
+        return .Err("That address isn't from this sign-in. Paste the address your browser went to after you approved.")
+    }
+    let code = http.Form.get_cloned(pairs, "code") ?? return .Err(if (http.Form.get_cloned(pairs, "error") ?? "") == "access_denied" { "The sign-in to ${s.name} was declined." } else { "${s.name} didn't finish the sign-in. Start again." })
+    let secret = t3.dom.opt(p, "issuedClientSecret") ?? if t3.dom.flag(p, "configuredClient") { client_secret(s) } else { "" }
+    let got = match grant(s, t3.dom.text(p, "tokenEndpoint"), [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", t3.dom.text(p, "redirect")), ("code_verifier", t3.dom.text(p, "verifier")), ("resource", url(s))], t3.dom.text(p, "clientId"), secret, t3.dom.flag(p, "basicAuth")) {
+        .Ok(v) => v
+        .Err((why, _)) => return .Err(why)
+    }
+    for name in ["tokenEndpoint", "clientId", "issuer", "issuedClientSecret"] { if t3.dom.has(p, name) { t3.dom.set(mut got, name, t3.dom.get(p, name)) } }
+    for name in ["configuredClient", "basicAuth"] { if t3.dom.flag(p, name) { t3.dom.set(mut got, name, t3.dom.of_bool(true)) } }
+    t3.dom.set(mut got, "resource", t3.dom.of_str(url(s)))
+    t3.dom.set(mut got, "url", t3.dom.of_str(url(s)))
+    // A renewal under way must not overwrite the new sign-in, and a sign-out or a newer attempt since then wins.
+    lock(key(s))
+    defer unlock(key(s))
+    let still = if t3.memory.Memory.get(k) is .Some(b) { t3.dom.text(t3.dom.parse(std.text.from_utf8_lossy(b.view_of())), "state") } else { "" }
+    if still != t3.dom.text(p, "state") { return .Err(again) }
+    if !save(key(s), got) { return .Err("Couldn't save the sign-in to ${s.name}.") }
+    let _ = t3.memory.Memory.remove("providers:mcp-unsaved:${key(s)}")
+    let _ = t3.memory.Memory.remove(k)
+    plan(key(s), s, got, t3.core.now_ms() + 60_000)
+    .Ok(true)
+}
+
+/// Forgets the token and any sign-in under way.
+pub fn sign_out(s: t3.mcp_servers.Server) -> bool needs { t3.World } {
+    let k = key(s)
+    lock(k)
+    defer unlock(k)
+    let _ = t3.memory.Memory.add("providers:mcp-signouts:$k", 1)
+    let _ = t3.memory.Memory.remove("providers:mcp-pending:$k")
+    let ok = (try std.sys.Fs.remove(file(k))) is .Ok(_) || !((try std.sys.Fs.exists(file(k))).ok() ?? true)
+    // If that failed, a renewed sign-in held here is still the one in use.
+    if ok { for what in ["unsaved", "fresh"] { let _ = t3.memory.Memory.remove("providers:mcp-$what:$k") } }
+    ok
+}

@@ -1,0 +1,221 @@
+/// What the server remembers about change requests, when it forgets it, and how it tells clients.
+///
+/// Every cached read is keyed by the change request's epoch: the newest of the marks set for everything, for its
+/// project, its repository and itself. Setting a mark makes every older read unreachable, and it ages out.
+namespace t3.forge
+
+/// A mark: 0 until first set, then a number that only grows.
+priv fn mark(name: str) -> i64 needs { t3.World } { if t3.memory.Memory.get("pulls:mark:$name") is .Some(b) { std.text.parse_i64(std.text.from_utf8_lossy(b.view_of())) ?? 0 } else { 0 } }
+// ponytail: marks of removed projects and closed change requests stay until a restart, a few dozen bytes each.
+priv fn set_mark(name: str, n: i64) needs { t3.World } { t3.memory.Memory.put("pulls:mark:$name", std.bytes.of_str("$n")) }
+priv fn next_mark() -> i64 needs { t3.World } { t3.memory.Memory.add("pulls:marks", 1) }
+
+priv fn repo_scope(host: str, repository: str) -> str { "repo $host ${std.text.lower(repository)}" }
+priv fn ref_scope(project: str, host: str, repository: str, number: i64) -> str { "ref $project $host ${std.text.lower(repository)} $number" }
+
+/// The newest mark that concerns a change request. A merged one no longer changes with its project's turns, so those stop counting once `frozen`.
+priv fn epoch(p: Place, number: i64, frozen: bool) -> i64 needs { t3.World } {
+    let around = std.num.max(mark("project ${p.id}"), mark(repo_scope(p.host, p.repository)))
+    let own = ref_scope(p.id, p.host, p.repository, number)
+    if frozen { let m = mark("merged $own"); if m > 0 { around = m - 1 } }
+    std.num.max(std.num.max(mark("all"), around), std.num.max(mark(own), mark("${repo_scope(p.host, p.repository)} $number")))
+}
+
+/// A change request with the account that reads it.
+pub struct Ctx {
+    place: Place, number: i64, via: Via,
+    /// The account the client named, "" for none, and who that is.
+    expected: str = "", viewer: str = "",
+}
+
+/// What names a cached read of `c`.
+pub fn Ctx.key(c: Ctx) -> str needs { t3.World } { c.named(epoch(c.place, c.number, true)) }
+/// The same for reads a turn makes stale even when merged.
+pub fn Ctx.strict(c: Ctx) -> str needs { t3.World } { "${c.named(epoch(c.place, c.number, false))} ${mark("write ${ref_scope(c.place.id, c.place.host, c.place.repository, c.number)}")}" }
+priv fn Ctx.named(c: Ctx, at: i64) -> str { "$at ${c.place.id} ${c.place.host} ${std.text.lower(c.place.repository)} ${c.number} ${c.expected} ${if c.expected.len > 0 { fingerprint_of(c) } else { c.place.scope.clone() }}" }
+priv fn fingerprint_of(c: Ctx) -> str { if c.via.held is .Some(h) { h.fingerprint.clone() } else { "" } }
+pub fn Ctx.scope(c: Ctx) -> str { ref_scope(c.place.id, c.place.host, c.place.repository, c.number) }
+
+pub fn note_merged(c: Ctx) needs { t3.World } {
+    let k = "merged ${c.scope()}"
+    if mark(k) == 0 { set_mark(k, 1 + std.num.max(mark("project ${c.place.id}"), mark(repo_scope(c.place.host, c.place.repository)))) }
+}
+
+pub fn listings() -> i64 needs { t3.World } { mark("listings") }
+pub fn viewed_epoch(c: Ctx) -> i64 needs { t3.World } { std.num.max(mark("viewed"), mark("viewed ${c.scope()}")) }
+
+// Reads shared by everybody who asks at the same time.
+
+priv fn pack(r: Result<t3.V, Refusal>) -> t3.V needs { t3.World } {
+    let o = t3.js("{}")
+    o.seti("at", t3.core.now_ms())
+    match r {
+        .Ok(v) => o.set("value", v)
+        .Err(e) => {
+            o.set("wire", e.wire)
+            if e.failed is .Some(f) { let p = t3.js(t3.github.packed(f)); p.sets("provider", f.provider); p.sets("op", f.op); o.set("failed", p) }
+        }
+    }
+    o
+}
+
+priv fn unpack(o: t3.V) -> t3.V fails { Refusal } {
+    if !o.has("wire") { return o.get("value") }
+    let r = Refusal { wire: o.get("wire") }
+    if o.has("failed") { let f = t3.github.unpacked(o.get("failed")); f.provider = o.str("failed.provider"); f.op = o.str("failed.op"); r.failed = .Some(f) }
+    fail r
+}
+
+/// The answer kept under `group` and `key`, or else `read`'s, kept for as many milliseconds as `lasts` says. One caller reads while others wait for the same.
+pub fn cached(group: str, key: str, cap: u64, lasts: (t3.V) -> i64, read: (i64) -> Result<t3.V, Refusal>) -> t3.V needs { t3.World } fails { Refusal } {
+    let at = "$group\t$key"
+    if t3.github.recall(at) is .Some(v) { return v }
+    let began = t3.core.now_ms()
+    t3.github.hold(at)
+    if t3.github.recall(at) is .Some(v) { t3.github.let_go(at); return v }
+    if t3.github.recall("$group:late\t$key") is .Some(late) { if late.int("at") > began { t3.github.let_go(at); return unpack(late)? } }
+    let r = read(0)
+    // What late callers missed goes after its five seconds: a diff has megabytes.
+    for k in t3.memory.Memory.keys("$group:late\t") { if t3.github.recall(k) is .None { let _ = t3.memory.Memory.remove(k) } }
+    let ms = if r is .Ok(v) { lasts(v) } else { 0 }
+    if ms > 0 { if r is .Ok(v) { t3.github.note(at, ms, v, cap) } } else { t3.github.note("$group:late\t$key", 5_000, pack(r), 64) }
+    t3.github.let_go(at)
+    r?
+}
+
+/// The same for a host's own reads, whose failures are the host's.
+pub fn kept(group: str, key: str, cap: u64, lasts: (t3.V) -> i64, read: (i64) -> Result<t3.V, Failed>) -> t3.V needs { t3.World } fails { Failed } {
+    cached(group, key, cap, lasts, { n => match read(n) { .Ok(v) => .Ok(v.clone()), .Err(e) => .Err(Refusal { wire: t3.js_null(), failed: .Some(e.clone()) }) } }) catch { e => fail e.failed ?? Failed {} }
+}
+
+/// What `cached` holds now.
+pub fn peek(group: str, key: str) -> Option<t3.V> needs { t3.World } { t3.github.recall("$group\t$key") }
+
+/// Forgets everything of a group.
+pub fn drop_group(group: str) needs { t3.World } { for k in t3.memory.Memory.keys("$group\t") { let _ = t3.memory.Memory.remove(k) } }
+
+// Telling clients.
+
+/// Sends one refresh event: `scope` null when everything may have changed.
+pub fn emit(scope: t3.V, reason: str) needs { t3.World } {
+    t3.github.hold("pulls:events")
+    let n = t3.memory.Memory.add("pulls:revision", 1)
+    let e = t3.js("{}")
+    e.seti("revision", n)
+    e.sets("streamId", stream_id())
+    if !scope.is_null() { e.set("scope", scope) }
+    if reason.len > 0 { e.sets("reason", reason) }
+    t3.memory.Memory.put("pulls:latest", e.bytes().view_of())
+    t3.hub.Hub.publish("pulls.scoped", n, e.bytes().view_of())
+    t3.hub.Hub.publish("pulls.bare", n, std.bytes.of_str("$n"))
+    t3.github.let_go("pulls:events")
+    t3.settle.loud()
+}
+
+priv fn stream_id() -> str needs { t3.World } {
+    let _ = t3.memory.Memory.claim("pulls:stream", std.bytes.of_str(t3.core.uuid()))
+    if t3.memory.Memory.get("pulls:stream") is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+}
+
+/// `subscribeRefreshes`: the latest event, then every new one.
+pub fn watch(c: t3.rpc.Call, scoped: bool) -> t3.rpc.Reply needs { t3.World } {
+    t3.hub.Hub.hold(c.slot, c.rid, if scoped { "pulls.scoped" } else { "pulls.bare" })
+    let last = if t3.memory.Memory.get("pulls:latest") is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js_null() }
+    let first = if last.is_null() { "" } else if scoped { last.json() } else { "${last.int("revision")}" }
+    t3.hub.Hub.release(c.slot, c.rid, std.bytes.of_str(first), last.int("revision"))
+    .Stream
+}
+
+/// Tells the sweep over linked change requests that this one changed.
+pub fn tell_state(host: str, repository: str, number: i64) needs { t3.World } { let _ = t3.jobs.Jobs.post(SYNC, std.bytes.of_str("{\"kind\":\"state\",\"host\":${t3.q(host)},\"repository\":${t3.q(repository)},\"number\":$number}").view_of()) }
+
+// Forgetting.
+
+priv fn repository_of(host: str, repository: str) -> t3.V { t3.js("{\"host\":${t3.q(host)},\"repository\":${t3.q(repository)}}") }
+
+/// Every name clients may hold for a repository: one, except on a host that spells its canonical key `exact` several ways.
+priv fn spelled(host: str, repository: str, exact: str) -> Vec<t3.V> {
+    let slash = exact.find("/") ?? return [repository_of(host, repository)]
+    let (at, whole) = (exact[0..t3.cut.at(exact, slash)].clone(), exact[t3.cut.at(exact, slash + 1)..exact.len].clone())
+    let out: Vec<t3.V> = [repository_of(at, whole), repository_of(host, repository), repository_of(at, repository)]
+    let p = std.text.split(whole, "/")
+    if at == "dev.azure.com" && p.len() == 4 && p[2] == "_git" && !p[0].contains(".") { out.push(repository_of("${p[0]}.visualstudio.com", repository)) }
+    out
+}
+
+/// The projects with one of `repos` (`list_key`s or canonical keys), those in `first` before them.
+priv fn projects_with(index: t3.V, repos: Vec<str>, first: Vec<str>) -> Vec<str> {
+    let out = first.clone()
+    for id in index.keys() { if !out.contains(id) && t3.github.items_of(index.get_key(id)).any({ x => repos.contains(x.str("key")) || (x.has("exact") && repos.contains(x.str("exact"))) }) { out.push(id.clone()) } }
+    out
+}
+
+/// Makes every held read of `c` stale. `listed` also the lists, `reason` also tells clients.
+pub fn stale(c: Ctx, reason: str, listed: bool) needs { t3.World } {
+    let p = c.place
+    let n = next_mark()
+    set_mark(c.scope(), n)
+    let repos = spelled(p.host, p.repository, p.exact)
+    for r in repos { set_mark("${repo_scope(r.str("host"), r.str("repository"))} ${c.number}", n) }
+    if listed { set_mark("listings", next_mark()) }
+    if reason.len == 0 { return }
+    let s = t3.js("{}")
+    s.sets("projectId", p.id)
+    let index = index()
+    if !index.is_null() { s.set("projectIds", texts(projects_with(index, [p.key.clone(), p.exact.clone()], [p.id.clone()]))) }
+    s.set("repositories", t3.github.list_of(repos))
+    let named = t3.js("{\"projectId\":${t3.q(p.id)}}")
+    named.merge(repos[0])
+    named.seti("number", c.number)
+    s.set("reference", named)
+    emit(s, reason)
+}
+
+priv fn texts(all: Vec<str>) -> t3.V { let o = t3.js("[]"); for s in all { o.push(t3.js_str(s)) }; o }
+
+/// Everything, as for the refresh button and changed accounts.
+pub fn stale_all(notify: bool) needs { t3.World } {
+    let n = next_mark()
+    set_mark("listings", n)
+    set_mark("all", n)
+    set_mark("viewed", n)
+    forget_index()
+    drop_group("forge:viewer")
+    t3.host_gitlab.forget_all()
+    if notify { emit(t3.js_null(), "invalidate") }
+}
+
+/// After an agent's turn in `project`, or a push from it: its change requests may have changed.
+pub fn after_turn(project: str, pushed: bool) needs { t3.World } {
+    drop_group("pulls:detail")
+    t3.host_gitlab.forget_all()
+    let index = index()
+    let fresh = !index.is_null()
+    let repos: Vec<t3.V> = []
+    if fresh { repos = t3.github.items_of(index.get_key(project)) } else {
+        let one = t3.js("[]")
+        one.push(t3.js_str(project))
+        let mine: Option<Places> = try places(one, "")
+        if mine is .Some(m) { for p in m.places { let o = repository_of(p.host, p.repository); o.sets("key", p.key); o.sets("exact", p.exact); repos.push(o) } }
+    }
+    let keys: Vec<str> = []
+    for r in repos { keys.push(r.str("key")); if r.str("exact") != "" { keys.push(r.str("exact")) } }
+    let ids: Vec<str> = if fresh { projects_with(index, keys, [project.clone()]) } else { [project.clone()] }
+    let n = next_mark()
+    if pushed { set_mark("listings", n) }
+    for id in ids { set_mark("project $id", n) }
+    let named = t3.js("[]")
+    for r in repos { for x in spelled(r.str("host"), r.str("repository"), r.str("exact")) { set_mark(repo_scope(x.str("host"), x.str("repository")), n); named.push(x.clone()) } }
+    let scope = t3.js_null()
+    if fresh && !pushed {
+        scope = t3.js("{}")
+        scope.sets("projectId", project)
+        scope.set("projectIds", texts(ids))
+        if named.len() > 0 { scope.set("repositories", named) }
+    }
+    emit(scope, if pushed { "turn-pushed" } else { "turn" })
+}
+
+/// Before a write to `c`: a read that began earlier must not answer for the time after it.
+pub fn before_write(c: Ctx) needs { t3.World } { set_mark("write ${c.scope()}", next_mark()) }
+pub fn stale_viewed(c: Ctx) needs { t3.World } { set_mark("viewed ${c.scope()}", next_mark()) }

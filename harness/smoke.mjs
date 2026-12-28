@@ -1,0 +1,22 @@
+// Static files, socket round trips and concurrency against one server: node smoke.mjs PORT LAB
+import { session } from "./t3.mjs";
+const cookie = process.argv[3] ? (await session(process.argv[3], "blood")).cookie : "";
+const port = process.argv[2] ?? 14774, base = `http://127.0.0.1:${port}`;
+const want = (name, ok, got) => { console.log(ok ? "ok  " : "FAIL", name, ok ? "" : JSON.stringify(got)); if (!ok) process.exitCode = 1; };
+const index = await fetch(base + "/"); const html = await index.text();
+want("index", index.status === 200 && html.includes("boot-shell") && index.headers.get("x-frame-options") === "DENY", index.status);
+const js = html.match(/src="(\/assets\/[^"]+\.js)"/)[1];
+const asset = await fetch(base + js); const body = await asset.arrayBuffer();
+want("asset", asset.headers.get("content-type") === "text/javascript" && asset.headers.get("cache-control").includes("immutable") && body.byteLength > 1000, [...asset.headers]);
+const again = await fetch(base + js, { headers: { "if-none-match": asset.headers.get("etag") } });
+want("304", again.status === 304, again.status);
+want("traversal", (await fetch(base + "/..%2fetc")).status === 400);
+want("426", (await fetch(base + "/ws")).status === 426);
+const many = await Promise.all(Array.from({ length: 200 }, () => fetch(base + js).then((r) => r.arrayBuffer())));
+want("200 parallel", many.every((b) => b.byteLength === body.byteLength));
+const sockets = await Promise.all(Array.from({ length: 40 }, () => new Promise((res, rej) => { const s = new WebSocket(`ws://127.0.0.1:${port}/ws?orchestrationProtocol=2`, { headers: { cookie } }); s.onopen = () => res(s); s.onerror = () => rej(new Error("open")); })));
+want("40 sockets", sockets.length === 40);
+const t = performance.now();
+await Promise.all(sockets.map((s) => new Promise((res) => { let n = 0; s.onmessage = (e) => { const m = JSON.parse(e.data); if (m._tag === "Exit" && ++n === 200) res(); }; for (let i = 0; i < 200; i++) s.send(JSON.stringify({ _tag: "Request", id: String(i), tag: "x", payload: {}, headers: [] })); })));
+want("8000 rpc", true); console.log("rpc/s", Math.round(8000 / ((performance.now() - t) / 1000)));
+sockets.forEach((s) => s.close());

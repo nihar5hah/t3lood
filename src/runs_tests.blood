@@ -1,0 +1,324 @@
+namespace t3.runs_tests
+
+priv linear struct Going { priv task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// The jobs of a real server, with the pretend agent in the place of Claude.
+priv fn supervise() needs { t3.World } {
+    let handed = std.sync.Channel.unbounded<t3.jobs.Job>()
+    defer std.sync.Channel.release(move handed)
+    scope {
+        let going = Vec.new_linear<Going>()
+        while t3.jobs.Jobs.next() is .Some(j) {
+            let _ = handed.send(j)
+            going.push_linear(Going { task: fork { if (try handed.recv()) is .Ok(k) { if k.kind == "claudeAgent.session" { t3.runs_fake.session(k.arg) } else { let _ = t3.runs.background(k.kind, k.arg) } } } })
+        }
+        std.Vec.drain_with(move going) { move g => { let Going { task } = move g; std.tasks.Task.join_ok(move task) } }
+    }
+}
+
+priv fn send(kind: str, thread: str, more: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let v = t3.js(more)
+    v.sets("type", kind)
+    v.sets("commandId", "cmd-${t3.core.uuid()}")
+    v.sets(if kind.starts_with("delegated_task") || kind == "thread.created.record" { "parentThreadId" } else { "threadId" }, thread)
+    match t3.commands.dispatch(v)? { .Ok(_) => v.str("commandId"), .Err(e) => "refused: ${if e.cause.len > 0 { e.cause } else { e.message }}" }
+}
+/// Waits up to ten seconds for a query to count something.
+priv fn wait(sql: str, id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    for _ in 0..500 { if t3.orch.count(sql, [.Text(id.clone())])? > 0 { return true }; std.sys.Clock.sleep(std.time.millis(20)) }
+    false
+}
+priv fn state(run: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } { t3.orch.one("runs", "run_id", run)?.str("status") }
+priv fn guest(thread: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } { t3.orch.thread(thread)?.get("guestShare") }
+
+priv fn card(run: str, node: str, s: str) -> str { "{\"turnItemId\":\"card\",\"runId\":${t3.q(run)},\"nodeId\":${t3.q(node)},\"label\":\"Key\",\"reason\":\"why\",\"secretStatus\":\"$s\"}" }
+priv fn of(task: str, more: str) -> str { "{\"taskId\":${t3.q(task)}$more}" }
+
+priv const SAY: str = r#"{"attachments":[],"createdBy":"user","creationSource":"web","dispatchMode":{"type":"start_immediately"}}"#
+
+priv fn say(thread: str, text: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let m = t3.js(SAY)
+    m.sets("messageId", t3.core.uuid())
+    m.sets("text", text)
+    assert send("message.dispatch", thread, m.json())?.starts_with("cmd-")
+}
+
+priv fn story(dir: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = "thread-1"
+    t3.store.tx { db => let _ = db.exec("insert into projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) values ('p1', 'p', ?1, '[]', 't', 't')", [t3.sqlite.Val.Text(dir.clone())])? }?
+    let make = r#"{"createdBy":"user","creationSource":"web","projectId":"p1","title":"T","modelSelection":{"instanceId":"claudeAgent","model":"claude-sonnet-4-6"},"runtimeMode":"full-access","interactionMode":"default","branch":null,"worktreePath":null}"#
+    assert send("thread.create", t, make)?.starts_with("cmd-")
+
+    // A whole turn, from the message to the agent's answer.
+    say(t, "tool please")?
+    let done = "select count(*) from orchestration_v2_projection_runs where run_id = ? and status = 'completed'"
+    let r1 = t3.ids.run(t, 1)
+    assert wait(done, r1)?
+    assert t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$.type') = 'assistant_message' and status = 'completed'", [.Text(r1)])? > 0
+    assert t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns where thread_id = ? and status = 'completed'", [.Text(t.clone())])? == 1
+
+    // Text still held back when its run ended is dropped, not stored as text that never ends.
+    t3.ingest.take("late", t3.js("{\"type\":\"message.updated\",\"message\":{\"id\":\"late\",\"role\":\"assistant\",\"threadId\":\"$t\",\"runId\":${t3.q(t3.ids.run(t, 1))},\"streaming\":true,\"text\":\"Half\"}}"))?
+    assert t3.memory.Memory.keys("stream:late:").len() == 1
+    for _ in 0..150 { if t3.memory.Memory.keys("stream:late:").len() == 0 { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+    assert t3.memory.Memory.keys("stream:late:").len() == 0 && t3.orch.count("select count(*) from orchestration_v2_projection_messages where message_id = ?", [.Text("late")])? == 0
+
+    // Cards belong to the turn that asks, and an answered one stays answered.
+    say(t, "slow one")?
+    let r2 = t3.ids.run(t, 2)
+    assert wait("select count(*) from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_runs r on json_extract(r.payload_json,'$.activeAttemptId') = u.run_attempt_id where r.run_id = ? and u.status = 'running'", r2)?
+    let root = t3.orch.one("runs", "run_id", r2)?.str("rootNodeId")
+    assert send("secret_request.record", t, card(r2, root, "pending"))?.starts_with("cmd-")
+    assert t3.orch.one("turn_items", "turn_item_id", "card")?.str("status") == "waiting"
+    assert send("secret_request.record", t, card(r2, root, "saved"))?.starts_with("cmd-")
+    assert send("secret_request.record", t, card(r2, root, "cancelled"))?.starts_with("cmd-")
+    assert t3.orch.one("turn_items", "turn_item_id", "card")?.str("secretStatus") == "saved"
+    // An open one closes when the person writes into the turn, but not when the server does.
+    assert send("secret_request.record", t, card(r2, root, "pending").replace("\"card\"", "\"card2\""))?.starts_with("cmd-")
+    for (who, then) in [("agent", "pending"), ("user", "cancelled")] {
+        let s = t3.js("{\"attachments\":[],\"creationSource\":\"web\",\"text\":\"psst\",\"createdBy\":\"$who\",\"messageId\":\"psst-$who\",\"dispatchMode\":{\"type\":\"steer_active\",\"targetRunId\":${t3.q(r2)}}}")
+        assert send("message.dispatch", t, s.json())?.starts_with("cmd-")
+        assert t3.orch.one("turn_items", "turn_item_id", "card2")?.str("secretStatus") == then
+    }
+
+    // Clients send only an intent: "auto" joins the running turn, a command waits for its own.
+    let join = t3.js(SAY)
+    join.sets("deliveryIntent", "auto")
+    join.sets("messageId", "joins")
+    join.sets("text", "also this")
+    assert send("message.dispatch", t, join.json())?.starts_with("cmd-")
+    assert t3.orch.one("messages", "message_id", "joins")?.str("runId") == r2
+    join.sets("messageId", "long")
+    join.sets("text", "x".repeat(120001))
+    assert send("message.dispatch", t, join.json())? == "refused: Message exceeds 120,000 characters after expanding quotes (it has 120,001). Shorten it and try again."
+    assert t3.orch.one("messages", "message_id", "long")?.is_null()
+    join.sets("text", " /Compact ")
+    join.set("outputSchema", t3.js("{}"))
+    assert send("message.dispatch", t, join.json())? == "refused: A command cannot be asked for a result. Ask for it in a message."
+    join.sets("text", "count")
+    join.set("outputSchema", t3.js("{\"title\":\"${"x".repeat(32000)}\"}"))
+    assert send("message.dispatch", t, join.json())? == "refused: The output schema is larger than 32000 characters."
+    // Another thread cannot answer or stop what is asked and runs here.
+    assert send("runtime-request.respond", "nowhere", r#"{"requestId":"q","decision":"accept"}"#)? == "refused: No orchestration projection exists for thread nowhere."
+
+    // Allowing a tool for the whole project changes settings, which takes a session that may.
+    t3.store.tx { db =>
+        let _ = db.exec("insert into orchestration_v2_projection_runtime_requests (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json) values ('always', ?1, 'n', 'mcp-elicitation', 'pending', 't', '{\"id\":\"always\",\"status\":\"pending\"}')", [.Text(t.clone())])?
+        let _ = db.exec("insert into orchestration_v2_projection_turn_items (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json) values ('always', ?1, 0, 'approval_request', 'completed', 't', '{\"type\":\"approval_request\",\"requestId\":\"always\",\"options\":[{\"decision\":\"acceptAlways\",\"scope\":\"project\"}]}')", [.Text(t.clone())])?
+    }?
+    assert send("runtime-request.respond", t, r#"{"requestId":"always","decision":"acceptAlways"}"#)? == "refused: Changing project tool approvals requires permission to change settings."
+
+    // An edit to /logout keeps the queued files, and signs out when there are none.
+    t3.store.tx { db =>
+        for (id, files) in [("bare", "[]"), ("full", "[{\"id\":\"a\"}]")] {
+            let _ = db.exec("insert into orchestration_v2_projection_messages (message_id, thread_id, role, streaming, created_at, updated_at, payload_json) values (?1, 'elsewhere', 'user', 0, 't', 't', ?2)", [.Text("m-$id"), .Text("{\"id\":\"m-$id\",\"attachments\":$files}")])?
+            let _ = db.exec("insert into orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json) values (?1, 'elsewhere', unicode(?1), 'x', 'queued', 't', ?2)", [.Text(id.clone()), .Text("{\"id\":\"$id\",\"threadId\":\"elsewhere\",\"status\":\"queued\",\"userMessageId\":\"m-$id\"}")])?
+        }
+    }?
+    for (id, thread, text, keeps) in [("bare", "elsewhere", " /Logout", false), ("bare", "elsewhere", "\\u00a0/logout", false), ("full", "elsewhere", "/logout", true), ("full", "other", "/logout", false), ("gone", "elsewhere", "/logout", false), ("bare", "elsewhere", "hi", true)] {
+        let e = t3.js("{\"type\":\"queued-run.edit\",\"commandId\":\"new\",\"threadId\":\"$thread\",\"runId\":\"$id\",\"text\":\"$text\"}")
+        assert t3.intake.keeps_files(mut e)? == keeps
+        assert (e.get("attachments").len() == 1) == (id == "full" && keeps)
+    }
+
+    // A guest writes, the owner sends it on.
+    assert send("thread.guest-share.open", t, r#"{"shareId":"s","host":"h","expiresAt":"2999-01-01T00:00:00.000Z"}"#)?.starts_with("cmd-")
+    assert send("thread.guest-message.submit", t, r#"{"shareId":"s","guestMessageId":"g","text":"hi"}"#)? == "refused: This guest link is no longer active."
+    assert send("thread.guest-share.redeem", t, r#"{"shareId":"s","guestName":"Ann"}"#)?.starts_with("cmd-")
+    assert send("thread.guest-share.redeem", t, r#"{"shareId":"s","guestName":"Bob"}"#)? == "refused: This guest link was already used."
+    assert send("thread.guest-message.submit", t, r#"{"shareId":"s","guestMessageId":"g","text":"hi"}"#)?.starts_with("cmd-")
+    let m = t3.js(SAY)
+    m.sets("messageId", "from-guest")
+    m.sets("text", "ignored")
+    m.sets("guestMessageId", "g")
+    m.set("dispatchMode", t3.js(r#"{"type":"queue_after_active"}"#))
+    assert send("message.dispatch", t, m.json())?.starts_with("cmd-")
+    assert guest(t)?.get("messages").item(0).str("status") == "sent"
+    assert t3.orch.one("messages", "message_id", "from-guest")?.str("text") == "Message from guest Ann, sent by the owner:\n\nhi"
+    assert send("queued-run.edit", t, "{\"runId\":${t3.q(t3.ids.run(t, 3))},\"text\":\"mine\"}")? == "refused: A guest's message cannot be edited. Cancel it instead."
+    assert send("queued-run.cancel", t, "{\"runId\":${t3.q(t3.ids.run(t, 3))}}")?.starts_with("cmd-")
+    assert guest(t)?.get("messages").item(0).str("status") == "dismissed"
+
+    // A task in a linked environment wakes its parent once, whatever is reported after.
+    let far = send("delegated_task.remote.request", t, "{\"parentRunId\":${t3.q(r2)},\"parentNodeId\":${t3.q(root)},\"task\":\"far\",\"driver\":\"codex\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"m\"},\"remoteChild\":{\"environmentId\":\"e\",\"threadId\":\"x\"},\"completionWake\":\"always\",\"queued\":true}")?
+    let task = "node:delegated-task:$far"
+    assert t3.orch.one("subagents", "subagent_id", task)?.str("status") == "pending"
+    assert send("delegated_task.remote.stop", t, of(task, ""))? == "refused: Delegated task $task is not a finished remote task of thread $t."
+    assert send("delegated_task.remote.start", t, of(task, ""))?.starts_with("cmd-")
+    assert t3.orch.one("nodes", "node_id", task)?.str("status") == "running"
+    assert send("delegated_task.remote.complete", t, of(task, ",\"status\":\"completed\",\"result\":\"42\",\"remoteResultRunId\":\"rr\""))?.starts_with("cmd-")
+    assert wait("select count(*) from orchestration_v2_projection_subagents where subagent_id = ? and json_extract(payload_json,'$.completionDelivery.state') = 'delivered'", task)?
+    assert t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$.type') = 'notification' and json_extract(payload_json,'$.summary') = 'Delegated task \"far\" finished'", [.Text(r2.clone())])? == 1
+    assert send("delegated_task.remote.complete", t, of(task, ",\"status\":\"completed\",\"result\":\"43\""))?.starts_with("cmd-")
+    let a = t3.orch.one("subagents", "subagent_id", task)?
+    assert a.str("result") == "42" && a.int("remoteChild.stopCount") == 1 && !a.bool("remoteChild.stoppedThere")
+
+    // Stop ends the turn, and only then may the thread move away.
+    let go = r#"{"expected":null,"handoff":{"state":"departing","handoffId":"h","environmentId":"e","label":"E"}}"#
+    assert send("thread.handoff.update", t, go)? == "refused: A thread moves only while no turn runs or waits on it."
+    assert send("run.interrupt", t, "{\"runId\":${t3.q(r2)}}")?.starts_with("cmd-")
+    assert wait("select count(*) from orchestration_v2_projection_runs where run_id = ? and status = 'interrupted'", r2)?
+    assert wait("select not exists (select 1 from orchestration_v2_projection_runs where thread_id = ? and status in ('queued','preparing','starting','running','waiting'))", t)?
+    assert send("thread.handoff.update", t, go)?.starts_with("cmd-")
+    assert t3.orch.thread(t)?.str("handoff.state") == "departing"
+    m.del("guestMessageId")
+    m.sets("messageId", "late")
+    assert send("message.dispatch", t, m.json())?.starts_with("refused: ")
+    assert state(t3.ids.run(t, 3))? == "cancelled"
+
+    // A turn whose events the database refuses is stopped and says so.
+    let lost = t3.ids.run("thread-2", 1)
+    assert send("thread.create", "thread-2", make)?.starts_with("cmd-")
+    say("thread-2", "slow one")?
+    assert wait("select count(*) from orchestration_v2_projection_provider_turns where thread_id = ? and status = 'running'", "thread-2")?
+    let session = t3.orch.one("provider_threads", "provider_thread_id", t3.orch.one("runs", "run_id", lost)?.str("providerThreadId"))?.str("providerSessionId")
+    let event = t3.js("{\"type\":\"message.updated\",\"message\":{\"id\":\"gap\",\"threadId\":\"thread-2\",\"runId\":${t3.q(lost)}}}")
+    t3.runs_lost.begin(session, event, 13)
+    assert t3.runs_lost.late(session, event)
+    assert wait("select count(*) from orchestration_v2_projection_runs where run_id = ? and status = 'failed'", lost)?
+    assert t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where run_id = ? and payload_json like '%Free space%'", [.Text(lost.clone())])? > 0
+    assert t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns where thread_id = 'thread-2' and status = 'running'", [])? == 0
+
+    // One whose very end is refused as well is still settled, and what waits behind it is held as after any failure.
+    let bad = t3.ids.run("thread-3", 1)
+    assert send("thread.create", "thread-3", make)?.starts_with("cmd-")
+    say("thread-3", "slow one")?
+    assert wait("select count(*) from orchestration_v2_projection_provider_turns where thread_id = ? and status = 'running'", "thread-3")?
+    let next = t3.js(SAY)
+    next.sets("messageId", "behind")
+    next.sets("text", "tool please")
+    next.set("dispatchMode", t3.js(r#"{"type":"queue_after_active"}"#))
+    assert send("message.dispatch", "thread-3", next.json())?.starts_with("cmd-")
+    t3.store.tx { db => let _ = db.exec("create trigger refused before insert on orchestration_v2_projection_provider_turns when new.status = 'failed' begin select raise(abort, 'no'); end", [])? }?
+    session = t3.orch.one("provider_threads", "provider_thread_id", t3.orch.one("runs", "run_id", bad)?.str("providerThreadId"))?.str("providerSessionId")
+    t3.runs_lost.begin(session, t3.js("{\"type\":\"message.updated\",\"message\":{\"id\":\"gap\",\"threadId\":\"thread-3\",\"runId\":${t3.q(bad)}}}"), 19)
+    assert wait("select count(*) from orchestration_v2_projection_runs where run_id = ? and status = 'failed'", bad)?
+    assert wait("select count(*) from orchestration_v2_projection_runs where run_id = ? and json_extract(payload_json,'$.queueHeld') = 1", t3.ids.run("thread-3", 2))?
+
+    // News of a launched thread that no agent read before a Stop waits; it does not start a turn on its own.
+    let stopped = t3.ids.run("thread-4", 1)
+    assert send("thread.create", "thread-4", make)?.starts_with("cmd-")
+    say("thread-4", "slow one")?
+    assert wait("select count(*) from orchestration_v2_projection_provider_turns where thread_id = ? and status = 'running'", "thread-4")?
+    assert send("run.interrupt", "thread-4", "{\"runId\":${t3.q(stopped)}}")?.starts_with("cmd-")
+    assert wait("select count(*) from orchestration_v2_projection_runs where run_id = ? and status = 'interrupted'", stopped)?
+    let news = t3.js(r#"{"id":"news","text":"It ended.","createdBy":"agent","creationSource":"server","notification":{"source":{"kind":"system","launchedThreadId":"thread-3"},"outcome":"completed","summary":"Launched thread completed"}}"#)
+    assert t3.commands.dispatch(t3.effects.follow_up(news, stopped, "thread-4", "news-again", 1, t3.js_null()))? is .Ok(_)
+    assert t3.orch.count("select count(*) from orchestration_v2_projection_runs where run_id = ? and status = 'queued' and json_extract(payload_json,'$.queueHeld') = 1", [.Text(t3.ids.run("thread-4", 2))])? == 1
+    news.sets("id", "other")
+    news.set("notification", t3.js(r#"{"source":{"kind":"command"},"outcome":"completed","summary":"Done"}"#))
+    assert t3.commands.dispatch(t3.effects.follow_up(news, stopped, "thread-4", "other-again", 1, t3.js_null()))? is .Ok(_)
+    assert t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = 'thread-4'", [])? == 2
+
+    // A session picked as unused stays when a turn has opened it since.
+    session = t3.orch.one("provider_threads", "provider_thread_id", t3.orch.one("runs", "run_id", stopped)?.str("providerThreadId"))?.str("providerSessionId")
+    assert t3.runs.background("runs.release", "{\"session\":${t3.q(session)},\"how\":\"idle\",\"used\":1}") && t3.send.alive(session)
+    // One the user stops goes even while something else has the session's lock.
+    let starting = t3.orch.hold(["session:other-agent"])
+    assert t3.runs.background("runs.release", "{\"session\":\"other-agent\",\"how\":\"manual_shutdown\"}")
+    t3.orch.release(starting)
+
+    // An archived thread's agent has no key any more, whoever holds it.
+    assert t3.memory.Memory.get("mcp-session:thread-4") is .Some(_) && t3.memory.Memory.remove("mcp-held:$session:thread-4")
+    assert send("thread.archive", "thread-4", "{}")?.starts_with("cmd-")
+    for _ in 0..500 { if t3.memory.Memory.get("mcp-session:thread-4") is .None { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+    assert t3.memory.Memory.get("mcp-session:thread-4") is .None
+
+    // The keys of a session end with it, also for threads that left it before, but not one that another session goes on with.
+    for k in ["left", "moved"] {
+        t3.tools.issue(k, "codex", false, [])
+        let id = t3.js_bytes((t3.memory.Memory.get("mcp-session:$k") ?? std.bytes.Bytes.new()).view_of()).str("providerSessionId")
+        t3.memory.Memory.put("mcp-held:one:$k", std.bytes.of_str(id))
+        if k == "moved" { t3.memory.Memory.put("mcp-held:two:$k", std.bytes.of_str(id)) }
+    }
+    t3.runs_mcp.drop_all("one")
+    assert t3.memory.Memory.get("mcp-session:left") is .None && t3.memory.Memory.get("mcp-session:moved") is .Some(_)
+    t3.runs_mcp.drop_all("two")
+    assert t3.memory.Memory.get("mcp-session:moved") is .None
+}
+
+/// A task whose own turn was stopped still waits for the task it gave; then its parent hears of both.
+priv fn family(dir: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.settings.reload()
+    let made = t3.projects.create(t3.js("{\"projectId\":\"p2\",\"commandId\":\"p2\",\"title\":\"P\",\"workspaceRoot\":${t3.q(dir)},\"defaultModelSelection\":{\"instanceId\":\"claudeAgent\",\"model\":\"claude-sonnet-4-6\"}}")) catch { t3.projects.Refused { message, .. } => t3.js_str(message), _ => ? }
+    assert made.str("id") == "p2"
+    // The next request already goes by the project's own model.
+    assert t3.V { raw: t3.settings.project_value("p2", "defaultModelSelection") }.str("model") == "claude-sonnet-4-6"
+
+    let t = "family"
+    let way = r#""modelSelection":{"instanceId":"claudeAgent","model":"claude-sonnet-4-6"},"runtimeMode":"full-access","interactionMode":"default""#
+    assert send("thread.create", t, "{\"createdBy\":\"user\",\"creationSource\":\"web\",\"projectId\":\"p2\",\"title\":\"T\",\"branch\":null,\"worktreePath\":null,$way}")?.starts_with("cmd-")
+    say(t, "slow one")?
+    let live = "select count(*) from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_runs r on json_extract(r.payload_json,'$.activeAttemptId') = u.run_attempt_id where r.run_id = ? and u.status = 'running'"
+    let runs: Vec<str> = [t3.ids.run(t, 1)]
+    let threads: Vec<str> = [t.clone()]
+    assert wait(live, runs[0])?
+    // A task that only waits for a command it left behind is over when its agent is put away, and is not woken for it.
+    let left = send("delegated_task.request", t, "{\"parentRunId\":${t3.q(runs[0])},\"parentNodeId\":${t3.q(t3.orch.one("runs", "run_id", runs[0])?.str("rootNodeId"))},\"task\":\"leave it going\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",$way}")?
+    let idle = "thread:delegated-task:${t3.ids.enc(left)}"
+    let ends = "select count(*) from orchestration_v2_projection_subagents where child_thread_id = ? and status = 'completed'"
+    assert wait("select count(*) from orchestration_v2_projection_runs where thread_id = ? and status = 'completed'", idle)?
+    assert t3.orch.count(ends, [.Text(idle.clone())])? == 0
+    let agent = t3.orch.rows("select json_quote(provider_session_id) from orchestration_v2_projection_provider_session_bindings where thread_id = ?", [.Text(idle.clone())])?
+    assert send("provider-session.detach", idle, "{\"providerSessionId\":${agent[0].json()}}")?.starts_with("cmd-")
+    assert wait(ends, idle)? && t3.orch.count("select count(*) from orchestration_v2_effect_outbox where thread_id = ? and json_extract(payload_json,'$.type') = 'provider-runtime.continue'", [.Text(idle.clone())])? == 0
+    for i in 0..2 {
+        assert wait(live, runs[i])?
+        let id = send("delegated_task.request", threads[i], "{\"parentRunId\":${t3.q(runs[i])},\"parentNodeId\":${t3.q(t3.orch.one("runs", "run_id", runs[i])?.str("rootNodeId"))},\"task\":\"slow one\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",$way}")?
+        assert id.starts_with("cmd-")
+        threads.push("thread:delegated-task:${t3.ids.enc(id)}")
+        runs.push(t3.ids.run(threads[i + 1], 1))
+    }
+    assert wait(live, runs[2])?
+    let task = "select count(*) from orchestration_v2_projection_subagents where thread_id = ? and status = 'interrupted'"
+    let over = "select count(*) from orchestration_v2_projection_runs where run_id = ? and status = 'interrupted'"
+    assert send("run.interrupt", threads[1], "{\"runId\":${t3.q(runs[1])}}")?.starts_with("cmd-")
+    assert wait(over, runs[1])? && t3.orch.count(task, [.Text(t.clone())])? == 0
+    assert send("run.interrupt", threads[2], "{\"runId\":${t3.q(runs[2])}}")?.starts_with("cmd-")
+    assert wait(task, threads[1])? && wait(task, t)?
+
+    // What was queued behind a stopped turn starts as new work.
+    let m = t3.js(SAY)
+    m.sets("createdBy", "agent")
+    m.sets("creationSource", "mcp")
+    m.sets("senderThreadId", threads[1])
+    m.sets("messageId", "queued")
+    m.sets("text", "slow again")
+    m.set("dispatchMode", t3.js(r#"{"type":"queue_after_active"}"#))
+    assert send("message.dispatch", t, m.json())?.starts_with("cmd-")
+    assert send("run.interrupt", t, "{\"runId\":${t3.q(runs[0])}}")?.starts_with("cmd-")
+    assert wait(over, runs[0])?
+    assert send("queue.resume", t, "{}")?.starts_with("cmd-")
+    assert wait(live, t3.ids.run(t, 2))? && !t3.orch.one("runs", "run_id", t3.ids.run(t, 2))?.has("workStartedAt")
+    assert send("thread.stop", t, "{}")?.starts_with("cmd-")
+}
+
+priv fn stage(nested: bool) -> bool needs { std.sys.Host, t3.sqlite.Lib, std.tasks.Tasks, t3.child.Os, t3.procs.Kernel, pty.PtySys } fails { t3.sqlite.SqlError, std.sys.IoError, std.os.Errno } {
+    let dir = "/tmp/t3b-runs-${t3.core.uuid()}"
+    for d in ["work", "userdata/secrets", "userdata/attachments"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let conns = t3.store.Connections.open("$dir/userdata/statev2.sqlite")?
+    defer conns.close()
+    let cfg = t3.core.Config { base: dir.clone(), state: "$dir/userdata", client: "", cwd: dir.clone(), home: dir.clone(), environment_id: "e", label: "l", machine: "laptop", started: t3.core.now_iso(), env: [] }
+    let key = t3.auth.secret("$dir/userdata", "server-signing-key")?
+    let good = false
+    provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live(key), t3.app.App.Live } {
+        scope {
+            let jobs = fork { supervise() }
+            t3.runs.start()
+            let failed = try { if nested { family("$dir/work")? } else { story("$dir/work")? } }
+            t3.jobs.Jobs.stop()
+            std.tasks.Task.join_ok(move jobs)
+            good = failed is .Ok(_)
+        }
+    }
+    good
+}
+
+test "runs: a turn, its cards, guests, a far task and a move, with a pretend agent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert stage(false)? }
+}
+
+test "runs: a task under a task, and what was queued behind a stop, with a pretend agent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert stage(true)? }
+}

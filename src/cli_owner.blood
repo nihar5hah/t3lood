@@ -1,0 +1,145 @@
+/// Who else may be using a data directory: a background service, or a server from before the ownership lock.
+namespace t3.cli_owner
+
+priv const LABEL: str = "com.t3tools.t3code.service"
+
+priv fn no(tag: str, why: str) -> t3.cli.Mistake { t3.cli.Mistake { message: why.clone(), code: 78, tag: tag.clone() } }
+
+/// Whether the launcher that keeps the service running started this process. What it says in the environment
+/// reaches everything started below it, so it only counts when the launcher is the parent.
+pub fn launched(parent: i32) -> bool needs { std.sys.Env, t3.procs.Kernel } fails { t3.cli.Mistake } {
+    let said = std.sys.Env.var("T3_SERVICE_LAUNCHER_CONTEXT") ?? return false
+    let by = t3.procs.launch(parent) ?? return false
+    if !by.args.contains("__service-launcher") { return false }
+    let version = child(said) ?? fail t3.cli.no("ServiceLauncherClientError", "The service launcher supplied invalid startup context.")
+    if version != t3.core.VERSION { fail t3.cli.no("ServiceLauncherClientError", "The service launcher started a different t3 version.") }
+    true
+}
+
+/// The version the launcher meant to start, `None` when what it said makes no sense.
+fn child(said: str) -> Option<str> {
+    let v = t3.js(said)
+    let version = v.str("childVersion")
+    let protocol = v.int("protocol")
+    if (protocol != 3 && protocol != 4) || !t3.cli_update.exact(version) { return .None }
+    let update = v.get("update")
+    let meant = if update.raw is .Null { version.clone() } else if update.str("status") == "pending" || update.str("status") == "committed" { update.str("targetVersion") } else { update.str("fromVersion") }
+    if meant == version { .Some(version) } else { .None }
+}
+
+priv fn file(path: str) -> bool needs { std.sys.Fs } { let s: Option<std.sys.Stat> = try std.sys.Fs.stat(path); s is .Some(_) }
+
+/// The T3 home of a background service that serves `state`, and whether it is loaded; `None` when none is in the way.
+pub fn service(state: str, home: str) -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let unit: Option<str> = try std.sys.Fs.read_text(if std.os.linux() { "$home/.config/systemd/user/t3code.service" } else { "$home/Library/LaunchAgents/$LABEL.plist" })
+    let base = t3.service.set_in(unit ?? return .None, "T3CODE_HOME") ?? return .None
+    if t3.launchers.real("$base/userdata") != t3.launchers.real(state) || !file("$base/runtime/service-state.json") { return .None }
+    let user = t3.cli.output(["id", "-u"]) ?? return .None
+    if std.os.linux() {
+        // A session over SSH may not know where the user's systemd listens.
+        let bus = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/$user"
+        let said = t3.cli.output(["env", "XDG_RUNTIME_DIR=$bus", "systemctl", "--user", "show", "-p", "ActiveState,UnitFileState", "t3code.service"]) ?? return .None
+        let on = said.contains("ActiveState=activ") || said.contains("ActiveState=reloading") || said.contains("ActiveState=deactivating")
+        return if on || said.contains("UnitFileState=enabled") { .Some((base, on)) } else { .None }
+    }
+    if t3.cli.output(["launchctl", "print", "gui/$user/$LABEL"]) is .Some(_) { return .Some((base, true)) }
+    let off = t3.cli.output(["launchctl", "print-disabled", "gui/$user"]) ?? return .None
+    // Older macOS versions print `true` instead of `disabled`.
+    if off.contains("\"$LABEL\" => disabled") || off.contains("\"$LABEL\" => true") { .None } else { .Some((base, false)) }
+}
+
+/// Refuses while that service is updating, or may run a release without the ownership lock.
+pub fn clear(found: Option<(str, bool)>) needs { std.sys.Fs } fails { t3.cli.Mistake } {
+    let (base, loaded) = found ?? return
+    let text: Option<str> = try std.sys.Fs.read_text("$base/runtime/service-state.json")
+    let v = t3.js(text ?? return)
+    let version = v.str("activeVersion")
+    if !t3.cli_update.exact(version) { return }
+    if loaded && v.str("update.status") == "pending" { fail no("BootServiceUpdatingError", "The T3 Code background service for $base is updating. Wait for the update to finish or roll back, then retry.") }
+    if t3.semver.compare(version, "0.1.0") < 0 || (loaded && file("$base/runtime/.restart-pending")) {
+        fail no("OlderBootServiceError", "A T3 Code background service set up for $base may still run a release without the ownership lock. On that machine, try `t3 update` and let it restart (or run `t3 service restart` if the update is already installed). If the older launcher cannot update, run `t3 service uninstall`, then reinstall with `t3 service install` from a current CLI. You can also leave the service uninstalled. Pass `--base-dir $base` to each command, and use `npx t3@latest` if `t3` is not installed or is outdated. Then retry. No server was stopped.")
+    }
+}
+
+/// Whether the recorded server is from before the lock and still runs: its process started before it wrote the record.
+pub fn legacy(state: str) -> bool needs { std.sys.Fs, std.sys.Process, t3.procs.Kernel } {
+    let r = t3.cli.record(state) ?? return false
+    let v = t3.V { raw: r.all }
+    if v.defined("ownerId") || !t3.cli.alive(r.pid) { return false }
+    let at = t3.core.parse_iso(v.str("startedAt"))
+    if at == 0 { return true }
+    let p = t3.procs.one(r.pid.to_i32()) ?? return true
+    p.started / 1000 * 1000 <= at + 1000
+}
+
+/// This start of this computer, and its own numbering of processes: a host's name can change, or be used twice. "" but on Linux.
+priv fn machine() -> str needs { std.sys.Fs } {
+    if !std.os.linux() { return "" }
+    let boot = t3.here.text("/proc/sys/kernel/random/boot_id").trim().clone()
+    let space: Option<str> = try std.sys.Fs.read_link("/proc/self/ns/pid")
+    if boot.len == 0 { "" } else { plain("$boot-${space ?? return ""}", "-", "") }
+}
+
+/// `s` with `other` for all but letters, digits and those in `more`.
+priv fn plain(s: str, more: str, other: str) -> str {
+    let out = ""
+    for c in s.chars() { let one = std.text.from_scalar(c); if one.len == 1 && (std.text.is_ascii_alnum(one.byte(0)) || more.contains(one)) { out.push(one) } else { out.push(other) } }
+    out
+}
+
+/// A home that several machines share has one lock for all, which does not say where its holder runs. So a server that has that lock
+/// also holds one in a file named after its machine, for as long as the handle is open. `None` when that cannot be done.
+pub fn claim(state: str, host: str) -> Option<t3.sqlite.Db> needs { t3.sqlite.Lib, std.sys.Fs } { claimed(state, host, machine()) }
+
+priv fn claimed(state: str, host: str, machine: str) -> Option<t3.sqlite.Db> needs { t3.sqlite.Lib, std.sys.Fs } {
+    if machine.len == 0 { return .None }
+    let dir = "$state/server-owner-machines"
+    let short = plain(host, ".-", "_")
+    if short.len > 64 { short = short[0..64].clone() }
+    let name = "$machine@${if short.len > 0 { short } else { "unknown" }}.sqlite"
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return .None }
+    // Those of servers that are gone.
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { if e.name != name { let _ = try std.sys.Fs.remove("$dir/${e.name}") } }
+    let db = t3.sqlite.Db.open("$dir/$name", false) catch { t3.sqlite.SqlError { .. } => return .None }
+    // Whoever looks holds it for a moment.
+    try { db.script("PRAGMA busy_timeout = 250; BEGIN EXCLUSIVE")?; .Some(db) } catch { t3.sqlite.SqlError { .. } => { db.close(); .None } }
+}
+
+/// The name of another machine whose server has the T3 home `base`.
+pub fn elsewhere(base: str) -> Option<str> needs { t3.sqlite.Lib, std.sys.Fs } { other(base, machine()) }
+
+priv fn other(base: str, machine: str) -> Option<str> needs { t3.sqlite.Lib, std.sys.Fs } {
+    if machine.len == 0 { return .None }
+    let dir = "$base/userdata/server-owner-machines"
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        let at = e.name.find("@") ?? 0
+        if at == 0 || !e.name.ends_with(".sqlite") || e.name[0..t3.cut.at(e.name, at)] == machine { continue }
+        // Only read: a file its owner takes away just now must not come back.
+        let db = t3.sqlite.Db.peek("$dir/${e.name}") catch { t3.sqlite.SqlError { .. } => continue }
+        defer db.close()
+        let busy = try { db.script("SELECT 1 FROM sqlite_schema")?; false } catch { t3.sqlite.SqlError { code, .. } => code == 5 }
+        if busy { return .Some(e.name[t3.cut.at(e.name, at + 1)..t3.cut.at(e.name, e.name.len - 7)].clone()) }
+    }
+    .None
+}
+
+test "the machine whose server has a shared home" {
+    provide { t3.sqlite.Lib, std.sys.Host } {
+        let base = "${t3.here.TMP}/t3b-owner-${std.sys.Process.pid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let state = "$base/userdata"
+        std.sys.Fs.make_dir_all("$state/server-owner-machines")?
+        std.sys.Fs.write("$state/server-owner-machines/gone@old.sqlite", [])?
+        let db = claimed(state, "box 1.lan", "m1") ?? fail std.Malformed { at: 0 }
+        assert other(base, "m1") is .None && other(base, "m2") == .Some("box_1.lan")
+        assert !(std.sys.Fs.exists("$state/server-owner-machines/gone@old.sqlite")?)
+        db.close()
+        assert other(base, "m2") is .None && other("$base/none", "m2") is .None && claimed(state, "x", "") is .None
+    }
+}
+
+test "what the service launcher says" {
+    assert child("{\"protocol\":4,\"childVersion\":\"1.2.3\",\"waitsForMigrations\":true}") == .Some("1.2.3")
+    assert child("{\"protocol\":3,\"childVersion\":\"1.2.3\",\"update\":{\"status\":\"pending\",\"targetVersion\":\"1.2.3\"}}") == .Some("1.2.3")
+    for bad in ["{}", "x", "{\"protocol\":2,\"childVersion\":\"1.2.3\"}", "{\"protocol\":4,\"childVersion\":\"1.2\"}", "{\"protocol\":4,\"childVersion\":\"1.2.3\",\"update\":{\"status\":\"rolled-back\",\"fromVersion\":\"1.2.2\"}}"] { assert child(bad) is .None }
+}

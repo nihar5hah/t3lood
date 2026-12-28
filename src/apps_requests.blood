@@ -1,0 +1,230 @@
+/// What a shown MCP app asks for: its server's tools and pages, and notes for the agent's next prompt.
+/// The original's `mcpApps/McpAppRequests.ts` and `McpAppModelContext.ts`.
+namespace t3.apps
+
+const NOTE_BYTES: u64 = 16_384
+
+pub struct Refused { reason: str, thread: str, cause: str }
+
+/// Names one MCP app: the page's reference and the agent thread that showed it.
+priv struct Shown { server: str, tool: str, agent: str }
+
+/// Answers the `mcpApps.*` methods. An agent's server may take minutes over a tool, so those run as jobs.
+priv fn requests(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let field = match c.tag { "mcpApps.callTool" | "mcpApps.toolInfo" => "name", "mcpApps.readResource" => "uri", _ => "conversationThreadId" }
+    let i = match t3.mcp_sign_in.checked(t3.dom.of_cursor(p)?, ["threadId", "itemId", field]) { .Ok(x) => t3.js(x.encode()), .Err(why) => return .Die(why) }
+    if c.tag == "mcpApps.callTool" {
+        if !i.defined("arguments") { return .Die("Missing key\n  at [\"arguments\"]") }
+        if !i.get("arguments").raw.is_object() { return .Die("Expected object\n  at [\"arguments\"]") }
+    }
+    if c.tag == "mcpApps.updateModelContext" {
+        if i.defined("content") && !i.get("content").is_null() && !i.get("content").raw.is_array() { return .Die("Expected array | null\n  at [\"content\"]") }
+        if i.defined("structuredContent") && !i.get("structuredContent").is_null() && !i.get("structuredContent").raw.is_object() { return .Die("Expected object | null\n  at [\"structuredContent\"]") }
+        note(i) catch { Refused { reason, thread, cause } => return .Fail(refusal(reason, thread, cause)), _ => ? }
+        return .Done
+    }
+    i.sets("tag", c.tag)
+    i.sets("rid", c.rid)
+    i.seti("slot", c.slot.to_i64())
+    t3.jobs.Jobs.start("apps.request", i.json())
+    .Stream
+}
+
+priv fn request(arg: str) needs { t3.World } {
+    let i = t3.js(arg)
+    let reply: t3.rpc.Reply = try { .Ok(asked(i)?) } catch {
+        Refused { reason, thread, cause } => .Fail(refusal(reason, thread, cause))
+        t3.sqlite.SqlError { message, .. } => .Fail(refusal("request-failed", i.str("threadId"), defect("Error", message)))
+    }
+    t3.rpc.answer(i.int("slot").to_u64(), i.str("rid"), move reply)
+}
+
+priv fn asked(i: t3.V) -> std.bytes.Bytes needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let thread = i.str("threadId")
+    let app = shown(i)?
+    let agent = t3.orch.one("provider_threads", "provider_thread_id", app.agent)?
+    let session = agent.str("providerSessionId")
+    if session.len == 0 || t3.jobs.Jobs.names("session:$session").len() == 0 { fail Refused { reason: "session-stopped", thread, cause: "" } }
+    if agent.str("driver") != "codex" && agent.str("driver") != "claudeAgent" { fail Refused { reason: "provider-unsupported", thread, cause: "" } }
+    let q = t3.js("{}")
+    q.set("providerThread", agent)
+    q.sets("server", app.server)
+    if i.str("tag") == "mcpApps.readResource" { q.sets("uri", i.str("uri")); return ask(session, "readResource", q, thread)?.bytes() }
+    let name = i.str("name")
+    let tools = ask(session, "listTools", q, thread)?
+    let tool = t3.js_null()
+    for n in 0..tools.len() { if tools.item(n).str("name") == name { tool = tools.item(n); break } }
+    let who = tool.get("_meta").get("ui").get_key("visibility")
+    let callable = !tool.is_null() && (!who.raw.is_array() || who.holds("app"))
+    if i.str("tag") == "mcpApps.callTool" {
+        if !callable { fail Refused { reason: "tool-not-callable", thread, cause: "" } }
+        q.sets("tool", name)
+        q.set("arguments", i.get_key("arguments"))
+        return ask(session, "callTool", q, thread)?.bytes()
+    }
+    let out = t3.js("{}")
+    out.setb("callable", callable)
+    let hints = tool.get("annotations")
+    out.setb("readOnly", hints.get("readOnlyHint").raw.as_bool() ?? false)
+    if hints.get("title").raw.is_str() { out.sets("title", hints.str("title")) }
+    if !tool.is_null() { out.set("tool", tool) }
+    out.bytes()
+}
+
+priv fn ask(session: str, op: str, input: t3.V, thread: str) -> t3.V needs { t3.World } fails { Refused } {
+    match t3.adapter.call(session, op, input.bytes().view_of()) {
+        .Ok(b) => t3.js_bytes(b.view_of())
+        .Err(b) => {
+            let e = t3.js_bytes(b.view_of())
+            let driver = e.str("driver")
+            if e.str("_tag") == "ProviderAdapterSessionStoppedError" { fail Refused { reason: "session-stopped", thread: thread.clone(), cause: defect(e.str("_tag"), "No running $driver session owns this thread.") } }
+            let cause = t3.js(defect(e.str("_tag"), "$driver provider protocol error: ${e.str("detail")}."))
+            if e.has("cause") { cause.set("cause", caused(e.get("cause"))) }
+            fail Refused { reason: "request-failed", thread: thread.clone(), cause: cause.json() }
+        }
+    }
+}
+
+/// The app an item shows. The page must come from the server and tool the item itself names.
+priv fn shown(i: t3.V) -> Shown needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let thread = i.str("threadId")
+    let item = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and turn_item_id = ?", [.Text(thread.clone()), .Text(i.str("itemId"))])?
+    let name = item.str("toolName")
+    let page = t3.js(t3.tool.compact(item.get("output").json(), name)).get("t3McpApp")
+    let server = page.str("server")
+    let tool = page.str("tool")
+    let named = server.len > 0 && (name == "$server.$tool" || name == claude_name(server, tool))
+    if item.str("type") != "dynamic_tool" || !named || !item.has("providerThreadId") { fail Refused { reason: "not-an-app", thread, cause: "" } }
+    Shown { server, tool, agent: item.str("providerThreadId") }
+}
+
+/// `server` and `tool` as Claude writes them in a tool's name.
+pub fn claude_name(server: str, tool: str) -> str {
+    let s = claude_part(server)
+    if server.starts_with("claude.ai ") {
+        while s.contains("__") { s = s.replace("__", "_") }
+        if s.starts_with("_") { s = s[t3.cut.at(s, 1)..s.len].clone() }
+        if s.ends_with("_") { s = s[0..t3.cut.at(s, t3.cut.less(s.len, 1))].clone() }
+    }
+    "mcp__${s}__${claude_part(tool)}"
+}
+
+priv fn claude_part(s: str) -> str { plain(s, "_-") }
+
+/// `s` with every character but ASCII letters, digits and those of `more` as "_".
+priv fn plain(s: str, more: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        if std.text.is_ascii_alnum(c) || std.bytes.find_byte_opt(std.bytes.of_str(more), c) is .Some(_) { out.push_byte(c) }
+        else if c & 192 != 128 { out.push_str(if c >= 240 { "__" } else { "_" }) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Keeps what an app wants the agent to know until the thread's next prompt.
+priv fn note(i: t3.V) needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let thread = i.str("threadId")
+    let item = i.str("itemId")
+    let to = i.str("conversationThreadId")
+    let app = shown(i)?
+    // A fork shows its parent's apps, so the note may be for any thread forked from the app's own.
+    let seen: Vec<str> = []
+    let at = to.clone()
+    while at != thread {
+        if at.len == 0 || seen.contains(at) { fail Refused { reason: "not-an-app", thread, cause: "" } }
+        let t = t3.orch.thread(at)?
+        if t.is_null() { fail Refused { reason: "request-failed", thread: to, cause: missing(at) } }
+        seen.push(at.clone())
+        at = if t.get("lineage").str("relationshipToParent") == "fork" { t.get("lineage").str("parentThreadId") } else { "" }
+    }
+    let texts: Vec<str> = []
+    let content = i.get("content")
+    for n in 0..content.len() {
+        let block = content.item(n)
+        if block.str("type") != "text" || !block.get("text").raw.is_str() { fail Refused { reason: "unsupported-content", thread, cause: "" } }
+        texts.push(block.str("text"))
+    }
+    if !i.get("structuredContent").is_null() { texts.push(i.get("structuredContent").json()) }
+    let text = std.text.join(texts, "\n")
+    if text.len > NOTE_BYTES { fail Refused { reason: "request-failed", thread, cause: defect("Error", "Model context is too large.") } }
+    if text.trim().len == 0 {
+        t3.store.tx(|db| { let _ = db.exec("delete from mcp_app_model_context where thread_id = ? and item_id = ?", [.Text(to.clone()), .Text(item.clone())])? })?
+        return
+    }
+    let now = t3.core.now_iso()
+    t3.store.tx(|db| {
+        let _ = db.exec("insert into mcp_app_model_context (thread_id, item_id, server, tool, text, updated_at) values (?, ?, ?, ?, ?, ?) on conflict(thread_id, item_id) do update set text = excluded.text, updated_at = excluded.updated_at", [.Text(to.clone()), .Text(item.clone()), .Text(app.server.clone()), .Text(app.tool.clone()), .Text(text.clone()), .Text(now.clone())])?
+    })?
+}
+
+/// Gives a turn's or steer's input what the thread's apps noted for the agent. A failed read adds none.
+pub fn add_notes(mut input: t3.V, thread: str) needs { t3.World } {
+    let notes: Option<str> = try for_provider(thread)
+    if notes is .Some(n) { if n != "[]" { input.set("appContext", t3.js(n)) } }
+}
+
+/// A thread's notes as the `appContext` of a turn or a steer: `[{key, text, updatedAt}]`.
+/// They reach forks of the app's thread, and end with a rollback or a cleared conversation.
+pub fn for_provider(thread: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out = t3.js("[]")
+    for e in t3.orch.rows(NOTES, [.Text(thread.clone()), .Text(thread.clone())])? {
+        // Codex wraps the note in a tag of this name, which other characters would break.
+        let v = t3.js("{}")
+        v.sets("key", "mcp_app_${plain(e.str("itemId"), "_.-")}")
+        v.set("text", e.get_key("text"))
+        v.set("updatedAt", e.get_key("updatedAt"))
+        out.push(v)
+    }
+    out.json()
+}
+
+const NOTES: str = "with boundary as (
+  select coalesce(max(b.ordinal), 0) as min_ordinal from orchestration_v2_projection_runs as b
+  where b.thread_id = ? and json_valid(b.payload_json) and json_extract(b.payload_json, '$$.freshContext') = 1
+    and b.status not in ('queued', 'rolled_back')
+    and not (b.status = 'cancelled' and json_extract(b.payload_json, '$$.startedAt') is null and json_extract(b.payload_json, '$$.restartContinuationOfRunId') is null)
+    and (case
+      when exists (select 1 from orchestration_v2_projection_turn_items as own where own.thread_id = b.thread_id and own.type = 'user_message' and own.run_id = b.run_id)
+      then (select json_extract(ti.payload_json, '$$.scheduledTaskId') from orchestration_v2_projection_turn_items as ti
+            where ti.thread_id = b.thread_id and ti.type = 'user_message' and ti.run_id = b.run_id order by ti.ordinal limit 1)
+      else (select json_extract(ti.payload_json, '$$.scheduledTaskId') from orchestration_v2_projection_turn_items as ti
+            where ti.thread_id = b.thread_id and ti.type = 'user_message' and json_valid(ti.payload_json)
+              and json_extract(ti.payload_json, '$$.messageId') = json_extract(b.payload_json, '$$.userMessageId') order by ti.ordinal limit 1)
+    end) is null)
+select json_object('itemId', context.item_id, 'text', context.text, 'updatedAt', context.updated_at)
+from mcp_app_model_context as context cross join boundary
+join orchestration_v2_projection_turn_items as item on item.turn_item_id = context.item_id
+left join orchestration_v2_projection_runs as run on run.run_id = item.run_id
+where context.thread_id = ?
+  and (run.status is null or run.status <> 'rolled_back' or run.thread_id <> context.thread_id)
+  and (boundary.min_ordinal = 0 or (run.thread_id = context.thread_id and run.ordinal >= boundary.min_ordinal))
+order by context.updated_at, context.item_id"
+
+priv fn missing(thread: str) -> str {
+    let v = t3.js(defect("OrchestratorProjectionError", "Failed to load orchestration projection for thread $thread."))
+    v.set("cause", t3.js(defect("ProjectionStoreThreadNotFoundError", "No orchestration projection exists for thread $thread.")))
+    v.json()
+}
+
+/// An error's cause as the client reads it: names and words, all the way down.
+priv fn caused(e: t3.V) -> t3.V {
+    if e.raw.is_str() { return t3.js(defect("Error", e.text())) }
+    let v = t3.js(defect(e.str("_tag"), e.str("message")))
+    if e.has("cause") { v.set("cause", caused(e.get("cause"))) }
+    v
+}
+
+priv fn defect(name: str, message: str) -> str { "{\"name\":${std.json.encode(name)},\"message\":${std.json.encode(message)}}" }
+
+priv fn refusal(reason: str, thread: str, cause: str) -> std.bytes.Bytes {
+    let v = t3.js("{\"_tag\":\"McpAppRequestError\"}")
+    v.sets("threadId", thread)
+    v.sets("reason", reason)
+    if cause.len > 0 { v.set("cause", t3.js(cause)) }
+    v.bytes()
+}
+
+test "a tool's name for Claude" {
+    assert claude_name("my server", "a.b") == "mcp__my_server__a_b"
+    assert claude_name("claude.ai  Docs.", "x-1") == "mcp__claude_ai_Docs__x-1"
+}

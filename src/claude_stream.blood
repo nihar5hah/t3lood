@@ -1,0 +1,864 @@
+/// What each message of the CLI means for the turn: text, thinking, tool calls, usage, notices and the end.
+namespace t3.claude
+
+priv const RETRY_BUDGET: i64 = 600_000
+
+/// One line of the CLI's output.
+priv fn line(mut s: Sess, l: str) needs { t3.World } {
+    match text(l, "type") {
+        "control_response" => {
+            let id = text(l, "response.request_id")
+            if s.answers.contains(id) { s.answers.insert(id, raw(l, "response")) } else if s.apps.shift_remove(id) is .Some(m) { app_step(mut s, m, raw(l, "response")) }
+        }
+        "control_request" => cli_request(mut s, l),
+        "control_cancel_request" => withdraw(mut s, text(l, "request_id")),
+        "keep_alive" | "" => {}
+        _ => {
+            s.live.messages = true
+            t3.agent_log.note(s.live.thread, DRIVER, LOGGED, s.id, false, l)
+            if s.live.capturing { s.live.late.push(l.clone()) } else { message(mut s, l) }
+        }
+    }
+}
+
+priv fn message(mut s: Sess, m: str) needs { t3.World } {
+    let kind = text(m, "type")
+    let sub = text(m, "subtype")
+    if kind == "assistant" && !has(m, "parent_tool_use_id") { s.live.seen.push(text(m, "uuid")) }
+    if kind == "system" && sub == "init" && !s.live.stopping {
+        let native = text(m, "session_id")
+        if native.len > 0 && native != s.live.native { adopt(mut s, native) }
+        if !s.live.init {
+            s.live.init = true
+            s.live.apps = true
+            for a in APP_ABLE { if !holds(raw(m, "capabilities"), a) { s.live.apps = false } }
+            if text(m, "permissionMode").len > 0 { s.live.opened = text(m, "permissionMode") }
+            if s.turn.on { auto_notice(mut s) }
+        }
+        s.live.check_mcp = false
+        for v in items(raw(m, "mcp_servers")) {
+            if text(v, "status") == "connected" { t3.gateway.report(s.turn.thread, s.instance, text(v, "name"), std.json.Value.Null) }
+            if one_of(text(v, "status"), ["pending", "needs-auth", "failed"]) && !text(v, "name").starts_with("claude.ai ") { s.live.check_mcp = true }
+        }
+    }
+    if kind == "system" && (sub == "init" || sub == "status") && text(m, "permissionMode").len > 0 { s.live.mode = text(m, "permissionMode") }
+    if kind == "result" {
+        s.live.error_result = if flag(m, "is_error") || !(sub == "success") { or(text(m, "result"), join(strings(raw(m, "errors")), "\n")) } else { "" }
+    }
+    gate(mut s, m)
+}
+
+priv fn strings(v: str) -> Vec<str> { let out: Vec<str> = []; for x in items(v) { out.push(unq(x)) }; out }
+
+/// Holds frames back until the CLI shows they answer this turn's prompt.
+priv fn gate(mut s: Sess, m: str) needs { t3.World } {
+    let kind = text(m, "type")
+    if s.turn.on {
+        if kind == "stream_event" && text(m, "event.type") == "message_start" { recovered(mut s) }
+        if s.turn.steers.len() > 0 { steers_seen(mut s, m) }
+        if s.turn.on && s.turn.prompt.len == 0 && root_frame(m) { s.turn.wake = true }
+    }
+    if !s.turn.on || s.turn.prompt.len == 0 || s.turn.echoed { routed(mut s, m); return }
+    let prompt = s.turn.prompt.clone()
+    if echoed(m).contains(prompt) {
+        if s.live.echo == "unknown" || s.live.echo == "acknowledged" { s.live.echo = if kind != "result" && s.turn.gated == 0 { "early" } else { "result_only" } }
+        release_frames(mut s)
+        routed(mut s, m)
+        return
+    }
+    if kind == "command_lifecycle" && text(m, "command_uuid") == prompt {
+        if s.live.echo == "unknown" { s.live.echo = "acknowledged" }
+        let state = text(m, "state")
+        if state == "started" { s.turn.begun = true }
+        if state == "completed" && !s.turn.begun {
+            finish(mut s, End { status: "failed", failure: failure("provider_error", "Claude acknowledged the message but never started a turn for it.", "", "", "") })
+            return
+        }
+    }
+    let gated = kind == "result" || (one_of(kind, ["assistant", "user", "stream_event"]) && !has(m, "parent_tool_use_id"))
+    if !gated {
+        if s.turn.held_frames.len() > 0 && touches_held(s.turn.held_frames, m) { s.turn.held_frames.push(m.clone()) } else { routed(mut s, m) }
+        return
+    }
+    s.turn.gated += 1
+    if kind == "result" && other_turn(s, m) {
+        let held = s.turn.held_frames.clone()
+        s.turn.gated = 0
+        if (num(m, "num_turns") ?? 0) == 0 { return }
+        s.turn.held_frames = Vec.new()
+        if s.live.echo == "early" { for f in held { buffer_wake(mut s, f) }; buffer_wake(mut s, m) } else if note_result(m) { s.reports = Map.new() }
+        return
+    }
+    if s.live.echo != "early" { routed(mut s, m); return }
+    if kind != "result" { s.turn.held_frames.push(m.clone()); return }
+    release_frames(mut s)
+    routed(mut s, m)
+}
+
+priv fn other_turn(s: Sess, m: str) -> bool {
+    let ids = echoed(m)
+    if ids.len() > 0 {
+        for i in ids { if i == s.turn.prompt || s.turn.steer_ids.contains(i) { return false } }
+        return true
+    }
+    s.live.echo != "unknown" && has(m, "origin") && text(m, "origin.kind") != "human"
+}
+
+/// Whether a frame is about a tool call that is still held back.
+priv fn touches_held(held: Vec<str>, m: str) -> bool {
+    let ids: Vec<str> = []
+    for f in held { if !has(f, "parent_tool_use_id") { for u in tool_uses(f) { ids.push(text(u, "id")) } } }
+    if ids.contains(text(m, "parent_tool_use_id")) || ids.contains(text(m, "tool_use_id")) { return true }
+    for r in results(m) { if ids.contains(text(r.result, "tool_use_id")) { return true } }
+    false
+}
+
+priv fn release_frames(mut s: Sess) needs { t3.World } {
+    s.turn.echoed = true
+    let held = s.turn.held_frames.clone()
+    s.turn.held_frames = Vec.new()
+    for f in held { routed(mut s, f) }
+}
+
+priv fn routed(mut s: Sess, m: str) needs { t3.World } { if !skill_frame(mut s, m) { passed(mut s, m) } }
+
+/// Hands on a frame, with the frames of a subagent that arrived before its start.
+priv fn passed(mut s: Sess, m: str) needs { t3.World } {
+    let started = text(m, "subtype") == "task_started"
+    if !started { for f in early_frames(mut s, m) { frame(mut s, f, true) } }
+    frame(mut s, m, false)
+    for f in early_frames(mut s, m) { frame(mut s, f, true) }
+}
+
+priv fn frame(mut s: Sess, m: str, replayed: bool) needs { t3.World } {
+    let kind = text(m, "type")
+    let sub = text(m, "subtype")
+    let parent = parent_of(m)
+    let child = text(m, "parent_tool_use_id")
+    if kind == "prompt_suggestion" { suggestion(mut s, m); return }
+    track(mut s, m)
+    if sub == "task_started" && !opaque(m) && (num(m, "spawn_depth") ?? 1) > 1 { add_id(mut s.nested, text(m, "task_id")) }
+    if kind == "rate_limit_event" { rate_limit(mut s, m); return }
+    if !s.turn.on && !about_settled(s, m) { idle(mut s, m); return }
+    if s.turn.on && kind == "user" && !has(m, "parent_tool_use_id") && s.held_notes.len() > 0 && results(m).len() > 0 {
+        // The next tool round tells Claude about everything that ended so far.
+        let turn = s.turn.id.clone()
+        s.held_notes.retain { _, h => h.turn != turn }
+    }
+    if s.turn.on {
+        let asked = (kind == "system" && sub == "status" && text(m, "status") == "requesting") || (kind == "command_lifecycle" && text(m, "state") == "started" && text(m, "command_uuid") == s.turn.prompt)
+        if asked { set_phase(mut s, ""); s.turn.asked_at = t3.core.now_ms() }
+        else if child.len == 0 && !(kind == "system" && sub.starts_with("task_") && !(sub == "task_started" && (num(m, "spawn_depth") ?? 1) <= 1)) { s.turn.asked_at = 0; set_phase(mut s, "") }
+    }
+    let pane = if kind == "system" && sub == "ui_panes" { text(m, "focus_requested.plugin") } else { "" }
+    if pane.len > 0 && s.turn.on {
+        s.live.stopping = true
+        finish(mut s, End { status: "failed", failure: failure("provider_error", "The Claude Code mod \"$pane\" is waiting for input in its terminal pane, which T3 Code cannot show. Disable the mod for sessions run from T3 Code, or run the task in the Claude Code terminal.", "claude_mod_ui_unsupported", "", "") })
+        close_cli(mut s)
+        return
+    }
+    let goal = s.goals.lookup(s.live.native) ?? "null"
+    let feedback = hook_feedback(m)
+    let new_goal = next_goal(goal, m)
+    if kind == "user" && feedback.len > 0 && new_goal.len == 0 { hook_notice(mut s, m, feedback) }
+    if flag_goal(goal, m) { s.turn.goal_checked = true }
+    if kind == "system" && sub == "notification" && text(m, "key") == "stop-hook-block-cap" { s.turn.goal_checked = false }
+    if new_goal.len > 0 && new_goal != goal {
+        s.goals.insert(s.live.native.clone(), new_goal.clone())
+        let native = s.live.native.clone()
+        report_thread(mut s, native, [("goal", new_goal), ("updatedAt", now_q())], [])
+    }
+    if kind == "stream_event" { if child.len == 0 { stream(mut s, raw(m, "event")) }; return }
+    if kind == "result" { s.turn.abandoned = Vec.new() }
+    let shot = Snapshot { fresh: "" }
+    if kind == "assistant" && child.len == 0 && !s.turn.snapshots.contains(text(m, "uuid")) { snapshot(mut s, m, mut shot) }
+    if kind == "assistant" && !replayed && child.len == 0 { root_assistant(mut s, m) }
+    if kind == "system" && sub == "status" { if compact_status(mut s, m) { return } }
+    if kind == "conversation_reset" {
+        s.contexts.insert(s.live.native.clone(), "{}")
+        s.turn.context = ""
+        s.turn.usage = ""
+        usage_total(mut s, 0)
+        return
+    }
+    if kind == "system" && sub == "compact_boundary" { compacted(mut s, m); return }
+    if kind == "system" && (sub == "model_refusal_fallback" || (sub == "informational" && text(m, "level") != "info")) { model_notice(mut s, m, replayed); return }
+    if kind == "system" && sub == "api_retry" { retrying(mut s, m); return }
+    if kind == "assistant" && !replayed {
+        let model = text(m, "message.model")
+        if model != "<synthetic>" { recovered(mut s) }
+        if child.len == 0 && has(m, "message.usage") && model != "<synthetic>" { snapshot_usage(mut s, m) }
+        if child.len > 0 && model.len > 0 && model != "<synthetic>" { child_model(mut s, child, reported_slug(s.models, model)) }
+    }
+    if parent.len > 0 && !s.sub_of.contains(parent) { keep_frame(mut s, parent, m); return }
+    if kind == "system" && sub == "background_tasks_changed" { roster(mut s, m); return }
+    if kind == "system" && sub == "task_started" { task_started(mut s, m) }
+    if kind == "system" && sub == "session_title_changed" { s.turn.title = clean_title(text(m, "title")) }
+    if kind == "result" && sub == "success" && !flag(m, "is_error") && text(m, "local_command") == "rename" && s.turn.title.len > 0 {
+        let title = s.turn.title.clone()
+        s.turn.title = ""
+        s.titles.insert(s.live.native.clone(), title.clone())
+        if title != text(s.turn.input, "appThread.title") { emit(s.id, "app_thread.created", [("appThread", with(raw(s.turn.input, "appThread"), [("title", q(title))]))]) }
+    }
+    if kind == "system" && sub == "task_progress" { task_progress(mut s, m) }
+    if kind == "system" && sub == "task_notification" { task_ended(mut s, m) }
+    for u in tool_uses(m) { tool_used(mut s, m, u, parent) }
+    for r in results(m) { if parent != text(r.result, "tool_use_id") { tool_result(mut s, m, r, parent) } }
+    if kind == "assistant" { said(mut s, m, parent, shot); return }
+    if kind == "result" { ended(mut s, m) }
+}
+
+/// Text of a snapshot that was not streamed, and the last block that was.
+priv struct Snapshot {
+    fresh: str,
+    streamed: str = "",
+}
+
+priv fn flag_goal(goal: str, m: str) -> bool { text(goal, "status") == "active" && text(m, "type") == "assistant" && !has(m, "parent_tool_use_id") && text(m, "message.model") != "<synthetic>" }
+
+/// Claude's own title without control characters or runs of spaces.
+priv fn clean_title(t: str) -> str { squeeze(plain(t)) }
+
+// Text and thinking.
+
+priv fn bump(mut t: Turn, key: str) -> i64 { let n = t.counts.lookup(key) ?? 0; t.counts.insert(key.clone(), n + 1); n }
+
+priv fn begin_block(mut s: Sess, native: str, kind: str) needs { t3.World } {
+    if s.turn.blocks.contains(native) { return }
+    let n = ordinal(mut s.turn, native)
+    s.turn.blocks.insert(native.clone(), Block { kind: kind.clone(), at: here(s.turn), ordinal: n, started: now_q() })
+}
+
+priv fn append(mut s: Sess, native: str, delta: str) needs { t3.World } {
+    if delta.len == 0 { return }
+    s.turn.blocks.modify(native) { mut b => b.text.push(delta) }
+    if s.flush_at == 0 { s.flush_at = t3.core.now_ms() + 50 }
+}
+
+/// Reports a block's text as it stands.
+priv fn show_block(mut s: Sess, native: str, status: str) needs { t3.World } {
+    let b = s.turn.blocks.lookup(native) ?? return
+    if b.text.len == 0 && status != "cancelled" { return }
+    let live = status == "running"
+    let now = now_q()
+    let done = if live { "" } else { now.clone() }
+    if b.kind == "thinking" {
+        emit(s.id, "turn_item.updated", [("turnItem", o([("id", q(item_id(native))), ("threadId", b.at.thread.clone()), ("runId", b.at.run.clone()), ("nodeId", b.at.root.clone()), ("providerThreadId", b.at.pthread.clone()), ("providerTurnId", b.at.pturn.clone()), ("nativeItemRef", ref_of(native, "strong")), ("parentItemId", "null"), ("ordinal", "${b.ordinal}"), ("type", "\"reasoning\""), ("title", "\"Thinking\""), ("text", q(b.text)), ("streaming", yes(live)), ("status", q(status)), ("startedAt", b.started.clone()), ("completedAt", nul(done)), ("updatedAt", now)]))])
+    } else {
+        say(mut s, b.at, native, b.text, b.ordinal, status, b.started, done, b.started, false)
+        if !live && !s.turn.emitted.contains(native) { s.turn.emitted.push(native.clone()) }
+    }
+    let _ = s.turn.blocks.modify(native) { mut x => x.sent = b.text.clone(); x.done = !live }
+}
+
+/// Reports an assistant message: its node, the message and its item.
+priv fn say(mut s: Sess, at: Where, native: str, body: str, ordinal: i64, status: str, started: str, completed: str, created: str, final_answer: bool) needs { t3.World } {
+    let now = now_q()
+    let nid = q(node_id(native))
+    let mid = q(message_id(native))
+    let live = yes(completed.len == 0)
+    emit(s.id, "node.updated", [("node", node(at, native, "assistant_message", status, started, completed, ""))])
+    emit(s.id, "message.updated", [("message", o([("createdBy", "\"agent\""), ("creationSource", "\"provider\""), ("id", mid.clone()), ("threadId", at.thread.clone()), ("runId", at.run.clone()), ("nodeId", nid.clone()), ("role", "\"assistant\""), ("text", q(body)), ("attachments", "[]"), ("streaming", live.clone()), ("createdAt", created.clone()), ("updatedAt", now.clone())]))])
+    emit(s.id, "turn_item.updated", [("turnItem", with(item(at, native, nid, ordinal, status, "", started, completed, now, "strong", "assistant_message"), [("messageId", mid), ("text", q(body)), ("streaming", live), ("phase", if final_answer { "\"final_answer\"" } else { "" })]))])
+}
+
+/// Reports the text that has grown since the last time.
+priv fn flush_text(mut s: Sess) needs { t3.World } {
+    s.flush_at = 0
+    for k in s.turn.blocks.keys() {
+        let b = s.turn.blocks.lookup(k) ?? continue
+        if !b.done && b.text.len > b.sent.len { show_block(mut s, k, "running") }
+    }
+}
+
+/// Ends a block with `body`, or with what was streamed. Returns the text it ended with.
+priv fn end_block(mut s: Sess, native: str, body: str) -> str needs { t3.World } {
+    let b = s.turn.blocks.lookup(native) ?? return body.clone()
+    let whole = or(body, b.text)
+    if b.done && whole == b.text { return whole }
+    s.turn.blocks.modify(native) { mut x => x.text = whole.clone() }
+    show_block(mut s, native, "completed")
+    s.turn.blocks.modify(native) { mut x => x.done = true }
+    whole
+}
+
+priv fn stream(mut s: Sess, e: str) needs { t3.World } {
+    let msg = s.turn.message.clone()
+    let index = raw(e, "index")
+    match text(e, "type") {
+        "message_start" => {
+            s.turn.message = text(e, "message.id")
+            s.turn.open = Map.new()
+            s.turn.usage_message = s.turn.message.clone()
+            s.turn.usage = or(raw(e, "message.usage"), "{}")
+            s.turn.requested_at = t3.core.now_ms()
+            usage(mut s)
+        }
+        "message_stop" => { if msg.len > 0 { s.turn.abandoned.push(msg) } }
+        "message_delta" => {
+            if s.turn.usage.len > 0 && has(e, "usage") { s.turn.usage = merge_usage(s.turn.usage, raw(e, "usage")); usage(mut s) }
+        }
+        "content_block_start" => {
+            let kind = text(e, "content_block.type")
+            if msg.len == 0 || !(kind == "thinking" || kind == "text") { return }
+            let native = "$msg:$kind:${bump(mut s.turn, "$msg:$kind")}"
+            s.turn.open.insert(index, native.clone())
+            begin_block(mut s, native, kind)
+            if kind == "text" { s.turn.reply = "" }
+            append(mut s, native, text(e, "content_block.$kind"))
+        }
+        "content_block_delta" => {
+            let kind = text(e, "delta.type")
+            let native = s.turn.open.lookup(index) ?? ""
+            if kind == "text_delta" {
+                let d = text(e, "delta.text")
+                if !blank(d) { withdraw_text(mut s, msg) }
+                append(mut s, native, d)
+            } else if kind == "thinking_delta" { append(mut s, native, text(e, "delta.thinking")) }
+        }
+        "content_block_stop" => {
+            let native = s.turn.open.shift_remove(index) ?? return
+            let _ = end_block(mut s, native, "")
+        }
+        _ => {}
+    }
+}
+
+/// Takes back the text of a message the API gave up on, once its replacement shows text.
+priv fn withdraw_text(mut s: Sess, next: str) needs { t3.World } {
+    let dead: Vec<str> = []
+    for id in s.turn.abandoned { if id != next { dead.push(id.clone()) } }
+    if dead.len() == 0 { return }
+    s.turn.abandoned = Vec.new()
+    for id in dead {
+        let shown = s.turn.counts.lookup("$id:text:shot") ?? 0
+        let prefix = "$id:text:"
+        for k in s.turn.blocks.keys() {
+            if !k.starts_with(prefix) { continue }
+            let n = std.text.parse_u64(k[t3.cut.at(k, prefix.len)..k.len]) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+            if n.to_i64() < shown { continue }
+            s.turn.blocks.modify(k) { mut b => b.text = "" }
+            show_block(mut s, k, "cancelled")
+            let _ = s.turn.blocks.shift_remove(k)
+        }
+    }
+}
+
+/// An assistant message in full: ends what was streamed and collects what was not.
+priv fn snapshot(mut s: Sess, m: str, mut shot: Snapshot) needs { t3.World } {
+    s.turn.snapshots.push(text(m, "uuid"))
+    let id = text(m, "message.id")
+    let blocks = items(raw(m, "message.content"))
+    let model = text(m, "message.model")
+    if model != "<synthetic>" { for b in blocks { if text(b, "type") == "text" && !blank(text(b, "text")) { withdraw_text(mut s, id); break } } }
+    for b in blocks {
+        let kind = text(b, "type")
+        if kind == "text" {
+            let native = "$id:text:${bump(mut s.turn, "$id:text:shot")}"
+            if s.turn.blocks.contains(native) {
+                let body = end_block(mut s, native, text(b, "text"))
+                if body.len > 0 { shot.streamed = native; s.turn.reply_text = body }
+            } else { shot.fresh.push(text(b, "text")) }
+        }
+        if kind != "thinking" {
+            let last = s.turn.last_thinking.clone()
+            s.turn.last_thinking = ""
+            if kind == "tool_use" && last.starts_with("$id:") && s.turn.thinking_follows && !blank(s.turn.thinking_text) && updates_as_thinking(model) {
+                let body = s.turn.thinking_text.clone()
+                let _ = say_once(mut s, last, body)
+            }
+            continue
+        }
+        let native = "$id:thinking:${bump(mut s.turn, "$id:thinking:shot")}"
+        begin_block(mut s, native, "thinking")
+        let body = end_block(mut s, native, text(b, "thinking"))
+        s.turn.thinking_follows = s.turn.last_thinking.starts_with("$id:")
+        s.turn.last_thinking = native
+        s.turn.thinking_text = body
+    }
+    if shot.streamed.len > 0 && shot.fresh.len == 0 { s.turn.emitted.push(text(m, "uuid")) }
+}
+
+/// Reports a whole message once; "" when it was already reported.
+priv fn say_once(mut s: Sess, native: str, body: str) -> str needs { t3.World } {
+    if s.turn.emitted.contains(native) { return "" }
+    s.turn.emitted.push(native.clone())
+    let now = now_q()
+    let at = here(s.turn)
+    let n = ordinal(mut s.turn, native)
+    say(mut s, at, native, body, n, "completed", now, now, now, false)
+    now
+}
+
+priv fn root_assistant(mut s: Sess, m: str) needs { t3.World } {
+    let model = text(m, "message.model")
+    if model.len > 0 && model != "<synthetic>" {
+        if !s.turn.models.contains(model) { s.turn.models.push(model.clone()) }
+        s.turn.model = reported_slug(s.models, model)
+    }
+    s.turn.cursor = text(m, "uuid")
+    let err = text(m, "error")
+    s.turn.assistant_limit = if err == "rate_limit" { "{}" } else { "" }
+    let info = raw(m, "api_error_params.rate_limit_info")
+    if err == "rate_limit" && text(info, "status") == "rejected" && !overage(info) {
+        s.turn.assistant_limit = o([("type", q(or(text(info, "rateLimitType"), "unknown"))), ("resetAt", qn(reset_at(raw(info, "resetsAt"))))])
+    }
+    if err == "authentication_failed" { s.turn.auth_failed = true }
+}
+
+/// The rest of an assistant message: what it said, once its tool calls are reported.
+priv fn said(mut s: Sess, m: str, parent: str, shot: Snapshot) needs { t3.World } {
+    let body = content_text(raw(m, "message.content"))
+    let id = text(m, "uuid")
+    if parent.len > 0 { child_said(mut s, m, parent, body, id); return }
+    s.turn.reply = shot.streamed.clone()
+    if s.turn.blocks.lookup(shot.streamed) is .Some(b) { s.turn.reply_started = b.started.clone() }
+    if goal_ack(m) { if body.len > 0 { s.turn.notices.push(squeeze(body)) }; return }
+    if raw(m, "local_command_source").len > 0 && text(s.turn.input, "message.text").trim() == "/compact" { return }
+    if body.len == 0 { return }
+    let show = if shot.streamed.len == 0 { body } else { shot.fresh.clone() }
+    if show.len == 0 { return }
+    let at = say_once(mut s, id, show)
+    if at.len > 0 { s.turn.reply = id; s.turn.reply_text = show; s.turn.reply_started = at }
+}
+
+/// Claude Code's own confirmation of `/goal`, which T3 shows as the thread's goal instead.
+priv fn goal_ack(m: str) -> bool {
+    let t = content_text(raw(m, "message.content"))
+    text(m, "message.model") == "<synthetic>" && (t.starts_with("Goal set: ") || t.starts_with("Goal cleared: "))
+}
+
+/// Reports the last reply again as the answer the turn ended with.
+priv fn final_answer(mut s: Sess) needs { t3.World } {
+    if s.turn.reply.len == 0 { return }
+    let native = s.turn.reply.clone()
+    let at = here(s.turn)
+    let n = ordinal(mut s.turn, native)
+    say(mut s, at, native, s.turn.reply_text.clone(), n, "completed", s.turn.reply_started.clone(), now_q(), s.turn.reply_started.clone(), true)
+}
+
+priv fn hook_notice(mut s: Sess, m: str, feedback: str) needs { t3.World } {
+    final_answer(mut s)
+    let native = or(text(m, "uuid"), "stop-hook:${s.turn.id}:${s.turn.ordinals.len()}")
+    let now = now_q()
+    let at = here(s.turn)
+    let n = ordinal(mut s.turn, native)
+    let title = "Stop hook asked Claude to continue"
+    emit(s.id, "turn_item.updated", [("turnItem", with(item(at, native, at.root, n, "completed", title, now, now, now, if has(m, "uuid") { "strong" } else { "weak" }, "notification"), [("source", "{\"kind\":\"system\"}"), ("outcome", "\"updated\""), ("summary", q(title)), ("detail", q(feedback.trim()))]))])
+}
+
+// Usage, compaction and notices.
+
+/// Reports how full the context is, from the usage of the message being written.
+priv fn usage(mut s: Sess) needs { t3.World } {
+    let u = s.turn.usage.clone()
+    let sample = u.clone()
+    for i in items(raw(u, "iterations")) { if text(i, "type") == "message" { sample = i.clone() } }
+    let input = input_tokens(sample)
+    if input <= 0 { return }
+    let output = count(sample, "output_tokens") ?? 0
+    let ttl: i64 = if (num(u, "cache_creation.ephemeral_1h_input_tokens") ?? 0) > 0 { 3_600_000 } else if (num(u, "cache_creation.ephemeral_5m_input_tokens") ?? 0) > 0 { 300_000 } else { 0 }
+    let threshold = threshold_of(s)
+    outgrown(mut s, input, input + output)
+    report_usage(mut s, [("usedTokens", "${input + output}"), ("maxTokens", max_tokens(s)), ("inputTokens", "$input"), ("cachedInputTokens", "${count(sample, "cache_read_input_tokens") ?? 0}"), ("outputTokens", "$output"), ("reasoningOutputTokens", "0"), ("promptCacheTtlMs", if ttl > 0 { "$ttl" } else { "" }), ("autoCompactThreshold", threshold), ("promptCacheExpiresAt", if ttl > 0 && s.turn.requested_at > 0 { q(t3.core.iso(s.turn.requested_at + ttl)) } else { "" })])
+}
+
+priv fn usage_total(mut s: Sess, n: i64) needs { t3.World } { let t = threshold_of(s); report_usage(mut s, [("usedTokens", "$n"), ("maxTokens", max_tokens(s)), ("autoCompactThreshold", t)]) }
+
+priv fn max_tokens(s: Sess) -> str needs { t3.World } { nul(opt(window(s))) }
+
+/// The turn's context window: the catalog's, else what Claude reported for the model.
+priv fn window(s: Sess) -> Option<i64> needs { t3.World } {
+    let sel = raw(s.turn.input, "modelSelection")
+    let n = window_of(sel, s.models)
+    if n is .Some(_) { return n }
+    let id = compile(sel, s.models).model
+    if told_window(s, id) is .Some(w) { return .Some(w) }
+    if lower(id).ends_with("[1m]") { told_window(s, id[0..t3.cut.at(id, t3.cut.less(id.len, 4))]) } else { .None }
+}
+/// The window a result reported for a model, on any session of this instance.
+priv fn told_window(s: Sess, id: str) -> Option<i64> needs { t3.World } {
+    if t3.memory.Memory.get("claude-window:${s.instance}:$id") is .Some(b) { t3.js_bytes(b.view_of()).raw.as_i64() } else { .None }
+}
+
+priv fn threshold_of(s: Sess) -> str needs { t3.World } {
+    let w = num("[${or(s.turn.compact_window, "0")}]", "0") ?? 0
+    let max = window(s) ?? w + 1
+    if w > 0 && w < max { "${w - 33000}" } else { "" }
+}
+
+priv fn report_usage(mut s: Sess, fs: [(str, str)]) needs { t3.World } {
+    let u = with(o(fs), [("updatedAt", now_q())])
+    let native = s.turn.native_turn.clone()
+    let t = with(turn_json(s.turn, "running", "", native, "strong"), [("tokenUsage", u), ("model", if s.turn.model.len > 0 { q(s.turn.model) } else { "" })])
+    emit(s.id, "provider_turn.updated", [("threadId", q(s.turn.thread)), ("providerTurn", t)])
+}
+
+priv fn snapshot_usage(mut s: Sess, m: str) needs { t3.World } {
+    let u = raw(m, "message.usage")
+    let id = text(m, "message.id")
+    if s.turn.usage_message != id { s.turn.usage_message = id; s.turn.usage = u; s.turn.requested_at = 0; usage(mut s); return }
+    if s.turn.usage.len > 0 && input_tokens(s.turn.usage) <= 0 && input_tokens(u) > 0 {
+        let a = count(u, "output_tokens") ?? 0
+        let b = count(s.turn.usage, "output_tokens") ?? 0
+        s.turn.usage = with(u, [("output_tokens", "${if a > b { a } else { b }}")])
+        usage(mut s)
+    }
+}
+
+/// A status message; `true` when nothing else reads it.
+priv fn compact_status(mut s: Sess, m: str) -> bool needs { t3.World } {
+    let outcome = text(m, "compact_result")
+    if outcome.len > 0 || (raw(m, "status") == "null" && !has(m, "permissionMode")) {
+        let failed = outcome == "failed" && !s.turn.interrupted
+        if outcome.len > 0 { s.turn.compaction_failed = if failed { o([("message", raw(m, "compact_error"))]) } else { "" } }
+        if text(s.turn.compaction, "status") == "running" {
+            let now = now_q()
+            let ok = outcome == "success"
+            s.turn.compaction = with(s.turn.compaction, [("status", if ok { "\"completed\"" } else if failed { "\"failed\"" } else { "\"interrupted\"" }), ("title", if ok { "\"Context compacted\"" } else if failed { "\"Context compaction failed\"" } else { "\"Context compaction stopped\"" }), ("summary", if failed && text(m, "compact_error").len > 0 { raw(m, "compact_error") } else { "" }), ("completedAt", now.clone()), ("updatedAt", now)])
+            emit(s.id, "turn_item.updated", [("turnItem", s.turn.compaction.clone())])
+            if !ok { s.turn.compaction = "" }
+        }
+    }
+    if text(m, "status") != "compacting" { return false }
+    if text(s.turn.compaction, "status") == "running" { return true }
+    s.turn.compaction = compaction_item(mut s, text(m, "uuid"))
+    emit(s.id, "turn_item.updated", [("turnItem", s.turn.compaction.clone())])
+    true
+}
+
+priv fn compaction_item(mut s: Sess, native: str) -> str needs { t3.World } {
+    let now = now_q()
+    let at = here(s.turn)
+    let n = ordinal(mut s.turn, native)
+    with(item(at, native, at.root, n, "running", "Compacting context", now, "", now, "strong", "compaction"), [("driver", q(DRIVER))])
+}
+
+priv fn compacted(mut s: Sess, m: str) needs { t3.World } {
+    let now = now_q()
+    let base = s.turn.compaction.clone()
+    if base.len == 0 { base = compaction_item(mut s, text(m, "uuid")) }
+    let meta = raw(m, "compact_metadata")
+    let native = s.live.native.clone()
+    if !has(meta, "preserved_segment") && !has(meta, "preserved_messages") { s.budgets.insert(native.clone(), (0, 0)) }
+    s.contexts.insert(native.clone(), "{}")
+    report_budget(mut s, native)
+    s.turn.context = ""
+    s.turn.usage = ""
+    s.fresh = ""
+    let after = num(meta, "post_tokens") ?? 0
+    s.turn.compaction_tokens = after
+    if after > 0 { usage_total(mut s, after) }
+    let ended = raw(base, "completedAt")
+    emit(s.id, "turn_item.updated", [("turnItem", with(base, [("status", "\"completed\""), ("title", "\"Context compacted\""), ("completedAt", if ended == "null" { now.clone() } else { ended }), ("updatedAt", now), ("beforeTokenCount", raw(meta, "pre_tokens")), ("afterTokenCount", if after > 0 { "$after" } else { "" })]))])
+    s.turn.compaction = ""
+}
+
+priv fn model_notice(mut s: Sess, m: str, replayed: bool) needs { t3.World } {
+    let refusal = text(m, "subtype") == "model_refusal_fallback"
+    if !replayed && !(refusal && text(m, "scope") == "local") {
+        let a = if refusal { text(m, "original_model") } else { text(m, "model_restriction.requested_model") }
+        let b = if refusal { text(m, "fallback_model") } else { text(m, "model_restriction.effective_model") }
+        let from = reported_slug(s.models, wide_off(a))
+        let to = reported_slug(s.models, wide_off(b))
+        if from.len > 0 && to.len > 0 && from != to && from == reported_slug(s.models, wide_off(s.live.choice.model)) {
+            let sel = raw(s.turn.input, "modelSelection")
+            s.live.choice = compile(with(sel, [("model", q(to))]), s.models)
+            s.live.moved = true
+            emit(s.id, "thread_model_selection.updated", [("threadId", q(s.turn.thread)), ("instanceId", raw(sel, "instanceId")), ("modelChange", o([("from", q(from)), ("to", q(to))])), ("changes", "[]")])
+        }
+    }
+    let body = text(m, "content")
+    s.turn.notices.push(body.clone())
+    if !refusal && text(m, "level") == "notice" && body.starts_with("Stop says: ") && !flag(m, "prevent_continuation") { return }
+    notice(mut s, text(m, "uuid"), "strong", body, body)
+}
+
+/// A model id without the suffix that asks for a wide context.
+priv fn wide_off(m: str) -> str { let t = m.trim(); if lower(t).ends_with("[1m]") { t[0..t3.cut.at(t, t3.cut.less(t.len, 4))].clone() } else { t.clone() } }
+
+priv fn rate_limit(mut s: Sess, m: str) needs { t3.World } {
+    let info = raw(m, "rate_limit_info")
+    if !is_obj(info) { return }
+    emit(s.id, "usage_limits.updated", [("providerInstanceId", q(s.instance)), ("rateLimitInfo", info.clone()), ("checkedAt", now_q())])
+    if !s.turn.on { buffer_wake(mut s, m); return }
+    let over = overage(info)
+    let status = text(info, "status")
+    let kind = or(text(info, "rateLimitType"), "unknown")
+    if status == "rejected" && !over {
+        s.turn.rejected.insert(kind.clone(), reset_at(raw(info, "resetsAt")))
+        let key = "$kind:${if has(info, "resetsAt") { raw(info, "resetsAt") } else { "unknown" }}"
+        if s.turn.limits.contains(key) { return }
+        s.turn.limits.push(key.clone())
+        let body = limit_notice(info, t3.core.now_ms())
+        let native = "usage-limit:${s.turn.id}:$key"
+        notice(mut s, native, "weak", body, body)
+    } else if status == "allowed" || status == "allowed_warning" || over { let _ = s.turn.rejected.shift_remove(kind) }
+}
+
+// Retries.
+
+priv fn at_least(v: Option<i64>, low: i64) -> i64 { let n = v ?? low; if n < low { low } else { n } }
+
+priv fn retrying(mut s: Sess, m: str) needs { t3.World } {
+    let now = now_q()
+    let retry = o([("attempt", "${at_least(num(m, "attempt"), 1)}"), ("maxAttempts", "${at_least(num(m, "max_retries"), 1)}"), ("retryDelayMs", "${at_least(num(m, "retry_delay_ms"), 0)}")])
+    let since = if s.turn.retry.len > 0 { raw(s.turn.retry, "startedAt") } else { now }
+    s.turn.retry = o([("failure", retry_failure(m)), ("retry", retry), ("startedAt", since)])
+    s.turn.retry_at = t3.core.now_ms()
+    retry_item(mut s, "running", "Provider retry")
+}
+
+priv fn retry_item(mut s: Sess, status: str, title: str) needs { t3.World } {
+    let native = "terminal-failure:${s.turn.id}"
+    let now = now_q()
+    let at = here(s.turn)
+    let n = ordinal(mut s.turn, native)
+    let r = s.turn.retry.clone()
+    emit(s.id, "turn_item.updated", [("turnItem", with(item(at, native, at.root, n, status, title, raw(r, "startedAt"), if status == "running" { "" } else { now.clone() }, now, "strong", "error"), [("nativeItemRef", "null"), ("failure", raw(r, "failure")), ("retry", raw(r, "retry"))]))])
+}
+
+priv fn recovered(mut s: Sess) needs { t3.World } {
+    if s.turn.retry.len == 0 { return }
+    retry_item(mut s, "completed", "Provider recovered")
+    s.turn.retry = ""
+}
+
+/// Stops a turn that waited too long for the API.
+priv fn turn_clock(mut s: Sess, now: i64) needs { t3.World } {
+    steer_clock(mut s, now)
+    if s.turn.interrupted || s.live.stopping { return }
+    let f = if s.turn.retry.len > 0 && now > s.turn.retry_at + RETRY_BUDGET { with(raw(s.turn.retry, "failure"), [("retryable", "false")]) }
+        else if s.turn.asked_at > 0 && now > s.turn.asked_at + RETRY_BUDGET { failure("transport_error", "Claude sent nothing for 10 minutes. The API or a gateway in front of it is not responding.", "claude_request_unanswered", "false", "") }
+        else { "" }
+    if f.len == 0 { return }
+    s.turn.stalled = f
+    s.turn.interrupted = true
+    let _ = control(mut s.live, "interrupt", [])
+    close_cli(mut s)
+}
+
+// The end of a turn.
+
+/// How a turn ended.
+priv struct End {
+    status: str,
+    failure: str = "",
+    result: str = "",
+    cooldown: str = "",
+    dropped: bool = false,
+}
+
+priv fn ended(mut s: Sess, m: str) needs { t3.World } {
+    let continued = s.turn.prompt.len == 0 && !flag(s.turn.input, "resume")
+    if note_result(m) && !continued && (num(m, "num_turns") ?? 0) == 0 { return }
+    if note_result(m) && !continuation(s.turn.input) { s.reports = Map.new() }
+    let sub = text(m, "subtype")
+    let words = text(m, "result")
+    let failed_result = (sub == "success" && flag(m, "is_error")) || end_status(m, "") == "failed"
+    if !(sub == "success" && text(m, "local_command") == "compact") && s.turn.emitted.len() == 0 && s.turn.fallback.len == 0 && !failed_result && words.len > 0 && !s.turn.notices.contains(words) && !s.turn.notices.contains(squeeze(words)) {
+        s.turn.fallback = words.clone()
+        s.turn.fallback_id = text(m, "uuid")
+    }
+    if s.live.check_mcp { s.live.check_mcp = false; startup_check(mut s) }
+    let fresh = false
+    for (id, v) in fields(raw(m, "modelUsage")) { if num(v, "contextWindow") is .Some(n) { if n > 0 && told_window(s, id) != .Some(n) { fresh = true; t3.memory.Memory.put("claude-window:${s.instance}:$id", t3.json.bytes("$n").view_of()) } } }
+    if fresh { if s.turn.usage.len > 0 { usage(mut s) } else if s.turn.compaction_tokens > 0 { let n = s.turn.compaction_tokens; usage_total(mut s, n) } }
+    let growth = grown(mut s, m)
+    let terminal = text(m, "terminal_reason")
+    if s.turn.held_result.len > 0 { s.turn.held_result = "" }
+    if !s.turn.interrupted && s.turn.steered && (terminal == "aborted_streaming" || terminal == "aborted_tools") {
+        if terminal == "aborted_streaming" { cut_text(mut s) }
+        s.turn.reply = ""
+        s.turn.segments.push(raw(m, "usage"))
+        if growth is .Some(g) { s.turn.segment_growth = (s.turn.segment_growth.0 + g.0, s.turn.segment_growth.1 + g.1) }
+        return
+    }
+    s.turn.steered = false
+    late_models(mut s)
+    if !continuation(s.turn.input) { absorb_wake(mut s) }
+    let blocked = s.turn.assistant_limit.len > 0
+    let api = num(m, "api_error_status")
+    let limited = !s.turn.auth_failed && (s.turn.rejected.len() > 0 || blocked) && (sub != "success" || api is .None || (api ?? 0) == 429) && (terminal.len == 0 || terminal == "api_error" || terminal == "blocking_limit")
+    let hint = if sub == "success" && (api ?? 0) == 403 { words } else if s.turn.auth_failed { signed_out(s) } else if limited { "Claude usage limit reached. Send the message again once the limit resets." } else { "" }
+    let compact_limit = limited && sub == "success" && text(m, "local_command") == "compact" && s.turn.compaction_failed.len > 0
+    let f = if s.turn.interrupted { "" }
+        else if compact_limit { failure("usage_limit", or(text(s.turn.compaction_failed, "message"), hint), "compaction_failed", "", "") }
+        else { result_failure(m, t3.core.now_ms(), hint, limited) }
+    let own_reset = if text(f, "class") == "usage_limit" { text(f, "resetAt") } else { "" }
+    let limits: Vec<(str, str)> = []
+    for (k, v) in s.turn.rejected.entries() { if !(k == "unknown" && v.len == 0 && own_reset.len > 0) { limits.push((k.clone(), v.clone())) } }
+    let named = text(s.turn.assistant_limit, "type")
+    if named.len > 0 && !s.turn.rejected.contains(named) { limits.push((named, text(s.turn.assistant_limit, "resetAt"))) }
+    if own_reset.len > 0 { limits.push((if sub == "success" && words.starts_with("API Error: Request rejected (429) · All credentials for model ") { "model" } else { "unknown" }, own_reset)) }
+    let model = ""
+    let window = ""
+    let account = ""
+    let account_known = false
+    let open_end = false
+    for (k, t) in limits {
+        if t.len == 0 { open_end = true }
+        if k == "model" || k.starts_with("seven_day_") {
+            if t.len > 0 && (model.len == 0 || later(t, model)) { model = t.clone(); window = if one_of(k, ["seven_day_opus", "seven_day_sonnet"]) { k.clone() } else { "" } }
+        } else if account.len == 0 || (t.len > 0 && later(t, account)) { account = t.clone(); account_known = true }
+    }
+    let reset = if open_end { "" } else if model.len > 0 && (account.len == 0 || later(model, account)) { model.clone() } else { account.clone() }
+    if text(f, "class") == "usage_limit" { f = with(f, [("resetAt", qn(reset))]) }
+    let status = if s.turn.interrupted { "interrupted" } else if compact_limit { "failed" } else { end_status(m, hint) }
+    if status == "completed" && f.len == 0 && s.turn.steers.len() > 0 && echoed(m).len() > 0 {
+        s.turn.held_result = m.clone()
+        s.turn.growth = growth
+        final_answer(mut s)
+        return
+    }
+    let early = status == "failed" && (num(m, "num_turns") ?? 0) == 0 && !s.live.resumed && !s.live.init
+    let cool = if model.len > 0 || (account.len > 0 && reset.len == 0) { o([("resetAt", qn(model)), ("windowId", if window.len > 0 { q(window) } else { "" }), ("accountResetAt", if account_known { qn(account) } else { "" })]) } else { "" }
+    s.turn.growth = growth
+    if early { s.live.stopping = true }
+    finish(mut s, End { status, failure: f, result: m.clone(), cooldown: cool, dropped: early })
+    if early { close_cli(mut s) }
+}
+
+priv fn later(a: str, b: str) -> bool { t3.core.parse_iso(a) > t3.core.parse_iso(b) }
+
+/// A resumed conversation's totals include its earlier turns, so the last ones outlive the session.
+priv fn ledger(native: str) -> str needs { t3.World } { if t3.memory.Memory.get("claude-ledger:$native") is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" } }
+priv fn keep_ledger(native: str, v: str) needs { t3.World } { t3.memory.Memory.put("claude-ledger:$native", t3.json.bytes(v).view_of()) }
+/// Tokens this result added to the session's totals: (input, output) outside the main model's own usage.
+priv fn grown(mut s: Sess, m: str) -> Option<(i64, i64)> needs { t3.World } {
+    if !has(m, "modelUsage") { return .None }
+    let now = model_ledger(raw(m, "modelUsage"))
+    let before = s.live.ledger.clone()
+    s.live.ledger = now.clone()
+    keep_ledger(s.live.native, now)
+    if !s.live.ledger_known { s.live.ledger_known = true; return .None }
+    ledger_growth(before, now)
+}
+
+priv fn quoted(p: str) -> str { "'${std.text.replace(p, "'", "'\\''")}'" }
+
+priv fn signed_out(s: Sess) -> str {
+    let dir = s.env.lookup("CLAUDE_CONFIG_DIR") ?? ""
+    let where_ = if dir.len > 0 { " from ${quoted(s.live.cwd)}, with CLAUDE_CONFIG_DIR set to ${quoted(dir)}" } else { "" }
+    "Claude could not authenticate. Sign in to Claude Code in this provider's settings, or run `claude auth login` on this environment's machine$where_, then start a new thread. For API-key authentication, check this instance's configured credentials."
+}
+
+/// Ends text that will not be completed.
+priv fn cut_text(mut s: Sess) needs { t3.World } {
+    s.flush_at = 0
+    for k in s.turn.blocks.keys() {
+        let b = s.turn.blocks.lookup(k) ?? continue
+        if !b.done && b.text.len > 0 { show_block(mut s, k, "interrupted") }
+    }
+}
+
+priv fn finish(mut s: Sess, asked: End) needs { t3.World } {
+    let e = asked.clone()
+    if e.status == "interrupted" && s.turn.stalled.len > 0 { e.status = "failed"; e.failure = s.turn.stalled.clone() }
+    let ok = e.status == "completed"
+    set_phase(mut s, "")
+    if ok { for k in s.turn.blocks.keys() { if s.turn.blocks.lookup(k) is .Some(b) { if !b.done { let _ = end_block(mut s, k, "") } } } } else { cut_text(mut s) }
+    s.flush_at = 0
+    let native = s.live.native.clone()
+    if ok && s.turn.context.len > 0 { s.contexts.insert(native.clone(), s.turn.context.clone()) }
+    let steers = s.turn.steers.entries()
+    s.turn.steers = Map.new()
+    for (_, st) in steers {
+        if e.status != "interrupted" && !s.live.on { continue }
+        steer_status(s, st.message, if ok { "completed" } else { "cancelled" }, "")
+    }
+    let now = now_q()
+    if text(s.turn.compaction, "status") == "running" {
+        let why = if text(e.result, "subtype") == "success" { text(e.result, "result").trim().clone() } else { "" }
+        emit(s.id, "turn_item.updated", [("turnItem", with(s.turn.compaction, [("status", if ok { "\"failed\"" } else { q(e.status) }), ("title", if ok || e.status == "failed" { "\"Context compaction failed\"" } else { "\"Context compaction stopped\"" }), ("summary", if why.len > 0 { q(why) } else { "" }), ("completedAt", now.clone()), ("updatedAt", now.clone())]))])
+    }
+    s.turn.compaction = ""
+    if !ok { stop_workflows(mut s, e.status) }
+    end_tools(mut s, if ok { "failed" } else { e.status }, ok)
+    let words = or(s.turn.earlier, s.turn.fallback)
+    if s.turn.emitted.len() == 0 && words.len > 0 {
+        let id = or(s.turn.fallback_id, "assistant:${s.turn.run}")
+        let at = here(s.turn)
+        let n = ordinal(mut s.turn, id)
+        say(mut s, at, id, words, n, "completed", s.turn.started.clone(), now.clone(), s.turn.started.clone(), false)
+    }
+    if s.turn.retry.len > 0 && e.status != "failed" { retry_item(mut s, e.status, if ok { "Provider recovered" } else { "Provider retry stopped" }) }
+    if e.status == "interrupted" && (s.live.echo == "early" || s.live.echo == "result_only") {
+        for (id, st) in steers {
+            if st.requeued { continue }
+            notice(mut s, "unread-steer:$id", "weak", "Steer delivery not confirmed", "Claude did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: \"${st.text}\"")
+        }
+    }
+    let drop = if e.dropped && !ok { "true" } else { "" }
+    let total: Option<(i64, i64)> = if s.turn.growth is .Some(g) { .Some((g.0 + s.turn.segment_growth.0, g.1 + s.turn.segment_growth.1)) } else { .None }
+    let u = turn_usage(e.result, s.turn.subagents, e.status, s.turn.segments, s.turn.models, total)
+    let cursor = s.turn.cursor.clone()
+    let place = if cursor.len > 0 { cursor.clone() } else { s.turn.native_turn.clone() }
+    emit(s.id, "provider_turn.updated", [("providerTurn", with(turn_json(s.turn, e.status, now, place, "weak"), [("model", if s.turn.model.len > 0 { q(s.turn.model) } else { "" }), ("promptDropped", drop.clone()), ("turnTokenUsage", u)]))])
+    background_after(mut s, e)
+    let goal = s.goals.lookup(native) ?? "null"
+    let terminal = text(e.result, "terminal_reason")
+    if text(goal, "status") == "active" && s.turn.goal_checked && ok && (terminal.len == 0 || terminal == "completed") && !works(s, true) {
+        goal = with(goal, [("status", "\"complete\"")])
+        s.goals.insert(native.clone(), goal.clone())
+    }
+    let head = raw(s.turn.pt, "nativeConversationHeadRef")
+    let order = "${s.turn.run_ordinal}"
+    let first = raw(s.turn.pt, "firstRunOrdinal")
+    s.threads.insert(native.clone(), s.turn.pt.clone())
+    let budget = budget_json(s, native)
+    report_thread(mut s, native, [("providerSessionId", q(s.id)), ("nativeConversationHeadRef", if (ok || cursor.len > 0) && has(s.turn.pt, "nativeConversationHeadRef") { "null" } else { or(head, "null") }), ("nativeMetadata", budget), ("goal", goal), ("firstRunOrdinal", if has(s.turn.pt, "firstRunOrdinal") { first } else { order.clone() }), ("lastRunOrdinal", order.clone()), ("pendingBackgroundTasks", background_json(s)), ("status", if ok { "\"active\"" } else { "\"idle\"" }), ("updatedAt", now.clone())], [("pendingBackgroundWork", yes(owed(s).len() > 0))])
+    let failed = e.status == "failed"
+    let spot = if failed { "${ordinal(mut s.turn, "terminal-failure:${s.turn.id}")}" } else { "" }
+    let f = if !failed { "null" } else if e.failure.len > 0 { e.failure.clone() } else { failure("provider_error", "The provider could not finish this turn. Retry the turn.", "", "", "") }
+    emit(s.id, "turn.terminal", [("providerThreadId", q(s.turn.pthread)), ("providerTurnId", q(s.turn.id)), ("runOrdinal", order), ("failureItemOrdinal", spot), ("status", q(e.status)), ("failure", f), ("modelCooldown", if failed { e.cooldown.clone() } else { "" }), ("retry", if failed { raw(s.turn.retry, "retry") } else { "" }), ("retryStartedAt", if failed { raw(s.turn.retry, "startedAt") } else { "" }), ("threadDisposition", "\"reusable\""), ("promptDropped", drop)])
+    s.turn.on = false
+    s.turn.retry = ""
+    s.settled = if ok { native.clone() } else { "" }
+    copy_plan(mut s, ok)
+    let next = s.live.pending.clone()
+    s.live.pending = .None
+    if next is .Some(sel) { if s.live.on && !s.live.stopping { let c = compile(sel, s.models); switch_to(mut s, c) } }
+}
+
+/// The CLI has ended: `<code>\n<stderr tail>`.
+priv fn exited(mut s: Sess, body: str) needs { t3.World } {
+    let nl = body.find("\n") ?? body.len
+    let code = std.text.parse_u64(body[0..t3.cut.at(body, nl)]) catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }
+    let err = if nl < body.len { cut_from(body, nl + 1) } else { "" }
+    s.live.on = false
+    end_kids(s.live.kids)
+    if s.live.closed_at == 0 { t3.child.close(s.live.stdin) }
+    let what = if code > 128 { "Claude Code process terminated by signal ${signal_name(code - 128)}" } else { "Claude Code process exited with code $code" }
+    let odd = s.live.error_result.len == 0
+    if !odd { what = "Claude Code returned an error result: ${s.live.error_result}" }
+    s.live.exit = what.clone()
+    // What is known of the end, for the turn that was under way or about to start.
+    let (tag, words) = if code == 0 { ("", "") } else { exit_words(what, s.live.error_result, err, !s.live.messages) }
+    s.live.fault = if tag.len > 0 { told(tag, words) } else if code == 0 { "" } else { q(what) }
+    if tag == "ClaudeConversationNotFoundError" { let _ = s.lost.insert(s.live.native.clone()) }
+    drop_asks(mut s)
+    app_gone(mut s)
+    end_tails(mut s)
+    let interrupted = s.live.stopping || s.turn.interrupted
+    if s.turn.on {
+        let plain = tag.len == 0 && odd && code != 0
+        let kind = if !plain { "" } else if code > 128 { "process_killed_by_signal" } else { "process_exited_nonzero" }
+        finish(mut s, End { status: if interrupted { "interrupted" } else { "failed" }, failure: if interrupted { "" } else { failure("transport_error", if plain { "$what." } else { words.clone() }, kind, "", "") }, dropped: !s.live.resumed && !s.live.init })
+    } else { background_gone(mut s, !interrupted, "") }
+    if s.phase.len == 0 { set_phase(mut s, "") }
+    end_subs(mut s, interrupted)
+}
+
+/// The error a person can act on in how Claude ended: its tag and words, or nothing.
+priv fn exit_words(what: str, result: str, err: str, early: bool) -> (str, str) {
+    if early && err.contains("--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons") { return ("ClaudeCodeRootRefusalError", "Claude Code exited before it started: --dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons") }
+    let lost = "No conversation found with session ID:"
+    if result.starts_with(lost) || result.contains("\n$lost") || (early && err.contains(lost)) { return ("ClaudeConversationNotFoundError", "Claude Code could not find this conversation to resume. Send the message again to continue in a new Claude session with this thread's history.") }
+    if !early || result.len > 0 { return ("", "") }
+    ("ClaudeCodeStartupExitError", "$what before it started. ${if err.contains("EPERM") || err.contains("Operation not permitted") { "It was denied access to a file or folder (EPERM). On macOS, allow T3 Code under System Settings > Privacy & Security > Files and Folders, or move the project out of Desktop, Documents, or Downloads, then retry the turn." } else { "Check the server logs for the provider's output, then retry the turn." }}")
+}
+
+priv fn signal_name(n: u64) -> str {
+    match n { 1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT", 4 => "SIGILL", 6 => "SIGABRT", 8 => "SIGFPE", 9 => "SIGKILL", 10 => "SIGBUS", 11 => "SIGSEGV", 13 => "SIGPIPE", 14 => "SIGALRM", 15 => "SIGTERM", _ => "$n" }
+}

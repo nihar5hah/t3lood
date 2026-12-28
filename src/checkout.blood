@@ -1,0 +1,160 @@
+/// Changes to a checkout that move its branch: create, switch, pull, init.
+namespace t3.checkout
+
+/// Refuses while a thread works in the checkout: moving its branch would move the work too.
+pub fn idle(op: str, cwd: str) needs { t3.World } fails { t3.git.Failed } {
+    let sql = "select coalesce(json_group_array(json_array(t.title, coalesce(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root))), '[]') from orchestration_v2_projection_threads t left join projection_projects p on p.project_id = t.project_id where t.deleted_at is null and json_valid(t.payload_json) and exists (select 1 from orchestration_v2_projection_runs r where r.thread_id = t.thread_id and r.status in ('preparing', 'starting', 'running', 'waiting'))"
+    let busy: Option<str> = t3.store.text(t3.store.Store.reader(), sql, []) catch { t3.sqlite.SqlError { .. } => .None }
+    let text = busy ?? "[]"
+    if text == "[]" { return }
+    let root = top(cwd)
+    let titles: Vec<str> = []
+    let doc = t3.json.bytes(text)
+    let _ = try {
+        let c = std.json.Cursor.new(doc.view_of())
+        while c.next_elem()? is .Some(row) {
+            let title = ""
+            if row.next_elem()? is .Some(e) { title = e.as_str()? }
+            let at = ""
+            if row.next_elem()? is .Some(e) { if e.kind()? is .Str { at = e.as_str()? } }
+            if at.len > 0 && top(at) == root { titles.push("'$title'") }
+        }
+    }
+    if titles.len() == 0 { return }
+    let one = titles.len() == 1
+    let names = if one { titles[0].clone() } else if titles.len() == 2 { "${titles[0]} and ${titles[1]}" } else { "${titles[0]}, ${titles[1]} and ${titles.len() - 2} more" }
+    fail t3.git.Failed { op: op.clone(), command: "git checkout", cwd: cwd.clone(), detail: "$names ${if one { "is" } else { "are" }} still working in this checkout. Wait for ${if one { "it" } else { "them" }} to finish, or use a worktree for a separate branch." }
+}
+
+/// The top folder of the checkout `cwd` is in, or `cwd` itself.
+pub fn top(cwd: str) -> str needs { t3.World } {
+    let r = t3.git.ask(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel"])
+    if r.len > 0 { r } else { t3.vcs_status.real(cwd) }
+}
+
+pub fn create_ref(cwd: str, name: str, go: bool) needs { t3.World } fails { t3.git.Failed } {
+    let _ = t3.git.run("GitVcsDriver.createRef", cwd, ["branch", "--", name.clone()], t3.git.Options { fallback: "git branch create failed" })?
+    if go { let _ = switch_ref(cwd, name)? }
+}
+
+/// Checks `name` out; a remote branch gets, or reuses, the local branch that follows it. Returns
+/// the branch, "" when HEAD is detached.
+pub fn switch_ref(cwd: str, name: str) -> str needs { t3.World } fails { t3.git.Failed } {
+    let is_local = t3.refs.has(cwd, "refs/heads/$name")
+    let is_remote = t3.refs.has(cwd, "refs/remotes/$name")
+    let args: Vec<str> = ["checkout"]
+    let new = ""
+    let far = "refs/remotes/$name"
+    if is_remote && !is_local {
+        let follows = ""
+        for l in std.text.split(t3.git.ask(cwd, ["for-each-ref", "--format=%(refname:lstrip=2)%09%(upstream)", "refs/heads"]), "\n") {
+            let f = std.text.split(l, "\t")
+            if f.len() == 2 && f[1] == far && follows.len == 0 { follows = f[0].clone() }
+        }
+        if follows.len > 0 { args.push(follows) } else {
+            let own = if t3.refs.split_remote(name, t3.refs.remotes(cwd)) is .Some((_, b)) { b } else { name.clone() }
+            if t3.refs.has(cwd, "refs/heads/$own") { for a in ["--track", "-b", own, far.clone()] { args.push(a.clone()) } } else {
+                new = own.clone()
+                args.push(own)
+            }
+        }
+    } else { args.push(name.clone()) }
+    t3.refs.refuse_option("GitVcsDriver.switchRef", cwd, args[args.len() - 1])?
+    if new.len > 0 {
+        let _ = t3.git.run("GitVcsDriver.switchRef.createTrackingBranch", cwd, ["branch", "--no-track", "--", new.clone(), far.clone()], t3.git.Options { fallback: "git branch create failed" })?
+        // An untracked branch of this name would make every later switch to the remote detach.
+        let t: Result<t3.git.Out, t3.git.Failed> = try track("GitVcsDriver.switchRef.trackRemote", cwd, new, far)
+        if t is .Err(e) {
+            let _ = t3.git.holds(cwd, ["update-ref", "-d", "refs/heads/$new", far])
+            fail e.clone()
+        }
+    }
+    // A stale name must not turn into a path checkout that discards local edits.
+    args.push("--")
+    let r = t3.git.run("GitVcsDriver.switchRef.checkout", cwd, args, t3.git.Options { any_exit: true, timeout_ms: 0, cut: true })?
+    if r.code != 0 {
+        let said = std.text.from_utf8_lossy(r.err.view_of())
+        fail t3.git.bad("GitVcsDriver.switchRef.checkout", cwd, args.len(), r, if said.contains("error: Your local changes to the following files would be overwritten by checkout:") { "Your local changes would be overwritten by switching branches. Commit, stash, or discard them, then switch again." } else { "git checkout failed" })
+    }
+    t3.git.ask(cwd, ["branch", "--show-current"])
+}
+
+/// Makes `branch` follow `far`, waiting out another writer of the repository's configuration.
+pub fn track(op: str, cwd: str, branch: str, far: str) -> t3.git.Out needs { t3.World } fails { t3.git.Failed } {
+    let args: Vec<str> = ["branch", "--set-upstream-to=$far", "--", branch.clone()]
+    for _ in 0..5 {
+        let r: Result<t3.git.Out, t3.git.Failed> = try t3.git.run(op, cwd, args, t3.git.Options {})
+        if r is .Err(e) { if e.reason == "config_locked" { std.sys.Clock.sleep(std.time.millis(100)); continue } }
+        return r?
+    }
+    t3.git.run(op, cwd, args, t3.git.Options {})?
+}
+
+pub fn init(cwd: str) needs { t3.World } fails { t3.git.Failed } {
+    let _ = t3.git.run("GitVcsDriver.initRepo", cwd, ["init"], t3.git.Options { fallback: "git init failed" })?
+}
+
+/// Why a fetch failed, in words that hold no address or credential; "" for no known reason.
+pub fn fetch_failure(stderr: str) -> str {
+    for raw in std.text.split(stderr, "\n") {
+        let l = std.text.ascii_lower_str(raw.trim())
+        if l.starts_with("fatal: authentication failed") || l.starts_with("fatal: could not read username") || l.starts_with("fatal: could not read password") || l.contains(": permission denied (publickey") { return "Git could not authenticate with the remote. Check Git credentials or SSH access on the server, then retry." }
+    }
+    for raw in std.text.split(stderr, "\n") {
+        let l = std.text.ascii_lower_str(raw.trim())
+        if l.contains("could not resolve host") || (l.starts_with("fatal: unable to access ") && l.contains(": failed to connect")) || (l.starts_with("ssh: connect to host ") && (l.contains("connection timed out") || l.contains("connection refused") || l.contains("network is unreachable"))) { return "Git could not reach the remote. Check the server's network connection and remote host, then retry." }
+    }
+    for raw in std.text.split(stderr, "\n") {
+        let l = std.text.ascii_lower_str(raw.trim())
+        if l.starts_with("remote: repository not found") || (l.starts_with("fatal: repository ") && l.ends_with(" not found")) || (l.starts_with("fatal: ") && l.ends_with(" does not appear to be a git repository")) { return "Git could not access the remote repository. Check the remote URL and repository permissions on the server." }
+    }
+    if ref_locked(stderr) { return "Git could not update a local reference. Another Git operation or a stale lock may be blocking the fetch; check the repository on the server, then retry." }
+    for raw in std.text.split(stderr, "\n") { if std.text.ascii_lower_str(raw.trim()).starts_with("fatal: bad object refs/") { return "Git found a broken local ref. Check the local repository on the server for a damaged or stray ref, then retry." } }
+    ""
+}
+
+priv fn ref_locked(stderr: str) -> bool {
+    for raw in std.text.split(stderr, "\n") {
+        let l = std.text.ascii_lower_str(raw.trim())
+        if l.starts_with("error: cannot lock ref") || l.starts_with("fatal: cannot lock ref") || (l.starts_with("fatal: unable to create ") && l.contains(".lock'")) || (l.starts_with("error: fetching ref ") && (l.ends_with("incorrect old value provided") || l.ends_with("reference already exists"))) { return true }
+    }
+    false
+}
+
+pub struct Pulled {
+    moved: bool,
+    branch: str,
+    upstream: str,
+}
+
+pub fn pull(cwd: str) -> Pulled needs { t3.World } fails { t3.git.Failed } {
+    let branch = t3.refs.current(cwd)
+    let no = t3.git.Failed { op: "GitVcsDriver.pullCurrentBranch", cwd: cwd.clone(), argc: 2, detail: "Cannot pull from detached HEAD." }
+    if branch.len == 0 { fail no }
+    let up = t3.git.ask(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
+    let from = t3.git.config(cwd, "branch.$branch.remote")
+    let merge = t3.git.config(cwd, "branch.$branch.merge")
+    // The remote branch may not have been fetched yet, or be gone.
+    if up.len == 0 && from.len > 0 && merge.len > 0 {
+        let name = if merge.starts_with("refs/heads/") { merge[t3.cut.at(merge, 11)..merge.len].clone() } else { merge.clone() }
+        up = if from == "." { name } else { "$from/$name" }
+    }
+    if up.len == 0 {
+        no.detail = "Current branch has no upstream configured. Push with upstream first."
+        fail no
+    }
+    let before = t3.git.ask(cwd, ["rev-parse", "HEAD"])
+    let args: Vec<str> = ["pull", "--ff-only"]
+    let o = t3.git.Options { any_exit: true, timeout_ms: 0, cut: true }
+    let r = t3.git.run("GitVcsDriver.pullCurrentBranch.pull", cwd, args, o)?
+    if r.code != 0 && ref_locked(std.text.from_utf8_lossy(r.err.view_of())) && from.len > 0 && merge.len > 0 && t3.refs.current(cwd) == branch && t3.git.ask(cwd, ["rev-parse", "HEAD"]) == before {
+        // Another branch's lock failed the whole fetch; this one's may be free.
+        for a in ["--", from, merge] { args.push(a.clone()) }
+        r = t3.git.run("GitVcsDriver.pullCurrentBranch.pull", cwd, args, o)?
+    }
+    if r.code != 0 {
+        let why = fetch_failure(std.text.from_utf8_lossy(r.err.view_of()))
+        fail t3.git.bad("GitVcsDriver.pullCurrentBranch.pull", cwd, args.len(), r, if why.len > 0 { why } else { "git pull failed" })
+    }
+    Pulled { moved: before.len == 0 || before != t3.git.ask(cwd, ["rev-parse", "HEAD"]), branch, upstream: up }
+}

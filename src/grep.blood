@@ -1,0 +1,370 @@
+/// Text search over a workspace's files, newest first, many at a time. `t3.text_index` tells which
+/// ones cannot match.
+namespace t3.grep
+
+pub struct Ask {
+    query: str,
+    limit: u64,
+    case: bool,
+    word: bool,
+    regex: bool,
+}
+
+priv const PER_FILE: u64 = 100
+/// How much of a line is shown.
+priv const LINE_MAX: u64 = 512
+/// Like the original, a search that takes longer than this answers with what it has.
+priv const TIME_MS: i64 = 250
+/// Files changed since the text index was built are always opened; past this many it is built again.
+priv const CHANGED_MAX: u64 = 400
+
+struct Range {
+    start: u64,
+    end: u64,
+}
+
+/// A word that filters files, not text: `*.ts`, `!dist`, `src/`, `{a,b}/**`.
+fn is_filter(w: str) -> bool {
+    if w.starts_with("\\") { return false }
+    let glob = is_glob(w)
+    if w.starts_with("*") {
+        if glob { return true }
+        if !w.starts_with("*.") || w.len == 2 { return false }
+        for i in 2..w.len { let c = w.byte(i); if c == 42 || c == 63 || c == 91 || c == 123 { return false } }
+        return true
+    }
+    if w.starts_with("!") {
+        let inner = w[t3.cut.at(w, 1)..w.len]
+        // All of them at once: a line of nothing else must not nest that deep.
+        let past: u64 = 0
+        while past < inner.len && inner.byte(past) == 33 { past += 1 }
+        if is_filter(inner[t3.cut.at(inner, past)..inner.len]) { return true }
+        if inner.len < 3 { return false }
+        for i in 0..inner.len { let c = inner.byte(i); if c >= 128 || word_byte(c) && c != 95 { return true } }
+        return false
+    }
+    if w.starts_with("/") { return std.text.trim_bytes(w) { c => c == 47 }.len > 0 }
+    w.ends_with("/") || w.starts_with("type:") || glob
+}
+
+fn is_glob(w: str) -> bool {
+    let open = w.find("{") ?? w.len
+    let shut = w.rfind("}") ?? 0
+    let inner = if open + 1 < shut { w[t3.cut.from(w, open + 1, shut)..t3.cut.at(w, shut)] } else { "" }
+    let letters = false
+    for i in 0..inner.len { let c = inner.byte(i) | 32; if c >= 97 && c <= 122 { letters = true } }
+    (w.contains("*") || w.contains("?") || w.contains("[") || w.contains("{")) && (w.contains("/") || (inner.contains(",") && letters))
+}
+
+fn word_byte(c: u8) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+
+/// Whether the character that starts at `i` belongs to a word.
+fn word_at(s: str, i: u64) -> bool {
+    if s.byte(i) < 128 { return word_byte(s.byte(i)) }
+    let c = std.text.decode_char(s, i).c
+    std.text.is_alphanumeric(c)
+}
+
+fn before(s: str, i: u64) -> u64 {
+    let j = i - 1
+    while j > 0 && s.byte(j) & 0xC0 == 0x80 { j -= 1 }
+    j
+}
+
+/// Whether the match has a word edge on both sides.
+pub fn whole(s: str, r: Range) -> bool {
+    if r.end <= r.start { return false }
+    let left = r.start == 0 || !word_at(s, before(s, r.start)) || !word_at(s, r.start)
+    let right = r.end >= s.len || !word_at(s, r.end) || !word_at(s, before(s, r.end))
+    left && right
+}
+
+/// Every place `needle` occurs in `line`, also where two overlap. Without `case` it is in lower case.
+pub fn places(line: [u8], needle: str, case: bool) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let at: u64 = 0
+    while seek(line, std.bytes.of_str(needle), at, case) is .Some(i) { out.push(Range { start: i, end: i + needle.len }); at = i + 1 }
+    out
+}
+
+/// What every file is searched for.
+struct Plan {
+    ask: Ask,
+    needle: str,
+    /// Finds the lines; `None` for plain text.
+    regex: Option<regex.Matcher>,
+    /// The same with the edges of whole words, which is slower: tells where in a line.
+    marks: Option<regex.Matcher>,
+    files: t3.file_index.Query,
+    filtered: bool,
+}
+
+/// What one file gave: its matches as JSON with a comma before each, and whether there were more.
+struct Hits { json: std.bytes.Bytes, count: u64, capped: bool }
+
+/// Where `needle`, which is in lower case, starts in `v` at or after `at`, whatever case it has there.
+pub fn seek(v: [u8], needle: [u8], at: u64, case: bool) -> Option<u64> {
+    let n = needle.len
+    if n == 0 || v.len < n { return .None }
+    let last = v.len - n
+    let first = std.simd.u8x16.splat(needle[0])
+    let end = std.simd.u8x16.splat(needle[n - 1])
+    let i = at
+    while i <= last {
+        if i + n + 15 <= v.len {
+            let a = std.simd.u8x16.load(v, i)
+            let b = std.simd.u8x16.load(v, i + n - 1)
+            if !case { a = std.simd.u8x16.to_ascii_lower(a); b = std.simd.u8x16.to_ascii_lower(b) }
+            let hit = std.simd.boolx16.bitmask((a == first) & (b == end))
+            while hit != 0 {
+                let j = i + hit.trailing_zeros().to_u64()
+                if same(v, needle, j, case) { return .Some(j) }
+                hit = hit & (hit - 1)
+            }
+            i += 16
+        } else {
+            if same(v, needle, i, case) { return .Some(i) }
+            i += 1
+        }
+    }
+    .None
+}
+
+@inline
+priv fn same(v: [u8], needle: [u8], at: u64, case: bool) -> bool {
+    for k in 0..needle.len {
+        let c = v[at + k]
+        if (if !case && c >= 65 && c <= 90 { c + 32 } else { c }) != needle[k] { return false }
+    }
+    true
+}
+
+/// Searches one file.
+fn one(root: str, doc: t3.file_index.Doc, p: Plan) -> Hits needs { t3.World } {
+    let out = Hits { json: std.bytes.Bytes.new(), count: 0, capped: false }
+    if p.filtered && !t3.file_index.passes(p.files, doc.path) { return out }
+    let body = t3.text_index.read(root, doc)
+    let v = body.view_of()
+    let line: u64 = 1
+    let counted: u64 = 0
+    let at: u64 = 0
+    while at <= v.len {
+        let i = if p.regex is .Some(m) { (m.find_bytes_at(v, at) ?? break).lo } else { seek(v, std.bytes.of_str(p.needle), at, p.ask.case) ?? break }
+        let from = i
+        while from > 0 && v[from - 1] != 10 { from -= 1 }
+        let end = i
+        while end < v.len && v[end] != 10 { end += 1 }
+        // An empty match behind the last line's end is no line.
+        if from == v.len { break }
+        at = end + 1
+        let shown = end
+        while shown > from && v[shown - 1] == 13 { shown -= 1 }
+        let line_bytes = v[from..shown]
+        let ranges = if p.marks is .Some(m) { marks(m, line_bytes) } else { places(line_bytes, p.needle, p.ask.case) }
+        if p.ask.word {
+            let text = std.text.from_utf8_lossy(line_bytes)
+            // Only well-formed text keeps its places when it is decoded.
+            if text.len == line_bytes.len { ranges = ranges.map({ r => Range { start: past(line_bytes, r.start), end: past(line_bytes, r.end) } }).filter { r => whole(text, r) } }
+            if ranges.len() == 0 { continue }
+        }
+        if out.count == PER_FILE { out.capped = true; break }
+        for k in counted..from { if v[k] == 10 { line += 1 } }
+        counted = from
+        out.count += 1
+        put(mut out.json, doc.path, line, line_bytes, ranges)
+    }
+    out
+}
+
+priv fn ascii(s: str) -> bool { std.bytes.find_non_ascii(std.bytes.of_str(s), 0, s.len) == s.len }
+
+/// Where the regex matches in a line, the first alternative first. None when it only matched together
+/// with the next line.
+priv fn marks(m: regex.Matcher, line: [u8]) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let all = regex.pike_find_all_bytes_raw(m, line)
+    for i in 0..all.len() { let r = all.get(i); out.push(Range { start: r.lo, end: r.hi }) }
+    out
+}
+
+priv fn compile(text: str, ask: Ask) -> regex.Matcher fails { regex.Refused } {
+    regex.Matcher.compile("(?m${if ask.case { "" } else { "i" }})$text", regex.CompileOptions { unicode: false, budget: .Runtime })?
+}
+
+/// A word's edge: refused only between two letters, so that punctuation at the ends of a match
+/// stays allowed.
+priv const EDGE: str = "(?:\\b|\\B(?!\\w))"
+
+/// The forms a letter takes; the original's own list, which never turns one into two.
+priv fn forms(c: str) -> Vec<str> {
+    let low = std.text.lower(c)
+    let up = std.text.upper(c)
+    if up == "Σ" { return ["Σ", "σ", "ς"] }
+    if low == "ß" { return ["ß", "ẞ"] }
+    let out: Vec<str> = [c.clone()]
+    if low != c { out.push(low.clone()) }
+    if up != c && up != low && std.text.lower(up) == low { out.push(up) }
+    out
+}
+
+/// The regex for text with letters beyond ASCII in either case, and the parts of it that have none
+/// of those letters.
+priv fn folded(s: str) -> (str, Vec<Vec<str>>) {
+    let out = ""
+    let parts: Vec<Vec<str>> = []
+    let plain = ""
+    let i: u64 = 0
+    while i < s.len {
+        let b = s.byte(i)
+        let c = s[t3.cut.from(s, i, i + (if b < 0x80 { 1u64 } else if b < 0xE0 { 2u64 } else if b < 0xF0 { 3u64 } else { 4u64 }))..t3.cut.at(s, i + (if b < 0x80 { 1u64 } else if b < 0xE0 { 2u64 } else if b < 0xF0 { 3u64 } else { 4u64 }))].clone()
+        i += c.len
+        if c.len == 1 { out = if word_byte(c.byte(0)) || c == " " { "$out$c" } else { "$out\\$c" }; plain = "$plain$c"; continue }
+        let all = forms(c)
+        if all.len() == 1 { out = "$out$c"; plain = "$plain$c"; continue }
+        out = "$out(?:${std.text.join(all, "|")})"
+        parts.push([plain])
+        plain = ""
+    }
+    parts.push([plain])
+    (out, parts)
+}
+
+/// Texts every match holds, one of each group. Case does not matter to the text index, so the
+/// pattern is read without folding, which would hide the letters.
+priv fn needed(text: str) -> Vec<Vec<str>> fails { regex.Refused } {
+    let tree = regex.parse_runtime(text)?
+    let out = tree.required_literal_sets()
+    // One of these is in every match.
+    let some = tree.info().required_literals.map({ l => l.text.clone() })
+    if some.len() > 0 { out.push(some) }
+    out
+}
+
+/// `projects.searchContents`.
+pub fn search(cwd: str, ask: Ask) -> std.bytes.Bytes needs { t3.World } fails { t3.files.Refused } {
+    let root = t3.file_list.searchable(cwd)?
+    let keep: Vec<str> = []
+    let filter: Vec<str> = []
+    // The original takes `type:` words out of the text, but they filter nothing.
+    let typed = false
+    let parts = std.text.split_whitespace(ask.query)
+    for w in parts { if parts.len() > 1 && is_filter(w) { if !w.starts_with("type:") { filter.push(w.clone()) } else { typed = true } } else { keep.push(w.clone()) } }
+    // A regex means its spaces; plain text is read as words with one space between.
+    let pattern = if filter.len() == 0 && !typed && ask.regex { ask.query.clone() } else { std.text.join(keep, " ") }
+    // `\\*.ts` looks for what would be a filter.
+    if !ask.regex && (pattern.starts_with("\\*") || pattern.starts_with("\\!") || pattern.starts_with("\\/")) { pattern = pattern[t3.cut.at(pattern, 1)..pattern.len].clone() }
+    let b = t3.json.bytes("{\"matches\":[")
+    if pattern.trim().len == 0 { b.push_str("],\"truncated\":false}"); return b }
+    let p = Plan { ask: ask.clone(), needle: if ask.case { pattern.clone() } else { std.text.ascii_lower_str(pattern) }, regex: .None, marks: .None, files: t3.file_index.filters(std.text.join(filter, " ")), filtered: filter.len() > 0 }
+    let until = t3.core.now_ms() + TIME_MS
+    let names = t3.file_index.index(root)
+    let v = names.view_of()
+    let groups: Vec<Vec<str>> = [[pattern.clone()]]
+    let problem = ""
+    // Letters beyond ASCII change their length with their case, which only the regex can follow.
+    let accents = !ask.regex && !ask.case && !ascii(pattern)
+    if accents { let f = folded(pattern); pattern = f.0.clone(); groups = f.1.clone() }
+    if ask.regex || accents {
+        try {
+            let m = compile(pattern, ask)?
+            p.marks = .Some(if ask.word { compile("$EDGE(?:$pattern)$EDGE", ask)? } else { m.clone() })
+            p.regex = .Some(m)
+            if !accents { groups = needed(pattern)? }
+            // Lines are searched one by one, so nothing holds the end of one.
+            if regex.analyze_runtime(pattern)?.literal_newline_at is .Some(_) { b.push_str("],\"truncated\":false}"); return b }
+        } catch { regex.Refused { why, .. } => { problem = "regex parse error: $why" } }
+    }
+    let fits = t3.text_index.fit(root, t3.file_index.texts(names), groups)
+    let fresh: Set<str> = Set.new()
+    if t3.memory.Memory.get("files:fresh:$root") is .Some(f) { for x in std.text.split(std.text.from_utf8_lossy(f), "\n") { fresh.insert(x.clone()) } }
+    let some: Vec<u32> = []
+    let changed: u64 = 0
+    for i in 0..t3.file_index.count(names) {
+        let n = t3.file_index.text_of(v, i)
+        if fresh.len() > 0 { if fresh.contains(t3.file_index.doc(v, i).path) { some.push(i.to_u32()); continue } }
+        if n == t3.file_index.SKIP { continue }
+        if n == t3.file_index.OPEN { changed += 1 } else if fits is .Some(f) { if f.len() > 0 && f.byte(n.to_u64() / 8) & (1u8 << (n % 8).to_u8()) == 0 { continue } }
+        some.push(i.to_u32())
+    }
+    if changed > CHANGED_MAX || t3.file_index.texts(names) == 0 { t3.text_index.start(root) }
+    let count: u64 = 0
+    let capped = false
+    let at: u64 = 0
+    // The first files usually fill a page, so more are taken at once only as the search goes on.
+    let step: u64 = 64
+    while at < some.len() && count < ask.limit && t3.core.now_ms() < until {
+        let end = std.num.min(at + step, some.len())
+        let from: Vec<u64> = []
+        let k = at
+        while k < end { from.push(k); k += 8 }
+        let done = std.tasks.par_map_dynamic(from, 1) { k =>
+            let out: Vec<Hits> = []
+            for j in k..std.num.min(k + 8, end) {
+                let doc = t3.file_index.doc(names.view_of(), some[j].to_u64())
+                // Not the text that was kept.
+                if fresh.contains(doc.path) { doc.mtime = -1 }
+                out.push(one(root, doc, p))
+            }
+            out
+        }
+        for hits in done { for h in hits {
+            if count >= ask.limit { break }
+            at += 1
+            if h.count == 0 { continue }
+            if h.capped { capped = true }
+            // Each match ends its own line of the text, so a part of them is easy to take.
+            let left = ask.limit - count
+            let w = h.json.view_of()
+            let stop: u64 = 0
+            for _ in 0..(if h.count < left { h.count } else { left }) { while w[stop] != 10 { stop += 1 }; stop += 1 }
+            b.push_bytes(w[(if count == 0 { 1u64 } else { 0 })..stop])
+            count += h.count
+        } }
+        step = std.num.min(step * 4, 4096)
+    }
+    b.push_str("],\"truncated\":${count > ask.limit || capped || at < some.len()}")
+    if problem.len > 0 { b.push_str(",\"regexFallbackError\":${t3.files.q(problem)}") }
+    b.push_str("}")
+    b
+}
+
+/// Where the letter begins that has a byte at `i`. A regex looks at bytes, so `.` matches parts of a letter.
+priv fn head(v: [u8], i: u64) -> u64 {
+    let p = i
+    while p > 0 && p < v.len && i - p < 3 && v[p] & 0xC0 == 0x80 { p -= 1 }
+    p
+}
+/// The place of a byte in the text; a letter that is cut there counts as one.
+priv fn column(v: [u8], i: u64) -> u64 {
+    let p = head(v, i)
+    t3.files.units(std.text.from_utf8_lossy(v[0..p])) + (if p < i { 1 } else { 0 })
+}
+/// The end of the letter that is cut at `i`.
+priv fn past(v: [u8], i: u64) -> u64 { let p = i; while p < v.len && v[p] & 0xC0 == 0x80 { p += 1 }; p }
+
+/// Writes one match and a newline: the line up to 512 bytes and the ranges that start in it.
+fn put(mut b: std.bytes.Bytes, path: str, number: u64, line: [u8], ranges: Vec<Range>) {
+    let text = std.text.from_utf8_lossy(line)
+    let end = text.floor_char_boundary(std.num.min(text.len, LINE_MAX))
+    b.push_byte(44)
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "path", path)
+    t3.json.kraw(mut b, "lineNumber", "$number")
+    t3.json.kstr(mut b, "lineContent", text[0..t3.cut.at(text, end)])
+    t3.json.key(mut b, "matchRanges")
+    t3.json.arr(mut b)
+    let stop = std.num.min(line.len, end)
+    let last: u64 = 0
+    let seen: u64 = 0
+    for r in ranges {
+        if r.start >= stop { break }
+        // Counted on from the match before, unless that began later.
+        let from = head(line, r.start)
+        if from >= last { seen += t3.files.units(std.text.from_utf8_lossy(line[last..from])) } else { seen = t3.files.units(std.text.from_utf8_lossy(line[0..from])) }
+        last = from
+        t3.json.raw(mut b, "{\"start\":${seen + column(line[from..line.len], r.start - from)},\"end\":${seen + column(line[from..line.len], std.num.min(r.end, stop) - from)}}")
+    }
+    t3.json.end_arr(mut b)
+    t3.json.end_obj(mut b)
+    b.push_byte(10)
+}

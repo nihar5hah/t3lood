@@ -1,0 +1,522 @@
+/// Brings the recent sessions of coding agents into a project, as threads that can go on where they ended.
+namespace t3.agent_import
+
+priv const PREFIX: str = "agent-session-import:v2"
+priv const WINDOW: i64 = 2_592_000_000
+priv const MOST: u64 = 100
+/// Bytes read in one import, and as many again unpacked from compressed transcripts.
+priv const MOST_BYTES: i64 = 4_294_967_296
+priv const CHUNK: u64 = 1_048_576
+/// A line longer than this is left out.
+// ponytail: holds a whole line in memory; one that is mostly images past this size loses its text too.
+priv const MOST_LINE: u64 = 268_435_456
+
+/// Why a session may no longer be written when its turn comes.
+priv enum Stop {
+    /// The thread is another project's, or somebody went on in it.
+    Taken,
+    /// Another thread already continues the session.
+    Owned,
+}
+
+/// `Renewed`: the thread was there and has the transcript's changes now, which counts as neither.
+priv enum Outcome { Imported, Renewed, Skipped, Nothing }
+
+/// What this import may still read.
+priv struct Left { bytes: i64 = MOST_BYTES, unpacked: i64 = MOST_BYTES, sessions: u64 = MOST }
+
+/// Reads `f` whole, or its first `most` bytes of text. `None` when it changed meanwhile, cannot be read or holds too much.
+priv fn read(f: t3.agent_sessions.File, source: str, most: Option<i64>, held: u64, mut left: Left) -> Option<t3.session_text.Snapshot> needs { t3.World } {
+    let s = t3.session_text.Snapshot { source: source.clone(), bytes: held }
+    if f.path.ends_with(".zst") {
+        let text = t3.agent_sessions.unpacked(f.path)?
+        let v = text.view_of()
+        let end = most ?? v.len.to_i64()
+        if end > v.len.to_i64() || end > left.unpacked { return .None }
+        left.unpacked -= end
+        let from: u64 = 0
+        for i in 0..end.to_u64() { if v[i] == 10 { if !s.feed(v[from..i]) { return .None }; from = i + 1 } }
+        if from < end.to_u64() { if !s.feed(v[from..end.to_u64()]) { return .None } }
+    } else {
+        let end = (most ?? f.size).to_u64()
+        if end > f.size.to_u64() { return .None }
+        let fd = std.sys.Fs.open(f.path, .ReadNonBlock) catch { std.sys.IoError { .. } => return .None }
+        let done = lines(fd, end, mut s)
+        std.sys.Fs.close_quiet(move fd)
+        if !done { return .None }
+    }
+    let after = t3.agent_sessions.file(f.path, f.instance, f.home)?
+    if t3.agent_sessions.same(f, after) { .Some(s) } else { .None }
+}
+
+priv fn lines(fd: std.os.Fd, end: u64, mut s: t3.session_text.Snapshot) -> bool needs { t3.World } {
+    let at: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    let skipping = false
+    while at < end {
+        let had = buf.len()
+        let want = if end - at < CHUNK { end - at } else { CHUNK }
+        let got: Option<u64> = try std.sys.Fs.read_at(fd, at, want, mut buf)
+        let n = got ?? 0
+        if n == 0 { return false }
+        at += n
+        let from: u64 = 0
+        for i in had..buf.len() {
+            if buf.byte(i) != 10 { continue }
+            if !skipping && !s.feed(buf.view_of()[from..i]) { return false }
+            skipping = false
+            from = i + 1
+        }
+        let rest = std.bytes.Bytes.new()
+        if buf.len() - from > MOST_LINE { skipping = true } else if !skipping { rest.push_bytes(buf.view_of()[from..buf.len()]) }
+        buf = move rest
+    }
+    skipping || buf.len() == 0 || s.feed(buf.view_of())
+}
+
+/// The rollouts of one Codex home by their id, those put away included.
+priv fn rollouts(found: t3.agent_sessions.Found, g: t3.agent_sessions.Group) -> Map<str, str> needs { t3.World } {
+    let out: Map<str, str> = Map.new()
+    let away: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${g.home}/archived_sessions")
+    for e in away ?? [] {
+        let path = "${g.home}/archived_sessions/${e.name}"
+        if e.name.starts_with("rollout-") { if t3.agent_sessions.rollout(path) is .Some((_, id)) { out.insert(id, path) } }
+    }
+    for o in found.groups {
+        if o.source != "codex" || o.instance != g.instance { continue }
+        for f in o.files { if t3.agent_sessions.rollout(f.path) is .Some((_, id)) { out.insert(id, f.path.clone()) } }
+    }
+    out
+}
+
+/// What a rewound rollout takes over from the ones before it, oldest first. `None` when one is missing.
+priv fn inherited(s: t3.session_text.Snapshot, g: t3.agent_sessions.Group, known: Map<str, str>, mut left: Left) -> Option<Vec<t3.session_text.Rec>> needs { t3.World } {
+    let out: Vec<t3.session_text.Rec> = []
+    let seen: Vec<str> = []
+    let held = s.bytes
+    let base = base_of(s.records)
+    while base is .Some((id, end)) {
+        if seen.contains(id) { return .None }
+        seen.push(id.clone())
+        let path = known.get_cloned(id)?
+        let packed = path.ends_with(".zst")
+        if end > (if packed { left.unpacked } else { left.bytes }) { return .None }
+        let f = t3.agent_sessions.file(path, g.instance, g.home)?
+        if !packed { left.bytes -= end }
+        let before = read(f, "codex", .Some(end), held, mut left)?
+        held = before.bytes
+        // The rollout's own first line names the thread; an earlier one may name what it was forked from.
+        let all: Vec<t3.session_text.Rec> = []
+        for r in before.records { if r.kind != "session_meta" { all.push(r.clone()) } }
+        for r in out { all.push(r.clone()) }
+        out = all
+        base = base_of(before.records)
+    }
+    .Some(out)
+}
+
+priv fn base_of(records: Vec<t3.session_text.Rec>) -> Option<(str, i64)> {
+    for r in records { if r.kind == "session_meta" { return if r.base_end >= 0 { .Some((r.base.clone(), r.base_end)) } else { .None } } }
+    .None
+}
+
+/// The newest name of each Codex thread, from the last MiB of its list.
+priv fn names(home: str) -> Map<str, str> needs { t3.World } {
+    let none: Map<str, str> = Map.new()
+    let path = "$home/session_index.jsonl"
+    let got: Option<std.sys.Stat> = try t3.paths.stat(path)
+    let st = got ?? return none
+    let from: u64 = if st.len > CHUNK + 1 { st.len - CHUNK - 1 } else { 0 }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => return none }
+    let b = std.bytes.Bytes.new()
+    let _ = try std.sys.Fs.read_at(fd, from, st.len - from, mut b)
+    std.sys.Fs.close_quiet(move fd)
+    let text = std.bytes.Bytes.into_str_lossy(move b)
+    t3.session_text.names(if from > 0 { text[t3.cut.at(text, (text.find("\n") ?? 0) + 1)..text.len].clone() } else { text })
+}
+
+/// The branch a linked worktree is on.
+priv fn branch(p: t3.agent_sessions.Place, dir: str) -> Option<str> needs { t3.World } {
+    let head = t3.folders.read("${p.worktree}/HEAD").trim().clone()
+    // A repository that keeps its refs in tables has only a placeholder here.
+    if head == "ref: refs/heads/.invalid" {
+        let r = t3.paths.git(dir, ["symbolic-ref", "--quiet", "HEAD"], CHUNK, 2000)
+        head = if r.code == 0 { "ref: ${std.text.from_utf8_lossy(r.out.view_of()).trim()}" } else { "" }
+    }
+    if head.starts_with("ref: refs/heads/") && head.len > 16 { .Some(head[t3.cut.at(head, 16)..head.len].clone()) } else { .None }
+}
+
+priv fn q(s: str) -> str { t3.files.q(s) }
+
+priv struct One {
+    project: str,
+    root: str,
+    thread: str,
+    source: str,
+    file: t3.agent_sessions.File,
+    talk: t3.session_text.Thread,
+    worktree: str = "",
+    branch: Option<str> = .None,
+}
+
+/// Where the agent finds the session again: Pi by its file, the others by id.
+priv fn One.native(o: One) -> str { if o.source == "pi" { o.file.path.clone() } else { o.talk.session.clone() } }
+
+/// The fields every item of a thread's history has.
+priv fn item(id: str, thread: str, ordinal: u64, at: str) -> str {
+    "\"id\":${q(id)},\"threadId\":${q(thread)},\"runId\":null,\"nodeId\":null,\"providerThreadId\":null,\"providerTurnId\":null,\"nativeItemRef\":null,\"parentItemId\":null,\"ordinal\":$ordinal,\"status\":\"completed\",\"title\":null,\"startedAt\":\"$at\",\"completedAt\":\"$at\",\"updatedAt\":\"$at\""
+}
+
+priv fn event(kind: str, o: One, at: str, id: str, payload: str) -> t3.events.Event {
+    t3.events.Event { kind: kind.clone(), thread: o.thread.clone(), at: at.clone(), id: id.clone(), payload: t3.json.bytes(payload) }
+}
+
+/// The two events of one message: itself, and its place in the history. `fresh` gives them new ids.
+priv fn said(mut out: Vec<t3.events.Event>, o: One, i: u64, fresh: bool) {
+    let m = o.talk.messages[i]
+    let n = "$i"
+    while n.len < 6 { n = "0$n" }
+    let item_id = "$PREFIX:turn-item:${o.thread}:$n"
+    let id = q("${o.thread}:$n")
+    let text = q(m.text)
+    let common = item(item_id, o.thread, i + 1, m.at)
+    if m.role == "reasoning" { out.push(event("turn-item.updated", o, m.at, if fresh { "" } else { item_id }, "{$common,\"type\":\"reasoning\",\"text\":$text,\"streaming\":false}")); return }
+    let user = m.role == "user"
+    let by = if user { "user" } else { "agent" }
+    out.push(event("message.updated", o, m.at, if fresh { "" } else { "$PREFIX:message:${o.thread}:$n" },
+        "{\"createdBy\":\"$by\",\"creationSource\":\"server\",\"id\":$id,\"threadId\":${q(o.thread)},\"runId\":null,\"nodeId\":null,\"role\":\"${m.role}\",\"text\":$text,\"attachments\":[],\"streaming\":false,\"createdAt\":\"${m.at}\",\"updatedAt\":\"${m.at}\"}"))
+    out.push(event("turn-item.updated", o, m.at, if fresh { "" } else { item_id },
+        if user { "{$common,\"createdBy\":\"user\",\"creationSource\":\"server\",\"type\":\"user_message\",\"messageId\":$id,\"inputIntent\":\"turn_start\",\"text\":$text,\"attachments\":[]}" }
+        else { "{$common,\"type\":\"assistant_message\",\"messageId\":$id,\"text\":$text,\"streaming\":false}" }))
+}
+
+/// Tells that the history starts later than the session did.
+priv fn shortened(mut out: Vec<t3.events.Event>, o: One, at: str, fresh: bool) {
+    let n = o.talk.omitted
+    if n == 0 { return }
+    let id = "$PREFIX:history-truncated:${o.thread}"
+    let text = "$n earlier ${if n == 1 { "message was" } else { "messages were" }} not imported. This thread keeps the first user message and the most recent history. The original session transcript is unchanged."
+    out.push(event("turn-item.updated", o, at, if fresh { "" } else { id }, "{${item(id, o.thread, 0, at)},\"type\":\"system_notice\",\"message\":${q(text)}}"))
+}
+
+/// The mode imported threads run in: full access, or under a policy's ceiling the project's own below it.
+priv fn mode(project: str) -> str needs { t3.World } {
+    if t3.policy.max_mode() == "" { "full-access" } else { t3.policy.clamp(t3.settings.project_value(project, "defaultRuntimeMode").as_str() ?? "full-access") }
+}
+
+/// Every event of a new imported thread, in order.
+priv fn story(o: One, mode: str) -> Vec<t3.events.Event> {
+    let t = o.talk
+    let model = if t.model != "" { t.model.clone() } else if o.source == "codex" { "gpt-6.3-astra" } else if o.source == "pi" { "default" } else { "claude-opus-5-5" }
+    let instance = q(o.file.instance)
+    let provider = "provider-thread:provider:${o.source}:provider-instance:${t3.media.component(o.file.instance)}:native-thread:${t3.media.component(o.native())}"
+    let title = if t.title.trim() == "" { "Untitled thread" } else { t.title.clone() }
+    let made = event("thread.created", o, t.created, "$PREFIX:thread:${o.thread}:created",
+        "{\"createdBy\":\"system\",\"creationSource\":\"server\",\"id\":${q(o.thread)},\"projectId\":${q(o.project)},\"title\":${q(title)},\"providerInstanceId\":$instance,\"modelSelection\":{\"instanceId\":$instance,\"model\":${q(model)}},\"runtimeMode\":\"$mode\",\"interactionMode\":\"default\",\"branch\":${if o.branch is .Some(b) { q(b) } else { "null" }},\"worktreePath\":${if o.worktree == "" { "null" } else { q(o.worktree) }},\"linkedPullRequest\":null,\"branchPullRequest\":null,\"activeProviderThreadId\":${q(provider)},\"historyOrigin\":\"v1_import\",\"lineage\":{\"parentThreadId\":null,\"relationshipToParent\":null,\"rootThreadId\":${q(o.thread)}},\"forkedFrom\":null,\"createdAt\":\"${t.created}\",\"updatedAt\":\"${t.updated}\",\"archivedAt\":null,\"settledOverride\":\"settled\",\"settledAt\":\"${t.updated}\",\"unsettledAt\":null,\"snoozedUntil\":null,\"snoozedAt\":null,\"pinnedAt\":null,\"pinOrderKey\":null,\"activeOrderKey\":null,\"lastVisitedAt\":null,\"deletedAt\":null}")
+    made.instance = .Some(o.file.instance.clone())
+    let out: Vec<t3.events.Event> = [made]
+    shortened(mut out, o, t.created, false)
+    for i in 0..t.messages.len() { said(mut out, o, i, false) }
+    let last = event("provider-thread.updated", o, t.updated, "$PREFIX:provider-thread:$provider",
+        "{\"id\":${q(provider)},\"driver\":\"${o.source}\",\"providerInstanceId\":$instance,\"providerSessionId\":null,\"appThreadId\":${q(o.thread)},\"ownerNodeId\":null,\"nativeThreadRef\":{\"driver\":\"${o.source}\",\"nativeId\":${q(o.native())},\"strength\":\"strong\"},\"nativeConversationHeadRef\":null,\"status\":\"idle\",\"firstRunOrdinal\":null,\"lastRunOrdinal\":null,\"handoffIds\":[],\"forkedFrom\":null,\"pendingBackgroundTasks\":[],\"createdAt\":\"${t.created}\",\"updatedAt\":\"${t.updated}\"}")
+    last.driver = .Some(o.source.clone())
+    last.instance = .Some(o.file.instance.clone())
+    out.push(last)
+    out
+}
+
+/// How to go on with the session; kept as it is when the thread ran since.
+priv fn resumable(o: One) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let cursor = if o.source == "claudeAgent" { "{\"threadId\":${q(o.thread)},\"resume\":${q(o.talk.session)}}" } else { "{\"threadId\":${q(o.native())}}" }
+    let args: Vec<t3.sqlite.Val> = [
+        .Text(o.thread.clone()), .Text(o.source.clone()), .Text(o.file.instance.clone()), .Text(o.talk.updated.clone()), .Text(cursor),
+        .Text("{\"cwd\":${q(if o.worktree == "" { o.root } else { o.worktree })}}"),
+        .Text(mode(o.project)),
+    ]
+    t3.store.tx({ db => let _ = db.exec("insert into provider_session_runtime (thread_id, provider_name, provider_instance_id, adapter_key, runtime_mode, status, last_seen_at, resume_cursor_json, runtime_payload_json) values (?1, ?2, ?3, ?2, ?7, 'stopped', ?4, ?5, ?6) on conflict (thread_id) do nothing", args)? })?
+}
+
+/// Notes a transcript as imported into `thread`, in place of what was noted about the same file.
+priv fn noted(thread: str, source: str, session: str, f: t3.agent_sessions.File) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let made = if f.made is .Some(ms) { "$ms" } else { "null" }
+    let row = "{\"provider\":\"$source\",\"providerInstanceId\":${q(f.instance)},\"providerSessionId\":${q(session)},\"filePath\":${q(f.path)},\"size\":${f.size},\"mtimeMs\":${f.modified},\"device\":${f.device},\"inode\":\"${f.inode}\",\"birthtimeMs\":$made}"
+    let args: Vec<t3.sqlite.Val> = [.Text(thread.clone()), .Text(row)]
+    t3.store.tx({ db => let _ = db.exec(NOTE, args)? })?
+}
+
+priv const NOTE: str = """
+    with now as (
+      select case when json_valid(runtime_payload_json) then case when json_type(runtime_payload_json) = 'object' then runtime_payload_json else '{}' end else '{}' end as payload
+      from provider_session_runtime where thread_id = ?1)
+    update provider_session_runtime set runtime_payload_json = (select json_set(payload, '$.importedTranscripts', json((
+      select json_group_array(json(value)) from (
+        select value from json_each(case when json_type(payload, '$.importedTranscripts') = 'array' then json_extract(payload, '$.importedTranscripts') else '[]' end)
+        where case when type = 'object' then json_extract(value, '$.providerInstanceId') is not json_extract(?2, '$.providerInstanceId')
+          or json_extract(value, '$.filePath') is not json_extract(?2, '$.filePath') else 0 end
+        union all select ?2 as value)))) from now)
+    where thread_id = ?1
+    """
+
+priv const MESSAGES: str = "select json_extract(payload_json, '$.role'), json_extract(payload_json, '$.text') from orchestration_v2_projection_messages where thread_id = ?1 order by created_at, message_id"
+priv const RUNS: str = "select count(*) from orchestration_v2_projection_runs where thread_id = ?1"
+
+priv fn stored(db: t3.sqlite.Db, thread: str) -> Vec<(str, str)> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<(str, str)> = []
+    let st = db.prepare(MESSAGES)?
+    defer st.finish()
+    st.bind_all([.Text(thread.clone())])?
+    while st.step()? { out.push((st.text(0), st.text(1))) }
+    out
+}
+
+priv fn differs(have: Vec<(str, str)>, o: One) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..o.talk.messages.len() {
+        let m = o.talk.messages[i]
+        if i >= have.len() || have[i].0 != m.role || have[i].1 != m.text { out.push(i) }
+    }
+    out
+}
+
+/// Takes the changes of a transcript into the thread it was imported as, as long as nobody went on there.
+priv fn renewed(o: One, created: str) -> Outcome needs { t3.World } fails { t3.sqlite.SqlError, Stop } {
+    let db = t3.store.Store.reader()
+    let have = stored(db, o.thread)?
+    let changed = differs(have, o)
+    let runs = t3.store.int(db, RUNS, [.Text(o.thread.clone())])?
+    if changed.len() > 0 || have.len() != o.talk.messages.len() {
+        if runs > 0 {
+            // Turns moved the messages, so only one the thread lacks counts as left out.
+            let rest = have.clone()
+            for m in o.talk.messages {
+                let i = rest.find_index({ x => x.0 == m.role && x.1 == m.text }) ?? return .Skipped
+                let _ = rest.try_remove(i)
+            }
+            return .Nothing
+        }
+        if have.len() > o.talk.messages.len() { return .Skipped }
+        let events: Vec<t3.events.Event> = []
+        shortened(mut events, o, created, true)
+        for i in changed { said(mut events, o, i, true) }
+        // ponytail: checked just before and not in the guard, which cannot fail through a call that needs `Tasks` (the compiler refuses it).
+        unchanged(t3.store.Store.reader(), o.thread, have.len())?
+        let _ = t3.events.commit(t3.events.Commit { thread: o.thread.clone(), events }, { _ => })?
+    }
+    resumable(o)?
+    noted(o.thread, o.source, o.talk.session, o.file)?
+    .Renewed
+}
+
+priv fn unchanged(db: t3.sqlite.Db, thread: str, count: u64) needs { t3.World } fails { Stop } {
+    let now: Option<Vec<(str, str)>> = try stored(db, thread)
+    let runs: Option<i64> = try t3.store.int(db, RUNS, [.Text(thread.clone())])
+    if (now ?? []).len() != count || runs != .Some(0) { fail Stop.Taken }
+}
+
+priv fn free(db: t3.sqlite.Db, o: One) needs { t3.World } fails { Stop } {
+    let there: Option<i64> = try t3.store.int(db, "select exists(select 1 from orchestration_v2_projection_threads where thread_id = ?1)", [.Text(o.thread.clone())])
+    if there != .Some(0) { fail Stop.Taken }
+    let owned: Option<i64> = try t3.store.int(db, "select exists(select 1 from orchestration_v2_projection_provider_threads where driver = ?1 and provider_instance_id = ?2 and thread_id is not ?3 and (case when json_valid(payload_json) then json_extract(payload_json, '$.nativeThreadRef.nativeId') end) = ?4)",
+        [.Text(o.source.clone()), .Text(o.file.instance.clone()), .Text(o.thread.clone()), .Text(o.native())])
+    if owned != .Some(0) { fail Stop.Owned }
+}
+
+priv fn bring(o: One) -> Outcome needs { t3.World } fails { t3.sqlite.SqlError, Stop } {
+    if o.source == "claudeAgent" {
+        // Claude resumes only by ids of this form.
+        let s = o.talk.session
+        if !t3.agent_sessions.uuid(s) || s.byte(14) < 49 || s.byte(14) > 56 || !"89abAB".contains(s[t3.cut.from(s, 19, 20)..t3.cut.at(s, 20)]) { return .Skipped }
+    }
+    let db = t3.store.Store.reader()
+    let row = t3.store.text(db, "select json_object('project', json_extract(payload_json, '$.projectId'), 'origin', json_extract(payload_json, '$.historyOrigin'), 'gone', json_extract(payload_json, '$.deletedAt') is not null, 'created', json_extract(payload_json, '$.createdAt')) from orchestration_v2_projection_threads where thread_id = ?1", [.Text(o.thread.clone())])?
+    if row is .Some(text) {
+        let made = ""
+        let there = false
+        let _ = try {
+            let c = std.json.Cursor.new(text)
+            made = c.field("created")?.as_str()?
+            there = c.field("project")?.as_str()? == o.project && c.field("origin")?.as_str()? == "v1_import" && c.field("gone")?.as_i64()? == 0
+        }
+        // ponytail: a deleted imported thread stays deleted; the original purges it and imports it again. Do that with the runs part's purge.
+        return if there { renewed(o, made)? } else { .Skipped }
+    }
+    // The fixed event ids refuse a second thread of the same id; the rest is checked just before, as in `renewed`.
+    free(t3.store.Store.reader(), o)?
+    let _ = t3.events.commit(t3.events.Commit { thread: o.thread.clone(), events: story(o, mode(o.project)) }, { _ => })?
+    resumable(o)?
+    noted(o.thread, o.source, o.talk.session, o.file)?
+    .Imported
+}
+
+/// Imports the newest sessions of the last 30 days that ran in `root` or its worktrees; how many were, and how many could not be.
+// ponytail: looks for all transcripts again; keep the last scan's when importing many projects at once feels slow.
+priv fn import(project: str, root: str) -> (i64, i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let at = t3.paths.resolve(t3.core.Cfg.get().cwd, t3.paths.expand_home(root))
+    let who = t3.agent_sessions.identity(at)
+    if t3.agent_sessions.excluded(at) { return (0, 0) }
+    // Transcripts of a deleted thread, or of one in another project, are read again.
+    let done: Vec<t3.agent_sessions.Import> = []
+    let db = t3.store.Store.reader()
+    for i in t3.agent_sessions.imports()? {
+        if t3.store.int(db, "select exists(select 1 from orchestration_v2_projection_threads where thread_id = ?1 and json_extract(payload_json, '$.projectId') = ?2 and json_extract(payload_json, '$.deletedAt') is null)", [.Text(i.thread.clone()), .Text(project.clone())])? > 0 { done.push(i.clone()) }
+    }
+    let found = t3.agent_sessions.collect(t3.agent_sessions.homes())?
+    let now = t3.core.now_ms()
+    let places: Map<str, Option<t3.agent_sessions.Place>> = Map.new()
+    let queue: Vec<(u64, t3.agent_sessions.File)> = []
+    for i in 0..found.groups.len() {
+        let dir = t3.agent_sessions.full(found.groups[i].cwd) ?? continue
+        if !belongs(dir, who, mut places) { continue }
+        for f in found.groups[i].files { if f.modified >= now - WINDOW && f.modified <= now { queue.push((i, f.clone())) } }
+    }
+    queue.sort_by({ a, b => if a.1.modified == b.1.modified { t3.paths.collate(a.1.path, b.1.path, false) } else { b.1.modified.cmp(a.1.modified) } })
+    let seen: Vec<str> = []
+    let brought: Vec<str> = []
+    let titles: Map<str, Map<str, str>> = Map.new()
+    let left = Left {}
+    let count: i64 = 0
+    let skipped: i64 = 0
+    for (i, listed) in queue {
+        let g = found.groups[i]
+        // A rewound Codex thread leaves its older rollouts behind.
+        if g.source == "codex" { if t3.agent_sessions.rollout(listed.path) is .Some((id, _)) { if seen.contains("${g.instance}\0$id") { continue } } }
+        let before = done.filter({ d => d.instance == g.instance && d.file.path == listed.path })
+        if before.len() == 0 && (left.sessions == 0 || left.bytes <= 0) { skipped += 1; continue }
+        let f = t3.agent_sessions.file(listed.path, g.instance, g.home) ?? { skipped += 1; continue }
+        f.roots = listed.roots.clone()
+        let same = before.find_index({ d => d.provider == g.source && t3.agent_sessions.same(d.file, f) })
+        if same is .Some(j) {
+            let key = "${g.instance}\0${before[j].session}"
+            if !seen.contains(key) { seen.push(key); brought.push("import:${g.instance}:${before[j].session}") }
+            continue
+        }
+        if left.sessions == 0 || f.size > left.bytes { skipped += 1; continue }
+        left.bytes -= f.size
+        let s = read(f, g.source, .None, 0, mut left) ?? { skipped += 1; continue }
+        let dir = if s.cwd == "" { "" } else { t3.agent_sessions.full(t3.agent_sessions.moved(s.cwd, f)) ?? "" }
+        if dir == "" || !belongs(dir, who, mut places) { skipped += 1; continue }
+        let records = s.all()
+        let whole = true
+        if g.source == "codex" && base_of(s.records) is .Some(_) {
+            // Without all it continues, a rollout is imported on its own.
+            if inherited(s, g, rollouts(found, g), mut left) is .Some(first) { for r in records { first.push(r.clone()) }; records = first } else { whole = false }
+        }
+        let file_name = t3.paths.base(f.path)
+        let talk = match t3.session_text.conversation(g.source, file_name[0..t3.cut.at(file_name, file_name.find(".jsonl") ?? file_name.len)].clone(), listed.modified, records, s) {
+            .Empty => { if !whole { skipped += 1 }; continue }
+            .Unusable => { skipped += 1; continue }
+            .Is(t) => t.clone()
+        }
+        left.sessions -= 1
+        if g.source == "codex" {
+            if !titles.contains(g.home) { titles.insert(g.home.clone(), names(g.home)) }
+            if (titles.get_cloned(g.home) ?? Map.new()).get_cloned(talk.session) is .Some(name) { talk.title = name }
+        }
+        let thread = "import:${g.instance}:${talk.session}"
+        let key = "${g.instance}\0${talk.session}"
+        if seen.contains(key) {
+            if brought.contains(thread) { noted(thread, g.source, talk.session, f)? }
+            continue
+        }
+        seen.push(key)
+        let one = One { project: project.clone(), root: root.clone(), thread: thread.clone(), source: g.source.clone(), file: f, talk }
+        let place = places.get_cloned(dir) ?? .None
+        if place is .Some(p) { if p.worktree != "" && t3.agent_sessions.identity(dir) != who { one.branch = branch(p, dir); one.worktree = dir.clone() } }
+        let got = bring(one) catch {
+            Stop.Owned => .Nothing
+            Stop.Taken => .Skipped
+            t3.sqlite.SqlError { .. } => .Skipped
+        }
+        match got {
+            .Imported => { count += 1; brought.push(thread) }
+            .Renewed => { brought.push(thread) }
+            .Skipped => { skipped += 1 }
+            .Nothing => {}
+        }
+    }
+    (count, skipped)
+}
+
+/// The record of a thread whose agent already holds a conversation it does not show yet; null when it needs none.
+priv fn waiting(thread: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t3.orch.thread(thread)?
+    let runs = t3.store.int(t3.store.Store.reader(), RUNS, [.Text(thread.clone())])?
+    if t.is_null() || t.has("deletedAt") || t.str("historyOrigin") == "v1_import" || runs > 0 { t3.js_null() } else { t }
+}
+
+/// Copies what the agent's own session holds into the thread that goes on with it, once (`importNativeHistory`).
+// ponytail: waits for the agent as long as its own requests may take; the original gives up after two minutes.
+pub fn native(thread: str, root: str) needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let t = waiting(thread)?
+    let home = t3.orch.row("select payload_json from orchestration_v2_projection_provider_threads where thread_id = ? and json_extract(payload_json,'$.nativeThreadRef.nativeId') is not null", [.Text(thread.clone())])?
+    if t.is_null() || home.is_null() { return }
+    let (inst, driver) = (t.str("modelSelection.instanceId"), home.str("driver"))
+    let session = t3.ids.session(inst, thread)
+    // Nobody listens to this session: it only reads.
+    t3.memory.Memory.put("session:gone:$session", [])
+    defer { let _ = t3.memory.Memory.remove("session:gone:$session") }
+    if !t3.adapter.start(driver, session) { fail t3.effects.Failed { message: "The $driver agent did not start.", tag: "ProviderAdapterOpenSessionError" } }
+    defer t3.turns.close(session)
+    let i = t3.js("{}")
+    i.sets("threadId", thread)
+    i.sets("providerSessionId", session)
+    i.sets("providerInstanceId", inst)
+    i.set("modelSelection", t.get("modelSelection"))
+    i.set("runtimePolicy", t3.turns.policy(t, if t.has("worktreePath") { t.str("worktreePath") } else { root }))
+    i.set("initialNativeThreadId", home.get("nativeThreadRef.nativeId"))
+    if home.has("nativeMetadata.itemIdentityVersion") { i.set("initialProviderItemIdentityVersion", home.get("nativeMetadata.itemIdentityVersion")) }
+    let _ = t3.turns.ask(session, "open", i)?
+    let ask = t3.js("{}")
+    ask.set("providerThread", home)
+    let got = t3.turns.ask(session, "readThreadSnapshot", ask)?
+    let words: Vec<t3.session_text.Message> = []
+    let list = got.get("messages")
+    for k in 0..list.len() {
+        let m = list.item(k)
+        if m.str("text").trim().len == 0 || !(m.str("role") is "user" | "assistant") { continue }
+        words.push(t3.session_text.Message { role: if got.get("reasoningMessageIds").holds(m.str("id")) { "reasoning" } else { m.str("role") }, text: m.str("text"), at: m.str("createdAt") })
+    }
+    // The thread is usable while its session loads.
+    let held = t3.orch.hold([thread.clone()])
+    defer t3.orch.release(held)
+    let now = waiting(thread)?
+    if now.is_null() { return }
+    let o = One { project: now.str("projectId"), root: root.clone(), thread: thread.clone(), source: driver, file: t3.agent_sessions.File { path: "", instance: inst, home: "" }, talk: t3.session_text.Thread { session: "", title: "", model: "", created: "", updated: "", messages: words, omitted: 0 } }
+    let events: Vec<t3.events.Event> = []
+    for k in 0..o.talk.messages.len() { said(mut events, o, k, false) }
+    now.sets("historyOrigin", "v1_import")
+    let done = event("thread.metadata-updated", o, t3.core.now_iso(), "$PREFIX:thread:$thread:native-history", now.json())
+    done.instance = .Some(now.str("providerInstanceId"))
+    events.push(done)
+    let _ = t3.events.commit(t3.events.Commit { thread: thread.clone(), events }, { _ => })?
+}
+
+/// Whether a folder is the project's, or a worktree of it.
+priv fn belongs(dir: str, who: str, mut places: Map<str, Option<t3.agent_sessions.Place>>) -> bool needs { t3.World } {
+    if !places.contains(dir) { places.insert(dir.clone(), t3.agent_sessions.place(dir)) }
+    if t3.agent_sessions.identity(dir) == who { return true }
+    let p = places.get_cloned(dir) ?? .None
+    if p is .Some(one) { one.key == who } else { false }
+}
+
+priv fn bare(path: str) -> str {
+    let p = path.trim().clone()
+    while p.len > 1 && p.ends_with("/") { p = p[0..t3.cut.at(p, t3.cut.less(p.len, 1))].clone() }
+    p
+}
+
+priv fn refused(tag: str, id: str) -> t3.rpc.Reply { .Fail(t3.json.bytes("{\"_tag\":\"$tag\",\"projectId\":${q(id)}}")) }
+
+pub fn rpc(p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let id = t3.files.text(p, "projectId", 1_000_000)?.trim().clone()
+    let expected = p.opt_str("expectedWorkspaceRoot")?
+    if expected is .Some(e) { if e.trim() == "" { fail t3.files.bad() } }
+    let known = t3.folders.project(id) catch { t3.sqlite.SqlError { .. } => return t3.agent_sessions.failed("read-projects") }
+    let project = known ?? return refused("AgentSessionImportProjectNotFoundError", id)
+    if expected is .Some(e) { if bare(e) != bare(project.root) { return refused("AgentSessionImportProjectChangedError", id) } }
+    // One at a time: each may hold a long history.
+    while !t3.memory.Memory.claim("agent-sessions:import", "1") { std.time.sleep(std.time.millis(100)) }
+    defer t3.memory.Memory.remove("agent-sessions:import")
+    let (count, skipped) = import(id, project.root) catch { t3.sqlite.SqlError { .. } => return t3.agent_sessions.failed("read-projects") }
+    .Ok(t3.json.bytes("{\"importedCount\":$count,\"skippedCount\":$skipped}"))
+}

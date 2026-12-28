@@ -1,0 +1,679 @@
+/// What each run of a thread did to its files: the snapshots before and after it, the diffs
+/// between them, and putting an earlier state back.
+namespace t3.turn_files
+
+/// One folder of a thread with snapshots of its own: the thread's folder or a repository inside it.
+pub struct Scope {
+    id: str,
+    thread: str,
+    cwd: str,
+    /// Folders below `cwd` that are scopes of their own.
+    exclude: Vec<str> = [],
+    /// A repository inside the workspace: its snapshots do not count as the runs' own.
+    inner: bool = false,
+}
+
+/// The provider waits for the snapshot before its turn, so that one may not take long.
+priv const FIRST_MS: i64 = 5000
+
+/// Snapshots of one folder are taken in the order asked for: a run's last files before the next run's
+/// first, and no turn overtaken by every other.
+pub fn hold(cwd: str) -> str needs { t3.World } {
+    let key = "files:$cwd"
+    let mine = t3.memory.Memory.add("files:line:$cwd", 1)
+    while t3.memory.Memory.add("files:called:$cwd", 0) + 1 < mine { std.sys.Clock.sleep(std.time.millis(5)) }
+    t3.git.lock(key)
+    let _ = t3.memory.Memory.add("files:called:$cwd", 1)
+    key
+}
+
+// How often in a row a folder was too slow to snapshot.
+priv fn slow(cwd: str) -> i64 needs { t3.World } {
+    let v = t3.memory.Memory.get("vcs:slow:$cwd") ?? return 0
+    v.len().to_i64()
+}
+
+priv fn shoot(s: t3.checkpoints.Shot) -> Option<t3.checkpoints.Range> needs { t3.World } fails { t3.git.Failed } {
+    let r: Result<Option<t3.checkpoints.Range>, t3.git.Failed> = try t3.checkpoints.capture(s)
+    let late = if r is .Err(e) { e.detail == "Git command timed out." } else { false }
+    if late {
+        let n = std.bytes.Bytes.new()
+        for _ in 0..slow(s.cwd) + 1 { n.push_byte(1) }
+        t3.memory.Memory.put("vcs:slow:${s.cwd}", n.view_of())
+    } else { let _ = t3.memory.Memory.remove("vcs:slow:${s.cwd}") }
+    if r is .Err(e) { fail e.clone() }
+    if r is .Ok(x) { x.clone() } else { .None }
+}
+
+/// Records the folder before run `ordinal + 1` starts. `source` is an earlier ordinal that still
+/// holds this state, or -1. Not for side chats: they share their parent's folder. Does nothing
+/// outside a repository. A failure must not stop the run.
+pub fn before(s: Scope, ordinal: i64, source: i64) needs { t3.World } fails { t3.git.Failed } {
+    let key = hold(s.cwd)
+    // Once the server ends, nobody waits for these files any more: the next start takes them again.
+    let r: Result<(), t3.git.Failed> = if t3.jobs.Jobs.stopped() { .Ok(()) } else { try before_held(s, ordinal, source) }
+    t3.git.unlock(key)
+    if r is .Err(e) { if e.tag != "VcsUnsupportedOperationError" { fail e.clone() } }
+}
+
+priv fn before_held(s: Scope, ordinal: i64, source: i64) needs { t3.World } fails { t3.git.Failed } {
+    if !(std.sys.Fs.exists(s.cwd) ?? false) { return }
+    let ref = t3.checkpoints.ref(s.id, ordinal)
+    let there = false
+    try { there = t3.checkpoints.has(s.cwd, ref)? } catch { t3.git.Failed { .. } => {
+        // The folder may be in no repository, which is no failure.
+        if !t3.checkpoints.is_repository(s.cwd)? { return }
+        there = t3.checkpoints.has(s.cwd, ref)?
+    } }
+    if !there && source >= 0 {
+        let c: Option<bool> = try t3.checkpoints.copy(s.cwd, t3.checkpoints.ref(s.id, source), ref)
+        there = c ?? false
+    }
+    let list: Vec<str> = []
+    // A restarted run keeps its first start, so the diff still shows what it did before.
+    let start = t3.checkpoints.start_ref(t3.checkpoints.ref(s.id, ordinal + 1))
+    if ordinal > 0 && !t3.checkpoints.has(s.cwd, start)? { list.push(start) }
+    if !there { list.push(ref) }
+    if list.len() == 0 || slow(s.cwd) >= 2 { return }
+    for r in list { let _ = shoot(t3.checkpoints.Shot { cwd: s.cwd.clone(), ref: r.clone(), exclude: s.exclude.clone(), timeout_ms: FIRST_MS })? }
+}
+
+priv struct Made {
+    run: str = "",
+    node: str,
+    ordinal: i64,
+    parent: bool = false,
+    status: str,
+    files: Vec<t3.review.FileStat> = [],
+    at: str,
+    /// Which files changed could not be read.
+    unread: bool = false,
+}
+
+priv fn record(s: Scope, m: Made) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "id", t3.checkpoints.checkpoint_id(s.id, m.ordinal))
+    t3.json.kstr(mut b, "threadId", s.thread)
+    t3.json.kstr(mut b, "scopeId", s.id)
+    t3.json.key(mut b, "runId")
+    if m.run.len > 0 { t3.json.str(mut b, m.run) } else { t3.json.null(mut b) }
+    t3.json.kstr(mut b, "nodeId", m.node)
+    t3.json.key(mut b, "parentCheckpointId")
+    if m.parent && m.ordinal > 0 { t3.json.str(mut b, t3.checkpoints.checkpoint_id(s.id, m.ordinal - 1)) } else { t3.json.null(mut b) }
+    t3.json.kint(mut b, "ordinalWithinScope", m.ordinal)
+    t3.json.key(mut b, "appRunOrdinal")
+    if m.run.len > 0 && !s.inner { t3.json.int(mut b, m.ordinal) } else { t3.json.null(mut b) }
+    t3.json.kstr(mut b, "ref", t3.checkpoints.ref(s.id, m.ordinal))
+    t3.json.kstr(mut b, "status", m.status)
+    t3.json.key(mut b, "files")
+    t3.json.arr(mut b)
+    for f in m.files {
+        t3.json.obj(mut b)
+        t3.json.kstr(mut b, "path", f.path)
+        t3.json.kstr(mut b, "kind", "modified")
+        t3.json.kint(mut b, "additions", f.added)
+        t3.json.kint(mut b, "deletions", f.removed)
+        t3.json.end_obj(mut b)
+    }
+    t3.json.end_arr(mut b)
+    t3.json.kstr(mut b, "capturedAt", m.at)
+    t3.json.end_obj(mut b)
+    b
+}
+
+priv fn probe(s: Scope) -> str needs { t3.World } {
+    let r: Option<bool> = try t3.checkpoints.is_repository(s.cwd)
+    if r is .Some(yes) { if yes { "ready" } else { "missing" } } else { "error" }
+}
+
+/// The `OrchestrationV2Checkpoint` of a state that `before` recorded, for a thread that has no
+/// record of it yet. `node` and `at` are the root node and request time of the run asking.
+/// `missing` records none without asking Git, for side chats.
+pub fn recorded(s: Scope, ordinal: i64, node: str, at: str, missing: bool) -> std.bytes.Bytes needs { t3.World } {
+    let status = if missing { "missing" } else { probe(s) }
+    if status == "ready" {
+        let r: Option<bool> = try t3.checkpoints.has(s.cwd, t3.checkpoints.ref(s.id, ordinal))
+        status = if r is .Some(yes) { if yes { "ready" } else { "missing" } } else { "error" }
+    }
+    record(s, Made { node: node.clone(), ordinal, status, at: at.clone() })
+}
+
+/// Snapshots the folder after run `ordinal` and returns its `OrchestrationV2Checkpoint` with the
+/// files the run changed. Never fails: the record's `status` says what went wrong.
+pub fn after(s: Scope, run: str, node: str, ordinal: i64, at: str, missing: bool) -> std.bytes.Bytes needs { t3.World } { record(s, made(s, run, node, ordinal, at, missing)) }
+
+priv fn made(s: Scope, run: str, node: str, ordinal: i64, at: str, missing: bool) -> Made needs { t3.World } {
+    let m = Made { run: run.clone(), node: node.clone(), ordinal, parent: true, status: if missing { "missing" } else { probe(s) }, at: at.clone() }
+    if m.status != "ready" { return m }
+    let ref = t3.checkpoints.ref(s.id, ordinal)
+    let was = t3.checkpoints.ref(s.id, if ordinal > 0 { ordinal - 1 } else { 0 })
+    let key = hold(s.cwd)
+    let r: Result<Option<t3.checkpoints.Range>, t3.git.Failed> = try shoot(t3.checkpoints.Shot {
+        cwd: s.cwd.clone(), ref: ref.clone(), exclude: s.exclude.clone(),
+        previous: if ordinal > 0 { was.clone() } else { "" },
+        start: if ordinal > 1 { t3.checkpoints.start_ref(ref) } else { "" },
+    })
+    match r {
+        .Err(e) => m.status = if e.tag == "VcsUnsupportedOperationError" { "missing" } else { "error" }
+        .Ok(x) => {
+            if x is .Some(range) {
+                if !range.unchanged {
+                    let f: Option<Vec<t3.review.FileStat>> = try t3.checkpoints.changed(t3.checkpoints.Pair { cwd: s.cwd.clone(), from: was, to: ref, exclude: s.exclude.clone(), range: x.clone() })
+                    m.unread = f is .None
+                    m.files = f ?? []
+                }
+            }
+        }
+    }
+    t3.git.unlock(key)
+    m
+}
+
+/// Everything to record once run `run` has ended: the `OrchestrationV2Checkpoint` payloads for the
+/// `checkpoint.captured` events, in the order to store them, the run's own last. Empty when the
+/// run was recorded before, was rolled back or is unknown. `exclude` is as in `Scope`.
+pub fn settle(thread: str, run: str, scope: str, exclude: Vec<str> = []) -> Vec<std.bytes.Bytes> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<std.bytes.Bytes> = []
+    let v = t3.orch.row("select json_object('n', r.ordinal, 'asked', r.requested_at, 'node', json_extract(r.payload_json,'$.rootNodeId'), 'done', json_extract(r.payload_json,'$.checkpointId') is not null or r.status = 'rolled_back', 'cwd', json_extract(s.payload_json,'$.cwd'), 'side', coalesce(json_extract(t.payload_json,'$.lineage.sideChat'),0), 'known', (select group_concat(c.ordinal_within_scope) from orchestration_v2_projection_checkpoints c where c.scope_id = s.scope_id and c.thread_id = r.thread_id and (c.status = 'ready' or (c.status in ('missing','error') and c.run_id is not null)))) from orchestration_v2_projection_runs r join orchestration_v2_projection_threads t on t.thread_id = r.thread_id join orchestration_v2_projection_checkpoint_scopes s on s.scope_id = ?3 and s.thread_id = r.thread_id where r.thread_id = ?1 and r.run_id = ?2", [.Text(thread.clone()), .Text(run.clone()), .Text(scope.clone())])?
+    if v.is_null() || v.int("done") == 1 { return out }
+    let n = v.int("n")
+    let asked = v.str("asked")
+    let node = v.str("node")
+    let side = v.int("side") == 1
+    let known = ",${v.str("known")},"
+    let s = Scope { id: scope.clone(), thread: thread.clone(), cwd: v.str("cwd"), exclude: exclude.clone() }
+    let base = if n > 0 { n - 1 } else { 0 }
+    if base != 0 && !known.contains(",0,") { out.push(recorded(s, 0, node, asked, side)) }
+    if !known.contains(",$base,") { out.push(recorded(s, base, node, asked, side)) }
+    out.push(after(s, run, node, n, t3.core.now_iso(), side))
+    out
+}
+
+// ---- Repositories inside the workspace
+
+/// A repository of a thread and the scope its snapshots are kept under.
+pub struct Inner { scope: Scope, place: t3.thread_folders.Place }
+
+/// The repositories a thread reaches now, and what the thread's own folder leaves out for them.
+/// `None` when they cannot be told: the project is gone.
+pub fn inner(root: Scope, project: str, worktree: str) -> Option<(Vec<Inner>, Vec<str>)> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let list = t3.thread_folders.repositories(project, worktree)? ?? return .None
+    let out: Vec<Inner> = []
+    if list.len() == 0 { return .Some((out, [])) }
+    let all: Vec<(str, str)> = [(root.id.clone(), root.cwd.clone())]
+    for p in list { all.push((t3.checkpoints.scope_id(root.thread, "repository:${p.from}"), p.path.clone())) }
+    let skip = nested(all)
+    for i in 0..list.len() {
+        let id = all[i + 1].0.clone()
+        out.push(Inner { scope: Scope { id: id.clone(), thread: root.thread.clone(), cwd: list[i].path.clone(), exclude: skip.lookup(id) ?? [], inner: true }, place: list[i].clone() })
+    }
+    .Some((out, skip.lookup(root.id) ?? []))
+}
+
+/// How a repository was left by run `ordinal`, as far as this process saw it. With a `head` the folder
+/// was exactly that commit, and no snapshot need exist until a run changes it.
+priv struct State { ordinal: i64 = -1, head: str = "", at: i64 = 0 }
+
+priv fn state(id: str) -> State needs { t3.World } {
+    let b = t3.memory.Memory.get("files:state:$id") ?? return State {}
+    let w = std.text.split(std.text.from_utf8_lossy(b.view_of()), " ")
+    State { ordinal: (std.text.parse_u64(w[0]) ?? 0).to_i64(), at: (std.text.parse_u64(w[1]) ?? 0).to_i64(), head: w[2].clone() }
+}
+priv fn note(id: str, ordinal: i64, head: str) needs { t3.World } { t3.memory.Memory.put("files:state:$id", std.bytes.of_str("$ordinal ${t3.core.now_ms() / 1000} $head").view_of()) }
+
+/// Remembers a repository as run `ordinal + 1` finds it. A clean one costs one status; uncommitted work
+/// is snapshotted before the run can change it. A failure only costs that repository's diff.
+pub fn before_inner(s: Scope, ordinal: i64) needs { t3.World } {
+    let key = hold(s.cwd)
+    defer t3.git.unlock(key)
+    // Usually the state its last run ended with.
+    if state(s.id).ordinal == ordinal { return }
+    try {
+        let head = t3.checkpoints.clean_head(s.cwd)?
+        if head.len == 0 {
+            let ref = t3.checkpoints.ref(s.id, ordinal)
+            if !t3.checkpoints.has(s.cwd, ref)? { let _ = t3.checkpoints.capture(t3.checkpoints.Shot { cwd: s.cwd.clone(), ref, exclude: s.exclude.clone(), timeout_ms: FIRST_MS })? }
+        }
+        note(s.id, ordinal, head)
+    } catch { t3.git.Failed { tag, detail, .. } => { if tag != "VcsUnsupportedOperationError" { std.sys.Stdio.eprintln("files before a run in ${s.cwd}: $detail") } } }
+}
+
+/// What run `ordinal` did to a repository: its checkpoint, after the one of the state before it unless
+/// that is `known` already. Empty when it changed no file there.
+// ponytail: uncommitted work the run left alone is staged once more to find that out; the original copies the ref.
+pub fn after_inner(s: Scope, run: str, node: str, ordinal: i64, asked: str, at: str, known: bool) -> Vec<std.bytes.Bytes> needs { t3.World } {
+    let out: Vec<std.bytes.Bytes> = []
+    let head = ""
+    {
+        let key = hold(s.cwd)
+        defer t3.git.unlock(key)
+        head = t3.checkpoints.clean_head(s.cwd) catch { t3.git.Failed { .. } => "" }
+        let was = state(s.id)
+        if was.ordinal != ordinal - 1 { was = State {} }
+        let ref = t3.checkpoints.ref(s.id, ordinal - 1)
+        let same = head.len > 0 && was.head == head
+        if !same {
+            let there = t3.checkpoints.has(s.cwd, ref) catch { t3.git.Failed { .. } => false }
+            // The run found the folder clean; its snapshot was left until one was needed.
+            if !there && was.head.len > 0 { let _: Option<()> = try t3.checkpoints.capture_head(s.cwd, ref, was.head, was.at) }
+            // How the run found it is unknown and nothing is uncommitted: nothing to show.
+            else if !there && head.len > 0 { same = true }
+        }
+        if same { note(s.id, ordinal, head); return out }
+    }
+    if !known { out.push(recorded(s, ordinal - 1, node, asked, false)) }
+    let ready = known || t3.js_bytes(out[0].view_of()).str("status") == "ready"
+    let m = made(s, run, node, ordinal, at, false)
+    if m.status == "ready" {
+        note(s.id, ordinal, head)
+        // A pull, or a commit of what was there, moves the snapshot and lists no file.
+        if !m.unread && m.files.len() == 0 && ready { return [] }
+    } else { forget_state(s.id) }
+    out.push(record(s, m))
+    out
+}
+priv fn forget_state(id: str) needs { t3.World } { let _ = t3.memory.Memory.remove("files:state:$id") }
+
+/// Deletes a repository's snapshots of runs that were rolled back.
+pub fn forget_inner(s: Scope, ordinals: Vec<i64>) needs { t3.World } {
+    if ordinals.len() == 0 { return }
+    let refs: Vec<str> = []
+    for n in ordinals { refs.push(t3.checkpoints.ref(s.id, n)) }
+    let key = hold(s.cwd)
+    forget_state(s.id)
+    t3.checkpoints.drop(s.cwd, refs)
+    t3.git.unlock(key)
+}
+
+// ---- Folders inside folders
+
+// ".." parts and links resolved, also below a folder that is gone.
+priv fn real(path: str) -> str needs { t3.World } {
+    let at = path.clone()
+    let rest = ""
+    loop {
+        let r: Option<str> = try std.sys.Fs.resolve(at)
+        if r is .Some(x) { return if rest.len == 0 { x.clone() } else { std.path.join(x, rest) } }
+        let up = std.path.parent(at) ?? ""
+        if up.len == 0 || up == at { return path.clone() }
+        let name = std.path.file_name(at) ?? ""
+        rest = if rest.len == 0 { name } else { std.path.join(name, rest) }
+        at = up
+    }
+}
+
+priv fn below(outer: str, inner: str) -> str {
+    let head = if outer.ends_with("/") { outer.clone() } else { "$outer/" }
+    if inner.starts_with(head) { inner[t3.cut.at(inner, head.len)..inner.len].clone() } else { "" }
+}
+
+/// For each scope (id, folder), the other scopes' folders inside its own. A submodule stays part of
+/// its repository. Give the result to `Scope.exclude`.
+pub fn nested(scopes: Vec<(str, str)>) -> Map<str, Vec<str>> needs { t3.World } {
+    let out: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let at: Vec<(str, str)> = []
+    for (id, cwd) in scopes { at.push((id.clone(), real(cwd))) }
+    for (id, cwd) in at {
+        let inside: Vec<str> = []
+        for (_, other) in at { let rel = below(cwd, other); if rel.len > 0 && !inside.contains(rel) { inside.push(rel) } }
+        if inside.len() == 0 { continue }
+        let subs: Vec<str> = []
+        for r in std.text.split(t3.git.ask(cwd, ["config", "-z", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"]), "\0") {
+            let nl = r.find("\n") ?? continue
+            subs.push(r[t3.cut.at(r, nl + 1)..r.len].clone())
+        }
+        let keep: Vec<str> = []
+        for r in inside {
+            let deep = false
+            for list in [inside.clone(), subs.clone()] { for x in list { if r.starts_with("$x/") { deep = true } } }
+            if !deep && !subs.contains(r) { keep.push(r.clone()) }
+        }
+        if keep.len() > 0 { out.insert(id.clone(), keep) }
+    }
+    out
+}
+
+// ---- Putting a state back
+
+pub struct Target {
+    scope: str,
+    cwd: str,
+    ordinal: i64,
+    ref: str,
+    status: str,
+}
+
+priv fn refused(t: Target, why: str) -> t3.git.Failed {
+    t3.git.Failed { tag: "CheckpointRestoreError", op: "CheckpointService.restore", kind: t.scope.clone(), command: t3.checkpoints.checkpoint_id(t.scope, t.ordinal), cwd: t.cwd.clone(), detail: why.clone() }
+}
+
+/// Puts the folders of a thread back together: all of them or none. Every folder is snapshotted
+/// first, and one that fails brings back those already changed. `scopes` are all scopes of the
+/// thread as (id, folder); ask `alone` before this. The conversation is the caller's to rewind.
+pub fn put_back(targets: Vec<Target>, scopes: Vec<(str, str)>) needs { t3.World } fails { t3.git.Failed } {
+    for t in targets {
+        if t.status != "ready" { fail refused(t, "Checkpoint status is ${t.status}.") }
+        let there: Result<bool, t3.git.Failed> = try t3.checkpoints.has(t.cwd, t.ref)
+        if there is .Err(e) { fail refused(t, e.detail) }
+        if there is .Ok(yes) { if !yes { fail refused(t, "Checkpoint ref is unavailable.") } }
+    }
+    let inner = nested(scopes)
+    let taken: Vec<(str, str, Vec<str>)> = []
+    let bad: Option<t3.git.Failed> = .None
+    for t in targets {
+        let skip = inner.lookup(t.scope) ?? []
+        // One that an earlier failed rewind left is still the only copy of how the folder was.
+        let safe = t3.checkpoints.ref(t.scope, 0).replace("/ordinal/0", "/pre-rewind")
+        let key = hold(t.cwd)
+        let r: Result<(), t3.git.Failed> = try swap(t, safe, skip)
+        t3.git.unlock(key)
+        taken.push((t.cwd.clone(), safe, skip.clone()))
+        if r is .Err(e) { bad = .Some(refused(t, e.detail)); break }
+    }
+    let i = taken.len()
+    while i > 0 {
+        i -= 1
+        let (cwd, safe, skip) = taken[i]
+        let key = hold(cwd)
+        let fine = true
+        if bad is .Some(_) {
+            let r: Option<bool> = try t3.checkpoints.restore(cwd, safe, skip)
+            fine = r ?? false
+        }
+        if fine { t3.checkpoints.drop(cwd, [safe.clone()]) }
+        t3.git.unlock(key)
+    }
+    if bad is .Some(e) { fail e.clone() }
+}
+
+priv fn swap(t: Target, safe: str, skip: Vec<str>) needs { t3.World } fails { t3.git.Failed } {
+    forget_state(t.scope)
+    if !t3.checkpoints.has(t.cwd, safe)? { let _ = t3.checkpoints.capture(t3.checkpoints.Shot { cwd: t.cwd.clone(), ref: safe.clone(), exclude: skip.clone() })? }
+    if !t3.checkpoints.restore(t.cwd, t.ref, skip)? { fail refused(t, "Checkpoint ref is unavailable.") }
+}
+
+/// Deletes the snapshots of runs that were rolled back: a later run reuses their ordinals.
+pub fn forget(s: Scope, ordinals: Vec<i64>) needs { t3.World } {
+    let refs: Vec<str> = []
+    for n in ordinals {
+        let r = t3.checkpoints.ref(s.id, n)
+        if n > 1 { refs.push(t3.checkpoints.start_ref(r)) }
+        refs.push(r)
+    }
+    let key = hold(s.cwd)
+    t3.checkpoints.drop(s.cwd, refs)
+    t3.git.unlock(key)
+}
+
+/// What to tell when `alone` says no.
+pub const SHARED: str = "File restore requires an isolated worktree. This workspace may contain changes from another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you no longer need."
+
+priv const BUSY: str = "('queued','preparing','starting','running','waiting')"
+priv const STOPPED: str = "('completed','interrupted','cancelled')"
+
+/// Whether the folder `cwd` of a thread is its own worktree and no other thread works in or around
+/// it, so that putting files back cannot undo somebody else's work.
+pub fn alone(thread: str, cwd: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    let who = t3.sqlite.Val.Text(thread.clone())
+    let tree = t3.store.text(db, "select json_extract(payload_json,'$.worktreePath') from orchestration_v2_projection_threads where thread_id = ?", [who])? ?? return false
+    let here = real(tree)
+    if real(cwd) != here { return false }
+    // Putting files back reaches the repositories of a task folder too.
+    let ours: Vec<str> = [here]
+    if t3.task_folders.find(tree)? is .Some(f) { for r in f.repositories { ours.push(real(r.path)) } }
+    // Left out: idle side chats that never ran a tool, and stopped subagents of this thread with nothing pending.
+    let sql = "with recursive t as materialized (select thread_id id, project_id project, json_extract(payload_json,'$.worktreePath') path, coalesce(json_extract(payload_json,'$.lineage.sideChat'),0) side, json_extract(payload_json,'$.lineage.relationshipToParent') rel, json_extract(payload_json,'$.lineage.parentThreadId') parent, json_extract(payload_json,'$.creationSource') source, json_extract(payload_json,'$.forkedFrom.nodeId') node, deleted_at gone from orchestration_v2_projection_threads), up(id, above) as (select id, parent from t where rel = 'subagent' union select up.id, t.parent from up join t on t.id = up.above where t.rel = 'subagent'), pending(id) as (select thread_id from orchestration_v2_projection_provider_threads where status = 'active' or json_array_length(coalesce(json_extract(payload_json,'$.pendingBackgroundTasks'),'[]')) > 0), others as (select * from t where id <> ?1 and gone is null and not (path is ?2 and not exists (select 1 from orchestration_v2_projection_runs r where r.thread_id = t.id and r.status in $BUSY) and ((side = 1 and not exists (select 1 from orchestration_v2_projection_turn_items i where i.thread_id = t.id and i.type in ('command_execution','file_change','dynamic_tool'))) or (exists (select 1 from up where up.id = t.id and up.above = ?1) and exists (select 1 from orchestration_v2_projection_subagents s where s.subagent_id = t.node and s.thread_id = t.parent and s.child_thread_id = t.id and s.status in $STOPPED and s.origin = iif(t.source = 'provider','provider_native','app_owned') and ((s.origin = 'app_owned' and s.status = 'completed') or (not exists (select 1 from orchestration_v2_projection_turn_items i where i.thread_id = t.id and i.type in ('command_execution','file_change','dynamic_tool','subagent') and i.status in ('pending','running','waiting')) and t.id not in (select id from pending where id is not null) and not exists (select 1 from up where up.id = t.id and up.above in (select id from pending where id is not null)))))))))"
+    let from = " select coalesce(path, (select workspace_root from projection_projects p where p.project_id = others.project), '') from others union select json_extract(s.payload_json,'$.cwd') from orchestration_v2_projection_checkpoint_scopes s join others on others.id = s.thread_id union select json_extract(s.payload_json,'$.cwd') from orchestration_v2_projection_provider_sessions s join orchestration_v2_projection_provider_session_bindings b on b.provider_session_id = s.provider_session_id join others on others.id = b.thread_id where s.status <> 'stopped' and json_extract(s.payload_json,'$.capabilities.sessions.supportsMultipleProviderThreadsPerSession') = 0"
+    let st = db.prepare("$sql$from")?
+    defer st.finish()
+    st.bind_all([t3.sqlite.Val.Text(thread.clone()), t3.sqlite.Val.Text(tree.clone())])?
+    while st.step()? {
+        if st.is_null(0) { continue }
+        let p = st.text(0)
+        // A thread whose project is unknown could be anywhere.
+        if p.len == 0 { return false }
+        let other = real(p)
+        if ours.any({ x => other == x || below(x, other).len > 0 || below(other, x).len > 0 }) { return false }
+    }
+    true
+}
+
+// ---- Diffs between runs
+
+priv struct Point { scope: str, run: str, within: i64, app: i64, status: str, ref: str }
+priv struct Place { id: str, kind: str, cwd: str, label: str, repository: str }
+
+// Why a diff cannot be shown: the original's error name and message, the inner cause as JSON.
+priv struct Lost { name: str, text: str, inner: str = "" }
+
+priv fn gone(thread: str, turn: i64) -> Lost { Lost { name: "CheckpointRefUnavailableError", text: "Checkpoint unavailable for thread $thread turn $turn: Checkpoint ref is unavailable for turn $turn." } }
+
+/// Answers `orchestration.getTurnDiff` and, with `whole`, `orchestration.getFullThreadDiff`.
+pub fn diff(p: std.json.Cursor, whole: bool) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let thread = p.field("threadId")?.as_str()?
+    let from: i64 = if whole { 0 } else { p.field("fromTurnCount")?.as_i64()? }
+    let to = p.field("toTurnCount")?.as_i64()?
+    let space = p.bool_or("ignoreWhitespace", true)?
+    if thread.len == 0 || (from < 0) || (to < 0) { p.field("threadId")?.as_null()? }
+    if to < from { return .Die("fromTurnCount must be less than or equal to toTurnCount") }
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    if from == to {
+        put(mut b, thread, from, to, "")
+        t3.json.end_obj(mut b)
+        return .Ok(b)
+    }
+    match turn(thread, from, to, space, mut b)? {
+        .None => { t3.json.end_obj(mut b); .Ok(b) }
+        .Some(e) => {
+            let x = std.bytes.Bytes.new()
+            t3.json.obj(mut x)
+            t3.json.kstr(mut x, "_tag", if whole { "OrchestrationGetFullThreadDiffError" } else { "OrchestrationGetTurnDiffError" })
+            t3.json.kstr(mut x, "message", if whole { "Failed to load full thread diff" } else { "Failed to load turn diff" })
+            t3.json.key(mut x, "cause")
+            t3.json.obj(mut x)
+            t3.json.kstr(mut x, "name", e.name)
+            t3.json.kstr(mut x, "message", e.text)
+            if e.inner.len > 0 { t3.json.kraw(mut x, "cause", std.bytes.of_str(e.inner).view_of()) }
+            t3.json.end_obj(mut x)
+            t3.json.end_obj(mut x)
+            .Fail(x)
+        }
+    }
+}
+
+priv fn put(mut b: std.bytes.Bytes, thread: str, from: i64, to: i64, patch: str) {
+    t3.json.kstr(mut b, "threadId", thread)
+    t3.json.kint(mut b, "fromTurnCount", from)
+    t3.json.kint(mut b, "toTurnCount", to)
+    t3.json.kstr(mut b, "diff", patch)
+}
+
+priv fn broken(e: t3.git.Failed) -> Lost { Lost { name: e.tag.clone(), text: t3.git.message(e) } }
+
+// Writes the diff into the open object `b`; `.Some` says why there is none.
+priv fn turn(thread: str, from: i64, to: i64, space: bool, mut b: std.bytes.Bytes) -> Option<Lost> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    let who = [t3.sqlite.Val.Text(thread.clone())]
+    if t3.store.int(db, "select count(*) from orchestration_v2_projection_threads where thread_id = ?", who)? == 0 {
+        let inner = "{\"name\":\"OrchestratorProjectionError\",\"message\":${std.json.encode("Failed to load orchestration projection for thread $thread.")},\"cause\":{\"name\":\"ProjectionStoreThreadNotFoundError\",\"message\":${std.json.encode("No orchestration projection exists for thread $thread.")}}}"
+        return .Some(Lost { name: "CheckpointThreadNotFoundError", text: "Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '$thread' not found.", inner })
+    }
+    let ended: Set<str> = Set.new<str>()
+    let places: Vec<Place> = []
+    let points: Vec<Point> = []
+    {
+        let st = db.prepare("select run_id from orchestration_v2_projection_runs where thread_id = ? and status in ('completed','interrupted','cancelled','failed')")?
+        defer st.finish()
+        st.bind_all(who)?
+        while st.step()? { let _ = ended.insert(st.text(0)) }
+    }
+    {
+        let st = db.prepare("select scope_id, kind, coalesce(json_extract(payload_json,'$.cwd'),''), coalesce(json_extract(payload_json,'$.label'),''), coalesce(json_extract(payload_json,'$.repositoryPath'),'') from orchestration_v2_projection_checkpoint_scopes where thread_id = ? order by ordinal_within_parent, scope_id")?
+        defer st.finish()
+        st.bind_all(who)?
+        while st.step()? { places.push(Place { id: st.text(0), kind: st.text(1), cwd: st.text(2), label: st.text(3), repository: st.text(4) }) }
+    }
+    {
+        let st = db.prepare("select scope_id, coalesce(run_id,''), ordinal_within_scope, coalesce(app_run_ordinal,-1), status, coalesce(json_extract(payload_json,'$.ref'),'') from orchestration_v2_projection_checkpoints where thread_id = ? order by scope_id, ordinal_within_scope")?
+        defer st.finish()
+        st.bind_all(who)?
+        while st.step()? { points.push(Point { scope: st.text(0), run: st.text(1), within: st.i64(2), app: st.i64(3), status: st.text(4), ref: st.text(5) }) }
+    }
+    // A folder that is no repository has "missing" checkpoints; its runs still count.
+    let top: i64 = 0
+    let end: Option<u64> = .None
+    for i in 0..points.len() {
+        let x = points[i]
+        if !(x.status == "ready" || x.status == "missing") || x.app < 0 || !ended.contains(x.run) { continue }
+        if x.app > top { top = x.app }
+        if x.app == to && end is .None { end = .Some(i) }
+    }
+    if to > top { return .Some(Lost { name: "CheckpointTurnRangeUnavailableError", text: "Checkpoint unavailable for thread $thread turn $to: Turn diff range exceeds current turn count: requested $to, current $top." }) }
+    let .Some(at) = end else { return .Some(gone(thread, to)) }
+    let last = points[at]
+    let home: Option<u64> = .None
+    let many = false
+    for i in 0..places.len() {
+        if places[i].id == last.scope { home = .Some(i) }
+        if places[i].repository.len > 0 { many = true }
+    }
+    let .Some(h) = home else { return .Some(Lost { name: "CheckpointWorkspacePathMissingError", text: "Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Workspace path missing for thread '$thread' when computing turn diff." }) }
+    let cwd = places[h].cwd.clone()
+    let inner: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    if many {
+        let all: Vec<(str, str)> = [(places[h].id.clone(), cwd.clone())]
+        for s in places {
+            if s.repository.len == 0 { continue }
+            // A folder that became a repository after the range still belongs to the thread's own patch.
+            let used = false
+            for x in points { if x.scope == s.id && x.run.len > 0 && x.within <= to { used = true } }
+            if used { all.push((s.id.clone(), s.cwd.clone())) }
+        }
+        inner = nested(all)
+    }
+    let text = ""
+    if last.status == "ready" {
+        let single = from > 0 && to == from + 1
+        let begin = t3.checkpoints.start_ref(last.ref)
+        let first = ""
+        if single && stands(cwd, begin) { first = begin } else if from == 0 {
+            for s in places { if s.kind == "root_run" { first = t3.checkpoints.ref(s.id, 0); break } }
+        } else {
+            // The state before the run is the scope's previous snapshot, also when that run was
+            // stopped or its record is not ready while its ref exists.
+            if single {
+                for x in points {
+                    if x.status == "stale" || x.scope != last.scope || x.within != last.within - 1 { continue }
+                    if x.status == "ready" || stands(cwd, x.ref) { first = x.ref.clone() }
+                    break
+                }
+            }
+            if first.len == 0 {
+                for x in points { if x.status == "ready" && x.app == from && ended.contains(x.run) { first = x.ref.clone(); break } }
+            }
+        }
+        if first.len == 0 { return .Some(gone(thread, from)) }
+        let pair = t3.checkpoints.Pair { cwd: cwd.clone(), from: first, to: last.ref.clone(), exclude: inner.lookup(last.scope) ?? [], quiet_space: space }
+        let r: Result<str, t3.git.Failed> = try patch(pair, t3.checkpoints.DIFF_MAX)
+        match r {
+            .Ok(x) => text = x.clone()
+            .Err(e) => return .Some(broken(e))
+        }
+    }
+    put(mut b, thread, from, to, text)
+    if !many { return .None }
+    let left = t3.checkpoints.DIFF_MAX - text.len
+    t3.json.key(mut b, "repositories")
+    t3.json.arr(mut b)
+    for s in places {
+        if s.repository.len == 0 { continue }
+        // Only runs that changed a repository are recorded there, each with the state before it.
+        let one = ""
+        let two = ""
+        for x in points {
+            if x.scope != s.id || x.status != "ready" || x.within < from || x.within > to { continue }
+            if one.len == 0 { one = x.ref.clone() } else if x.run.len > 0 { two = x.ref.clone() }
+        }
+        if two.len == 0 { continue }
+        let pair = t3.checkpoints.Pair { cwd: s.cwd.clone(), from: one, to: two, exclude: inner.lookup(s.id) ?? [], quiet_space: space }
+        let r: Option<str> = try patch(pair, left)
+        let part = r ?? ""
+        if part.len == 0 { continue }
+        left = if part.len < left { left - part.len } else { 0 }
+        t3.json.obj(mut b)
+        t3.json.kstr(mut b, "name", if s.label.len > 0 { s.label.clone() } else { std.path.file_name(s.cwd) ?? s.cwd.clone() })
+        t3.json.kstr(mut b, "repositoryPath", s.repository)
+        t3.json.kstr(mut b, "relativePath", relative(cwd, s.cwd))
+        t3.json.kstr(mut b, "diff", part)
+        t3.json.end_obj(mut b)
+    }
+    t3.json.end_arr(mut b)
+    .None
+}
+
+priv fn stands(cwd: str, ref: str) -> bool needs { t3.World } {
+    let r: Option<bool> = try t3.checkpoints.has(cwd, ref)
+    r ?? false
+}
+
+priv fn relative(from: str, to: str) -> str {
+    let a = std.text.split(from, "/")
+    let b = std.text.split(to, "/")
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n += 1 }
+    let out: Vec<str> = []
+    for _ in n..a.len() { out.push("..") }
+    for i in n..b.len() { out.push(b[i].clone()) }
+    std.text.join(out, "/")
+}
+
+/// The patch between two snapshots, without the files a pull or rebase brought in, cut to `max`
+/// bytes with the mark `t3.git.CUT` when it is longer.
+pub fn patch(p: t3.checkpoints.Pair, max: u64) -> str needs { t3.World } fails { t3.git.Failed } {
+    let sets: Vec<Option<Vec<str>>> = [.None]
+    let own: Option<Option<Set<str>>> = try t3.checkpoints.authored(p)
+    if own is .Some(.Some(set)) {
+        let n: Option<t3.git.Out> = try t3.checkpoints.compare(p, true, .None, t3.checkpoints.DIFF_MAX)
+        if n is .Some(o) {
+            let files = t3.review.numstat(o.out.view_of())
+            let all = files.len()
+            files.retain { f => set.contains(f.path) || (f.was.len > 0 && set.contains(f.was)) }
+            // Picking the files first keeps an imported mass of changes from using up the limit.
+            if files.len() < all {
+                files.sort_by({ a, b => t3.git.locale_cmp(a.path, b.path) })
+                sets = []
+                let some: Vec<str> = []
+                let size: u64 = 0
+                for f in files {
+                    let more = f.path.len + 16 + (if f.was.len > 0 { f.was.len + 16 } else { 0 })
+                    if some.len() > 0 && size + more > 24_000 { sets.push(.Some(some.clone())); some = []; size = 0 }
+                    if f.was.len > 0 { some.push(f.was.clone()) }
+                    some.push(f.path.clone())
+                    size += more
+                }
+                if some.len() > 0 { sets.push(.Some(some)) }
+            }
+        }
+    }
+    let out = ""
+    let left = max
+    for files in sets {
+        // One byte more tells a patch that just fits from one that was cut.
+        let r = t3.checkpoints.compare(p, false, files, left + 1)?
+        let raw = t3.git.text(r)
+        if r.cut { raw = raw[0..t3.cut.at(raw, t3.cut.less(raw.len, t3.git.CUT.len))].clone() }
+        let one = t3.review.collapse(raw)
+        out.push(one)
+        if raw.len > left {
+            let keep = if max > t3.git.CUT.len { max - t3.git.CUT.len } else { 0 }
+            if out.len > keep { out = out[0..t3.cut.at(out, out.floor_char_boundary(keep))].clone() }
+            out.push(t3.git.CUT)
+            break
+        }
+        left -= one.len
+    }
+    out
+}

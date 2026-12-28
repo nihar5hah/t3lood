@@ -1,0 +1,207 @@
+/// Which repository each project's folder is, for the thread list (`RepositoryIdentityResolver.ts`,
+/// `ProjectEnrichmentService.ts`).
+namespace t3.shell_repo
+
+/// How long an answer stands before the next read of the list asks git again; a failure stands five seconds.
+const FRESH: i64 = 60000
+
+/// Looks up folders whose answer is missing or old, in the background.
+pub fn ask(roots: Vec<str>) needs { t3.World } {
+    let now = t3.core.now_ms()
+    for r in roots {
+        let at = if t3.memory.Memory.get("shell:asked:$r") is .Some(b) { std.text.parse_i64(std.text.from_utf8_lossy(b.view_of())) ?? 0 } else { 0 }
+        if now >= at && t3.memory.Memory.claim("shell:asking:$r", []) { t3.jobs.Jobs.start("shell.repo", r) }
+    }
+}
+
+/// Looks again once a turn may have added the first remote. Tells clients only about a repository it finds.
+pub fn again(root: str) needs { t3.World } {
+    if t3.memory.Memory.get("shell:identity:$root") is .Some(b) { if std.text.from_utf8_lossy(b.view_of()) != "null" { return } }
+    if identity(root) is .Some(v) { if v != "null" { put(root, v) } }
+}
+
+/// The background half of `ask`.
+pub fn work(root: str) needs { t3.World } {
+    let v = identity(root)
+    if v is .Some(j) { put(root, j) } else { t3.memory.Memory.put("shell:asked:$root", std.bytes.of_str("${t3.core.now_ms() + 5000}")) }
+    let _ = t3.memory.Memory.remove("shell:asking:$root")
+}
+priv fn put(root: str, json: str) needs { t3.World } {
+    t3.memory.Memory.put("shell:asked:$root", std.bytes.of_str("${t3.core.now_ms() + FRESH}"))
+    t3.shell.identity(root, json)
+}
+
+priv fn git(cwd: str, args: Vec<str>) -> Option<t3.git.Out> needs { t3.World } {
+    let r: Option<t3.git.Out> = try t3.git.run("RepositoryIdentityResolver", cwd, args, t3.git.Options { any_exit: true, timeout_ms: 60_000 })
+    if r is .Some(o) { if o.late { return .None } }
+    r
+}
+
+/// The `RepositoryIdentity` of a folder, `null` when it has none; `None` when git did not answer.
+pub fn identity(cwd: str) -> Option<str> needs { t3.World } {
+    if !t3.paths.is_dir(cwd) { return .Some("null") }
+    let top = git(cwd, ["rev-parse", "--show-toplevel"]) ?? return .None
+    let root = t3.git.text(top)
+    if root.ends_with("\n") { root = root[0..t3.cut.at(root, t3.cut.less(root.len, 1))].clone() }
+    let pre: Vec<str> = []
+    if top.code != 0 {
+        // A folder that is itself a repository without a checkout.
+        if !t3.paths.is_file("$cwd/HEAD") { return .Some("null") }
+        let bare = git(cwd, ["--git-dir=.", "rev-parse", "--is-bare-repository", "--absolute-git-dir"]) ?? return .None
+        let said = t3.git.text(bare)
+        if bare.code != 0 || !said.starts_with("true\n") { return .Some("null") }
+        root = said[t3.cut.at(said, 5)..said.len].trim_end().clone()
+        pre.push("--git-dir=.")
+    }
+    if root.len == 0 { return .Some("null") }
+    let a = pre.clone()
+    for x in ["remote", "-v"] { a.push(x.clone()) }
+    let list = git(root, a) ?? return .None
+    if list.code != 0 { return .Some("null") }
+    for x in ["config", "--get-regexp", "^remote\\..*\\.(url|gh-resolved)$"] { pre.push(x.clone()) }
+    let conf = if git(root, pre) is .Some(c) { if c.code == 0 { t3.git.text(c) } else { "" } } else { "" }
+    let found = remotes(t3.git.text(list), conf)
+    let (name, url) = pick(found, conf) ?? return .Some("null")
+    let origin = ""
+    for r in found { if r.0 == "origin" { origin = r.1.clone() } }
+    let key = t3.remotes.key(real_host(url))
+    .Some(t3.forge.refined(t3.js(json(root, name, url, key, origin, if origin.len == 0 || origin == url { key.clone() } else { t3.remotes.key(real_host(origin)) }))).json())
+}
+
+priv fn json(root: str, name: str, url: str, key: str, origin: str, origin_key: str) -> str {
+    let path = shown(key, url)
+    let parts: Vec<str> = []
+    for p in path.split("/") { if p.len > 0 { parts.push(p.clone()) } }
+    let o = t3.js("{}")
+    o.sets("canonicalKey", key)
+    o.set("locator", t3.js("{\"source\":\"git-remote\",\"remoteName\":${t3.q(name)},\"remoteUrl\":${t3.q(url)}}"))
+    o.sets("rootPath", root)
+    if path.len > 0 { o.sets("displayName", path) }
+    if t3.pulls.host(url) is .Some(h) { o.sets("provider", h.kind) }
+    if parts.len() > 0 { o.sets("owner", parts[0]); o.sets("name", parts[parts.len() - 1]) }
+    if origin.len > 0 && origin_key != key {
+        let g = t3.js("{}")
+        g.sets("canonicalKey", origin_key)
+        g.sets("remoteUrl", origin)
+        let d = shown(origin_key, origin)
+        if d.len > 0 { g.sets("displayName", d) }
+        o.set("origin", g)
+    }
+    o.json()
+}
+/// `owner/name` as the remote spells it, when that is the same repository as the key.
+priv fn shown(key: str, url: str) -> str {
+    let at = key.find("/") ?? return ""
+    let path = key[t3.cut.at(key, at + 1)..key.len].clone()
+    let as_is = t3.remotes.repository(url) ?? return path
+    let low = std.text.lower(as_is)
+    if low == path { as_is } else if "$low.git" == path { "$as_is.git" } else { path }
+}
+
+/// The fetch address of every remote on another machine.
+priv fn remotes(list: str, conf: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in list.split("\n") {
+        let tab = line.find("\t") ?? continue
+        let end = line.rfind(" (fetch)") ?? continue
+        let name = line[0..t3.cut.at(line, tab)].clone()
+        let url = line[t3.cut.from(line, tab + 1, end)..t3.cut.at(line, end)].clone()
+        // `insteadOf` can point a known host at a mirror; the address as written wins, except a shorthand like `github:`.
+        let own = set_to(conf, "remote.$name.url ")
+        if own.len > 0 && known(own) && !(short(own) && known(url)) { url = own }
+        if name.len == 0 || url.len == 0 || local(url) { continue }
+        out.push((name, clean(url)))
+    }
+    out
+}
+priv fn set_to(conf: str, key: str) -> str {
+    for l in conf.split("\n") { if l.starts_with(key) { return l[t3.cut.at(l, key.len)..l.len].clone() } }
+    ""
+}
+priv fn known(url: str) -> bool { if t3.pulls.host(url) is .Some(h) { h.kind != "unknown" } else { false } }
+priv fn short(url: str) -> bool { !url.contains("://") && !t3.pulls.split_url(url).0.contains(".") }
+priv fn local(url: str) -> bool {
+    if std.text.ascii_lower_str(url).starts_with("file:") { return true }
+    if url.contains("://") { return false }
+    let colon = url.find(":") ?? return true
+    let slash = url.find("/") ?? url.len
+    slash < colon
+}
+/// The address without the login used to reach it; SSH keeps the user's name (`withoutRemoteUrlCredentials`).
+fn clean(url0: str) -> str {
+    let url = url0.trim_start().clone()
+    let from: u64 = 0
+    let head = ""
+    while t3.remotes.helper(url[t3.cut.at(url, from)..url.len]) is .Some(h) {
+        head.push(url[t3.cut.from(url, from, from + h + 2)..t3.cut.at(url, from + h + 2)].trim_start())
+        from += h + 2
+    }
+    if from > 0 { return "$head${clean(url[t3.cut.at(url, from)..url.len])}" }
+    let at = url.find("://") ?? return url
+    let scheme = url[0..t3.cut.at(url, at + 3)].clone()
+    let rest = url[t3.cut.at(url, at + 3)..url.len].clone()
+    let slash = rest.find("/") ?? rest.len
+    let login = ""
+    if (try rest[0..t3.cut.at(rest, slash)].rfind("@")) is .Ok(i) { login = rest[0..t3.cut.at(rest, i)].clone(); rest = rest[t3.cut.at(rest, i + 1)..rest.len].clone() }
+    if scheme == "ssh://" || scheme == "git+ssh://" || scheme == "ssh+git://" {
+        let user = login[0..t3.cut.at(login, login.find(":") ?? login.len)].clone()
+        return "$scheme${if user.len > 0 { "$user@" } else { "" }}$rest"
+    }
+    if (try rest.find("?")) is .Ok(q) { let hash = rest.find("#") ?? rest.len; if q < hash { rest = "${rest[0..t3.cut.at(rest, q)]}${rest[t3.cut.at(rest, hash)..rest.len]}" } }
+    "$scheme$rest"
+}
+
+/// The remote `gh repo set-default` marked, else `upstream`, `origin`, or the first by name.
+priv fn pick(all: Vec<(str, str)>, conf: str) -> Option<(str, str)> {
+    let marks: Vec<(str, str, str)> = []
+    for r in all { let v = set_to(conf, "remote.${r.0}.gh-resolved ").trim().clone(); if v.len > 0 { marks.push((r.0.clone(), r.1.clone(), v)) } }
+    if marks.len() == 1 {
+        let (name, url, v) = marks[0].clone()
+        if v == "base" { return .Some((name, url)) }
+        let host = t3.pulls.split_url(url).0
+        for r in all { if t3.pulls.split_url(r.1).0 == host { let (_, path) = t3.remotes.parts(r.1, false) ?? continue; if path == std.text.lower(v) { return .Some(r.clone()) } } }
+    }
+    for want in ["upstream", "origin"] { for r in all { if r.0 == want { return .Some(r.clone()) } } }
+    let best: Option<(str, str)> = .None
+    for r in all { if best is .Some(b) { if t3.paths.collate(r.0, b.0, false) is .Less { best = .Some(r.clone()) } } else { best = .Some(r.clone()) } }
+    best
+}
+
+/// An SSH address with the host an alias in the user's ssh configuration stands for. `ssh -G` connects to nothing.
+priv fn real_host(url: str) -> str needs { t3.World } {
+    let u = url.trim().clone()
+    let from: u64 = if u.starts_with("ssh://") { 6 } else if u.contains("://") { return url.clone() } else { 0 }
+    let end = u.len
+    for i in from..u.len { let c = u.byte(i); if c == 47 || c == 58 { end = i; break } }
+    if end == u.len { return url.clone() }
+    if (try u[t3.cut.from(u, from, end)..t3.cut.at(u, end)].rfind("@")) is .Ok(a) { if u.byte(from) == 45 { return url.clone() }; from += a + 1 }
+    let host = u[t3.cut.from(u, from, end)..t3.cut.at(u, end)].clone()
+    if !plain(host) || public(host) { return url.clone() }
+    let r = t3.paths.run(["ssh", "-G", u[t3.cut.from(u, (if u.starts_with("ssh://") { 6 } else { 0 }), end)..t3.cut.at(u, end)].clone()], "/", 64000, 5000)
+    let real = ""
+    if r.code == 0 { for l in std.text.from_utf8_lossy(r.out.view_of()).split("\n") { if real.len == 0 && l.starts_with("hostname ") { real = std.text.ascii_lower_str(l[t3.cut.at(l, 9)..l.len].trim().clone()) } } }
+    if !plain(real) || t3.hosts.is_ip(real) || real == std.text.ascii_lower_str(host) || (host.contains(".") && !public(real)) { return url.clone() }
+    "${u[0..t3.cut.at(u, from)]}$real${u[t3.cut.at(u, end)..u.len]}"
+}
+priv fn plain(h: str) -> bool {
+    if h.len == 0 || h.byte(0) == 45 || h.byte(0) == 46 || h.byte(0) == 95 { return false }
+    for i in 0..h.len { let c = h.byte(i); if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95) { return false } }
+    true
+}
+priv fn public(h: str) -> bool {
+    let low = std.text.ascii_lower_str(h)
+    for x in ["github.com", "gitlab.com", "altssh.gitlab.com", "bitbucket.org", "dev.azure.com", "ssh.dev.azure.com", "codeberg.org", "git.cafe", "source.tanstack.com", "origin.cursor.com"] { if x == low { return true } }
+    false
+}
+
+test "repositories: remotes on this machine do not count, logins are dropped, marks and upstream win" {
+    assert clean("a:: b::http://me:pw@h/x") == "a::b::http://h/x" && clean("x:://y@z") == "x:://y@z"
+    let list = "origin\thttps://me:pw@github.com/Me/App.git (fetch)\norigin\thttps://github.com/Me/App.git (push)\nupstream\tgit@github.com:Them/App.git (fetch) [blob:none]\nlab\t../here (fetch)\n"
+    let all = remotes(list, "")
+    assert all.len() == 2 && all[0].1 == "https://github.com/Me/App.git"
+    assert (pick(all, "") ?? ("", "")).0 == "upstream"
+    assert (pick(all, "remote.origin.gh-resolved base\n") ?? ("", "")).0 == "origin"
+    assert (pick(all, "remote.origin.gh-resolved Them/App\n") ?? ("", "")).0 == "upstream"
+    let j = t3.js(json("/r", "upstream", all[1].1, t3.remotes.key(all[1].1), all[0].1, t3.remotes.key(all[0].1)))
+    assert j.str("canonicalKey") == "github.com/them/app" && j.str("displayName") == "Them/App" && j.str("owner") == "Them" && j.str("origin.displayName") == "Me/App" && j.str("provider") == "github"
+}

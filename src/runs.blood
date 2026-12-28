@@ -1,0 +1,223 @@
+/// Runs: starting, queueing, steering and finishing the turns agents take.
+namespace t3.runs
+
+/// How long an unused session keeps its agent: two minutes when it can be picked up again, half an hour when not.
+const IDLE: i64 = 120000
+const PINNED: i64 = 1800000
+
+/// Answers this module's RPC methods; `.Unknown` for any other.
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    match c.tag {
+        "orchestration.launchThread" => t3.launch.rpc(t3.js_bytes(p.raw()?))?
+        "orchestration.forceStopThread" => t3.force.stop(t3.js_bytes(p.raw()?))?
+        "orchestration.stopWorkflow" => t3.force.workflow(t3.js_bytes(p.raw()?))?
+        _ => .Unknown
+    }
+}
+
+/// Answers this module's HTTP paths; `None` for any other.
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    let _ = req
+    .None
+}
+
+/// Runs this module's background job; `false` when `kind` is not its own.
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    match kind {
+        "runs.effects" => t3.effects.work()
+        "runs.effect" => t3.effects.job(arg)
+        "runs.before" => t3.finish.before(arg)
+        "runs.flush" => t3.ingest.flushing()
+        "runs.lost" => t3.runs_lost.job(arg)
+        "runs.ready" => logged("a queued steer", try { ready(arg)?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.release" => logged("closing a session", try { end(t3.js(arg))?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.detach" => logged("force stop", try { let v = t3.js(arg); t3.turns.detach(v.str("session"), v.str("thread"), v.str("why"))?; "" } catch { t3.effects.Failed { message, .. } => message, t3.sqlite.SqlError { message, .. } => message })
+        "runs.leave" => logged("closing an unused conversation", try { t3.idle_threads.leave(t3.js(arg))?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.spare" => logged("closing unused sessions", try { spare(t3.js(arg))?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.compact-idle" => logged("idle compaction", try { t3.background.compact_idle(arg)?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.compact-copy" => logged("background compaction", try { t3.compaction.prepare(arg)?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.compact-discard" => t3.compaction.discarded(t3.js(arg))
+        "runs.question" => logged("a delegated task's question", try { t3.delegate.question(t3.js(arg))?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.settle" => logged("settling threads", try { t3.settle.job(arg)?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.limits" => logged("limited threads", try { t3.limits.sweep()?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.settled" => logged("cleaning up a settled thread", try { t3.settle.settled(arg)?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.settle-scripts" => logged("settle scripts", try { t3.settle_scripts.job()?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.stalled" => logged("a silent retry", try { t3.runs_retry.stop(t3.js(arg))?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.settings" => logged("changed settings", try { t3.compaction.settings(); t3.runs_instances.changed()?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.release-provider" => logged("a changed sign-in", try { t3.runs_instances.signed_out(arg)?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.refresh" => logged("refreshing after a run", try { t3.finish.refresh(arg)?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+        "runs.branch-pulls" => t3.branch_pulls.watch()
+        "launch.prepare" => t3.launch.job(arg)
+        "launch.name" => t3.launch.name(arg)
+        _ => return false
+    }
+    true
+}
+priv fn logged(what: str, why: str) needs { std.sys.Stdio } { if why.len > 0 { std.sys.Stdio.eprintln("$what: $why") } }
+
+/// Runs once before the server accepts connections.
+pub fn start() needs { t3.World } {
+    logged("recovery", try { t3.recover.start()?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+    t3.jobs.Jobs.start("runs.effects", "")
+    t3.jobs.Jobs.start("runs.branch-pulls", "")
+    t3.settle_scripts.soon()
+}
+
+/// Runs once after every job has ended.
+pub fn stop() needs { t3.World } { logged("shutdown", try { t3.recover.stop()?; "" } catch { t3.sqlite.SqlError { message, .. } => message }) }
+
+/// Runs once a second, on one shared task: start a job for anything slow.
+pub fn tick(now: i64) needs { t3.World } {
+    let _ = t3.jobs.Jobs.post("runs:effects", [])
+    logged("delegated results", try { t3.delegate.due(now)?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+    if t3.memory.Memory.claim("settle:${now / 60000}", []) {
+        let _ = t3.memory.Memory.remove("settle:${now / 60000 - 1}")
+        t3.settle.soon("")
+    }
+    t3.runs_retry.due(now)
+    t3.background.due(now)
+    t3.limits.tick(now)
+    if t3.settings.changed("runs") { t3.jobs.Jobs.start("runs.settings", ""); t3.settle.soon(""); t3.limits.wake() }
+    logged("idle sessions", try { idle(now)?; "" } catch { t3.sqlite.SqlError { message, .. } => message })
+}
+
+/// Agents whose background work ends with them: such work keeps them for as long as it takes, not four hours.
+priv fn bound(driver: str) -> bool { driver is "claudeAgent" | "codex" | "cursor" | "muse" | "pi" | "antigravity" }
+
+/// Lets go of the unused sessions in `list`. One that is still at work, whose agent left a server listening or, for
+/// Codex, whose thread somebody looks at is asked again later.
+priv fn spare(list: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    defer { let _ = t3.memory.Memory.remove("runs:spare") }
+    let on = t3.local_servers.agent_threads()
+    for i in 0..list.len() {
+        let v = list.item(i)
+        let session = v.str("session")
+        let driver = v.str("driver")
+        let now = t3.core.now_ms()
+        let used = v.int("used")
+        let loaded = t3.idle_threads.loaded(session)
+        let until = if v.bool("rush") { 0 } else { t3.idle_threads.looked_at(driver, loaded, used, now) }
+        if until > 0 { later(session, until); continue }
+        let serves = false
+        if on.len() > 0 { for pt in move t3.orch.rows("select payload_json from orchestration_v2_projection_provider_threads where provider_session_id = ?", [.Text(session.clone())])? { if on.contains(pt.str("appThreadId")) { serves = true } } }
+        let busy = t3.background.session_busy(session)? || t3.compaction.holds(session) || (try { t3.turns.ask(session, "hasPendingBackgroundWork", t3.js("{}"), 5000)?.raw.as_bool() ?? false } catch { t3.effects.Failed { .. } => true })
+        let kids: Vec<str> = []
+        for t in loaded { match t3.idle_threads.child(t)? { "waiting" => busy = true, "ready" => kids.push(t.clone()), _ => {} } }
+        if serves || (busy && (bound(driver) || now - used < 14400000)) { later(session, now + v.int("rest")); continue }
+        for t in kids {
+            let home = t3.orch.row("select payload_json from orchestration_v2_projection_provider_threads where provider_session_id = ? and thread_id = ? order by rowid desc limit 1", [.Text(session.clone()), .Text(t.clone())])?
+            if !home.is_null() { let _ = t3.idle_threads.let_go(session, home, true) }
+        }
+        t3.jobs.Jobs.start("runs.release", v.json())
+    }
+}
+/// Ends a session. One that `idle` or `spare` picked a moment ago (`used`) stays when a turn has opened it since; one that comes meanwhile waits,
+/// and opens another. A stop by the user does not wait for that lock: the start of an agent that hangs has it.
+priv fn end(v: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let session = v.str("session")
+    let held = t3.orch.hold(if v.has("used") { ["session:$session"] } else { [] })
+    defer t3.orch.release(held)
+    let now = t3.js_bytes((t3.memory.Memory.get("session:used:$session") ?? std.bytes.Bytes.new()).view_of()).raw.as_i64() ?? 0
+    if v.has("used") && v.int("used") != now { return }
+    t3.turns.release(session, v.str("how"), v.str("detail"))?
+}
+priv fn later(session: str, at: i64) needs { t3.memory.Memory } { t3.memory.Memory.put("session:look:$session", t3.json.bytes("$at").view_of()) }
+
+/// Lets go of agents nobody has used for a while, and of the records of agents that vanished.
+priv fn idle(now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let live = t3.jobs.Jobs.names("session:").len().to_i64()
+    let room = t3.effects.room()?
+    // The server has threads for only so many agents. From two thirds of them on, an unused one goes after ten seconds.
+    let crowd = live > (t3.jobs.share(t3.jobs.AGENTS) / 3).to_i64() || room <= 0
+    let least = if crowd { 10000 } else { IDLE }
+    let list: Vec<(i64, str)> = []
+    for k in t3.memory.Memory.keys("session:used:") { if t3.memory.Memory.get(k) is .Some(b) { list.push((t3.js_bytes(b.view_of()).raw.as_i64() ?? now, k[t3.cut.at(k, "session:used:".len)..k.len].clone())) } }
+    list.sort_by { a, b => a.0.cmp(b.0) }
+    // Turns that wait for room get it from the agents unused for longest.
+    let short = if crowd { t3.orch.count("select count(*) from orchestration_v2_effect_outbox where status = 'pending' and effect_type = 'provider-turn.start'", [])? - room } else { 0 }
+    let spares = t3.js("[]")
+    for (used, session) in list {
+        let v = t3.js("{}")
+        v.sets("session", session)
+        if !t3.send.alive(session) {
+            // Its last word may still be on the way.
+            if now - used > 5000 && t3.memory.Memory.get("session:gone:$session") is .None { v.sets("how", "runtime_error"); v.seti("used", used); t3.jobs.Jobs.start("runs.release", v.json()) }
+            continue
+        }
+        let s = t3.js_null()
+        if t3.memory.Memory.keys("session:loaded:$session:").len() > 0 && (session.ends_with(":shared")) {
+            s = t3.orch.one("provider_sessions", "provider_session_id", session)?
+            t3.idle_threads.tick(session, s.str("driver"), now)?
+        }
+        let least = if short > 0 && now - used > 1000 { 0 } else { least }
+        let unwanted = t3.runs_instances.unwanted(session)
+        if now - used < least && !unwanted { continue }
+        if t3.memory.Memory.get("session:look:$session") is .Some(b) { if now < (t3.js_bytes(b.view_of()).raw.as_i64() ?? 0) { continue } }
+        if t3.orch.count("select count(*) from orchestration_v2_projection_provider_threads h join orchestration_v2_projection_runs r on json_extract(r.payload_json,'$.providerThreadId') = h.provider_thread_id where h.provider_session_id = ? and r.status in ('starting','running','waiting')", [.Text(session.clone())])? > 0 { t3.turns.touch(session); continue }
+        if s.is_null() { s = t3.orch.one("provider_sessions", "provider_session_id", session)? }
+        let rest = rest_of(s)
+        if now - used < (if unwanted { 0 } else if least < IDLE { least } else { rest }) { continue }
+        v.sets("how", "idle")
+        v.set("driver", s.get("driver"))
+        v.seti("used", used)
+        v.seti("rest", rest)
+        v.setb("rush", unwanted || least < IDLE)
+        short -= 1
+        spares.push(v)
+    }
+    if spares.len() > 0 && t3.memory.Memory.claim("runs:spare", []) { t3.jobs.Jobs.start("runs.spare", spares.json()) }
+}
+
+/// How long an unused session keeps its agent. Pi and Antigravity ask for their half hour; an ACP agent says whether it
+/// can load a session again (`canResumeAfterRestart`).
+fn rest_of(s: t3.V) -> i64 {
+    let driver = s.str("driver")
+    if driver is "pi" | "antigravity" | "muse" { return PINNED }
+    if !s.has("capabilities") || s.bool("capabilities.turns.supportsNativeResume") || s.bool("capabilities.threads.canReadThreadSnapshot") { IDLE } else { PINNED }
+}
+
+fn one(driver: str, native: bool, reads: bool) -> i64 { rest_of(t3.js("{\"driver\":\"$driver\",\"capabilities\":{\"turns\":{\"supportsNativeResume\":$native},\"threads\":{\"canReadThreadSnapshot\":$reads}}}")) }
+test "an unused agent goes after two minutes when it can pick its session up again" {
+    assert one("claudeAgent", true, false) == IDLE
+    assert one("acpRegistry", false, true) == IDLE
+    assert one("acpRegistry", false, false) == PINNED
+    assert one("muse", false, true) == PINNED && one("pi", false, true) == PINNED && one("antigravity", false, true) == PINNED
+}
+
+/// Queued messages that were to join a turn once it could take them join it now, in order.
+priv fn ready(id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let run = t3.orch.one("runs", "run_id", id)?
+    for q in move t3.orch.rows("select payload_json from orchestration_v2_projection_runs where thread_id = ? and status = 'queued' and json_extract(payload_json,'$.steerWhenReadyRunId') = ? order by coalesce(json_extract(payload_json,'$.queuePosition'), ordinal)", [.Text(run.str("threadId")), .Text(id.clone())])? {
+        let c = t3.js(r#"{"type":"queued-message.promote-to-steer"}"#)
+        c.sets("commandId", "command:deferred-steer:${q.str("id")}:$id:${run.str("activeAttemptId")}")
+        c.set("threadId", run.get("threadId"))
+        c.set("queuedRunId", q.get("id"))
+        c.sets("targetRunId", id)
+        if t3.commands.dispatch(c)? is .Err(e) { logged("a queued steer stays queued", e.text()) }
+    }
+}
+
+/// Takes one `ProviderAdapterEvent` from the session that saw it, in order.
+/// A mailbox named `ingest:<session>`, when a test holds one, gets it instead.
+pub fn ingest(session: str, event: [u8]) needs { t3.World } {
+    // A server that stops ends what is open itself, in `stop`.
+    if t3.jobs.Jobs.stopped() { return }
+    if t3.jobs.Jobs.post("ingest:$session", event) { return }
+    let v = t3.js_bytes(event)
+    if t3.runs_lost.late(session, v) { return }
+    logged("event ${v.str("type")} not stored", try { t3.ingest.take(session, v)?; "" } catch { t3.sqlite.SqlError { code, message } => { t3.runs_lost.begin(session, v, code); message } })
+}
+
+/// Sends again what no agent read, and starts the next queued run when nothing else runs.
+pub fn drain(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.finish.unread(thread)?
+    let _ = t3.queue.start_next(thread)?
+}
+/// What a launch answers with: the whole thread.
+pub fn projection(thread: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let raw = t3.read.view { db => t3.snapshot.whole(db, thread, [], t3.snapshot.Shape {})?.fields[0].raw.clone() } catch {
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+        _ => return t3.js_null()
+    }
+    t3.js(raw)
+}

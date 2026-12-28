@@ -1,0 +1,368 @@
+/// The one way orchestration state changes: events are appended, projected into tables and shown
+/// to clients, all in the original's formats. Everything that changes a thread goes through `commit`.
+namespace t3.events
+
+/// What storing a change needs. Not `Tasks`: Blood lets no callback, such as a guard, fail in a function that may start one.
+pub bundle Writing = {
+    t3.store.Store, t3.sqlite.Lib, t3.hub.Hub, t3.jobs.Jobs, t3.memory.Memory, std.sys.Clock, std.sys.Random,
+}
+
+/// One `OrchestrationV2DomainEvent` (packages/contracts/src/orchestrationV2.ts), before it has a sequence.
+pub struct Event {
+    /// The event's `type`, such as `run.created`.
+    kind: str,
+    thread: str,
+    run: Option<str> = .None,
+    node: Option<str> = .None,
+    /// Provider fields, set only on events a provider caused.
+    driver: Option<str> = .None,
+    instance: Option<str> = .None,
+    raw: Option<str> = .None,
+    /// The event's `payload`, as JSON.
+    payload: std.bytes.Bytes,
+    /// `occurredAt`; "" for now.
+    at: str = "",
+    /// "" for a new `event:<uuid v7>`.
+    id: str = "",
+    /// Bookkeeping that must not move the thread's `updatedAt`.
+    cleanup: bool = false,
+}
+
+/// Work to do once the events are stored: a row of `orchestration_v2_effect_outbox`.
+pub struct Effect {
+    /// The effect's `type`, such as `provider-turn.start`.
+    kind: str,
+    /// The whole request as JSON, as `OrchestrationEffectRequestV2` encodes it.
+    payload: std.bytes.Bytes,
+    /// When it may first run, in milliseconds since 1970; 0 for now.
+    after: i64 = 0,
+    /// "" for `effect:<command>:<kind>`. A second effect with the same id is dropped.
+    id: str = "",
+    /// "" for the commit's thread, and its command.
+    thread: str = "",
+    command: str = "",
+}
+
+/// Settles effects nobody needs any more, in the same transaction and before `Commit.effects` are queued.
+pub struct Cancel {
+    threads: Vec<str>,
+    /// Effect types; empty for all.
+    kinds: Vec<str> = [],
+    reason: str,
+}
+
+pub struct Commit {
+    thread: str,
+    /// The client's command id, stored with a receipt so a repeat does nothing. "" for the server's own changes.
+    command: str = "",
+    /// "" stamps `command` on the events without a receipt, as follow-up writes of a command do.
+    command_type: str = "",
+    events: Vec<Event>,
+    effects: Vec<Effect> = [],
+    cancel: Vec<Cancel> = [],
+    /// A turn item id that moves behind the other items of its run.
+    move_to_end: str = "",
+    /// Keep the stored context usage of a provider thread whatever its new payload says.
+    keep_usage: bool = false,
+    /// Drop cancellations of questions and approvals that were answered meanwhile.
+    guard_requests: bool = false,
+    /// Of each `run.updated`, take only `delegatedCompletion` and keep the rest as stored.
+    completion_only: bool = false,
+    /// Store nothing for a `node.updated` that changes nothing.
+    skip_same_node: bool = false,
+}
+
+/// Raised by a guard that no longer holds; nothing was written.
+pub struct Stale {}
+
+/// Appends the events, updates the projections, stores the receipt and queues the effects in one
+/// transaction, then tells subscribers and wakes the effect worker. Returns the last sequence.
+/// `guard` runs first inside the transaction: fail there, with `Stale` or your own error, when the state the
+/// events were decided on has changed. `{ _ => }` allows it always.
+pub fn commit(c: Commit, guard: (t3.sqlite.Db) -> () fails E) -> i64 needs { Writing } fails { t3.sqlite.SqlError, E } {
+    let now = t3.core.now_iso()
+    let last: i64 = 0
+    // Publishing under the writer's lock keeps every subscriber in sequence order.
+    t3.store.Store.lock()
+    defer t3.store.Store.unlock()
+    let stored: Vec<Stored> = []
+    let receipt = c.command != "" && c.command_type != ""
+    let db = t3.store.Store.writer()
+    if receipt && prior(db, c.command)? is .Some(seq) { return seq }
+    // What an agent says outlasts another program's lock two times longer (`retryLockTimeout`): else that fails the run.
+    let again: u64 = if receipt { 0 } else { 2 }
+    while (try db.script("BEGIN IMMEDIATE")) is .Err(e) {
+        if again == 0 || e.code != 5 || t3.jobs.Jobs.stopped() { fail t3.sqlite.SqlError { code: e.code, message: e.message.clone() } }
+        again -= 1
+    }
+    {
+        errdefer { let _ = try db.script("ROLLBACK") }
+        guard(db)?
+        stored = write(db, c, now)?
+        last = if stored.len() > 0 { stored[stored.len() - 1].seq } else { sequence(db)? }
+        if receipt { put_receipt(db, c.command, "thread", c.thread, c.command_type, now, last, "")? }
+        db.script("COMMIT")?
+    }
+    for s in stored { t3.threads.publish(s); t3.milestones.stored(s) }
+    t3.shell.changed(stored)
+    t3.forge.thread_events(stored)
+    t3.relay.changed(stored)
+    if c.effects.len() > 0 { let _ = t3.jobs.Jobs.post("runs:effects", std.bytes.of_str(c.thread)) }
+    last
+}
+
+/// One change to a project: `project.created`, `project.meta-updated` or `project.deleted`.
+pub struct ProjectChange {
+    kind: str,
+    project: str,
+    /// The event's payload, as `persistence/OrchestrationEventStore.ts` stores it.
+    payload: std.bytes.Bytes,
+    command: str = "",
+    /// `project.create`, `project.meta.update` or `project.delete`.
+    command_type: str = "",
+    at: str = "",
+    id: str = "",
+}
+
+/// `commit` for projects.
+pub fn commit_project(c: ProjectChange, guard: (t3.sqlite.Db) -> () fails E) -> i64 needs { Writing } fails { t3.sqlite.SqlError, E } {
+    let now = t3.core.now_iso()
+    let at = if c.at == "" { now.clone() } else { c.at.clone() }
+    t3.store.Store.lock()
+    defer t3.store.Store.unlock()
+    let db = t3.store.Store.writer()
+    if c.command != "" && prior(db, c.command)? is .Some(seq) { return seq }
+    db.script("BEGIN IMMEDIATE")?
+    let seq: i64 = 0
+    {
+        errdefer { let _ = try db.script("ROLLBACK") }
+        guard(db)?
+        let p = std.text.from_utf8_lossy(c.payload.view_of())
+        let actor = if c.command == "" || c.command.starts_with("server:") { "server" } else if c.command.starts_with("provider:") { "provider" } else { "client" }
+        seq = append(db, "project", c.project, c.kind, if c.id == "" { event_id() } else { c.id.clone() }, at, c.command, actor, p, "{}")?
+        t3.projection.project(db, c.kind, c.project, p)?
+        if c.command != "" { put_receipt(db, c.command, "project", c.project, c.command_type, now, seq, "")? }
+        db.script("COMMIT")?
+    }
+    t3.shell.project_changed(c.project, seq)
+    seq
+}
+
+/// Remembers that a command was refused, so a repeat is refused the same way.
+/// `aggregate` is `thread` or `project`, and `id` which one.
+pub fn reject(aggregate: str, id: str, command: str, command_type: str, error: str) needs { Writing } fails { t3.sqlite.SqlError } {
+    t3.store.tx { db =>
+        let last = t3.store.int(db, "select coalesce(max(sequence), 0) from orchestration_events where aggregate_kind = ?1 and stream_id = ?2", [txt(aggregate), txt(id)])?
+        put_receipt(db, command, aggregate, id, command_type, t3.core.now_iso(), last, error)?
+    }?
+}
+
+pub struct Receipt {
+    sequence: i64,
+    /// Why the command was refused, "" when it was accepted.
+    error: str,
+}
+
+/// What an earlier command with this id came to.
+pub fn receipt(db: t3.sqlite.Db, command: str) -> Option<Receipt> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let st = db.prepare("select result_sequence, coalesce(error, '') from orchestration_command_receipts where command_id = ?1")?
+    defer st.finish()
+    st.bind_all([t3.sqlite.Val.Text(command.clone())])?
+    if st.step()? { .Some(Receipt { sequence: st.i64(0), error: st.text(1) }) } else { .None }
+}
+
+/// The newest sequence in the log.
+pub fn sequence(db: t3.sqlite.Db) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    t3.store.int(db, "select coalesce(max(sequence), 0) from orchestration_events", [])?
+}
+
+// Current state as JSON payloads, for `guard` (pass its `db`) or any reader. `None` when there is no such row.
+pub fn thread(db: t3.sqlite.Db, id: str) -> Option<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } { row(db, "threads where thread_id", id)? }
+pub fn node(db: t3.sqlite.Db, id: str) -> Option<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } { row(db, "nodes where node_id", id)? }
+
+priv fn row(db: t3.sqlite.Db, at: str, id: str) -> Option<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    t3.store.text(db, "select payload_json from orchestration_v2_projection_$at = ?1", [t3.sqlite.Val.Text(id.clone())])?
+}
+
+/// One event as it was stored.
+pub struct Stored {
+    seq: i64,
+    event: Event,
+    /// The payload after normalization.
+    payload: str,
+    command: str,
+}
+
+priv fn txt(s: str) -> t3.sqlite.Val { .Text(s.clone()) }
+
+/// Everything a commit does inside its transaction, except the guard and the receipt.
+fn write(db: t3.sqlite.Db, c: Commit, now: str) -> Vec<Stored> needs { Writing } fails { t3.sqlite.SqlError } {
+    let events = normalize(db, c)?
+    let out: Vec<Stored> = []
+    for e in events {
+        let ev = e.event.clone()
+        if ev.at == "" { ev.at = now.clone() }
+        if ev.id == "" { ev.id = event_id() }
+        let saved = short_prompt(db, ev, e.payload)?
+        let seq = append(db, "thread", ev.thread, ev.kind, ev.id, ev.at, c.command, if ev.raw is .Some(_) { "provider" } else { "server" }, saved ?? e.payload, metadata(ev))?
+        if saved is .None && prompt_key(ev, e.payload) is .Some(k) { t3.memory.Memory.put(k, std.bytes.of_str("$seq")) }
+        t3.projection.apply(db, ev, e.payload)?
+        out.push(Stored { seq, event: ev, payload: e.payload.clone(), command: c.command.clone() })
+    }
+    if out.len() > 0 {
+        let _ = db.exec("insert into orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) values ('thread-projections', 2, ?1, ?2) on conflict (projection_name) do update set schema_version = 2, last_sequence = excluded.last_sequence, updated_at = excluded.updated_at", [t3.sqlite.Val.Int(out[out.len() - 1].seq), txt(now)])?
+    }
+    for x in c.cancel {
+        for own in x.threads {
+            let _ = db.exec("update orchestration_v2_effect_outbox set status = 'cancelled', lease_owner = null, lease_expires_at = null, completed_at = ?2, updated_at = ?2, last_error = ?3 where thread_id = ?1 and status in ('pending', 'running') and (?4 = '||' or instr(?4, '|' || effect_type || '|') > 0)", [txt(own), txt(now), txt(x.reason), .Text("|${std.text.join(x.kinds, "|")}|")])?
+        }
+    }
+    for f in c.effects {
+        let id = if f.id == "" { "effect:${c.command}:${f.kind}" } else { f.id.clone() }
+        let _ = db.exec("insert into orchestration_v2_effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, created_at, updated_at) values (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, ?7, ?7) on conflict (effect_id) do nothing", [
+            txt(id), txt(if f.command == "" { c.command } else { f.command }), txt(if f.thread == "" { c.thread } else { f.thread }), txt(f.kind), .Text(std.text.from_utf8_lossy(f.payload.view_of())),
+            .Text(if f.after == 0 { now.clone() } else { t3.core.iso(f.after) }), txt(now),
+        ])?
+    }
+    out
+}
+
+priv fn append(db: t3.sqlite.Db, kind: str, stream: str, typ: str, id: str, at: str, command: str, actor: str, payload: str, meta: str) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let cmd = if command == "" { t3.sqlite.Val.Null } else { txt(command) }
+    t3.store.int(db, "insert into orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json, application_event_version) values (?1, ?2, ?3, coalesce((select max(stream_version) + 1 from orchestration_events where aggregate_kind = ?2 and stream_id = ?3), 0), ?4, ?5, ?6, null, ?6, ?7, ?8, ?9, 2) returning sequence", [txt(id), txt(kind), txt(stream), txt(typ), txt(at), cmd, txt(actor), txt(payload), txt(meta)])?
+}
+
+priv fn metadata(e: Event) -> str {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kopt(mut b, "runId", e.run)
+    t3.json.kopt(mut b, "nodeId", e.node)
+    t3.json.kopt(mut b, "driver", e.driver)
+    t3.json.kopt(mut b, "providerInstanceId", e.instance)
+    t3.json.kopt(mut b, "rawEventId", e.raw)
+    if e.cleanup { t3.json.kbool(mut b, "cleanup", true) }
+    t3.json.end_obj(mut b)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn prior(db: t3.sqlite.Db, command: str) -> Option<i64> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    if receipt(db, command)? is .Some(r) { .Some(r.sequence) } else { .None }
+}
+
+priv fn put_receipt(db: t3.sqlite.Db, command: str, kind: str, id: str, typ: str, at: str, seq: i64, error: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let _ = db.exec("insert into orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) on conflict (command_id) do nothing", [
+        txt(command), txt(kind), txt(id), txt(typ), txt(at), .Int(seq), .Text(if error == "" { "accepted" } else { "rejected" }), if error == "" { t3.sqlite.Val.Null } else { txt(error) },
+    ])?
+}
+
+/// Event ids sort by time.
+priv fn event_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let u = std.Uuid.v7() catch { std.os.Errno { .. } => return "event:${t3.core.uuid()}" }
+    "event:${u.text()}"
+}
+
+// ---- What a payload must keep from the stored state before it is appended (EventSink.normalizeEvents) ----
+
+priv struct Ready {
+    event: Event,
+    payload: str,
+}
+
+priv fn normalize(db: t3.sqlite.Db, c: Commit) -> Vec<Ready> needs { Writing } fails { t3.sqlite.SqlError } {
+    let out: Vec<Ready> = []
+    let stale = if c.guard_requests { answered(db, c.events)? } else { "" }
+    for e in c.events {
+        let p = std.text.from_utf8_lossy(e.payload.view_of())
+        if stale != "" && cancels(e, p, stale) { continue }
+        match e.kind {
+            "run.updated" => if c.completion_only {
+                p = t3.store.text(db, "select case when json_type(?1, '$.delegatedCompletion') is null then json_remove(payload_json, '$.delegatedCompletion') else json_set(payload_json, '$.delegatedCompletion', ?1 -> '$.delegatedCompletion') end from orchestration_v2_projection_runs where run_id = json_extract(?1, '$.id')", [txt(p)])? ?? p.clone()
+            }
+            "node.updated" => if c.skip_same_node && node(db, t3.doc.text(p, "id"))? is .Some(old) && old == p { continue }
+            "runtime-request.updated" => if t3.doc.text(p, "kind") == "user_input" && t3.doc.raw(p, "answers") == "" {
+                // Adapters report a resolved question without the answer the user gave.
+                p = t3.store.text(db, "select json_set(?1, '$.answers', payload_json -> '$.answers') from orchestration_v2_projection_runtime_requests where thread_id = ?2 and runtime_request_id = json_extract(?1, '$.id') and json_extract(payload_json, '$.answers') is not null", [txt(p), txt(e.thread)])? ?? p.clone()
+            }
+            "provider-thread.updated" => if c.keep_usage || e.run is .Some(_) {
+                // A run's older snapshot never replaces usage reported after it.
+                p = t3.store.text(db, "select json_set(?1, '$.contextUsage', coalesce(payload_json -> '$.contextUsage', json('null')), '$.updatedAt', case when julianday(json_extract(payload_json, '$.updatedAt')) > julianday(json_extract(?1, '$.updatedAt')) then json_extract(payload_json, '$.updatedAt') else json_extract(?1, '$.updatedAt') end) from orchestration_v2_projection_provider_threads where provider_thread_id = json_extract(?1, '$.id') and (?2 or julianday(json_extract(payload_json, '$.updatedAt')) > julianday(json_extract(?1, '$.updatedAt')))", [txt(p), .Int(if c.keep_usage { 1 } else { 0 })])? ?? p.clone()
+            }
+            "turn-item.updated" => p = position(db, c, p)?
+            _ => {}
+        }
+        out.push(Ready { event: e.clone(), payload: p })
+    }
+    out
+}
+
+/// The requests among `events` whose cancellation comes too late, as `|id|` entries with their nodes.
+priv fn answered(db: t3.sqlite.Db, events: Vec<Event>) -> str needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let out: str = ""
+    for e in events {
+        if e.kind != "runtime-request.updated" { continue }
+        let p = std.text.from_utf8_lossy(e.payload.view_of())
+        if t3.doc.text(p, "status") != "cancelled" { continue }
+        let live = t3.store.int(db, "select count(*) from orchestration_v2_projection_runtime_requests where runtime_request_id = json_extract(?1, '$.id') and thread_id = ?2 and status = 'pending' and kind = json_extract(?1, '$.kind') and provider_turn_id is json_extract(?1, '$.providerTurnId') and json_extract(payload_json, '$.responseCapability.type') is not 'message'", [txt(p), txt(e.thread)])?
+        if live == 0 { out = "$out|request ${t3.doc.text(p, "id")}|node ${t3.doc.text(p, "nodeId")}|" }
+    }
+    out
+}
+
+priv fn cancels(e: Event, p: str, stale: str) -> bool {
+    if t3.doc.text(p, "status") != "cancelled" { return false }
+    let typ = t3.doc.text(p, "type")
+    match e.kind {
+        "runtime-request.updated" => stale.contains("|request ${t3.doc.text(p, "id")}|")
+        "node.updated" => stale.contains("|node ${t3.doc.text(p, "id")}|")
+        "turn-item.updated" => (typ == "user_input_request" || typ == "approval_request") && stale.contains("|request ${t3.doc.text(p, "requestId")}|")
+        _ => false
+    }
+}
+
+const RANGE: str = "with bounds as (select coalesce(?3, (select ordinal from orchestration_v2_projection_runs where thread_id = ?1 and run_id = ?4)) * 1000000 as base), span as (select base, coalesce(base, 0) as lo from bounds), tail as (select max(p.ordinal) as last, s.lo as lo from span s left join orchestration_v2_turn_item_positions p on p.thread_id = ?1 and p.ordinal between s.lo and s.lo + 999999) "
+
+/// Gives a turn item its place: a million positions per run, in order of arrival.
+priv fn position(db: t3.sqlite.Db, c: Commit, given: str) -> str needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let p = given.clone()
+    if t3.doc.text(p, "type") == "user_input_request" && t3.doc.raw(p, "questionAnswer") == "" {
+        p = t3.store.text(db, "select json_set(?1, '$.questionAnswer', payload_json -> '$.questionAnswer') from orchestration_v2_projection_turn_items where turn_item_id = json_extract(?1, '$.id') and json_extract(payload_json, '$.questionAnswer.requestId') = json_extract(?1, '$.requestId')", [txt(p)])? ?? p.clone()
+    }
+    let id = t3.doc.text(p, "id")
+    let run = t3.doc.text(p, "runId")
+    let ordinal = t3.sqlite.Val.Null
+    for e in c.events {
+        // A run in the same commit is not in its table yet.
+        if (e.kind == "run.created" || e.kind == "run.updated") && run != "" {
+            let r = std.text.from_utf8_lossy(e.payload.view_of())
+            if t3.doc.text(r, "id") == run { ordinal = .Int(t3.doc.int(r, "ordinal")) }
+        }
+    }
+    let args: [t3.sqlite.Val; 4] = [txt(t3.doc.text(p, "threadId")), txt(id), ordinal, if run == "" { t3.sqlite.Val.Null } else { txt(run) }]
+    let last = c.move_to_end != "" && c.move_to_end == id
+    if last {
+        let _ = db.exec("${RANGE}update orchestration_v2_turn_item_positions set ordinal = (select coalesce(last, lo) + 1 from tail) where thread_id = ?1 and turn_item_id = ?2 and ordinal is not (select last from tail)", args)?
+    } else if t3.doc.text(p, "status") != "pending" && run != "" {
+        // A steer that missed its turn moves into the next run's range.
+        let _ = db.exec("${RANGE}update orchestration_v2_turn_item_positions set ordinal = (select coalesce(last, lo) + 1 from tail) where thread_id = ?1 and turn_item_id = ?2 and ordinal not between (select base from bounds) and (select base + 999999 from bounds)", args)?
+    }
+    let _ = db.exec("${RANGE}insert into orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) select ?1, ?2, (select coalesce(last, lo) + 1 from tail) where not exists (select 1 from orchestration_v2_turn_item_positions where thread_id = ?1 and turn_item_id = ?2)", args)?
+    let at = t3.store.int(db, "select ordinal from orchestration_v2_turn_item_positions where thread_id = ?1 and turn_item_id = ?2", [args[0].clone(), args[1].clone()])?
+    if t3.doc.raw(p, "ordinal") == "$at" { return p }
+    t3.store.text(db, "select json_set(?1, '$.ordinal', ?2)", [txt(p), .Int(at)])? ?? p
+}
+
+/// Memory key of the event that holds a subagent's prompt in full.
+priv fn prompt_key(e: Event, p: str) -> Option<str> {
+    if e.kind != "subagent.updated" && !(e.kind == "turn-item.updated" && t3.doc.text(p, "type") == "subagent") { return .None }
+    .Some("events:prompt:${e.thread}:${e.kind}:${t3.doc.text(p, "id")}")
+}
+
+/// A subagent repeats its whole prompt in every update: later events name the one that has it.
+priv fn short_prompt(db: t3.sqlite.Db, e: Event, p: str) -> Option<str> needs { Writing } fails { t3.sqlite.SqlError } {
+    let key = prompt_key(e, p) ?? return .None
+    let seq = std.text.parse_u64(std.text.from_utf8_lossy((t3.memory.Memory.get(key) ?? return .None).view_of())) ?? return .None
+    t3.store.text(db, "select json_set(?1, '$.prompt', '', '$.promptSequence', ?2) from orchestration_events where sequence = ?2 and aggregate_kind = 'thread' and stream_id = ?3 and event_type = ?4 and json_type(payload_json, '$.promptSequence') is null and json_extract(payload_json, '$.prompt') = json_extract(?1, '$.prompt')", [txt(p), .Int(seq.to_i64()), txt(e.thread), txt(e.kind)])?
+}
+
+/// SQL for an event's payload with its prompt back in place.
+pub const PAYLOAD: str = "case when json_type(e.payload_json, '$.promptSequence') is null then e.payload_json else json_set(json_remove(e.payload_json, '$.promptSequence'), '$.prompt', (select json_extract(a.payload_json, '$.prompt') from orchestration_events a where a.sequence = json_extract(e.payload_json, '$.promptSequence'))) end"

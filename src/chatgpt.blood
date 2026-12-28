@@ -1,0 +1,453 @@
+/// ChatGPT accounts T3 Code signs in to itself, for Codex instances set up with `setupMode: "managed"`:
+/// the saved connections, their renewal and their end. Tokens never reach logs, messages or clients.
+namespace t3.chatgpt
+
+const RESOURCE: str = "https://api.openai.com/v1"
+const ISSUER: str = "https://auth.openai.com"
+pub const SHARING: str = "chatgpt.tokens.use.direct"
+/// A token is renewed this long before it ends.
+const MARGIN: i64 = 180_000
+
+const RECORD: str = "(clientId:s,accessToken:s,refreshToken:s|null,expiresAt:num,earliestRefreshAt:num|null,scopes:[s],subject:s,email:s|null,idToken?:s,issuer?:s)"
+const REGISTRATION: str = "(clientId:s,subject?:s,connectionLabel?:s,sharingEnabled?:bool,email?:s|null,redirectUri?:s)"
+
+/// Whose connections: an instance's, in the secret store, or with `spot` those of one sign-in for another server, in memory.
+pub struct Keep { id: str, spot: str = "", host: str = "", back: str = "", hint: str = "" }
+
+/// `passing`: trying again may help.
+pub struct Bad { op: str, why: str, passing: bool = false }
+
+pub fn bad(op: str, why: str) -> Bad { Bad { op: op.clone(), why: why.clone() } }
+priv fn passing(why: str) -> Bad { Bad { op: "", why: why.clone(), passing: true } }
+
+pub fn managed(i: t3.instances.Instance) -> bool { i.driver == "codex" && t3.dom.text(i.config, "setupMode") == "managed" }
+
+pub fn of(id: str) -> Keep needs { t3.World } { Keep { id: id.clone(), host: t3.core.Cfg.get().environment_id } }
+
+// Storage
+
+const SESSIONS: str = "codex-chatgpt"
+const APPS: str = "codex-chatgpt-registration"
+
+priv fn key(k: Keep, driver: str) -> str { "provider-auth-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("${driver.len}:$driver${k.id}")))}" }
+
+/// The saved text, "" for none; `None` when it cannot be read.
+priv fn load(k: Keep, driver: str) -> Option<str> needs { t3.World } {
+    if k.spot.len > 0 { return .Some(std.text.from_utf8_lossy((t3.memory.Memory.get("chatgpt:${k.spot}:$driver") ?? std.bytes.Bytes.new()).view_of())) }
+    let path = "${t3.core.Cfg.get().state}/secrets/${key(k, driver)}.bin"
+    let got: Option<str> = try std.sys.Fs.read_text(path)
+    match got { .Some(s) => .Some(s.clone()), .None => if (try std.sys.Fs.stat(path)) is .Ok(_) { Option<str>.None } else { .Some("") } }
+}
+
+/// Saves `v`, or forgets what was saved with `Null`.
+priv fn store(k: Keep, driver: str, v: std.json.Value) -> bool needs { t3.World } {
+    if k.spot.len > 0 { t3.memory.Memory.put("chatgpt:${k.spot}:$driver", t3.dom.bytes(v).view_of()); return true }
+    (try t3.settings.write_secret(key(k, driver), if v.is_null() { Option<str>.None } else { .Some(v.encode()) })) is .Ok(_)
+}
+
+/// `{activeClientId, sessions}`. An older version saved one bare session.
+pub fn sessions(k: Keep) -> std.json.Value needs { t3.World } fails { Bad } {
+    let s = load(k, SESSIONS) ?? fail bad("read", "Could not read the saved ChatGPT connection.")
+    if s.len == 0 { return t3.dom.parse("{\"activeClientId\":null,\"sessions\":[]}") }
+    let v = t3.shape.decode("(activeClientId:s|null,sessions:[$RECORD])|$RECORD", t3.dom.parse(s)) catch { t3.shape.Mismatch { .. } => fail bad("read", "The saved ChatGPT connection is invalid. Sign in again.") }
+    if t3.dom.has(v, "sessions") { v } else { t3.dom.of([("activeClientId", .Some(t3.dom.get(v, "clientId"))), ("sessions", .Some(t3.dom.of_list([v])))]) }
+}
+
+priv fn by_client(list: Vec<std.json.Value>, id: str) -> std.json.Value {
+    for x in list { if t3.dom.text(x, "clientId") == id && id.len > 0 { return x.clone() } }
+    .Null
+}
+
+priv fn without(list: Vec<std.json.Value>, id: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for x in list { if t3.dom.text(x, "clientId") != id { out.push(x.clone()) } }
+    out
+}
+
+priv fn active_of(s: std.json.Value) -> std.json.Value { by_client(t3.dom.items(s, "sessions"), t3.dom.text(s, "activeClientId")) }
+
+/// The connection in use, `Null` when nobody is signed in.
+pub fn active(k: Keep) -> std.json.Value needs { t3.World } fails { Bad } { active_of(sessions(k)?) }
+
+/// The saved session of a registration, `Null` for none.
+pub fn session(k: Keep, client: str) -> std.json.Value needs { t3.World } fails { Bad } { by_client(t3.dom.items(sessions(k)?, "sessions"), client) }
+
+pub fn shares(session: std.json.Value) -> bool { for x in t3.dom.items(session, "scopes") { if (x.as_str() ?? "") == SHARING { return true } }; false }
+
+priv fn write_sessions(k: Keep, client: std.json.Value, list: Vec<std.json.Value>) needs { t3.World } fails { Bad } {
+    if !store(k, SESSIONS, t3.dom.of([("activeClientId", .Some(client.clone())), ("sessions", .Some(t3.dom.of_list(list)))])) { fail bad("save", "Could not save the ChatGPT connection.") }
+}
+
+/// Saves a session, and makes it the one in use with `activate`.
+pub fn save(k: Keep, record: std.json.Value, activate: bool) needs { t3.World } fails { Bad } {
+    let had = sessions(k)?
+    let list = without(t3.dom.items(had, "sessions"), t3.dom.text(record, "clientId"))
+    list.push(record.clone())
+    write_sessions(k, t3.dom.get(if activate { record } else { had }, if activate { "clientId" } else { "activeClientId" }), list)?
+}
+
+/// `{profiles, lastClientId}`: the registrations made so far, the last used one first, each with a label.
+pub fn registrations(k: Keep) -> std.json.Value needs { t3.World } fails { Bad } {
+    let s = load(k, APPS) ?? fail bad("registration", "Could not read the ChatGPT sign-in registration. Try again.")
+    if s.len == 0 { return t3.dom.parse("{\"profiles\":[],\"lastClientId\":null}") }
+    let v = t3.shape.decode("(profiles:[$REGISTRATION],lastClientId:s|null)|$REGISTRATION", t3.dom.parse(s)) catch { t3.shape.Mismatch { .. } => .Null }
+    let one = t3.dom.has(v, "clientId")
+    let list: Vec<std.json.Value> = if one { [v.clone()] } else { t3.dom.items(v, "profiles") }
+    let last = if one { t3.dom.get(v, "clientId") } else { t3.dom.get(v, "lastClientId") }
+    if v.is_null() || list.any({ x => !t3.dom.text(x, "clientId").starts_with("oaiapp_") || (t3.dom.has(x, "redirectUri") && !redirect(t3.dom.text(x, "redirectUri"))) }) { fail bad("registration", "The saved ChatGPT sign-in registration is invalid.") }
+    let first: Vec<std.json.Value> = []
+    let rest: Vec<std.json.Value> = []
+    for n in 0..list.len() {
+        let x = list[n].clone()
+        if !t3.dom.has(x, "connectionLabel") { t3.dom.set(mut x, "connectionLabel", t3.dom.of_str("Connection ${n + 1}")) }
+        if t3.dom.text(x, "clientId") == (last.as_str() ?? "") { first.push(x) } else { rest.push(x) }
+    }
+    for x in rest { first.push(x.clone()) }
+    t3.dom.of([("profiles", .Some(t3.dom.of_list(first))), ("lastClientId", .Some(last))])
+}
+
+/// `http://127.0.0.1:PORT/auth/callback`, or the same with `localhost`.
+pub fn redirect(url: str) -> bool {
+    for start in ["http://127.0.0.1:", "http://localhost:"] {
+        if url.starts_with(start) && url.ends_with("/auth/callback") && url.len > start.len + 14 {
+            let port = url[t3.cut.from(url, start.len, t3.cut.less(url.len, 14))..t3.cut.at(url, t3.cut.less(url.len, 14))].clone()
+            return port.len <= 5 && port.byte(0) != 48 && (std.text.parse_u64(port) ?? 0) > 0
+        }
+    }
+    false
+}
+
+pub fn save_registration(k: Keep, profile: std.json.Value) needs { t3.World } fails { Bad } {
+    let had = t3.dom.items(registrations(k)?, "profiles")
+    let id = t3.dom.text(profile, "clientId")
+    let n = had.len() + 1
+    while had.any({ x => t3.dom.text(x, "connectionLabel") == "Connection $n" }) { n += 1 }
+    let label = t3.dom.opt(by_client(had, id), "connectionLabel") ?? t3.dom.opt(profile, "connectionLabel") ?? "Connection $n"
+    let list: Vec<std.json.Value> = [t3.dom.merge(profile, t3.dom.of([("connectionLabel", .Some(t3.dom.of_str(label)))]))]
+    for x in without(had, id) { list.push(x.clone()) }
+    if !store(k, APPS, t3.dom.of([("profiles", .Some(t3.dom.of_list(list))), ("lastClientId", .Some(t3.dom.of_str(id)))])) { fail bad("registration", "Could not save the ChatGPT sign-in registration. Try again.") }
+}
+
+/// Forgets the session in use; its registration stays, with whose it was.
+priv fn drop(k: Keep) needs { t3.World } fails { Bad } {
+    let had = sessions(k)?
+    let used = active_of(had)
+    if used.is_object() {
+        let p = by_client(t3.dom.items(registrations(k)?, "profiles"), t3.dom.text(used, "clientId"))
+        if p.is_object() && (!t3.dom.has(p, "subject") || !t3.dom.has(p, "email")) { save_registration(k, t3.dom.merge(p, t3.dom.of([("subject", .Some(t3.dom.get(used, "subject"))), ("email", .Some(t3.dom.get(used, "email")))])))? }
+    }
+    let rest = without(t3.dom.items(had, "sessions"), t3.dom.text(had, "activeClientId"))
+    if rest.len() > 0 { write_sessions(k, .Null, rest)? } else if !store(k, SESSIONS, .Null) { fail bad("disconnect", "Could not clear the ChatGPT connection. Try again.") }
+}
+
+/// Only one task at a time changes an instance's connections, here and in another server that shares the secret store.
+// ponytail: the original also holds an exclusive SQLite lock on KEY.bin.sqlite; its KEY.bin.lock directory alone already keeps the two apart.
+pub fn enter(k: Keep) needs { t3.World } fails { Bad } {
+    let dir = "${t3.core.Cfg.get().state}/secrets/${key(k, SESSIONS)}.bin.lock"
+    for _ in 0..400 {
+        if t3.memory.Memory.claim("chatgpt:lock:${k.spot}:${k.id}", []) {
+            if k.spot.len > 0 || (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Ok(_) { return }
+            if (try std.sys.Fs.stat(dir)) is .Ok(s) { if t3.core.now_ms() - s.modified.ns / 1_000_000 > 120_000 { let _ = try std.sys.Fs.remove_tree(dir) } }
+            let _ = t3.memory.Memory.remove("chatgpt:lock:${k.spot}:${k.id}")
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail bad("credential-lock", "Could not lock the ChatGPT connection for an update. Try again.")
+}
+
+pub fn leave(k: Keep) needs { t3.World } {
+    if k.spot.len == 0 { let _ = try std.sys.Fs.remove_tree("${t3.core.Cfg.get().state}/secrets/${key(k, SESSIONS)}.bin.lock") }
+    let _ = t3.memory.Memory.remove("chatgpt:lock:${k.spot}:${k.id}")
+}
+
+// OpenAI's side
+
+const UNREACHED: str = "Could not reach ChatGPT sign-in. Try again."
+const BUSY: str = "ChatGPT sign-in is temporarily unavailable. Try again."
+priv fn soon(status: u16) -> bool { status == 408 || status == 429 || status >= 500 }
+
+/// OpenAI's addresses for signing in. Remembered until the server ends.
+pub fn discover(k: Keep) -> std.json.Value needs { t3.World } fails { Bad } {
+    if t3.memory.Memory.get("chatgpt:discovery:${k.spot}:${k.id}") is .Some(b) { return t3.dom.parse(std.text.from_utf8_lossy(b.view_of())) }
+    let a = t3.web.send(.Get, "$ISSUER/.well-known/openid-configuration", [], "", 30, 1 << 20) ?? fail passing(UNREACHED)
+    if a.status < 200 || a.status >= 300 { fail if soon(a.status) { passing(UNREACHED) } else { bad("discover", UNREACHED) } }
+    let v = t3.shape.decode("(issuer:s,authorization_endpoint:s,token_endpoint:s,jwks_uri:s,revocation_endpoint?:s)", t3.dom.parse(std.text.from_utf8_lossy(a.body.view_of()))) catch { t3.shape.Mismatch { .. } => fail bad("discover", UNREACHED) }
+    let ok = t3.dom.text(v, "issuer") == ISSUER
+    for x in ["authorization_endpoint", "token_endpoint", "jwks_uri", "revocation_endpoint"] { if t3.dom.has(v, x) && (try std.url.parse(t3.dom.text(v, x))) is .Ok(u) { if u.origin() != ISSUER { ok = false } } else if t3.dom.has(v, x) { ok = false } }
+    if !ok { fail bad("verify", "ChatGPT sign-in configuration could not be verified.") }
+    t3.memory.Memory.put("chatgpt:discovery:${k.spot}:${k.id}", t3.dom.bytes(v).view_of())
+    v
+}
+
+/// `discover` for a person who waits: every failure names the step.
+pub fn endpoints(k: Keep) -> std.json.Value needs { t3.World } fails { Bad } { discover(k) catch { Bad { op, why, passing } => fail bad(if passing { "discover" } else { op }, why) } }
+
+priv fn form(fields: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for (k, v) in fields { if out.len > 0 { out.push("&") }; out.push(k); out.push("="); out.push(t3.mcp_oauth.escaped(v)) }
+    out
+}
+
+/// Asks for tokens: `{access_token, refresh_token?, id_token?, token_type, expires_in, scope, earliest_refresh_at?}`.
+pub fn exchange(k: Keep, fields: Vec<(str, str)>, seconds: u64) -> std.json.Value needs { t3.World } fails { Bad } {
+    let at = t3.dom.text(discover(k)?, "token_endpoint")
+    let renewing = fields[0].1 == "refresh_token"
+    let a = t3.web.send(.Post, at, [("accept", "application/json"), ("content-type", "application/x-www-form-urlencoded")], form(fields), seconds, 1 << 20) ?? fail passing(BUSY)
+    let ok = a.status >= 200 && a.status < 300
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(a.body.view_of())) catch {
+        _ => fail if soon(a.status) { passing(BUSY) } else { bad("exchange", if ok { "ChatGPT returned an invalid token response. Sign in again." } else { "ChatGPT did not accept this sign-in. Try again." }) }
+    }
+    if ok {
+        return t3.shape.decode("(access_token:n,refresh_token?:n,id_token?:s,token_type:s,expires_in:#1..,scope:s,earliest_refresh_at?:num|s)", v) catch { t3.shape.Mismatch { .. } => fail bad("exchange", "ChatGPT returned an invalid token response. Sign in again.") }
+    }
+    let said = t3.dom.opt(v, "error") ?? fail if soon(a.status) { passing(BUSY) } else { bad("exchange", "ChatGPT did not accept this sign-in. Try again.") }
+    let over: Vec<str> = ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"]
+    if renewing && over.contains(said) { fail bad("refresh", "Your ChatGPT connection expired or was disconnected. Sign in again.") }
+    if said == "invalid_client" { fail bad("client", "OpenAI rejected this app's client registration. Check the ChatGPT connection configuration.") }
+    if !renewing && said == "invalid_grant" { fail bad("code-expired", "This sign-in code expired. Start again.") }
+    if said == "temporarily_unavailable" || said == "server_error" { fail passing("ChatGPT could not complete sign-in. Try again.") }
+    fail bad("exchange", if said == "access_denied" { "ChatGPT sign-in was declined. Sign in again when you are ready." } else { "ChatGPT could not complete sign-in. Try again." })
+}
+
+/// When a token may be renewed at the earliest, in milliseconds; `Null` when OpenAI did not say.
+pub fn earliest(v: std.json.Value) -> std.json.Value {
+    let x = t3.dom.get(v, "earliest_refresh_at")
+    if x.is_str() { let at = t3.core.parse_iso(x.as_str() ?? ""); return if at > 0 { t3.dom.of_int(at) } else { .Null } }
+    if x.as_f64() is .Some(n) { t3.dom.of_num(n * 1000.0) } else { .Null }
+}
+
+pub fn words(scope: str) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for x in std.text.split(scope.replace("\t", " ").replace("\n", " "), " ") { if x.len > 0 { out.push(t3.dom.of_str(x)) } }
+    t3.dom.of_list(out)
+}
+
+/// The claims of an identity token OpenAI signed for the registration `audience`; `None` when anything is wrong with it.
+pub fn identity(k: Keep, token: str, audience: str) -> Option<std.json.Value> needs { t3.World } fails { Bad } {
+    let parts = std.text.split(token, ".")
+    if parts.len() != 3 { return .None }
+    let head = t3.dom.parse(unpacked(parts[0]))
+    let claims = t3.dom.parse(unpacked(parts[1]))
+    let at = t3.dom.text(endpoints(k)?, "jwks_uri")
+    let cached = match t3.memory.Memory.get("chatgpt:keys:${k.spot}:${k.id}") { .Some(b) => t3.dom.parse(std.text.from_utf8_lossy(b.view_of())), .None => std.json.Value.Null }
+    let found: std.json.Value = .Null
+    if (t3.dom.num(cached, "until") ?? 0.0) > t3.core.now_ms().to_f64() { found = key_for(t3.dom.items(cached, "keys"), head) }
+    if found.is_null() {
+        let a = t3.web.send(.Get, at, [], "", 5, 1 << 20) ?? return .None
+        let list = t3.dom.parse(std.text.from_utf8_lossy(a.body.view_of()))
+        if a.status != 200 || !t3.dom.get(list, "keys").is_array() { return .None }
+        t3.memory.Memory.put("chatgpt:keys:${k.spot}:${k.id}", t3.dom.bytes(t3.dom.of([("keys", .Some(t3.dom.get(list, "keys"))), ("until", .Some(t3.dom.of_int(t3.core.now_ms() + 600_000)))])).view_of())
+        found = key_for(t3.dom.items(list, "keys"), head)
+    }
+    if found.is_null() || !signed(found, "${parts[0]}.${parts[1]}", parts[2]) || !fits(claims, audience, t3.core.now_ms() / 1000) { return .None }
+    .Some(claims)
+}
+
+priv fn unpacked(part: str) -> str { std.text.from_utf8_lossy(t3.dpop.canonical(part) ?? []) }
+
+priv fn key_for(list: Vec<std.json.Value>, head: std.json.Value) -> std.json.Value {
+    let alg = t3.dom.text(head, "alg")
+    let kind = if alg == "RS256" { "RSA" } else if alg == "ES256" { "EC" } else { return .Null }
+    for x in list {
+        if t3.dom.text(x, "kty") == kind && (!t3.dom.has(head, "kid") || t3.dom.text(x, "kid") == t3.dom.text(head, "kid")) && (!t3.dom.has(x, "alg") || t3.dom.text(x, "alg") == alg) && (!t3.dom.has(x, "use") || t3.dom.text(x, "use") == "sig") { return x.clone() }
+    }
+    .Null
+}
+
+priv fn signed(jwk: std.json.Value, text: str, signature: str) -> bool {
+    if t3.dom.text(jwk, "kty") == "EC" { return t3.dom.text(jwk, "crv") == "P-256" && t3.dpop.signed(signature, text, t3.dom.text(jwk, "x"), t3.dom.text(jwk, "y")) }
+    let (n, e, sig) = (t3.dpop.canonical(t3.dom.text(jwk, "n")) ?? [], t3.dpop.canonical(t3.dom.text(jwk, "e")) ?? [], t3.dpop.canonical(signature) ?? [])
+    (try tls.rsa_pkcs1_verify(n, e, .Sha256, std.crypto.sha256(std.bytes.of_str(text)), sig)) is .Ok(_)
+}
+
+priv fn fits(claims: std.json.Value, audience: str, now: i64) -> bool {
+    let aud = t3.dom.get(claims, "aud")
+    let meant = (aud.as_str() ?? "") == audience || t3.dom.list(aud).any({ x => (x.as_str() ?? "") == audience })
+    let ends = t3.dom.num(claims, "exp") ?? return false
+    let from = t3.dom.num(claims, "nbf") ?? 0.0
+    meant && t3.dom.text(claims, "iss") == ISSUER && t3.dom.get(claims, "sub").is_str() && ends + 5.0 > now.to_f64() && from - 5.0 <= now.to_f64()
+}
+
+// The connection in use
+
+/// Names a sign-in without telling whose: it changes with every sign-in and survives renewals.
+pub fn profile_key(record: std.json.Value) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(t3.dom.of_list([t3.dom.get(record, "clientId"), t3.dom.get(record, "subject"), t3.dom.get(record, "idToken")]).encode())))
+}
+
+const AGAIN: str = "Could not renew the ChatGPT connection. Retry, or sign in again."
+
+/// The session in use, renewed when its token ends soon. With `expected`, only while it is still that `profile_key`.
+pub fn access(k: Keep, expected: str) -> std.json.Value needs { t3.World } fails { Bad } {
+    enter(k)?
+    defer leave(k)
+    let r = active(k)?
+    if !r.is_object() { fail bad("access", "Sign in with ChatGPT to use managed Codex.") }
+    if expected.len > 0 && profile_key(r) != expected { fail bad("access", "The ChatGPT connection changed. Start a new session.") }
+    if !shares(r) { fail bad("sharing", "Token sharing is disabled. Sign in with ChatGPT and enable token sharing.") }
+    let now = t3.core.now_ms()
+    let ends = (t3.dom.num(r, "expiresAt") ?? 0.0).to_i64()
+    if ends - now > MARGIN { return r }
+    if (t3.dom.num(r, "earliestRefreshAt") ?? 0.0).to_i64() > now {
+        if ends > now { return r }
+        fail bad("refresh", "ChatGPT cannot renew this connection yet. Try again shortly.")
+    }
+    let old = t3.dom.text(r, "refreshToken")
+    if old.len == 0 {
+        if ends > now { return r }
+        drop(k)?
+        fail bad("refresh", "Your ChatGPT connection expired. Sign in again.")
+    }
+    let asked = try exchange(k, [("grant_type", "refresh_token"), ("client_id", t3.dom.text(r, "clientId")), ("refresh_token", old), ("resource", RESOURCE)], 20)
+    let got = match asked {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            if e.op == "refresh" { drop(k)?; fail bad("refresh", AGAIN) }
+            if e.passing && ends > t3.core.now_ms() { return r }
+            fail if e.op == "client" { e.clone() } else { bad("refresh", AGAIN) }
+        }
+    }
+    if !t3.dom.has(got, "refresh_token") || std.text.ascii_lower_str(t3.dom.text(got, "token_type")) != "bearer" { fail bad("refresh", "ChatGPT returned an invalid renewal. Sign in again.") }
+    let next = t3.dom.merge(r, t3.dom.of([
+        ("accessToken", .Some(t3.dom.get(got, "access_token"))), ("refreshToken", .Some(t3.dom.get(got, "refresh_token"))), ("expiresAt", .Some(t3.dom.of_int(now + t3.cut.safe((t3.dom.num(got, "expires_in") ?? 0.0).to_i64()) * 1000))),
+        ("earliestRefreshAt", .Some(earliest(got))), ("scopes", .Some(words(t3.dom.text(got, "scope")))),
+    ]))
+    save(k, next, true)?
+    if !shares(next) { fail bad("sharing", "ChatGPT token sharing is no longer enabled. Sign in again.") }
+    if (t3.dom.num(next, "expiresAt") ?? 0.0).to_i64() <= t3.core.now_ms() { fail bad("refresh", AGAIN) }
+    next
+}
+
+/// Signs out here and at OpenAI. The answer is what to tell the person.
+pub fn sign_out(k: Keep) -> str needs { t3.World } fails { Bad } {
+    enter(k)?
+    defer leave(k)
+    let r = active(k)?
+    let token = t3.dom.text(r, "refreshToken")
+    let done = token.len == 0
+    let pause: i64 = 250
+    for n in 0..3u64 {
+        if done { break }
+        let where_to = try endpoints(k)
+        let at = match where_to { .Ok(v) => Option<str>.Some(t3.dom.text(v, "revocation_endpoint")), .Err(_) => Option<str>.None }
+        if at is .Some(x) { if x.len == 0 { break } }
+        let a = if at is .Some(x) { t3.web.send(.Post, x, [("content-type", "application/x-www-form-urlencoded")], form([("token", token.clone()), ("token_type_hint", "refresh_token"), ("client_id", t3.dom.text(r, "clientId"))]), 10, 1 << 20) } else { Option<t3.web.Answer>.None }
+        let status: u16 = if a is .Some(x) { x.status } else { 599 }
+        done = status == 200
+        if done || status < 500 || n == 2 { break }
+        std.sys.Clock.sleep(std.time.millis(pause))
+        pause = 1000
+    }
+    drop(k)?
+    if done { "Signed out." } else { "Signed out locally. Remote revocation could not be confirmed. Disconnect the app in ChatGPT Settings." }
+}
+
+// Ways to sign in
+
+const NEW: str = "{\"id\":\"chatgpt-change-account\",\"name\":\"Use a different ChatGPT account\",\"description\":\"Register a connection for another ChatGPT account.\",\"type\":\"agent\"}"
+pub const SAVED: str = "chatgpt-profile:"
+
+pub fn methods(k: Keep) -> std.json.Value needs { t3.World } fails { Bad } {
+    let saved = registrations(k)?
+    let list = t3.dom.items(saved, "profiles")
+    let have = sessions(k)?
+    let used = active_of(have)
+    let id = if used.is_object() { t3.dom.text(used, "clientId") } else { t3.dom.text(saved, "lastClientId") }
+    let current = by_client(list, id)
+    let mail = t3.dom.text(current, "email")
+    let out: Vec<std.json.Value> = [
+        t3.dom.of([
+            ("id", .Some(t3.dom.of_str("chatgpt"))), ("name", .Some(t3.dom.of_str("Sign in with ChatGPT"))), ("description", .Some(if mail.len > 0 { t3.dom.of_str("Reconnect $mail.") } else { std.json.Value.Null })),
+            ("accountEmail", if mail.len > 0 { .Some(t3.dom.of_str(mail)) } else { .None }), ("type", .Some(t3.dom.of_str("agent"))),
+        ]),
+        t3.dom.parse(NEW),
+    ]
+    let sorted: Vec<std.json.Value> = if current.is_object() { [current.clone()] } else { [] }
+    for x in without(list, t3.dom.text(current, "clientId")) { sorted.push(x.clone()) }
+    for p in sorted {
+        if out.len() == 32 { break }
+        let client = t3.dom.text(p, "clientId")
+        let mail = t3.dom.text(p, "email")
+        out.push(t3.dom.of([
+            ("id", .Some(t3.dom.of_str("$SAVED$client"))), ("canRemove", .Some(t3.dom.of_bool(!t3.dom.has(p, "subject") && by_client(t3.dom.items(have, "sessions"), client).is_null()))),
+            ("name", .Some(t3.dom.of_str("${t3.dom.opt(p, "email") ?? "ChatGPT account"} · ${t3.dom.text(p, "connectionLabel")}"))), ("accountEmail", if mail.len > 0 { .Some(t3.dom.of_str(mail)) } else { .None }),
+            ("description", .Some(t3.dom.of_str("Reuse this account's original sign-in registration."))), ("type", .Some(t3.dom.of_str("agent"))),
+        ]))
+    }
+    t3.dom.of_list(out)
+}
+
+/// Forgets a registration whose sign-in never finished.
+pub fn remove_method(k: Keep, method: str) needs { t3.World } fails { Bad } {
+    enter(k)?
+    defer leave(k)
+    let saved = registrations(k)?
+    let list = t3.dom.items(saved, "profiles")
+    let id = if method.starts_with(SAVED) { method[t3.cut.at(method, SAVED.len)..method.len].clone() } else { "" }
+    let p = by_client(list, id)
+    if !p.is_object() || t3.dom.has(p, "subject") || session(k, id)?.is_object() { fail bad("removeMethod", "Only incomplete ChatGPT connections can be removed.") }
+    let rest = without(list, id)
+    let last = if t3.dom.text(saved, "lastClientId") != id { t3.dom.get(saved, "lastClientId") } else if rest.len() > 0 { t3.dom.get(rest[0], "clientId") } else { std.json.Value.Null }
+    if !store(k, APPS, t3.dom.of([("profiles", .Some(t3.dom.of_list(rest))), ("lastClientId", .Some(last))])) { fail bad("removeMethod", "Could not remove the saved ChatGPT connection. Try again.") }
+}
+
+// Moving a connection between servers
+
+/// What another server needs to sign in again with a saved registration, `Null` for a new one.
+pub fn reconnect(k: Keep, method: str) -> std.json.Value needs { t3.World } fails { Bad } {
+    if method == "chatgpt-change-account" { return .Null }
+    let saved = registrations(k)?
+    let used = active(k)?
+    let id = if method.starts_with(SAVED) { method[t3.cut.at(method, SAVED.len)..method.len].clone() } else if used.is_object() { t3.dom.text(used, "clientId") } else { t3.dom.text(saved, "lastClientId") }
+    let p = by_client(t3.dom.items(saved, "profiles"), id)
+    if !p.is_object() { if method.starts_with(SAVED) { fail bad("export", "This saved connection is no longer available.") }; return .Null }
+    let hint = t3.dom.text(session(k, id)?, "idToken")
+    if hint.len > 0 { t3.dom.set(mut p, "idTokenHint", t3.dom.of_str(hint)) }
+    p
+}
+
+pub fn exported(k: Keep) -> std.json.Value needs { t3.World } fails { Bad } {
+    let used = active(k)?
+    let p = by_client(t3.dom.items(registrations(k)?, "profiles"), t3.dom.text(used, "clientId"))
+    if t3.dom.text(used, "idToken").len == 0 || t3.dom.text(used, "issuer").len == 0 || !p.is_object() { fail bad("export", "Complete ChatGPT sign-in before transferring this connection.") }
+    t3.dom.of([("registration", .Some(p)), ("credentials", .Some(used))])
+}
+
+/// Whether a connection from another server is what it says it is.
+pub fn check(k: Keep, profile: std.json.Value) needs { t3.World } fails { Bad } {
+    let issuer = t3.dom.text(endpoints(k)?, "issuer")
+    let c = t3.dom.get(profile, "credentials")
+    let r = t3.dom.get(profile, "registration")
+    let id = t3.dom.text(c, "clientId")
+    if id != t3.dom.text(r, "clientId") || t3.dom.text(c, "issuer") != issuer || !shares(c) || (t3.dom.num(c, "expiresAt") ?? 0.0) <= t3.core.now_ms().to_f64() { fail bad("import", "The transferred ChatGPT connection is invalid or expired.") }
+    let who = try identity(k, t3.dom.text(c, "idToken"), id)
+    let claims = match who { .Ok(.Some(v)) => v.clone(), _ => fail bad("import", "The transferred ChatGPT identity could not be verified.") }
+    let mail = t3.dom.get(c, "email").encode()
+    if t3.dom.text(claims, "sub") != t3.dom.text(c, "subject") || !t3.dom.has(r, "subject") || t3.dom.text(r, "subject") != t3.dom.text(c, "subject") || t3.dom.get(claims, "email").encode() != mail || (t3.dom.has(r, "email") && t3.dom.get(r, "email").encode() != mail) {
+        fail bad("import", "The transferred ChatGPT identity does not match its profile.")
+    }
+}
+
+pub fn adopt(k: Keep, profile: std.json.Value) needs { t3.World } fails { Bad } {
+    enter(k)?
+    defer leave(k)
+    let r = t3.dom.get(profile, "registration")
+    let had = by_client(t3.dom.items(registrations(k)?, "profiles"), t3.dom.text(r, "clientId"))
+    if t3.dom.text(had, "subject").len > 0 && t3.dom.text(had, "subject") != t3.dom.text(t3.dom.get(profile, "credentials"), "subject") { fail bad("import", "The transferred identity conflicts with the saved ChatGPT connection.") }
+    t3.dom.remove(mut r, "idTokenHint")
+    save_registration(k, r)?
+    save(k, t3.dom.get(profile, "credentials"), true)?
+}
+
+test "identity claims and redirect addresses" {
+    let c = t3.dom.parse("{\"iss\":\"https://auth.openai.com\",\"aud\":[\"oaiapp_1\",\"x\"],\"sub\":\"s\",\"exp\":100}")
+    assert fits(c, "oaiapp_1", 90)
+    assert fits(c, "oaiapp_1", 104)
+    assert !fits(c, "oaiapp_1", 105)
+    assert !fits(c, "oaiapp_2", 90)
+    assert !fits(t3.dom.merge(c, t3.dom.parse("{\"iss\":\"https://evil.invalid\"}")), "oaiapp_1", 90)
+    assert redirect("http://127.0.0.1:5000/auth/callback")
+    assert !redirect("http://127.0.0.1:05/auth/callback")
+    assert !redirect("http://evil.invalid:5000/auth/callback")
+    assert profile_key(t3.dom.parse("{\"clientId\":\"a\",\"subject\":\"b\"}")) == std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("[\"a\",\"b\",null]")))
+}

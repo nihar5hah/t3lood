@@ -1,0 +1,770 @@
+/// Workflow runs as rows: every write a run, its steps and waits, pools, kept signals and references make.
+/// The queries are the original's; a write that a watcher can see posts its run to `flows.watch`.
+namespace t3.flows_store
+
+priv const STOP_PASS: str = "engine/cancel-stop-pass"
+priv const OPEN: str = "select run_id from workflow_waits where request_json is not null and signalled_at is null"
+priv const COLS: str = "'run_id',r.run_id,'workflow',r.workflow,'idempotency_key',r.idempotency_key,'version',r.version,'engine_tag',r.engine_tag,'title',r.title,'status',r.status,'detail',r.detail,'parent_run_id',r.parent_run_id,'parent_wait',r.parent_wait,'pauses',r.pauses,'held',r.held,'tags_json',r.tags_json,'subject_json',r.subject_json,'started_at',r.started_at,'updated_at',r.updated_at,'ended_at',r.ended_at,'result_json',"
+priv const PREVIEW: str = "coalesce((select preview_json from workflow_run_result_previews p where p.run_id = r.run_id), r.result_json)"
+priv const WAIT: str = "json_object('run_id',w.run_id,'name',w.name,'token',w.token,'schema_json',w.schema_json,'request_json',w.request_json,'watch_json',w.watch_json,'deadline',w.deadline,'opened_at',w.opened_at,'woke_json',w.woke_json)"
+
+priv fn summary() -> str { "json_object($COLS r.result_json)" }
+priv fn preview() -> str { "json_object($COLS $PREVIEW)" }
+priv fn whole() -> str { "json_object($COLS r.result_json,'input_json',r.input_json)" }
+
+priv fn t(s: str) -> t3.sqlite.Val { .Text(s.clone()) }
+/// NULL for "".
+priv fn tn(s: str) -> t3.sqlite.Val { if s.len == 0 { .Null } else { .Text(s.clone()) } }
+/// A text field, NULL when it is absent or null: an empty one stays "".
+priv fn at(v: t3.V, key: str) -> t3.sqlite.Val { if v.has(key) { .Text(v.str(key)) } else { .Null } }
+
+priv fn all(sql: str, args: [t3.sqlite.Val]) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { rows_of(t3.store.Store.reader(), sql, args)? }
+priv fn rows_of(db: t3.sqlite.Db, sql: str, args: [t3.sqlite.Val]) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let st = db.prepare(sql)?
+    defer st.finish()
+    st.bind_all(args)?
+    let out: Vec<t3.V> = []
+    while st.step()? { out.push(t3.js(st.text(0))) }
+    out
+}
+priv fn one(sql: str, args: [t3.sqlite.Val]) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = all(sql, args)?
+    if r.len() > 0 { r[0].clone() } else { t3.js_null() }
+}
+priv fn there(sql: str, args: [t3.sqlite.Val]) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.int(t3.store.Store.reader(), sql, args)? > 0 }
+
+/// Tells the watchers that something of this run changed.
+pub fn changed(run: str) needs { t3.World } { let _ = t3.jobs.Jobs.post("flows.watch", std.bytes.of_str(run)) }
+/// One statement, and the run's watchers hear of it. Returns how many rows it changed.
+priv fn put(run: str, sql: str, args: [t3.sqlite.Val]) -> u64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let n = t3.store.tx({ db => db.exec(sql, args)? })?
+    changed(run)
+    n
+}
+priv fn quiet(sql: str, args: [t3.sqlite.Val]) -> u64 needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.tx({ db => db.exec(sql, args)? })? }
+
+// Text cuts.
+
+/// Whole characters as a person sees them, within `n` UTF-16 units; never nothing at all.
+pub fn cut(s: str, n: u64) -> str {
+    if t3.shape.units(s) <= n { return s.clone() }
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < s.len {
+        let next = std.text.next_grapheme(s, at)
+        let w = t3.shape.units(s[t3.cut.from(s, at, next)..t3.cut.at(s, next)])
+        if used + w > n { break }
+        used += w
+        at = next
+    }
+    if at > 0 { return s[0..t3.cut.at(s, at)].clone() }
+    while at < s.len {
+        let c = s.byte(at)
+        let w: u64 = if c >= 0xF0 { 2 } else { 1 }
+        if used + w > n { break }
+        used += w
+        at += std.text.scalar_len(c)
+    }
+    s[0..t3.cut.at(s, at)].clone()
+}
+pub fn detail_cut(s: str) -> str { cut(s, 2000) }
+
+priv fn first_line(s: str, kept: u64) -> str {
+    let b = t3.shape.trim(s)
+    let end: u64 = 0
+    while end < b.len && b.byte(end) != 10 && b.byte(end) != 13 { end += 1 }
+    let line = t3.shape.trim(b[0..t3.cut.at(b, end)].clone())
+    if t3.shape.units(line) <= kept { line } else { "${cut(line, kept - 1)}…" }
+}
+/// A long result as the one line a list shows; "" when it is short enough to send whole.
+priv fn shorten(json: str) -> str {
+    if json.len <= 2000 { return "" }
+    let v = t3.js(json)
+    if v.raw is .Str { .. } { return t3.q(first_line(v.text(), 300)) }
+    if v.raw.is_array() { return t3.q(first_line(json, 300)) }
+    let k = v.keys()
+    if k.len() == 0 { return json.clone() }
+    let x = v.get_key(k[0])
+    let words = if x.raw is .Str { .. } { x.text() } else { x.json() }
+    let used = t3.shape.units(k[0]) + 2
+    if k[0].contains("\n") || k[0].contains("\r") || used >= 300 { return t3.q(first_line("${k[0]}: $words", 300)) }
+    let o = t3.js("{}")
+    o.sets(k[0], first_line(words, 300 - used))
+    o.json()
+}
+
+/// The smallest text above every key that starts with `prefix`, "" when there is none.
+priv fn above(prefix: str) -> str {
+    let end = prefix.len
+    while end > 0 {
+        let start = end - 1
+        while start > 0 && (prefix.byte(start) & 0xC0) == 0x80 { start -= 1 }
+        let c = std.text.scalar_at(prefix, start)
+        if c < 0x10FFFF { return "${prefix[0..t3.cut.at(prefix, start)]}${std.text.from_scalar(if c == 0xD7FF { 0xE000 } else { c + 1 })}" }
+        end = start
+    }
+    ""
+}
+
+// Milestones.
+
+priv fn tell(run: str, kind: str, key: str, when: str, news: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = one("select json_object('workflow',workflow,'title',title,'parent',parent_run_id) from workflow_runs where run_id = ?", [t(run)])?
+    if r.is_null() { return }
+    let e = t3.js("{}")
+    e.sets("id", "$kind:$key")
+    e.sets("occurredAt", when)
+    for k in ["projectId", "threadId", "parentThreadId"] { e.setn(k) }
+    e.set("actor", t3.js(r#"{"type":"system"}"#))
+    e.setb("isSubagentChild", r.has("parent"))
+    e.sets("workflowRunId", run)
+    e.set("workflow", r.get("workflow"))
+    e.set("runTitle", r.get("title"))
+    e.set("parentWorkflowRunId", r.get("parent"))
+    e.sets("type", kind)
+    e.merge(news)
+    t3.milestones.publish(e)
+}
+priv fn news(pairs: [(str, str)]) -> t3.V {
+    let v = t3.js("{}")
+    for (k, x) in pairs { v.sets(k, x) }
+    v
+}
+priv fn resolved(run: str, name: str, woke: t3.V, when: str, opened: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if opened.len == 0 { return }
+    let how = if woke.defined("withdrawn") { "withdrawn" } else if woke.bool("expired") { "expired" } else { "answered" }
+    tell(run, "workflow.input_resolved", "$run:$name:$opened", when, news([("step", name.clone()), ("resolution", how.clone())]))?
+}
+
+// Runs.
+
+pub fn run(id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } { one("select ${whole()} from workflow_runs r where run_id = ?", [t(id)])? }
+pub fn run_exists(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { there("select 1 from workflow_runs where run_id = ?", [t(id)])? }
+pub fn by_key(workflow: str, key: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    one("select ${whole()} from workflow_runs r where workflow = ? and idempotency_key = ? order by started_at limit 1", [t(workflow), t(key)])?
+}
+pub fn seen(workflow: str, key: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    there("select 1 from workflow_runs where workflow = ?1 and idempotency_key = ?2 union all select 1 from workflow_opened_run_receipts where workflow = ?1 and idempotency_key = ?2 limit 1", [t(workflow), t(key)])?
+}
+pub fn pruned(workflow: str, key: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { there("select 1 from workflow_opened_run_receipts where workflow = ? and idempotency_key = ?", [t(workflow), t(key)])? }
+pub fn every(status: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { all("select ${whole()} from workflow_runs r where status = ?", [t(status)])? }
+pub fn unfinished() -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { all("select json_object('workflow',workflow,'version',version) from workflow_runs where ended_at is null", [])? }
+pub fn any() -> bool needs { t3.World } fails { t3.sqlite.SqlError } { there("select 1 from workflow_runs limit 1", [])? }
+
+pub fn started(id: str, workflow: str, version: i64, tag: str, key: str, input: str, parent: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let when = t3.core.now_iso()
+    let n = put(id, "insert into workflow_runs (run_id, workflow, version, engine_tag, idempotency_key, title, status, input_json, parent_run_id, parent_wait, started_at, updated_at) values (?1,?2,?3,?4,?5,?6,'running',?7,?8,?9,?10,?10) on conflict do nothing",
+        [t(id), t(workflow), .Int(version), t(tag), t(key), t("$workflow $key"), t(input), at(parent, "runId"), at(parent, "wait"), t(when)])?
+    if n > 0 { tell(id, "workflow.run_started", id, when, t3.js("{}"))? }
+}
+pub fn status(id: str, status: str, detail: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = put(id, "update workflow_runs set status = ?, detail = ?, updated_at = ? where run_id = ? and ended_at is null and status != 'paused'", [t(status), if detail.is_null() { .Null } else { t(detail.text()) }, t(t3.core.now_iso()), t(id)])?
+}
+/// A wait or an agent of the run is over: running again, unless another beside it is still out.
+pub fn resumed(id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = put(id, "with out as (select case when kind in ('agent','sleep') then kind || ' ' || name when kind = 'queue' then 'queue ' || coalesce(detail, name) else name end as detail from workflow_steps where run_id = ?1 and status = 'running' and kind in ('wait','ask','agent','sleep','queue') order by started_at, rowid limit 1) update workflow_runs set status = case when exists (select 1 from out) then 'waiting' else 'running' end, detail = (select detail from out), updated_at = ?2 where run_id = ?1 and ended_at is null and status != 'paused'",
+        [t(id), t(t3.core.now_iso())])?
+}
+/// `held` null keeps what the run had. With `current`, only while that is still the state seen.
+pub fn paused(id: str, detail: str, held: t3.V, current: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let when = t3.core.now_iso()
+    let reason = detail_cut(detail)
+    let h: i64 = if held.is_null() { -1 } else if held.raw.as_bool() ?? false { 1 } else { 0 }
+    let sql = "update workflow_runs set status = 'paused', detail = ?2, pauses = pauses + 1, held = case when ?3 < 0 then held else ?3 end, updated_at = ?4 where run_id = ?1 and ended_at is null and status != 'paused' and (?5 = 1 or (pauses = ?6 and updated_at = ?7 and (?8 is null or held = ?8) and (?9 is null or status = ?9) and not exists (select 1 from workflow_pool_places where run_id = ?1 and state in ('returning','back'))))"
+    let args: Vec<t3.sqlite.Val> = [t(id), t(reason), .Int(h), t(when), .Int(if current.is_null() { 1 } else { 0 }), .Int(current.int("pauses")), t(current.str("updatedAt")), if current.has("held") { .Int(current.int("held")) } else { .Null }, at(current, "status")]
+    let n = t3.store.tx({ db =>
+        let n = db.exec(sql, args)?
+        if n > 0 { let _ = db.exec("update workflow_pool_places set state = 'away' where run_id = ? and state in ('held','back')", [t(id)])? }
+        n
+    })?
+    if n == 0 { return false }
+    changed(id)
+    tell(id, "workflow.run_paused", "$id:$when", when, news([("reason", reason)]))?
+    true
+}
+pub fn unpaused(id: str, current: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let when = t3.core.now_iso()
+    let n = put(id, "update workflow_runs set status = 'running', detail = null, updated_at = ?2 where run_id = ?1 and ended_at is null and status = 'paused' and (?3 = 1 or (pauses = ?4 and updated_at = ?5))",
+        [t(id), t(when), .Int(if current.is_null() { 1 } else { 0 }), .Int(current.int("pauses")), t(current.str("updated_at"))])?
+    if n == 0 { return false }
+    tell(id, "workflow.run_resumed", "$id:$when", when, t3.js("{}"))?
+    true
+}
+pub fn unheld(id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let when = t3.core.now_iso()
+    t3.store.tx({ db =>
+        let _ = db.exec("update workflow_runs set held = 0, updated_at = ? where run_id = ? and ended_at is null and status != 'paused'", [t(when), t(id)])?
+        let _ = db.exec("update workflow_pool_places set state = 'held' where run_id = ? and state = 'back'", [t(id)])?
+    })?
+    changed(id)
+}
+/// False when another ending was written first.
+pub fn ended(id: str, status: str, detail: t3.V, result: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let when = t3.core.now_iso()
+    let json = result.json()
+    let short = shorten(json)
+    let d: t3.sqlite.Val = if detail.is_null() { .Null } else { t(detail.text()) }
+    let args: Vec<t3.sqlite.Val> = [t(id), t(status), d, t(json), t(when)]
+    let closed: Vec<t3.V> = []
+    let n = t3.store.tx({ db =>
+        let n = db.exec("update workflow_runs set status = ?2, detail = ?3, result_json = ?4, pauses = 0, updated_at = ?5, ended_at = ?5, input_json = case when ?2 = 'skipped' and parent_run_id is null then null else input_json end where run_id = ?1 and ended_at is null", args)?
+        closed = rows_of(db, "delete from workflow_waits where run_id = ? returning json_object('name',name,'at',case when request_json is not null and signalled_at is null then opened_at end)", [t(id)])?
+        if n > 0 {
+            if short.len > 0 { let _ = db.exec("insert into workflow_run_result_previews (run_id, preview_json) values (?, ?)", [t(id), t(short)])? }
+            let _ = db.exec("delete from workflow_pool_places where run_id = ?", [t(id)])?
+        }
+        n
+    })?
+    changed(id)
+    if n == 0 { return false }
+    for w in closed {
+        if w.has("at") { tell(id, "workflow.input_resolved", "$id:${w.str("name")}:${w.str("at")}", when, news([("step", w.str("name")), ("resolution", "cancelled")]))? }
+    }
+    let e = news([("outcome", status.clone())])
+    e.set("detail", detail)
+    tell(id, "workflow.run_ended", id, when, e)?
+    true
+}
+/// What the run is about. What a step already learned of it stands in for what was not said.
+pub fn subject(id: str, s: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let known = one("select json_object('title',title,'url',url) from workflow_run_references where run_id = ? and kind = ? and key = ?", [t(id), t(s.str("kind")), t(s.str("key"))])?
+    let kept = t3.js("{}")
+    for k in ["kind", "key", "address"] { kept.set(k, s.get(k)) }
+    kept.sets("title", cut(if s.str("title") == "" { known.str("title") } else { s.str("title") }, 200))
+    kept.set("url", if s.has("url") { s.get("url") } else { known.get("url") })
+    let _ = put(id, "update workflow_runs set subject_kind = ?, subject_key = ?, subject_url = ?, subject_json = ? where run_id = ?", [t(kept.str("kind")), t(kept.str("key")), at(kept, "url"), t(kept.json()), t(id)])?
+}
+
+/// Rows of a list, long results cut to the line a list shows and kept that way.
+priv fn listed(rows: Vec<t3.V>) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let missing = t3.js("[]")
+    let out: Vec<t3.V> = []
+    for r in rows {
+        let x = r.clone()
+        let s = shorten(r.str("result_json"))
+        if s.len > 0 {
+            let pair = t3.js("[]")
+            pair.push(r.get("run_id"))
+            pair.push(t3.js_str(s))
+            missing.push(pair)
+            x.sets("result_json", s)
+        }
+        out.push(x)
+    }
+    if missing.len() > 0 { let _ = quiet("insert into workflow_run_result_previews (run_id, preview_json) select run.run_id, entry.value ->> 1 from json_each(?) as entry join workflow_runs as run on run.run_id = entry.value ->> 0 where run.ended_at is not null on conflict (run_id) do nothing", [t(missing.json())])? }
+    out
+}
+priv fn list(ids: Vec<str>) -> t3.sqlite.Val {
+    let v = t3.js("[]")
+    for i in ids { v.push(t3.js_str(i)) }
+    t(v.json())
+}
+pub fn children(id: str, state: str, short: bool) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let rows = all("select ${if short { preview() } else { summary() }} from workflow_runs r where parent_run_id = ? ${if state == "unfinished" { "and ended_at is null" } else { "" }}", [t(id)])?
+    if short { listed(rows)? } else { rows }
+}
+pub fn waiting_among(ids: Vec<str>) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    if ids.len() == 0 { return [] }
+    listed(all("select ${preview()} from workflow_runs r where run_id in (select value from json_each(?)) and (status = 'paused' or run_id in ($OPEN)) order by started_at desc, rowid desc", [list(ids)])?)?
+}
+pub fn waiting_on_person() -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    one("select json_object('runs',(select count(*) from workflow_runs where status = 'paused' or run_id in ($OPEN)),'questions',(select count(*) from workflow_waits where request_json is not null and signalled_at is null))", [])?
+}
+priv fn part(w: str) -> str { "select * from (select r.rowid as o, r.started_at as s, r.run_id as i from workflow_runs r where $w order by started_at desc, rowid desc limit 500)" }
+/// The newest runs. Skipped ones are counted apart, and those waiting on a person are listed however old.
+pub fn runs(status: str, short: bool) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let c = if short { preview() } else { summary() }
+    let rows = if status.len > 0 { all("select $c from workflow_runs r where status = ? order by started_at desc, rowid desc limit 500", [t(status)])? } else {
+        all("select $c from (${part("not (status = 'skipped' and parent_run_id is null)")} union all ${part("status = 'skipped' and parent_run_id is null")} union ${part("status = 'paused' or run_id in ($OPEN)")}) l join workflow_runs r on r.run_id = l.i order by l.s desc, l.o desc", [])?
+    }
+    if short { listed(rows)? } else { rows }
+}
+/// Runs by what they are and were started as, newest first. `f` as the original's filter; `skippedTopLevel` may be absent.
+pub fn runs_where(f: t3.V) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let w: Vec<str> = []
+    let a: Vec<t3.sqlite.Val> = []
+    if f.has("workflow") { w.push("workflow = ?"); a.push(at(f, "workflow")) }
+    if f.has("status") { w.push("status = ?"); a.push(at(f, "status")) }
+    if f.has("keyPrefix") {
+        w.push("idempotency_key >= ?")
+        a.push(at(f, "keyPrefix"))
+        let end = above(f.str("keyPrefix"))
+        if end.len > 0 { w.push("idempotency_key < ?"); a.push(t(end)) }
+    }
+    if f.has("skippedTopLevel") { w.push(if f.bool("skippedTopLevel") { "status = 'skipped' and parent_run_id is null" } else { "not (status = 'skipped' and parent_run_id is null)" }) }
+    if f.has("tag") { w.push("exists (select 1 from json_each(r.tags_json) where json_each.value = ?)"); a.push(at(f, "tag")) }
+    if f.has("subject") {
+        let s = f.get("subject")
+        if s.raw is .Str { .. } {
+            w.push("(subject_url = ? or subject_key = ? or run_id in (select run_id from workflow_run_references where kind in ('issue','pullRequest') and (url = ? or key = ?)))")
+            for _ in 0..4 { a.push(t(s.text())) }
+        } else {
+            w.push("((subject_kind = ? and subject_key = ?) or run_id in (select run_id from workflow_run_references where kind in ('issue','pullRequest') and kind = ? and key = ?))")
+            for _ in 0..2 { a.push(at(s, "kind")); a.push(at(s, "key")) }
+        }
+    }
+    if f.has("kind") {
+        w.push("r.run_id in (select w.run_id from workflow_waits w where w.signalled_at is null and w.request_json is not null and json_extract(w.request_json, '$$.kind') = ?)")
+        a.push(at(f, "kind"))
+    }
+    if f.has("before") { w.push("(r.started_at, r.rowid) < (select b.started_at, b.rowid from workflow_runs b where b.run_id = ?)"); a.push(at(f, "before")) }
+    a.push(.Int(if f.has("limit") { f.int("limit") } else { 500 }))
+    all("select ${if f.bool("omitResult") { "json_object($COLS null)" } else { summary() }} from workflow_runs r ${if w.len() > 0 { "where ${std.text.join(w, " and ")}" } else { "" }} order by started_at desc, rowid desc limit ?", a)?
+}
+pub fn counts() -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    one("select json_object('needsYou',(select count(*) from workflow_waits where request_json is not null and signalled_at is null) + (select count(*) from workflow_runs where status = 'paused'),'active',(select count(*) from workflow_runs where ended_at is null),'total',(select count(*) from workflow_runs))", [])?
+}
+/// Each run's progress by its id, for the runs that have a step.
+pub fn progress(ids: Vec<str>) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out = t3.js("{}")
+    if ids.len() == 0 { return out }
+    let rows = all("with counts as (select run_id, sum(status = 'completed') as done, sum(status = 'failed') as failed from workflow_steps where run_id in (select value from json_each(?)) and kind != 'queue' group by run_id) select json_object('r',s.run_id,'p',json_object('done',counts.done,'failed',counts.failed,'step',json_object('name',s.name,'kind',s.kind,'status',s.status,'startedAt',s.started_at))) from counts cross join workflow_steps s where s.rowid = coalesce((select rowid from workflow_steps where run_id = counts.run_id and kind != 'queue' and status = 'running' order by started_at desc, rowid desc limit 1), (select rowid from workflow_steps where run_id = counts.run_id and kind != 'queue' order by started_at desc, rowid desc limit 1))", [list(ids)])?
+    for r in rows { out.set(r.str("r"), r.get("p")) }
+    out
+}
+/// The thread of each run's latest agent step, by run.
+pub fn latest_threads(ids: Vec<str>) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out = t3.js("{}")
+    if ids.len() == 0 { return out }
+    let rows = all("select json_object('r',wanted.value,'t',json_object('threadId',step.thread_id,'environmentId',step.environment_id)) from json_each(?) as wanted join workflow_steps as step on step.rowid = (select rowid from workflow_steps where run_id = wanted.value and thread_id is not null order by started_at desc, rowid desc limit 1)", [list(ids)])?
+    for r in rows { out.set(r.str("r"), r.get("t")) }
+    out
+}
+
+// Steps.
+
+pub fn step_started(id: str, name: str, kind: str) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let n = t3.store.tx({ db => t3.store.int(db, "insert into workflow_steps (run_id, name, kind, status, attempts, started_at) values (?, ?, ?, 'running', 1, ?) on conflict (run_id, name) do update set status = 'running', attempts = attempts + 1, detail = null, ended_at = null, started_at = excluded.started_at returning attempts", [t(id), t(name), t(kind), t(t3.core.now_iso())])? })?
+    changed(id)
+    n
+}
+pub fn step_ended(id: str, name: str, status: str, detail: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let d: t3.sqlite.Val = if detail.is_null() { .Null } else { t(detail_cut(detail.text())) }
+    let args: Vec<t3.sqlite.Val> = [t(status), d, t(t3.core.now_iso()), t(id), t(name)]
+    t3.store.tx({ db =>
+        let _ = db.exec("update workflow_steps set status = ?, detail = ?, ended_at = ? where run_id = ? and name = ?", args)?
+        // A step that finished is progress: the next pause is the first in a row again.
+        if status == "completed" { let _ = db.exec("update workflow_runs set pauses = 0 where run_id = ? and ended_at is null and status != 'paused'", [t(id)])? }
+    })?
+    changed(id)
+}
+priv fn step_result(id: str, name: str, value: t3.V, said: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let full = value.json()
+    let words = t3.shape.trim(said)
+    let _ = quiet("update workflow_steps set result_json = ?, said = ? where run_id = ? and name = ?", [t(if t3.shape.units(full) <= 8000 { full } else { t3.q("${cut(full, 8000)}…") }), tn(if t3.shape.units(words) <= 8000 { words } else { "${cut(words, 8000)}…" }), t(id), t(name)])?
+}
+/// A run's steps as `workflows.get` shows them.
+pub fn steps(id: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    all("select json_object('name',s.name,'kind',s.kind,'status',case when back.seq is null then s.status else 'running' end,'attempts',s.attempts,'detail',s.detail,'thread_id',s.thread_id,'environment_id',s.environment_id,'result_json',s.result_json,'said',s.said,'started_at',s.started_at,'ended_at',case when back.seq is null then s.ended_at end,'ahead',case when s.kind = 'queue' and (s.status = 'running' or back.seq is not null) then (select count(*) from workflow_pool_places me join workflow_pool_places other on other.pool = me.pool and ((other.state = 'returning' and (me.state = 'queued' or (me.state = 'returning' and other.run_id != me.run_id and (select min(seq) from workflow_pool_places where run_id = other.run_id and state = 'returning') < (select min(seq) from workflow_pool_places where run_id = me.run_id and state = 'returning')))) or (other.state = 'queued' and me.state = 'queued' and other.seq < me.seq)) join workflow_runs r on r.run_id = other.run_id and r.status != 'paused' where me.run_id = s.run_id and me.name = s.name) end) from workflow_steps s left join workflow_pool_places back on s.kind = 'queue' and back.run_id = s.run_id and back.name = s.name and back.state in ('returning','back') where s.run_id = ? order by s.started_at, s.rowid", [t(id)])?
+}
+/// The agent steps still going in this run, each with its own turn.
+pub fn running_threads(id: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    all("select json_object('name',name,'threadId',thread_id,'environment',environment_id,'turnId',turn_id) from workflow_steps where run_id = ? and status = 'running' and thread_id is not null", [t(id)])?
+}
+/// Closes a cancelled run's steps: those with no agent to stop, and those whose turn (`stopped`) is over.
+pub fn steps_cancelled(id: str, except: str, stopped: Vec<t3.V>, agents: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let targets = t3.js("[]")
+    for s in stopped { let x = t3.js("[]"); for k in ["name", "threadId", "environment", "turnId"] { x.push(s.get(k)) }; targets.push(x) }
+    let close: i64 = if agents { 1 } else { 0 }
+    let args: Vec<t3.sqlite.Val> = [t(id), t(t3.core.now_iso()), t(except), .Int(close), t(targets.json())]
+    let n = t3.store.tx({ db =>
+        let n = db.exec("update workflow_steps set status = 'failed', detail = 'cancelled', ended_at = ?2 where run_id = ?1 and status = 'running' and name != ?3 and ((thread_id is null and (kind != 'agent' or ?4 = 1)) or (?4 = 1 and exists (select 1 from json_each(?5) as target where workflow_steps.name = json_extract(target.value, '$$[0]') and thread_id = json_extract(target.value, '$$[1]') and environment_id is json_extract(target.value, '$$[2]') and turn_id is json_extract(target.value, '$$[3]'))))", args)?
+        if agents { let _ = db.exec("insert into workflow_marks (run_id, name, count) select ?1, ?2, 1 where exists (select 1 from workflow_steps where run_id = ?1 and kind = 'agent' and status = 'running') on conflict (run_id, name) do nothing", [t(id), t(STOP_PASS)])? }
+        n
+    })?
+    if n > 0 { changed(id) }
+}
+priv fn stop_ready(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    there("select 1 where exists (select 1 from workflow_marks where run_id = ?1 and name = ?2) or not exists (select 1 from workflow_steps where run_id = ?1 and kind = 'agent' and status = 'running')", [t(id), t(STOP_PASS)])?
+}
+/// Cancelled runs of `tags` whose `onEnd` has not completed and may still be tried.
+pub fn to_end(step: str, tries: i64, tags: Vec<str>) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    if tags.len() == 0 { return [] }
+    all("select json_patch(${whole()}, json_object('end_attempts',s.attempts,'end_ended_at',s.ended_at)) from workflow_runs r left join workflow_steps s on s.run_id = r.run_id and s.name = ? where r.status = 'cancelled' and r.engine_tag in (select value from json_each(?)) and (s.status is null or (s.status != 'completed' and s.attempts < ?))", [t(step), list(tags), .Int(tries)])?
+}
+pub fn cut_short(except: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    all("select ${whole()} from (select distinct run_id from workflow_steps where status = 'running' and name != ?) s cross join workflow_runs r on r.run_id = s.run_id where r.status = 'cancelled'", [t(except)])?
+}
+pub fn orphans() -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { all("select ${whole()} from workflow_runs r cross join workflow_runs p on p.run_id = r.parent_run_id where r.ended_at is null and p.status = 'cancelled'", [])? }
+pub fn untold() -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { all("select ${whole()} from workflow_waits w cross join workflow_runs r on r.parent_run_id = w.run_id and r.parent_wait = w.name where w.signalled_at is null and r.ended_at is not null", [])? }
+
+// Waits.
+
+priv fn wait_opened(w: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let when = t3.core.now_iso()
+    let id = w.str("runId")
+    let n = quiet("insert into workflow_waits (run_id, name, workflow, token, key, schema_json, request_json, watch_json, deadline, opened_at) select ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 from workflow_runs where run_id = ?1 and ended_at is null on conflict (run_id, name) do nothing",
+        [t(id), at(w, "name"), at(w, "workflow"), at(w, "token"), at(w, "key"), at(w, "schemaJson"), at(w, "requestJson"), at(w, "watchJson"), at(w, "deadline"), t(when)])?
+    if n == 0 { return }
+    changed(id)
+    if !w.has("requestJson") { return }
+    let title = t3.js(w.str("requestJson")).str("title")
+    tell(id, "workflow.needs_input", "$id:${w.str("name")}:$when", when, news([("step", w.str("name")), ("question", if t3.shape.trim(title).len > 0 { title } else { w.str("name") })]))?
+}
+struct Undone { why: str }
+/// Claims an open wait: `{at, opened}` with when, and the question's opening time; null when something else has it.
+priv fn claim(db: t3.sqlite.Db, id: str, name: str, woke: t3.V, when: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = rows_of(db, "update workflow_waits set signalled_at = ?3, woke_json = ?4 where run_id = ?1 and name = ?2 and signalled_at is null returning json_object('at',signalled_at,'opened',case when request_json is not null then opened_at end)", [t(id), t(name), t(when), t(woke.json())])?
+    if r.len() > 0 { r[0].clone() } else { t3.js_null() }
+}
+priv fn week() -> str needs { t3.World } { t3.core.iso(t3.core.now_ms() + 7 * 86_400_000) }
+/// Takes an open wait for one wake. A signal's id is kept with it, so a retry never wakes twice.
+pub fn signalled(id: str, name: str, woke: t3.V, signal: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let when = t3.core.now_iso()
+    let keep = week()
+    let c = t3.store.tx({ db =>
+        let c = claim(db, id, name, woke, when)?
+        if !c.is_null() && signal.len > 0 {
+            let n = db.exec("insert into workflow_signals (signal_id, kept_until) values (?1, max(?2, coalesce((select expires_at from workflow_mail where signal_id = ?1), ''))) on conflict (signal_id) do nothing", [t(signal), t(keep)])?
+            if n == 0 { fail Undone { why: "seen" } }
+        }
+        c
+    }) catch { Undone { .. } => return false, _ => ? }
+    if c.is_null() { return false }
+    resolved(id, name, woke, c.str("at"), c.str("opened"))?
+    changed(id)
+    true
+}
+pub fn to_wake() -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { all("select $WAIT from workflow_waits w where woke_json is not null and signalled_at <= ? and run_id in (select run_id from workflow_runs where ended_at is null)", [t(t3.core.iso(t3.core.now_ms() - 30_000))])? }
+pub fn claimed(id: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { all("select $WAIT from workflow_waits w where run_id = ? and woke_json is not null", [t(id)])? }
+/// The open wait at `{runId, wait}` or the oldest on `{workflow, channel}`.
+pub fn wait_at(a: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    if a.has("runId") { one("select $WAIT from workflow_waits w where run_id = ? and name = ? and signalled_at is null", [at(a, "runId"), at(a, "wait")])? }
+    else { one("select $WAIT from workflow_waits w where workflow = ? and key = ? and signalled_at is null order by opened_at limit 1", [at(a, "workflow"), at(a, "channel")])? }
+}
+pub fn waits_on(key: str, workflow: t3.V) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    all("select $WAIT from workflow_waits w where key = ?1 and (?2 is null or workflow = ?2) and signalled_at is null order by opened_at", [t(key), if workflow.is_null() { .Null } else { t(workflow.text()) }])?
+}
+pub fn past_deadline() -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { all("select $WAIT from workflow_waits w where deadline is not null and deadline <= ? and signalled_at is null", [t(t3.core.now_iso())])? }
+pub fn watches() -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { all("select $WAIT from workflow_waits w where watch_json is not null and signalled_at is null order by opened_at", [])? }
+/// Open questions, of these runs or, with none given, of all.
+pub fn requests(ids: Option<Vec<str>>) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    match ids {
+        .None => all("select $WAIT from workflow_waits w where request_json is not null and signalled_at is null order by opened_at, run_id, name", [])?
+        .Some(v) => if v.len() == 0 { [] } else { all("select $WAIT from workflow_waits w where run_id in (select value from json_each(?)) and request_json is not null and signalled_at is null order by opened_at, run_id, name", [list(v)])? }
+    }
+}
+/// Whether that step of the run waits for a place in a pool.
+pub fn queues(id: str, name: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { there("select 1 from workflow_steps where run_id = ? and name = ? and kind = 'queue'", [t(id), t(name)])? }
+
+// Kept signals.
+
+pub fn signal_seen(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { there("select 1 from workflow_signals where signal_id = ?", [t(id)])? }
+priv fn address(a: t3.V) -> str {
+    let v = t3.js("[]")
+    v.push(t3.js_str(if a.has("runId") { "run" } else { "key" }))
+    for k in if a.has("runId") { ["runId", "wait"] } else { ["workflow", "channel"] } { v.push(a.get(k)) }
+    v.json()
+}
+pub fn mail_put(id: str, a: t3.V, value: str, expires: str, sender: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let args: Vec<t3.sqlite.Val> = [t(id), t(address(a)), t(value), t(expires), t(sender.json())]
+    t3.store.tx({ db =>
+        let _ = db.exec("insert into workflow_mail (signal_id, address, value_json, expires_at, sender_json) values (?, ?, ?, ?, ?) on conflict (signal_id) do nothing", args)?
+        let _ = db.exec("update workflow_signals set kept_until = ?2 where signal_id = ?1 and kept_until < ?2", [t(id), t(expires)])?
+    })?
+}
+/// The oldest signal kept for any of these addresses but `passed`; null when there is none.
+priv fn mail_next(addresses: t3.V, passed: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let keys = t3.js("[]")
+    for i in 0..addresses.len() { keys.push(t3.js_str(address(addresses.item(i)))) }
+    let m = one("select json_object('signalId',signal_id,'at',address,'valueJson',value_json,'sender',json(sender_json)) from workflow_mail where address in (select value from json_each(?)) and expires_at > ? and signal_id not in (select value from json_each(?)) order by rowid limit 1", [t(keys.json()), t(t3.core.now_iso()), t(if passed.is_null() { "[]" } else { passed.json() })])?
+    if m.is_null() { return m }
+    for i in 0..addresses.len() { if address(addresses.item(i)) == m.str("at") { m.set("address", addresses.item(i)) } }
+    m.del("at")
+    if !m.has("sender") { m.del("sender") }
+    m
+}
+pub fn mail_sender(id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } { one("select coalesce(sender_json, 'null') from workflow_mail where signal_id = ?", [t(id)])? }
+pub fn mail_delete(id: str) needs { t3.World } fails { t3.sqlite.SqlError } { let _ = quiet("delete from workflow_mail where signal_id = ?", [t(id)])? }
+/// Hands one kept signal to one wait: `delivered`, `gone`, or `claimed` when the wait was already woken.
+pub fn mail_deliver(signal: str, id: str, name: str, woke: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let when = t3.core.now_iso()
+    let keep = week()
+    let c = t3.store.tx({ db =>
+        if t3.store.int(db, "select 1 from workflow_signals where signal_id = ?", [t(signal)])? > 0 {
+            let _ = db.exec("delete from workflow_mail where signal_id = ?", [t(signal)])?
+            return t3.js_str("gone")
+        }
+        let c = claim(db, id, name, woke, when)?
+        if c.is_null() { return t3.js_str("claimed") }
+        let copy: Option<str> = t3.store.text(db, "delete from workflow_mail where signal_id = ? and expires_at > ? returning expires_at", [t(signal), t(when)])?
+        // Failing undoes the claim: the wait stays open for a signal that is still there.
+        let until = copy ?? fail Undone { why: "gone" }
+        if db.exec("insert into workflow_signals (signal_id, kept_until) values (?, max(?, ?)) on conflict (signal_id) do nothing", [t(signal), t(until), t(keep)])? == 0 { fail Undone { why: "gone" } }
+        c
+    }) catch { Undone { .. } => return "gone", _ => ? }
+    if c.raw is .Str { .. } { return c.text() }
+    resolved(id, name, woke, c.str("at"), c.str("opened"))?
+    changed(id)
+    "delivered"
+}
+pub fn mail_expire() needs { t3.World } fails { t3.sqlite.SqlError } {
+    let when = t3.core.now_iso()
+    if !there("select 1 where exists (select 1 from workflow_mail where expires_at <= ?1) or exists (select 1 from workflow_signals where kept_until <= ?1)", [t(when)])? { return }
+    let _ = quiet("delete from workflow_mail where expires_at <= ?", [t(when)])?
+    let _ = quiet("delete from workflow_signals where kept_until <= ?", [t(when)])?
+}
+
+// Places in pools.
+
+/// Gives out the free places: a resumed run first, all of its places or none; then queued steps in
+/// the order they asked, the first without room holding back the rest of its pool.
+priv fn give(db: t3.sqlite.Db) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let places = rows_of(db, "select json_object('seq',p.seq,'pool',p.pool,'size',p.size,'run_id',p.run_id,'name',p.name,'state',p.state,'paused',r.status = 'paused') from workflow_pool_places p join workflow_runs r on r.run_id = p.run_id where p.state != 'away' order by p.seq", [])?
+    let n: std.Map<str, i64> = std.Map.new()
+    let limit: std.Map<str, i64> = std.Map.new()
+    let many: i64 = 1_000_000_000
+    let order: Vec<str> = []
+    for p in places {
+        let pool = p.str("pool")
+        if p.str("state") == "held" || p.str("state") == "back" { enter(mut n, mut limit, pool, 1, p.int("size")) }
+        if p.str("state") == "returning" && p.int("paused") == 0 && !has(order, p.str("run_id")) { order.push(p.str("run_id")) }
+    }
+    let given: Vec<t3.V> = []
+    let closed: Vec<str> = []
+    let still: Vec<str> = []
+    for r in order {
+        let wants: std.Map<str, i64> = std.Map.new()
+        let sizes: std.Map<str, i64> = std.Map.new()
+        let pools: Vec<str> = []
+        for p in places {
+            if p.str("run_id") != r || p.str("state") != "returning" { continue }
+            if !has(pools, p.str("pool")) { pools.push(p.str("pool")) }
+            enter(mut wants, mut sizes, p.str("pool"), 1, p.int("size"))
+        }
+        let ok = true
+        let short: Vec<str> = []
+        for k in pools {
+            if (n.get(k) ?? 0) + (wants.get(k) ?? 0) > min(limit.get(k) ?? many, sizes.get(k) ?? many) { short.push(k.clone()) }
+            if has(closed, k) { ok = false }
+        }
+        if ok && short.len() == 0 {
+            for k in pools { enter(mut n, mut limit, k, wants.get(k) ?? 0, sizes.get(k) ?? many) }
+            for p in places { if p.str("run_id") == r && p.str("state") == "returning" { given.push(p.clone()) } }
+        } else {
+            still.push(r.clone())
+            for k in short { closed.push(k.clone()) }
+        }
+    }
+    for p in places {
+        let pool = p.str("pool")
+        if p.str("state") != "queued" || p.int("paused") == 1 || has(still, p.str("run_id")) || has(closed, pool) { continue }
+        if (n.get(pool) ?? 0) + 1 > min(limit.get(pool) ?? many, p.int("size")) { closed.push(pool); continue }
+        enter(mut n, mut limit, pool, 1, p.int("size"))
+        given.push(p.clone())
+    }
+    for p in given { let _ = db.exec("update workflow_pool_places set state = ? where seq = ?", [t(if p.str("state") == "returning" { "back" } else { "held" }), .Int(p.int("seq"))])? }
+    given
+}
+priv fn min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn has(v: Vec<str>, s: str) -> bool { for x in v { if x == s { return true } }; false }
+priv fn enter(mut n: std.Map<str, i64>, mut limit: std.Map<str, i64>, pool: str, more: i64, size: i64) {
+    let have = n.get(pool) ?? 0
+    let low = limit.get(pool) ?? size
+    let _ = n.insert(pool.clone(), have + more)
+    let _ = limit.insert(pool.clone(), min(low, size))
+}
+
+/// Queues a step for a place once and gives out what is free: `{held, given}`.
+pub fn place_asked(p: t3.V) -> (bool, Vec<t3.V>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = p.str("runId")
+    let name = p.str("name")
+    let args: Vec<t3.sqlite.Val> = [at(p, "pool"), .Int(p.int("size")), t(id), t(name)]
+    let state = ""
+    let given = t3.store.tx({ db =>
+        let _ = db.exec("insert into workflow_pool_places (pool, size, run_id, name, state) select ?1, ?2, ?3, ?4, 'queued' from workflow_runs where run_id = ?3 and ended_at is null on conflict (run_id, name) do nothing", args)?
+        let g = give(db)?
+        state = t3.store.text(db, "select state from workflow_pool_places where run_id = ? and name = ?", [t(id), t(name)])? ?? ""
+        g
+    })?
+    changed(id)
+    let others: Vec<t3.V> = []
+    for g in given { if g.str("run_id") != id || g.str("name") != name { others.push(g.clone()) } }
+    (state == "held" || state == "back", others)
+}
+pub fn place_left(id: str, name: str) needs { t3.World } fails { t3.sqlite.SqlError } { let _ = put(id, "delete from workflow_pool_places where run_id = ? and name = ?", [t(id), t(name)])? }
+/// A resumed run asks for the places its pause gave up. True when it has to wait for one.
+pub fn places_back(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let when = t3.core.now_iso()
+    let r = t3.store.tx({ db =>
+        let first: Option<str> = t3.store.text(db, "select pool from workflow_pool_places where run_id = ? and state = 'away' order by seq limit 1", [t(id)])?
+        let pool = first ?? return false
+        let _ = db.exec("update workflow_pool_places set state = 'returning' where run_id = ? and state = 'away'", [t(id)])?
+        let _ = db.exec("update workflow_runs set status = 'waiting', detail = ?, updated_at = ? where run_id = ? and ended_at is null and status != 'paused'", [t("queue $pool"), t(when), t(id)])?
+        true
+    })?
+    changed(id)
+    r
+}
+pub fn places_returning(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { there("select 1 from workflow_pool_places where run_id = ? and state = 'returning' limit 1", [t(id)])? }
+pub fn places_pending(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { there("select 1 from workflow_pool_places where run_id = ? and state in ('returning','back') limit 1", [t(id)])? }
+pub fn places_given() -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    if !there("select 1 from workflow_pool_places limit 1", [])? { return [] }
+    let given = t3.store.tx({ db => give(db)? })?
+    for p in given { changed(p.str("run_id")) }
+    given
+}
+pub fn places_unwoken() -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    all("select json_object('run_id',p.run_id,'name',p.name,'state','queued') from workflow_pool_places p join workflow_waits w on w.run_id = p.run_id and w.name = p.name where p.state = 'held' and w.signalled_at is null union all select json_object('run_id',run_id,'name',name,'state','returning') from workflow_pool_places where state = 'back'", [])?
+}
+
+// What a run touched.
+
+/// Keeps that the run touched something, from a step or (`step` null) from what started it.
+pub fn noted(id: str, step: t3.V, r: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let kind = r.str("kind")
+    let key = r.str("key")
+    let address = r.get("address").json()
+    let title = cut(r.str("title"), 300)
+    let when = t3.core.now_iso()
+    let new = t3.store.tx({ db =>
+        let had = rows_of(db, "select json_object('address',address_json,'title',title,'url',url,'state',state,'steps',steps_json) from workflow_run_references where run_id = ? and kind = ? and key = ?", [t(id), t(kind), t(key)])?
+        if had.len() == 0 {
+            let steps = t3.js("[]")
+            if !step.is_null() { steps.push(step) }
+            let _ = db.exec("insert into workflow_run_references (run_id, kind, key, address_json, title, url, state, steps_json, origin, noted_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [t(id), t(kind), t(key), t(address), t(title), at(r, "url"), at(r, "state"), t(steps.json()), t(if step.is_null() { "trigger" } else { "step" }), t(when)])?
+            learned(db, id, kind, key, title, r.get("url"))?
+            return true
+        }
+        let row = had[0].clone()
+        let next = row.clone()
+        next.sets("address", address)
+        if title.len > 0 { next.sets("title", title) }
+        for k in ["url", "state"] { if r.has(k) { next.set(k, r.get(k)) } }
+        let steps = t3.js(row.str("steps"))
+        if !step.is_null() && !steps.holds(step.text()) { steps.push(step); next.sets("steps", steps.json()) }
+        if next.same(row) { return false }
+        let _ = db.exec("update workflow_run_references set address_json = ?, title = ?, url = ?, state = ?, steps_json = ? where run_id = ? and kind = ? and key = ?", [at(next, "address"), at(next, "title"), at(next, "url"), at(next, "state"), at(next, "steps"), t(id), t(kind), t(key)])?
+        learned(db, id, kind, key, next.str("title"), next.get("url"))?
+        true
+    })?
+    if new { changed(id) }
+}
+/// A run's subject learns the title and address a touch of the same thing found.
+priv fn learned(db: t3.sqlite.Db, id: str, kind: str, key: str, title: str, url: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let had: Option<str> = t3.store.text(db, "select subject_json from workflow_runs where run_id = ? and subject_kind = ? and subject_key = ?", [t(id), t(kind), t(key)])?
+    let held = t3.js(had ?? return)
+    let next = held.clone()
+    if title.len > 0 { next.sets("title", cut(title, 200)) }
+    if !held.has("url") { next.set("url", url) }
+    if next.same(held) { return }
+    let _ = db.exec("update workflow_runs set subject_url = ?, subject_json = ? where run_id = ?", [at(next, "url"), t(next.json()), t(id)])?
+}
+pub fn references(id: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    all("select json_object('kind',kind,'key',key,'address',json(address_json),'title',title,'url',url,'state',state,'steps',json(steps_json),'origin',origin) from workflow_run_references where run_id = ? order by rowid", [t(id)])?
+}
+
+// Triggers, hooks and pruning.
+
+pub fn trigger_next(id: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.text(t3.store.Store.reader(), "select next_at from workflow_triggers where trigger_id = ?", [t(id)])? ?? "" }
+pub fn trigger_set(id: str, next: str) needs { t3.World } fails { t3.sqlite.SqlError } { let _ = quiet("insert into workflow_triggers (trigger_id, next_at) values (?, ?) on conflict (trigger_id) do update set next_at = excluded.next_at", [t(id), t(next)])? }
+pub fn trigger_ids() -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<str> = []
+    for r in all("select json_quote(trigger_id) from workflow_triggers", [])? { out.push(r.text()) }
+    out
+}
+pub fn triggers_keep(ids: Vec<str>) needs { t3.World } fails { t3.sqlite.SqlError } { let _ = quiet("delete from workflow_triggers where trigger_id not in (select value from json_each(?))", [list(ids)])? }
+/// The hook's token: the one kept for it, or `fresh` from now on.
+pub fn hook_token(id: str, fresh: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.tx({ db =>
+        let _ = db.exec("insert into workflow_hooks (hook_id, token) values (?, ?) on conflict (hook_id) do nothing", [t(id), t(fresh)])?
+        t3.store.text(db, "select token from workflow_hooks where hook_id = ?", [t(id)])? ?? fresh.clone()
+    })?
+}
+pub fn prunable(before: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    all("select json_object('run_id',run_id,'engine_tag',engine_tag) from workflow_runs r where ended_at is not null and ended_at < ? and engine_pruned_at is null and not exists (select 1 from workflow_steps s where s.run_id = r.run_id and s.status = 'running') order by ended_at limit 100", [t(before)])?
+}
+/// Deletes skipped runs nothing invoked past each workflow's latest `kept`, up to 500 a call. Their keys are remembered.
+pub fn prune_skipped(kept: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let left: i64 = 500
+    for w in all("select distinct json_quote(workflow) from workflow_runs indexed by workflow_runs_skipped where status = 'skipped' and parent_run_id is null", [])? {
+        if left <= 0 { break }
+        let newest = if kept == 0 { t3.js("{\"s\":\"\u{10FFFF}\",\"i\":0}") } else { one("select json_object('s',started_at,'i',rowid) from workflow_runs indexed by workflow_runs_skipped where workflow = ? and status = 'skipped' and parent_run_id is null order by started_at desc, rowid desc limit 1 offset ?", [t(w.text()), .Int(kept - 1)])? }
+        if newest.is_null() { continue }
+        let ids: Vec<str> = []
+        for r in all("select json_quote(run_id) from workflow_runs r indexed by workflow_runs_skipped where workflow = ?1 and status = 'skipped' and parent_run_id is null and (started_at, rowid) < (?2, ?3) and ended_at is not null and engine_pruned_at is not null and not exists (select 1 from workflow_runs c where c.parent_run_id = r.run_id) order by started_at, rowid limit ?4", [t(w.text()), at(newest, "s"), .Int(newest.int("i")), .Int(left)])? { ids.push(r.text()) }
+        if ids.len() == 0 { continue }
+        let v = [list(ids)]
+        t3.store.tx({ db =>
+            let _ = db.exec("insert into workflow_opened_run_receipts (workflow, idempotency_key) select workflow, idempotency_key from workflow_runs where run_id in (select value from json_each(?)) on conflict do nothing", v)?
+            for table in ["steps", "marks", "run_references", "runs"] { let _ = db.exec("delete from workflow_$table where run_id in (select value from json_each(?))", v)? }
+        })?
+        left -= ids.len().to_i64()
+        changed(ids[ids.len() - 1])
+    }
+}
+
+// The shared store of the workflows.
+
+pub fn kv_get(key: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } { one("select json_quote(value_json) from workflow_store where key = ?", [t(key)])? }
+pub fn kv_list(prefix: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { kv_rows(t3.store.Store.reader(), prefix)? }
+priv fn kv_rows(db: t3.sqlite.Db, prefix: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { rows_of(db, "select json_object('key',key,'valueJson',value_json) from workflow_store where key >= ?1 and (?2 is null or key < ?2) order by key", [t(prefix), tn(above(prefix))])? }
+/// Sets (or, with a null value, deletes) keys as one, if what was read of the store is still so. False when it is not.
+pub fn kv_commit(reads: t3.V, lists: t3.V, writes: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let when = t3.core.now_iso()
+    t3.store.tx({ db =>
+        for i in 0..reads.len() {
+            let now: Option<str> = t3.store.text(db, "select value_json from workflow_store where key = ?", [t(reads.item(i).item(0).text())])?
+            let was = reads.item(i).item(1)
+            if was.is_null() != (now is .None) || (now ?? "") != was.text() { return false }
+        }
+        for i in 0..lists.len() {
+            let v = t3.js("[]")
+            for r in kv_rows(db, lists.item(i).item(0).text())? { v.push(r) }
+            if !v.same(lists.item(i).item(1)) { return false }
+        }
+        for i in 0..writes.len() {
+            let w = writes.item(i)
+            let _ = if w.item(1).is_null() { db.exec("delete from workflow_store where key = ?", [t(w.item(0).text())])? } else { db.exec("insert into workflow_store (key, value_json, updated_at) values (?, ?, ?) on conflict (key) do update set value_json = excluded.value_json, updated_at = excluded.updated_at", [t(w.item(0).text()), t(w.item(1).text()), t(when)])? }
+        }
+        true
+    })?
+}
+
+/// A store call from a workflow's own code: the original's name and arguments, the answer as JSON.
+pub fn call(name: str, a: t3.V) -> Option<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = a.item(0).text()
+    let second = a.item(1).text()
+    match name {
+        "run" => return .Some(run(id)?)
+        "runStarted" => { let r = a.item(0); started(r.str("runId"), r.str("workflow"), r.int("version"), r.str("engineTag"), r.str("idempotencyKey"), r.get("input").json(), r.get("parent"))? }
+        "runStatus" => status(id, second, a.item(2))?
+        "runResumed" => resumed(id)?
+        "runPaused" => return .Some(t3.js_bool(paused(id, second, a.item(2), a.item(3))?))
+        "runEnded" => return .Some(t3.js_bool(ended(id, second, a.item(2), a.item(3))?))
+        "runTitle" => { let _ = put(id, "update workflow_runs set title = ? where run_id = ?", [t(cut(second, 200)), t(id)])? }
+        "runTags" => { let _ = put(id, "update workflow_runs set tags_json = ? where run_id = ?", [t(a.item(1).json()), t(id)])? }
+        "runSubject" => subject(id, a.item(1))?
+        "stepStarted" => return .Some(t3.js_int(step_started(id, second, a.item(2).text())?))
+        "stepCutOff" => { let _ = put(id, "update workflow_steps set attempts = attempts - 1 where run_id = ? and name = ? and status = 'running' and attempts > 0", [t(id), t(second)])? }
+        "stepEnded" => step_ended(id, second, a.item(2).text(), a.item(3))?
+        "stepResult" => step_result(id, second, a.item(2), a.item(3).text())?
+        "stepDetail" => { let _ = put(id, "update workflow_steps set detail = ? where run_id = ? and name = ?", [t(a.item(2).text()), t(id), t(second)])? }
+        "stepThread" => { let _ = put(id, "update workflow_steps set thread_id = ?, environment_id = ?, turn_id = ? where run_id = ? and name = ?", [t(a.item(2).text()), tn(a.item(3).text()), t(a.item(4).text()), t(id), t(second)])? }
+        "steps" => { let v = t3.js("[]"); for s in steps(id)? { v.push(s) }; return .Some(v) }
+        "cancelStopReady" => return .Some(t3.js_bool(stop_ready(id)?))
+        "waitOpened" => wait_opened(a.item(0))?
+        "waitClosed" => { let _ = put(id, "delete from workflow_waits where run_id = ? and name = ?", [t(id), t(second)])? }
+        "waitReopened" => { let _ = put(id, "update workflow_waits set token = ?, signalled_at = null, woke_json = null where run_id = ? and name = ?", [t(a.item(2).text()), t(id), t(second)])? }
+        "mailNext" => return .Some(mail_next(a.item(0), a.item(1))?)
+        "mailDeliver" => return .Some(t3.js_str(mail_deliver(id, second, a.item(2).text(), a.item(3))?))
+        "mailDelete" => mail_delete(id)?
+        "mark" => return .Some(t3.js_int(t3.store.tx({ db => t3.store.int(db, "insert into workflow_marks (run_id, name, count) values (?, ?, 1) on conflict (run_id, name) do update set count = count + 1 returning count", [t(id), t(second)])? })?))
+        "referenceNoted" => noted(id, a.item(1), a.item(2))?
+        "kvGet" => return .Some(kv_get(id)?)
+        "kvList" => { let v = t3.js("[]"); for r in kv_list(id)? { v.push(r) }; return .Some(v) }
+        "kvCommit" => return .Some(t3.js_bool(kv_commit(a.item(0), a.item(1), a.item(2))?))
+        _ => return .None
+    }
+    .Some(t3.js_null())
+}
+
+test "a workflow run's texts" {
+    assert cut("abc", 2) == "ab"
+    assert cut("a👨‍👩‍👧b", 3) == "a"
+    assert above("ab") == "ac"
+    assert above("") == ""
+    assert shorten("\"short\"") == ""
+    let long = std.text.repeat("x", 2100)
+    assert t3.js(shorten("{\"summary\":\"$long\"}")).str("summary").ends_with("…")
+}

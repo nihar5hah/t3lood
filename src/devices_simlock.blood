@@ -1,0 +1,431 @@
+/// Devices leased from a Simlock gateway the user runs. Opening one takes a lease through the gateway's agent-device
+/// front, so agents drive it with the same session; closing it gives it back. The original's `SimlockDeviceHost`.
+///
+/// `devices:simlock:<key>` holds what one life of a host knows: `leases`, the `platforms` the gateway last had, its
+/// `catalog` for a minute, how many opens are `starting`, and `stops`, how often it was stopped. The lock is `simlock:<key>`.
+namespace t3.devices
+
+priv const SIMLOCK_CATALOG_MS: i64 = 60_000
+priv const SIMLOCK_SECONDS: u64 = 15
+/// The gateway queues a request for up to five minutes when every device is busy.
+priv const SIMLOCK_OPEN_MS: i64 = 7 * 60_000
+priv const SIMLOCK_COMMAND_MS: i64 = 2 * 60_000
+/// Renewing keeps a device that is watched but idle.
+priv const SIMLOCK_RENEW_MS: i64 = 2 * 60_000
+priv const FRONT: str = "/v1/agent-device"
+
+priv fn simlock_state(h: Host) -> t3.V needs { t3.World } {
+    let v = kept("simlock:${h.key}")
+    if v.is_null() { t3.js("{\"platforms\":[],\"leases\":[]}") } else { v }
+}
+/// Change what it returns, then `simlock_done`. Nothing in between may fail.
+priv fn simlock_edit(h: Host) -> t3.V needs { t3.World } { hold("simlock:${h.key}"); simlock_state(h) }
+priv fn simlock_done(h: Host, v: t3.V) needs { t3.World } { keep("simlock:${h.key}", v); free("simlock:${h.key}") }
+priv fn lease_of(h: Host, id: str) -> Option<t3.V> needs { t3.World } {
+    for l in each(simlock_state(h).get("leases")) { if l.str("leaseId") == id { return .Some(l.clone()) } }
+    .None
+}
+
+// The gateway.
+
+/// The gateway's address without its last "/".
+priv fn gateway_of(h: Host) -> str { bare(h.config.str("gatewayUrl")) }
+priv fn bare(url: str) -> str { if url.ends_with("/") { url[0..t3.cut.at(url, t3.cut.less(url.len, 1))].clone() } else { url.clone() } }
+priv fn same_origin(a: str, b: str) -> bool {
+    let (x, y): (Option<http.Url>, Option<http.Url>) = (try http.parse_url(t3.web.clean(a)), try http.parse_url(t3.web.clean(b)))
+    t3.web.origin(x ?? return false) == t3.web.origin(y ?? return false)
+}
+
+/// The gateway and token this computer's own agent-device uses: `{gatewayUrl, agentToken}`, `null` when it uses none.
+priv fn machine_gateway() -> t3.V needs { t3.World } {
+    let base = (t3.core.env("AGENT_DEVICE_DAEMON_BASE_URL") ?? "").trim().clone()
+    while base.ends_with("/") { base = base[0..t3.cut.at(base, t3.cut.less(base.len, 1))].clone() }
+    let token = (t3.core.env("AGENT_DEVICE_DAEMON_AUTH_TOKEN") ?? "").trim().clone()
+    if !base.ends_with(FRONT) || token.len == 0 { return t3.js_null() }
+    let url = base[0..t3.cut.at(base, t3.cut.less(base.len, FRONT.len))].clone()
+    if !same_origin(url, url) { return t3.js_null() }
+    let v = t3.js("{}")
+    v.sets("gatewayUrl", url)
+    v.sets("agentToken", token)
+    v
+}
+/// A Simlock host as the settings have it now, `null` when it is gone.
+priv fn saved_gateway(id: str) -> t3.V needs { t3.World } {
+    for c in each(t3.V { raw: t3.settings.now() }.get("simlockDeviceHosts")) { if c.str("id") == id { return unmasked(c) } }
+    t3.js_null()
+}
+/// The saved token, else this computer's, each only for the gateway it belongs to, with where it came from. "" for none.
+priv fn gateway_token(url: str, saved: t3.V) -> (str, str) needs { t3.World } fails { NoCredential } {
+    let own = saved.get("agentToken")
+    if (own.has("reference") || own.text().len > 0) && same_origin(saved.str("gatewayUrl"), url) { return (token_text(own)?, "settings") }
+    let machine = machine_gateway()
+    if !machine.is_null() && same_origin(machine.str("gatewayUrl"), url) { return (machine.str("agentToken"), "env") }
+    ("", "")
+}
+/// Read on each use, so a changed secret applies at once.
+priv fn token_now(h: Host) -> str needs { t3.World } fails { Failed } {
+    let (token, _) = gateway_token(h.config.str("gatewayUrl"), saved_gateway(h.id)) catch { NoCredential { name, message } => fail unavailable(h.id, h.label, message, caused(name, message, t3.js_null())) }
+    if token.len == 0 { fail unavailable(h.id, h.label, "Add an agent token for ${h.label} in Settings.", t3.js_null()) }
+    token
+}
+
+/// A gateway that gave no answer to use: `status` 0 when there was none, 200 for one that made no sense.
+pub struct Closed { status: u16, cause: t3.V }
+/// What went wrong, without the gateway's own text.
+priv fn why_closed(c: Closed, url: str, owner: str) -> str {
+    match c.status {
+        0 => "Could not reach the Simlock gateway at $url."
+        200 => "The Simlock gateway at $url sent an answer T3 could not read."
+        401 | 403 => "The Simlock gateway refused the agent token for $owner."
+        _ => "The Simlock gateway at $url answered HTTP ${c.status}."
+    }
+}
+/// Asks a gateway, which must answer in `shape`.
+priv fn gateway(method: http.Method, url: str, token: str, body: str, shape: str) -> t3.V needs { t3.World } fails { Closed } {
+    if (try http.parse_url(url)) is .Err(_) { fail Closed { status: 200, cause: garbled(method_name(method), url) } }
+    let a = ask_http(method, url, token, body, SIMLOCK_SECONDS) catch { Down { cause } => fail Closed { status: 0, cause } }
+    if a.status < 200 || a.status > 299 { fail Closed { status: a.status, cause: bad_status(a.status, method_name(method), url) } }
+    let v: Option<std.json.Value> = try std.json.Value.parse_bytes(a.body.view_of())
+    let raw = v ?? fail Closed { status: 200, cause: garbled(method_name(method), url) }
+    let fits: Option<std.json.Value> = try t3.shape.decode(shape, raw)
+    t3.V { raw: fits ?? fail Closed { status: 200, cause: caused("SchemaError", "The gateway's answer was not understood.", t3.js_null()) } }
+}
+
+/// `device.simlockIdentity`: who an agent token is, `{gatewayUrl?, hostId?, agentToken?}`.
+priv fn simlock_identity(i: t3.V) -> t3.V needs { t3.World } fails { Failed } {
+    let tag = "DeviceSimlockIdentityError"
+    let url = bare(if i.str("gatewayUrl").len > 0 { i.str("gatewayUrl") } else { machine_gateway().str("gatewayUrl") })
+    if url.len == 0 { fail reasoned(tag, "This machine's agent-device does not point at a Simlock gateway.") }
+    let saved = if i.defined("hostId") { saved_gateway(i.str("hostId")) } else { t3.js_null() }
+    let entered = i.get("agentToken")
+    let got = try { if entered.has("reference") || entered.text().len > 0 { (token_text(entered)?, "entered") } else { gateway_token(url, saved)? } }
+    let (token, source) = match got { .Ok(x) => x, .Err(e) => fail reasoned(tag, e.message) }
+    if token.len == 0 { fail reasoned(tag, if saved.has("agentToken.reference") || saved.str("agentToken").len > 0 { "The saved token is for another gateway. Enter one for this gateway." } else { "No agent token for this gateway on this machine." }) }
+    let me = gateway(.Get, "$url/v1/identity", token, "", "(name:s,role:s)") catch { Closed { status, cause } =>
+        fail reasoned(tag, why_closed(Closed { status, cause }, url, if source == "env" { "this machine" } else { "this environment" })) }
+    if me.str("role") != "agent" { fail reasoned(tag, "That is a ${me.str("role")} token. Create one with --role agent.") }
+    let out = t3.js("{}")
+    out.sets("gatewayUrl", url)
+    out.sets("signedInAs", me.str("name"))
+    out.sets("tokenSource", source)
+    out
+}
+
+// The devices it has.
+
+/// An enrolled phone's id carries its version: two of one model can run different ones.
+priv fn pool_id(platform: str, model: str, version: str) -> str { "simlock:$platform${if version.len > 0 { "@${component(version)}" } else { "" }}:$model" }
+priv fn system(platform: str, version: str) -> str { "${if platform == "ios" { "iOS" } else { "Android" }}${if version.len > 0 { " $version" } else { "" }}" }
+priv fn handheld(kind: t3.V) -> bool { kind.is_null() || kind.text() == "phone" || kind.text() == "tablet" }
+
+/// The enrolled phones and tablets a worker can lease now, one entry for each model and version.
+priv fn pool_phones(h: Host, token: str) -> Vec<t3.V> needs { t3.World } fails { Closed } {
+    let s = gateway(.Get, "${gateway_of(h)}/v1/status", token, "", "(devices?:[(spec:(platform:s,model:s,osVersion:s),state:s,physical:bool,class?:s,workerId?:s)],workers?:[(id:s,connection:s,drained:bool)])")?
+    let workers: Vec<str> = []
+    for w in each(s.get("workers")) { if w.str("connection") == "connected" && !w.bool("drained") { workers.push(w.str("id")) } }
+    let out: Vec<t3.V> = []
+    for d in each(s.get("devices")) {
+        let (platform, model, version) = (d.str("spec.platform"), d.str("spec.model"), d.str("spec.osVersion"))
+        if !d.bool("physical") || (platform != "ios" && platform != "android") || !handheld(d.get("class")) { continue }
+        // One in any other state cannot be leased right now.
+        if !" ready leased reclaiming ".contains(" ${d.str("state")} ") || (d.defined("workerId") && !t3.tools.has(workers, d.str("workerId"))) { continue }
+        let id = pool_id(platform, model, version)
+        if !out.any({ x => x.str("id") == id }) { out.push(device_json(h.id, id, platform, model, system(platform, version), false, true)) }
+    }
+    out
+}
+
+/// What can be leased.
+priv fn pool(h: Host) -> Vec<t3.V> needs { t3.World } fails { Failed } {
+    let now = t3.core.now_ms()
+    let have = simlock_state(h).get("catalog")
+    if !have.is_null() && now - have.int("at") < SIMLOCK_CATALOG_MS { return each(have.get("devices")) }
+    let token = token_now(h)?
+    let url = gateway_of(h)
+    let c = gateway(.Get, "$url/v1/catalog", token, "", "(platforms:[(platform:s,modelRuntimes:{s:[s]},modelClasses?:{s:s},modelWorkers?:{s:[s]},virtualDevices?:bool)])") catch { Closed { status, cause } =>
+        fail unavailable(h.id, h.label, why_closed(Closed { status, cause: cause.clone() }, url, h.label), cause) }
+    let all: Vec<t3.V> = []
+    let whole = true
+    for p in each(c.get("platforms")) {
+        let platform = p.str("platform")
+        // One with only phones has no models by design.
+        if (platform != "ios" && platform != "android") || (p.defined("virtualDevices") && !p.bool("virtualDevices")) { continue }
+        let before = all.len()
+        for model in p.get("modelRuntimes").keys() {
+            let runs = p.get("modelRuntimes").get_key(model)
+            let workers = p.get("modelWorkers").get_key(model)
+            if runs.len() == 0 || (!workers.is_null() && workers.len() == 0) || !handheld(p.get("modelClasses").get_key(model)) { continue }
+            all.push(device_json(h.id, pool_id(platform, model, ""), platform, model, system(platform, runs.item(runs.len() - 1).text()), false, false))
+        }
+        if all.len() == before { whole = false }
+    }
+    let phones: Option<Vec<t3.V>> = try pool_phones(h, token)
+    if phones is .Some(more) { for d in more { all.push(d.clone()) } } else { whole = false; std.sys.Stdio.eprintln("Could not list Simlock phones of ${h.label}") }
+    let v = simlock_edit(h)
+    // A platform with nothing is usually its workers reconnecting; keeping that would hide it for a minute.
+    if whole && all.len() > 0 {
+        let keepable = t3.js("{}")
+        keepable.seti("at", now)
+        keepable.set("devices", list_of(all))
+        v.set("catalog", keepable)
+    } else { v.setn("catalog") }
+    simlock_done(h, v)
+    all
+}
+/// The same, and notes which platforms it has or why it has none.
+priv fn load_pool(h: Host) -> Vec<t3.V> needs { t3.World } fails { Failed } {
+    let r = try pool(h)
+    let v = simlock_edit(h)
+    let out = t3.js("[]")
+    for platform in ["ios", "android"] {
+        let one = t3.js("{}")
+        one.sets("platform", platform)
+        let why = match r {
+            .Err(e) => e.detail()
+            // What is leased can be opened even when it is not listed any more.
+            .Ok(all) => if all.any({ d => d.str("platform") == platform }) || each(v.get("leases")).any({ l => l.str("platform") == platform }) { "" } else { "The pool has no ${system(platform, "")} devices." }
+        }
+        one.setb("available", why.len == 0)
+        if why.len > 0 { one.sets("reason", why) }
+        out.push(one)
+    }
+    v.set("platforms", out)
+    simlock_done(h, v)
+    match r { .Ok(all) => all, .Err(e) => fail e }
+}
+
+priv fn simlock_platform(h: Host, platform: str) -> t3.V needs { t3.World } {
+    let _ = try load_pool(h)
+    for p in each(simlock_state(h).get("platforms")) { if p.str("platform") == platform { return p.clone() } }
+    t3.js("{\"platform\":${t3.q(platform)},\"available\":false}")
+}
+priv fn simlock_summary(h: Host) -> t3.V needs { t3.World } {
+    let v = t3.js("{}")
+    v.sets("id", h.id)
+    v.sets("label", h.label)
+    v.set("platforms", simlock_state(h).get("platforms"))
+    v.setb("hubInstalled", true)
+    v.setb("agentDeviceInstalled", true)
+    v.sets("kind", "simlock")
+    v
+}
+/// Asks a new host's gateway at once, so a refused token shows in Settings before anyone opens a device.
+priv fn ask_gateway(id: str) needs { t3.World } {
+    let r: Option<Host> = try host(id)
+    let h = r ?? return
+    let _ = try load_pool(h)
+    hold("life")
+    defer free("life")
+    if current(h) { show_hosts() }
+}
+
+// The host.
+
+/// Ready even without a token or a gateway: listing and opening then say what is wrong.
+priv fn simlock_ensure(h: Host) -> Ready needs { t3.World } fails { Unready } {
+    if simlock_ready(h) is .Some(r) { return r }
+    phase(h, "installing", "")
+    if node(t3.core.Cfg.get().env).len == 0 { fail nodeless("Device automation") }
+    let entry = install(agent_tool(AGENT_VERSION)) catch { Uninstalled { message, cause, exit, npm } => {
+        let e = Uninstalled { message, cause, exit, npm }
+        let u = stuck(h.id, "installing agent tools", e.wrap())
+        fail if e.npm { u.advise(NPM_MISSING) } else { u }
+    } }
+    let v = simlock_edit(h)
+    v.sets("entry", entry)
+    simlock_done(h, v)
+    simlock_ready(h) ?? fail stuck(h.id, "installing agent tools", t3.js_null())
+}
+priv fn simlock_ready(h: Host) -> Option<Ready> needs { t3.World } {
+    if !simlock_state(h).has("entry") { return .None }
+    .Some(Ready { host: h.clone(), node: node(t3.core.Cfg.get().env), origin: gateway_of(h), agent: t3.js_null() })
+}
+/// Gives every lease back.
+priv fn simlock_stop(h: Host) needs { t3.World } {
+    let v = simlock_edit(h)
+    v.seti("stops", v.int("stops") + 1)
+    let all = each(v.get("leases"))
+    simlock_done(h, v)
+    // ponytail: one after another; the original does four at a time, and a host holds 2 unless the user asks for more.
+    for l in all { give_back(h, l) }
+    if !current(h) { drop("simlock:${h.key}") }
+}
+priv fn simlock_list(r: Ready) -> Listing needs { t3.World } fails { Failed } {
+    let got = try load_pool(r.host)
+    let out = match got { .Ok(x) => x, .Err(e) => fail operation("list", "request_failed", -1, caused(e.tag(), e.message, t3.js_null())) }
+    for l in each(simlock_state(r.host).get("leases")) { out.push(device_json(r.host.id, l.str("leaseId"), l.str("platform"), l.str("name"), l.str("version"), true, l.bool("physical"))) }
+    Listing { devices: out }
+}
+
+// Leases.
+
+/// At most `n` characters, with "..." when some were cut.
+priv fn clipped(text: str, n: u64) -> str {
+    let t = text.trim().clone()
+    if t3.shape.units(t) <= n { t } else { "${t3.wire.head_units(t, n).trim_end()}..." }
+}
+
+/// Runs this server's agent-device on a lease's session. What the command says went wrong is the reason.
+priv fn on_lease(h: Host, l: t3.V, args: Vec<str>, cwd: str, ms: i64) needs { t3.World } fails { Failed } {
+    let env: Vec<str> = []
+    for e in t3.child.environment([("ELECTRON_RUN_AS_NODE", "1"), ("AGENT_DEVICE_NO_UPDATE_NOTIFIER", "1"), ("NO_COLOR", "1"), ("FORCE_COLOR", "0")]) {
+        if !matches("^AGENT_DEVICE_(DAEMON_BASE_URL|DAEMON_AUTH_TOKEN|CONFIG|STATE_DIR|SESSION)=", e) { env.push(e.clone()) }
+    }
+    let argv: Vec<str> = [node(env), simlock_state(h).str("entry")]
+    for a in args { argv.push(a.clone()) }
+    for a in ["--session", l.str("session"), "--config", l.str("configPath"), "--json"] { argv.push(a.clone()) }
+    let r = exec(argv, cwd, env, "", ms)
+    if r.code == 0 { return }
+    if r.missing || r.timed_out() { fail unavailable(h.id, h.label, "agent-device could not run.", r.json()) }
+    let e = t3.js(r.text()).get("error")
+    if !(e.get("message").raw is .Str(_)) { fail unavailable(h.id, h.label, "agent-device ${args[0]} failed (exit code ${r.code}).", t3.js_null()) }
+    let said = e.str("message")
+    if e.defined("hint") { said = "$said ${e.str("hint")}" }
+    if e.str("details.line").len > 0 { said = "$said The daemon answered: ${clipped(e.str("details.line"), 300)}" }
+    if e.defined("logPath") { said = "$said Log: ${e.str("logPath")}" }
+    fail unavailable(h.id, h.label, said, t3.js_null())
+}
+
+priv fn forget_lease(h: Host, l: t3.V) needs { t3.World } {
+    let v = simlock_edit(h)
+    let left = t3.js("[]")
+    for x in each(v.get("leases")) { if x.str("leaseId") != l.str("leaseId") { left.push(x) } }
+    v.set("leases", left)
+    simlock_done(h, v)
+    let _ = try std.sys.Fs.remove_tree(l.str("dir"))
+}
+/// Ends a lease through its session, or over HTTP when the session is gone. One that cannot be ended runs out by itself.
+priv fn give_back(h: Host, l: t3.V) needs { t3.World } {
+    let closed: Result<(), Failed> = try on_lease(h, l, ["close"], "", SIMLOCK_COMMAND_MS)
+    if closed is .Err(_) {
+        let r: Option<t3.V> = try gateway(.Delete, "${gateway_of(h)}/v1/leases/${component(l.str("leaseId"))}", l.str("token"), "", "?")
+        if r is .None { std.sys.Stdio.eprintln("Could not release Simlock lease ${l.str("leaseId")}") }
+    }
+    forget_lease(h, l)
+}
+
+/// Renews a lease until it ends by itself or reaches its greatest age, and then gives it back.
+priv fn renew_lease(a: t3.V) needs { t3.World } {
+    let v = a.get("host")
+    let h = Host { id: v.str("id"), label: v.str("label"), kind: v.str("kind"), config: v.get("config"), key: v.str("key") }
+    let id = a.str("lease")
+    let end = t3.core.now_ms() + h.config.int("maxLeaseMinutes") * 60_000
+    loop {
+        let next = t3.core.now_ms() + SIMLOCK_RENEW_MS
+        if next > end { next = end }
+        while t3.core.now_ms() < next {
+            std.sys.Clock.sleep(std.time.millis(500))
+            if lease_of(h, id) is .None { return }
+        }
+        let l = lease_of(h, id) ?? return
+        if t3.core.now_ms() >= end { give_back(h, l); break }
+        // Without a length: the lease keeps its own, and one above the gateway's limit is refused.
+        let r = try gateway(.Post, "${gateway_of(h)}/v1/leases/${component(id)}/renew", l.str("token"), "{}", "?")
+        if r is .Err(e) {
+            if e.status == 404 { forget_lease(h, l); break }
+            std.sys.Stdio.eprintln("Could not renew Simlock lease $id")
+        }
+    }
+    // Its sessions stop being listed.
+    let _ = try retry_host(h.id)
+}
+
+/// Takes a lease for a device of the pool and returns its id, which is the device's from then on.
+priv fn simlock_boot(r: Ready, d: t3.V, folder: str) -> str needs { t3.World } fails { Failed } {
+    let h = r.host.clone()
+    if lease_of(h, d.str("id")) is .Some(_) { return d.str("id") }
+    let v = simlock_edit(h)
+    let most = h.config.int("maxLeases")
+    let full = v.get("leases").len().to_i64() + v.int("starting") >= most
+    if !full { v.seti("starting", v.int("starting") + 1) }
+    simlock_done(h, v)
+    if full { fail unavailable(h.id, h.label, "${h.label} is limited to $most ${if most == 1 { "device" } else { "devices" }} at once. Close one in the Device panel first.", t3.js_null()) }
+    let got = try lease(h, d, folder, v.int("stops"))
+    v = simlock_edit(h)
+    v.seti("starting", v.int("starting") - 1)
+    simlock_done(h, v)
+    match got { .Ok(id) => id, .Err(e) => fail e }
+}
+priv fn unmade_lease(h: Host, id: str, why: str) -> Failed { boot_failed(h.id, id, "launch_failed", clipped(why, 1997), caused("Error", why, t3.js_null())) }
+
+priv fn lease(h: Host, d: t3.V, folder: str, stops: i64) -> str needs { t3.World } fails { Failed } {
+    let id = d.str("id")
+    let want = captures(r"\Asimlock:(ios|android)(?:@([^:]*))?:(.+)\z", id)
+    if want.len() == 0 { fail unmade_lease(h, id, "This Simlock device is no longer leased. Open it again from the list.") }
+    let l = t3.js("{}")
+    let suffix = t3.core.uuid()[0..6].clone()
+    let dir = "${device_dir("simlock")}/${h.id}/$suffix"
+    let token = token_now(h)?
+    let front = "${gateway_of(h)}$FRONT"
+    for (key, v) in [("platform", want[1].clone()), ("name", want[3].clone()), ("version", d.str("version")), ("session", "t3-$suffix"), ("dir", dir.clone()), ("configPath", "$dir/agent-device.json"), ("token", token)] { l.sets(key, v) }
+    l.setb("physical", d.bool("physical"))
+    let e = t3.js("{}")
+    e.sets("baseUrl", front)
+    e.sets("token", l.str("token"))
+    e.sets("stateDir", dir)
+    let wrote = try save_config(l.str("configPath"), e)
+    if wrote is .Err(_) { fail unavailable(h.id, h.label, "Could not write the agent-device config.", caused("PlatformError", "Could not write ${l.str("configPath")}", t3.js_null())) }
+    // agent-device ties installs to the directory that opened the session.
+    let real: Option<str> = if folder.len > 0 { try std.sys.Fs.resolve(folder) } else { .None }
+    l.sets("installDirectory", real ?? dir)
+    let opened = try take_lease(h, l, unescaped(want[2]) ?? "", stops)
+    match opened {
+        .Ok(lease_id) => lease_id
+        .Err(x) => {
+            // It may still hold one.
+            let _ = try on_lease(h, l, ["close"], "", SIMLOCK_COMMAND_MS)
+            let _ = try std.sys.Fs.remove_tree(dir)
+            fail if x.tag() == "DeviceHostUnavailableError" { unmade_lease(h, id, x.detail()) } else { x }
+        }
+    }
+}
+priv fn take_lease(h: Host, l: t3.V, version: str, stops: i64) -> str needs { t3.World } fails { Failed } {
+    on_lease(h, l, ["connect", "proxy", "--daemon-base-url", "${gateway_of(h)}$FRONT"], "", SIMLOCK_COMMAND_MS)?
+    let open: Vec<str> = ["open", "--platform", l.str("platform"), "--device", l.str("name")]
+    if version.len > 0 { for a in ["--physical", "--os", version.clone()] { open.push(a.clone()) } }
+    on_lease(h, l, open, l.str("installDirectory"), SIMLOCK_OPEN_MS)?
+    let file: Option<str> = try std.sys.Fs.read_text("${l.str("dir")}/remote-connections/${l.str("session")}.json")
+    let id = t3.js(file ?? "").get("leaseId")
+    if !(id.raw is .Str(_)) { fail unavailable(h.id, h.label, "agent-device recorded no Simlock lease.", t3.js_null()) }
+    let made = l.clone()
+    made.set("leaseId", id)
+    let v = simlock_edit(h)
+    let stopped = v.int("stops") != stops
+    if !stopped { let all = v.get("leases"); all.push(made); v.set("leases", all) }
+    simlock_done(h, v)
+    if stopped { fail unavailable(h.id, h.label, "Device support stopped while the device was opening.", t3.js_null()) }
+    let a = t3.js("{}")
+    a.set("host", h.json())
+    a.set("lease", id)
+    t3.jobs.Jobs.start("devices.lease", a.json())
+    id.text()
+}
+
+priv fn simlock_shutdown(r: Ready, id: str) needs { t3.World } fails { Failed } { if lease_of(r.host, id) is .Some(l) { give_back(r.host, l) } }
+priv fn simlock_screenshot(r: Ready, d: t3.V) -> std.bytes.Bytes needs { t3.World } fails { Failed } {
+    let l = lease_of(r.host, d.str("id")) ?? fail operation("screenshot", "request_failed", -1, caused("Error", "The Simlock lease has ended", t3.js_null()))
+    let file = "${l.str("dir")}/screenshot-${t3.core.uuid()[0..6]}.png"
+    let shot = try on_lease(r.host, l, ["screenshot", file.clone()], "", SIMLOCK_COMMAND_MS)
+    if shot is .Err(e) { fail operation("screenshot", "request_failed", -1, caused(e.tag(), e.message, t3.js_null())) }
+    let png: Option<Vec<u8>> = try std.sys.Fs.read(file)
+    let _ = try std.sys.Fs.remove(file)
+    std.bytes.Bytes.from_vec(png ?? fail operation("screenshot", "request_failed", -1, caused("PlatformError", "Could not read $file", t3.js_null())))
+}
+priv fn simlock_endpoint(r: Ready, device: str) -> t3.V needs { t3.World } fails { Failed } {
+    let l = lease_of(r.host, device) ?? fail unavailable(r.host.id, r.host.label, "This Simlock lease has ended.", t3.js_null())
+    let v = t3.js("{}")
+    v.sets("baseUrl", "${gateway_of(r.host)}$FRONT")
+    v.set("token", l.get("token"))
+    v.set("session", l.get("session"))
+    v.set("stateDir", l.get("dir"))
+    v.set("installDirectory", l.get("installDirectory"))
+    v
+}
+
+/// Clients speak serve-sim to every lease: its picture stream and its input socket are the lease's own.
+priv fn simlock_way(r: Ready, path: str, query: Vec<(str, str)>) -> Option<Way> needs { t3.World } {
+    let stream = captures(r"\A/vendor/serve-sim/helper/([^/]+)/stream\.avcc\z", path)
+    let id = if stream.len() > 0 { unescaped(stream[1]) ?? return .None } else if path == "$SIM/helper/ws" { valued(query, "device") } else { return .None }
+    let l = lease_of(r.host, id) ?? return .None
+    .Some(Way { url: "${gateway_of(r.host)}/v1/leases/${component(id)}/${if stream.len() > 0 { "stream" } else { "input" }}", token: l.str("token") })
+}

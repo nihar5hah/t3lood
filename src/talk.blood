@@ -1,0 +1,132 @@
+/// A short conversation with a program that speaks one JSON value per line, with a deadline on every answer.
+namespace t3.talk
+
+pub struct Talk {
+    child: t3.child.Child,
+    /// Bytes read but not taken yet.
+    rest: std.bytes.Bytes,
+    /// What it last wrote to stderr, at most 4 KiB.
+    err: str = "",
+    /// Its output ended.
+    over: bool = false,
+    /// `hear` also returns the lines that start with one of these, from stdout or stderr, as `{"line": ..}`.
+    watch: Vec<str> = [],
+}
+
+/// With `scope`, the name of an agent, it runs in a systemd scope of its own.
+pub fn open(argv: Vec<str>, cwd: str, env: Vec<str>, scope: str = "") -> Option<Talk> needs { t3.World } {
+    let program = t3.instances.which(argv[0], env) ?? return .None
+    let full = argv.clone()
+    full[0] = program
+    let c = try { if scope.len > 0 { t3.agent_scopes.spawn(scope, full, cwd, env)? } else { t3.child.spawn(full, cwd, env)? } } catch { std.os.Errno { .. } => return .None }
+    .Some(Talk { child: c, rest: std.bytes.Bytes.new() })
+}
+
+pub fn say(t: Talk, line: str) -> bool needs { t3.World } { t3.child.write(t.child.stdin, std.bytes.of_str("$line\n")) }
+
+/// The next line, `None` once the program stopped or `until` (milliseconds since 1970) passed.
+pub fn line(mut t: Talk, until: i64) -> Option<str> needs { t3.World } {
+    loop {
+        if std.bytes.find_byte_opt(t.rest.view_of(), 10) is .Some(at) {
+            let s = std.text.from_utf8_lossy(t.rest.view_of()[0..at])
+            t.rest.consume(at + 1)
+            return .Some(s)
+        }
+        if t.over || !fill(mut t, until) { return .None }
+    }
+}
+
+/// The next JSON object it prints; anything else is skipped.
+pub fn hear(mut t: Talk, until: i64) -> Option<std.json.Value> needs { t3.World } {
+    loop {
+        if t.watch.len() > 0 { if marked(mut t) is .Some(l) { return .Some(t3.dom.of([("line", .Some(t3.dom.of_str(l)))])) } }
+        let s = next(mut t, until) ?? { if t.watch.len() > 0 && !t.over && t3.core.now_ms() < until { continue }; return .None }
+        for w in t.watch { if s.starts_with(w) { return .Some(t3.dom.of([("line", .Some(t3.dom.of_str(s)))])) } }
+        let v = t3.dom.parse(s)
+        if v.is_object() { return .Some(v) }
+    }
+}
+
+/// The next line, but never sleeping past news on stderr when that is watched.
+priv fn next(mut t: Talk, until: i64) -> Option<str> needs { t3.World } { line(mut t, if t.watch.len() > 0 { std.num.min(until, t3.core.now_ms() + 250) } else { until }) }
+
+/// Takes the first whole watched line out of what was read from stderr.
+priv fn marked(mut t: Talk) -> Option<str> {
+    for w in t.watch {
+        let at = t.err.find(w) ?? continue
+        let end = t.err.find_from("\n", at) ?? continue
+        let l = t.err[t3.cut.from(t.err, at, end)..t3.cut.at(t.err, end)].clone()
+        t.err = "${t.err[0..t3.cut.at(t.err, at)]}${t.err[t3.cut.at(t.err, end + 1)..t.err.len]}"
+        return .Some(l)
+    }
+    .None
+}
+
+/// Reads what is there, waiting until `until` for the first byte; `false` at the deadline.
+priv fn fill(mut t: Talk, until: i64) -> bool needs { t3.World } {
+    let left = until - t3.core.now_ms()
+    if left <= 0 { return false }
+    if t3.jobs.Jobs.stopped() { return false }
+    // Short waits, so a server that stops does not wait for an agent that says nothing.
+    let ready = wait(t.child.stdout, t.child.stderr, std.num.min(left, 250).to_u64()) ?? return true
+    if ready == 2 {
+        let b = std.bytes.Bytes.new()
+        if t3.child.read(t.child.stderr, mut b) == 0 { t3.child.close(t.child.stderr); t.child.stderr = -1 }
+        let all = "${t.err}${std.text.from_utf8_lossy(b.view_of())}"
+        t.err = tail(all, 4096)
+        return true
+    }
+    // No agent writes a line this long; one that never ends a line must not fill the memory.
+    if t3.child.read(t.child.stdout, mut t.rest) == 0 || t.rest.len() > 64 * 1024 * 1024 { t.over = true }
+    true
+}
+
+/// The end of `s`, at most `n` bytes, starting at a whole character.
+pub fn tail(s: str, n: u64) -> str {
+    if s.len <= n { return s.clone() }
+    let at = s.len - n
+    while at < s.len && (s.byte(at) & 192u8) == 128u8 { at += 1 }
+    s[t3.cut.at(s, at)..s.len].clone()
+}
+
+/// Which of two descriptors has something to read: 1 or 2; `None` when neither had within `ms`.
+pub fn wait(a: i32, b: i32, ms: u64) -> Option<u64> needs { t3.World } {
+    let p = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .None }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let _ = try std.sys.Poll.register(mut p, a, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    if b >= 0 { let _ = try std.sys.Poll.register(mut p, b, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable)) }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = try std.sys.Poll.wait(mut p, mut events, .Some(ms * 1_000_000))
+    let found: Option<u64> = .None
+    // stderr first, so a program that fills it never blocks.
+    for e in events { if found is .None || e.token.raw == 2 { found = .Some(e.token.raw) } }
+    found
+}
+
+/// Ends the program: a second to leave by itself, then for good. Its exit code.
+pub fn close(move t: Talk) -> i32 needs { t3.World } {
+    t3.child.close(t.child.stdin)
+    t3.child.signal(t.child.pid, t3.child.TERM)
+    finish(mut t)
+}
+
+/// Waits a second for a program that is leaving by itself, then ends it.
+pub fn finish(mut t: Talk) -> i32 needs { t3.World } {
+    let until = t3.core.now_ms() + 1000
+    while !t.over { if !fill(mut t, until) { t3.child.signal(t.child.pid, t3.child.KILL); break } }
+    // Its last words.
+    while t.child.stderr >= 0 && wait(t.child.stderr, -1, 0) is .Some(_) {
+        let b = std.bytes.Bytes.new()
+        if t3.child.read(t.child.stderr, mut b) == 0 { break }
+        t.err = tail("${t.err}${std.text.from_utf8_lossy(b.view_of())}", 4096)
+    }
+    t3.child.close(t.child.stdout)
+    if t.child.stderr >= 0 { t3.child.close(t.child.stderr) }
+    // One that closed its output may still run, and may not listen to TERM.
+    let code = t3.child.ended(t.child.pid, 1000) ?? {
+        t3.child.signal(t.child.pid, t3.child.KILL)
+        t3.child.wait(t.child.pid)
+    }
+    let _ = t3.agent_scopes.ended(t.child.pid)
+    code
+}

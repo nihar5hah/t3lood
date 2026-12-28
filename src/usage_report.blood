@@ -1,0 +1,385 @@
+/// Anonymous figures about the agents' work (`telemetry/ProviderUsageAnalytics.ts`, `DelegatedTaskAnalytics.ts`): one
+/// event per turn of an agent, one per run made of its turns, and one per delegated task.
+///
+/// A run's turns are gathered in `t3.memory` until it ends, so a run counts only what this process saw of it.
+namespace t3.usage_report
+
+const HELD: u64 = 1_048_576
+const EFFORTS: str = " none minimal low medium high xhigh max ultrathink ultracode brutal "
+/// Agents whose list of models comes from their maker; the others list what the user configured.
+const VENDORS: str = " codex claudeAgent cursor grok antigravity kiro muse "
+
+priv fn over(status: str) -> bool { status == "completed" || status == "failed" || status == "interrupted" || status == "cancelled" }
+
+/// Looks at what was just stored: a run's first attempt that began, a run or a delegated task that ended.
+pub fn watch(events: [t3.events.Event]) needs { t3.World } {
+    if !t3.analytics.on() { return }
+    for e in events {
+        if e.kind != "run-attempt.updated" && e.kind != "run.updated" && e.kind != "subagent.updated" { continue }
+        let x = t3.js_bytes(e.payload.view_of())
+        try { seen(e.kind, x)? } catch { t3.sqlite.SqlError { .. } => {} }
+    }
+}
+
+priv fn seen(kind: str, x: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = x.str("id")
+    let status = x.str("status")
+    if kind == "subagent.updated" {
+        // ponytail: one key of memory per finished task, for as long as the server runs, as the original keeps them.
+        if x.str("origin") == "app_owned" && over(status) && t3.memory.Memory.claim("analytics:task:$id", []) { let _ = t3.analytics.record("mcp.delegated_task.finished", task(x, t3.orch.thread(x.str("threadId"))?, t3.provider_store.all()).raw) }
+        return
+    }
+    if kind == "run-attempt.updated" {
+        if status != "running" || x.str("reason") != "initial" { return }
+        let run = t3.orch.one("runs", "run_id", x.str("runId"))?
+        let o = t3.js("{}")
+        o.sets("driver", t3.orch.one("provider_threads", "provider_thread_id", run.str("providerThreadId"))?.str("driver"))
+        o.set("context", context(run, x, "initial")?)
+        o.setb("whole", !run.has("restartContinuationOfRunId"))
+        let _ = t3.memory.Memory.claim("analytics:run:${run.str("id")}", o.bytes().view_of())
+        return
+    }
+    if !over(status) { return }
+    let open = t3.js_bytes((t3.memory.Memory.take("analytics:run:$id") ?? return).view_of())
+    let turns: Vec<t3.V> = []
+    for l in std.text.split(std.text.from_utf8_lossy(t3.memory.Memory.drain("analytics:turns:$id").view_of()), "\n") { if l.len > 0 { turns.push(t3.js(l)) } }
+    for t in turns { let _ = t3.memory.Memory.remove("analytics:turn:${t.str("turn.id")}") }
+    let kids = t3.orch.count("select count(*) from orchestration_v2_projection_subagents where run_id = ? and status in ('pending','running','waiting') and json_extract(payload_json,'$.origin') = 'provider_native'", [.Text(id.clone())])? > 0
+    let _ = t3.analytics.record("provider.request.completed", request(open, turns, x, kids, t3.provider_store.all()).raw)
+}
+
+/// A turn an agent told of was stored. `run` is as it was before.
+pub fn turned(driver: str, run: t3.V, turn: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = turn.str("id")
+    if !t3.analytics.on() || !over(turn.str("status")) || !t3.memory.Memory.claim("analytics:turn:$id", []) { return }
+    let c = t3.js_null()
+    let child = false
+    if !run.is_null() {
+        let home = run.str("providerThreadId")
+        let a = t3.orch.one("run_attempts", "attempt_id", if turn.has("runAttemptId") { turn.str("runAttemptId") } else { run.str("activeAttemptId") })?
+        child = turn.str("providerThreadId") != home
+        let first = t3.orch.row("select json_quote(provider_turn_id) from orchestration_v2_projection_provider_turns where run_attempt_id = ? and provider_thread_id = ? order by ordinal limit 1", [.Text(a.str("id")), .Text(home)])?.text()
+        c = context(run, a, if child { "native_child" } else if first.len > 0 && first != id { "continuation" } else { a.str("reason") })?
+    }
+    let _ = t3.analytics.record("provider.turn.completed", one(driver, turn, c, t3.provider_store.all()).raw)
+    if run.is_null() || over(run.str("status")) { return }
+    let o = t3.js("{}")
+    if !child { o.sets("driver", driver); o.set("context", c) }
+    o.setb("whole", false)
+    let run_id = run.str("id")
+    let _ = t3.memory.Memory.claim("analytics:run:$run_id", o.bytes().view_of())
+    let l = t3.js("{}")
+    l.setb("child", child)
+    l.set("segment", c.get("segment"))
+    l.sets("driver", driver)
+    l.set("context", c)
+    l.set("turn", turn)
+    t3.memory.Memory.append("analytics:turns:$run_id", std.bytes.of_str(l.json()), HELD)
+}
+
+/// How a run was asked for, and by whom.
+priv fn context(run: t3.V, attempt: t3.V, segment: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let thread = t3.orch.thread(run.str("threadId"))?
+    let m = t3.orch.one("messages", "message_id", run.str("userMessageId"))?
+    let c = t3.js("{}")
+    c.set("selection", run.get("modelSelection"))
+    for k in ["runtimeMode", "interactionMode"] { c.set(k, if attempt.has("startedModes.$k") { attempt.get("startedModes.$k") } else { thread.get(k) }) }
+    let kid = segment == "native_child"
+    c.sets("createdBy", if kid { "agent" } else { m.str("createdBy") })
+    c.sets("creationSource", if kid { "provider" } else { m.str("creationSource") })
+    c.setb("scheduled", !kid && m.has("scheduledTaskId"))
+    c.setb("subagent", kid || thread.str("lineage.relationshipToParent") == "subagent")
+    c.sets("segment", segment)
+    c.setb("again", run.has("restartContinuationOfRunId"))
+    c
+}
+
+priv fn choice(selection: t3.V, name: str) -> t3.V {
+    let list = selection.get("options")
+    for i in 0..list.len() { let o = list.item(i); if o.str("id") == name { return o.get("value") } }
+    t3.js_null()
+}
+
+/// The chosen model and modes. An effort or a tier of the user's own naming is left out.
+priv fn chosen(mut o: t3.V, c: t3.V, driver: str, providers: [std.json.Value]) {
+    if c.is_null() { return }
+    let s = c.get("selection")
+    o.sets("model", label(providers, driver, s.str("model")))
+    let effort = ""
+    for k in ["reasoningEffort", "effort", "variant"] { if effort.len == 0 { effort = choice(s, k).text() } }
+    if effort.len > 0 && !effort.contains(" ") && EFFORTS.contains(" $effort ") { o.sets("effort", effort) }
+    let tier = choice(s, "serviceTier").text()
+    let fast = choice(s, "fastMode")
+    let named = if tier.len > 0 { match tier { "default" => "standard", "flex" => "flex", "fast" | "priority" => "fast", "ultrafast" => "ultrafast", _ => "" } } else if fast.raw is .Bool(b) { if b { "fast" } else { "standard" } } else { "" }
+    if named.len > 0 { o.sets("serviceTier", named) }
+    for k in ["runtimeMode", "interactionMode", "createdBy", "creationSource", "scheduled", "subagent"] { o.set(k, c.get(k)) }
+}
+
+/// The model the work ran on, once every part of it told one.
+priv fn observed(mut o: t3.V, used: [t3.V], driver: str, providers: [std.json.Value]) {
+    let all: Vec<str> = []
+    let gap = false
+    for u in used {
+        let list = u.get("models")
+        if list.len() == 0 { gap = true }
+        for i in 0..list.len() { let m = list.item(i).text(); if !all.contains(m) { all.push(m) } }
+    }
+    if all.len() > 1 { o.setb("mixedModels", true) } else if all.len() == 1 && !gap { o.setb("mixedModels", false); o.sets("observedModel", label(providers, driver, all[0])) }
+}
+
+priv fn copy(mut o: t3.V, u: t3.V, from: str, to: str) { if u.has(from) { o.set(to, u.get(from)) } }
+
+priv fn one(driver: str, turn: t3.V, c: t3.V, providers: [std.json.Value]) -> t3.V {
+    let u = turn.get("turnTokenUsage")
+    let o = t3.js("{\"reportVersion\":2}")
+    o.sets("provider", driver)
+    o.set("terminalStatus", turn.get("status"))
+    o.sets("usageStatus", if u.has("usageStatus") { u.str("usageStatus") } else { "unavailable" })
+    o.sets("usageScope", if u.has("usageScope") { u.str("usageScope") } else { "main_agent" })
+    o.setb("usageReported", !u.is_null())
+    for k in ["hasSubagents", "inputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens", "reasoningTokens"] { copy(mut o, u, k, k) }
+    if u.bool("localCommand") { o.setb("localCommand", true) }
+    copy(mut o, u, "otherUsage.inputTokens", "otherInputTokens")
+    copy(mut o, u, "otherUsage.outputTokens", "otherOutputTokens")
+    chosen(mut o, c, driver, providers)
+    observed(mut o, [u], driver, providers)
+    copy(mut o, c, "segment", "segment")
+    if c.str("segment") == "native_child" { o.sets("childKind", "native") } else if c.bool("subagent") { o.sets("childKind", "t3") }
+    if turn.has("startedAt") && turn.has("completedAt") { o.seti("durationMs", span(t3.core.parse_iso(turn.str("startedAt")), t3.core.parse_iso(turn.str("completedAt")))) }
+    o
+}
+
+priv fn span(from: i64, to: i64) -> i64 { if to > from { to - from } else { 0 } }
+
+/// The sum of a count over what was reported; with `whole`, only if every report has it.
+priv fn sum(mut o: t3.V, used: [t3.V], from: str, to: str, whole: bool) {
+    let n: i64 = 0
+    let known: i64 = 0
+    let all: i64 = 0
+    for u in used { if u.is_null() { continue }; all += 1; if u.has(from) { known += 1; n += u.int(from) } }
+    if known > 0 && (!whole || known == all) { o.seti(to, n) }
+}
+
+priv fn combined(used: [t3.V]) -> str {
+    let whole = used.len() > 0
+    let some = false
+    for u in used { if u.str("usageStatus") != "complete" { whole = false }; if u.has("inputTokens") || u.has("outputTokens") { some = true } }
+    if whole { "complete" } else if some { "partial" } else { "unavailable" }
+}
+
+priv fn request(open: t3.V, turns: [t3.V], run: t3.V, kids: bool, providers: [std.json.Value]) -> t3.V {
+    let driver = open.str("driver")
+    let c = open.get("context")
+    let root: Vec<t3.V> = []
+    let children: Vec<t3.V> = []
+    let every: Vec<t3.V> = []
+    let began: i64 = 0
+    let more: i64 = 0
+    let restarts: i64 = 0
+    for t in turns {
+        let u = t.get("turn.turnTokenUsage")
+        if t.bool("child") { children.push(u.clone()) } else {
+            if driver.len == 0 { driver = t.str("driver"); c = t.get("context") }
+            root.push(u.clone())
+            if t.str("segment") == "continuation" { more += 1 }
+            if t.str("segment") == "steering_restart" { restarts += 1 }
+        }
+        if t.has("turn.startedAt") { let at = t3.core.parse_iso(t.str("turn.startedAt")); if began == 0 || at < began { began = at } }
+    }
+    for u in root { every.push(u.clone()) }
+    for u in children { every.push(u.clone()) }
+    if driver.len == 0 { driver = "unknown" }
+    let whole = open.bool("whole")
+    let status = combined(root)
+    let below = combined(children)
+    let helped = false
+    let locally = false
+    let reports: i64 = 0
+    let others: i64 = 0
+    for u in root { if u.is_null() { continue }; reports += 1; if u.has("otherUsage") { others += 1 }; if u.bool("hasSubagents") { helped = true }; if u.bool("localCommand") { locally = true } }
+    let o = t3.js("{\"reportVersion\":2}")
+    o.sets("provider", driver)
+    o.sets("requestKind", if c.is_null() { "unknown" } else if c.bool("scheduled") { "scheduled" } else if c.bool("subagent") { "t3_child" } else if c.str("createdBy") == "user" { "user" } else if c.str("creationSource") == "provider" { "provider_continuation" } else { c.str("createdBy") })
+    if c.bool("again") { o.setb("restartContinuation", true) }
+    o.set("terminalStatus", run.get("status"))
+    o.setb("lifecycleObserved", whole)
+    chosen(mut o, c, driver, providers)
+    o.seti("providerTurns", root.len().to_i64())
+    o.seti("continuations", more)
+    o.seti("steeringRestarts", restarts)
+    o.sets("usageStatus", if whole || status == "unavailable" { status } else { "partial" })
+    for (k, all) in [("inputTokens", status == "complete"), ("cachedInputTokens", true), ("cacheCreationTokens", true), ("outputTokens", status == "complete"), ("reasoningTokens", true)] { sum(mut o, root, k, k, all) }
+    if locally { o.setb("localCommand", true) }
+    if reports > 0 && others == reports { for (k, to) in [("inputTokens", "otherInputTokens"), ("outputTokens", "otherOutputTokens")] { let n: i64 = 0; for u in root { n += u.int("otherUsage.$k") }; o.seti(to, n) } }
+    o.seti("nativeChildTurns", children.len().to_i64())
+    o.sets("childUsageStatus", if children.len() == 0 { if helped || kids { "unavailable" } else { "none" } } else if kids && below == "complete" { "partial" } else { below })
+    sum(mut o, children, "inputTokens", "childInputTokens", false)
+    sum(mut o, children, "outputTokens", "childOutputTokens", false)
+    if kids { o.setb("childrenRunning", true) }
+    observed(mut o, every, driver, providers)
+    if began > 0 { o.seti("durationMs", span(began, t3.core.parse_iso(run.str("completedAt")))) }
+    o
+}
+
+priv fn task(x: t3.V, parent: t3.V, providers: [std.json.Value]) -> t3.V {
+    let (from, from_model) = side(providers, parent.str("modelSelection.instanceId"), parent.str("modelSelection.model"))
+    let (to, to_model) = side(providers, x.str("providerInstanceId"), x.str("model"))
+    let o = t3.js("{}")
+    o.set("status", x.get("status"))
+    o.sets("callerProvider", from)
+    if from_model.len > 0 { o.sets("callerModel", from_model) }
+    o.sets("targetProvider", to)
+    if to_model.len > 0 { o.sets("targetModel", to_model) }
+    if from != "unknown" && to != "unknown" { o.setb("crossProvider", from != to) }
+    copy(mut o, x, "completionWake", "completionWake")
+    if x.has("startedAt") && x.has("completedAt") { o.seti("durationSeconds", (span(t3.core.parse_iso(x.str("startedAt")), t3.core.parse_iso(x.str("completedAt"))) + 500) / 1000) }
+    o
+}
+
+/// Tools that hand work to another thread's agent, and those that do so with one of the actions behind the colon.
+const HANDOFFS: str = " delegate_task create_threads t3_thread_launch t3_thread_send t3_thread_send_attachments schedule_task run_scheduled_task_now "
+const NAMED: str = " t3_queue:edit t3_queue:promote_to_steer t3_pending_request:respond "
+const RESULTS: str = " t3_thread_transfer:fork t3_thread_transfer:merge_back "
+
+priv fn listed(all: str, x: str) -> bool { x.len > 0 && !x.contains(" ") && all.contains(" $x ") }
+
+/// A call of one of T3's tools ended with `code`, "" when it went well. One that went well counts only when it handed work
+/// over: agents call the others in tight loops. Never an id, a prompt or free text (`withToolAnalytics`, `agentToolProperties`).
+pub fn tool(who: t3.tools.Caller, tool: str, args: t3.V, result: t3.V, code: str, ms: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if !t3.analytics.on() { return }
+    let act = "$tool:${args.str("action")}"
+    let named = listed(NAMED, act)
+    let handoff = named || listed(HANDOFFS, tool) || listed(RESULTS, act)
+    if !handoff && code.len == 0 { return }
+    let providers = t3.provider_store.all()
+    let caller = if handoff && who.thread.len > 0 { t3.orch.thread(who.thread)? } else { t3.js_null() }
+    let (from, from_model) = if caller.is_null() { side(providers, who.instance, "") } else { side(providers, caller.str("modelSelection.instanceId"), caller.str("modelSelection.model")) }
+    let o = t3.js("{}")
+    o.sets("tool", tool)
+    o.sets("callerProvider", from)
+    if from_model.len > 0 { o.sets("callerModel", from_model) }
+    if !caller.is_null() {
+        let run = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? and status in ('preparing','starting','running','waiting') order by ordinal desc limit 1", [.Text(who.thread.clone())])?
+        let by = caller.str("createdBy")
+        o.sets("callerOrigin", if t3.orch.one("messages", "message_id", run.str("userMessageId"))?.has("scheduledTaskId") { "scheduler" } else if by == "agent" || by == "system" { by } else { "user" })
+        let depth: i64 = 0
+        let at = caller.clone()
+        while depth < 5 && at.str("lineage.relationshipToParent") == "subagent" && at.has("lineage.parentThreadId") { depth += 1; at = t3.orch.thread(at.str("lineage.parentThreadId"))? }
+        o.seti("callerDepth", depth)
+    }
+    o.seti("durationMs", ms)
+    o.sets("outcome", if code.len > 0 { "error" } else { "ok" })
+    if code.len > 0 { o.sets("errorCode", code) }
+    if handoff { settings(mut o, tool, args, result) }
+    let ids: Vec<str> = []
+    if named { if code.len == 0 { ids.push(args.str("threadId")) } } else if handoff { receivers(result, mut ids, 0) }
+    let seen: Vec<str> = [who.thread.clone(), ""]
+    let told = false
+    for id in ids {
+        if seen.contains(id) { continue }
+        seen.push(id.clone())
+        let t = t3.orch.thread(id)?
+        if t.is_null() { continue }
+        let (to, to_model) = side(providers, t.str("modelSelection.instanceId"), t.str("modelSelection.model"))
+        let e = o.clone()
+        e.sets("targetProvider", to)
+        if to_model.len > 0 { e.sets("targetModel", to_model) }
+        e.set("targetRuntimeMode", t.get("runtimeMode"))
+        e.set("targetInteractionMode", t.get("interactionMode"))
+        if from != "unknown" && to != "unknown" { e.setb("crossProvider", from != to) }
+        let _ = t3.analytics.record("mcp.tool.invoked", e.raw)
+        told = true
+    }
+    if !told { let _ = t3.analytics.record("mcp.tool.invoked", o.raw) }
+}
+
+/// The threads a result names as those that got the work.
+priv fn receivers(result: t3.V, mut out: Vec<str>, depth: i64) {
+    let list = result.get("threads")
+    if list.raw.is_array() && depth < 5 { for i in 0..list.len() { receivers(list.item(i), mut out, depth + 1) }; return }
+    for k in ["childThreadId", "targetThreadId", "boundThreadId", "threadId"] { if result.str(k).len > 0 { out.push(result.str(k)); return } }
+}
+
+/// How work was handed over: only words of the tools' own, and whether something was chosen.
+priv fn settings(mut o: t3.V, tool: str, args: t3.V, result: t3.V) {
+    match tool {
+        "delegate_task" => {
+            o.setb("targetChosen", args.defined("target"))
+            o.sets("mode", if args.str("mode") == "wait" { "wait" } else { "async" })
+            if result.bool("waitTimedOut") { o.setb("waitTimedOut", true) }
+        }
+        "create_threads" => {
+            let all = args.get("threads")
+            let chosen = false
+            for i in 0..all.len() { if all.item(i).defined("target") { chosen = true } }
+            o.seti("batchSize", all.len().to_i64())
+            o.setb("targetChosen", chosen)
+        }
+        "t3_thread_launch" => {
+            o.setb("targetChosen", args.defined("modelSelection"))
+            let kind = args.str("workspaceStrategy.type")
+            o.sets("workspace", if args.bool("scratch") { "scratch" } else if kind == "worktree" || kind == "existing_worktree" { kind } else { "root" })
+        }
+        "t3_thread_send" => { if listed(" started queued steered restarted ", result.str("delivery")) { o.set("delivery", result.get("delivery")) } }
+        "t3_thread_send_attachments" => o.sets("delivery", "auto")
+        "schedule_task" => { if result.defined("boundThreadId") { o.setb("bindToCurrentThread", result.has("boundThreadId")) } }
+        _ => {}
+    }
+}
+
+/// The agent and model a selection stands for; an unknown one is "unknown" (`providerDimensions`).
+pub fn side(providers: [std.json.Value], instance: str, model: str) -> (str, str) {
+    for p in providers { if t3.dom.text(p, "instanceId") == instance { let d = t3.dom.text(p, "driver"); let m = if model.len == 0 { "" } else { label(providers, d, model) }; return (d, m) } }
+    ("unknown", "")
+}
+
+/// The name a model is reported under. One no maker's list knows may name a person or a file, so only its agent is told.
+priv fn label(providers: [std.json.Value], driver: str, model: str) -> str {
+    let parts = std.text.split(model, "/")
+    let leaf = parts[parts.len() - 1].clone()
+    let names: Vec<str> = [model.clone(), leaf.clone(), undated(leaf), plain(leaf)]
+    let known = t3.dom.get(t3.manifest.bundled(), "providers")
+    for n in names { for k in t3.dom.keys(known) { for m in t3.dom.items(t3.dom.get(known, k), "models") { if called(m, n) { return t3.dom.text(m, "slug") } } } }
+    for p in providers {
+        let auth = t3.dom.get(p, "auth")
+        let kind = t3.dom.text(auth, "type")
+        if !VENDORS.contains(" ${t3.dom.text(p, "driver")} ") || t3.dom.has(auth, "endpoint") || kind == "customEndpoint" || kind == "bedrock" { continue }
+        for m in t3.dom.items(p, "models") { if !t3.dom.flag(m, "isCustom") { for n in names { if called(m, n) { return t3.dom.text(m, "slug") } } } }
+    }
+    "custom:$driver"
+}
+
+priv fn called(m: std.json.Value, name: str) -> bool {
+    if t3.dom.text(m, "slug") == name { return true }
+    for a in t3.dom.items(m, "aliases") { if (a.as_str() ?? "") == name { return true } }
+    false
+}
+
+/// Without a date such as `-20261224` at the end.
+priv fn undated(s: str) -> str {
+    if s.len < 9 || s.byte(s.len - 9) != 45 { return s.clone() }
+    for i in s.len - 8..s.len { let c = s.byte(i); if c < 48 || c > 57 { return s.clone() } }
+    s[0..t3.cut.at(s, t3.cut.less(s.len, 9))].clone()
+}
+
+/// Without an effort at the end.
+priv fn plain(s: str) -> str {
+    for e in ["-minimal", "-low", "-medium", "-high", "-xhigh", "-max"] { if s.ends_with(e) { return s[0..t3.cut.at(s, t3.cut.less(s.len, e.len))].clone() } }
+    s.clone()
+}
+
+test "a model's name says nothing of the user" {
+    assert label([], "codex", "anthropic/claude-opus-5-5-20261101") == "claude-opus-5-5"
+    assert label([], "opencode", "ollama/janes-notes") == "custom:opencode"
+    let mine = t3.dom.parse(r#"{"driver":"kiro","auth":{},"models":[{"slug":"k-9","aliases":["dog"]},{"slug":"jane","isCustom":true}]}"#)
+    assert label([mine.clone()], "kiro", "dog-high") == "k-9" && label([mine], "kiro", "jane") == "custom:kiro"
+}
+
+test "a run counts each of its turns once" {
+    let open = t3.js(r#"{"driver":"codex","whole":true,"context":{"selection":{"model":"x","options":[{"id":"effort","value":"jane"},{"id":"serviceTier","value":"priority"}]},"createdBy":"user","segment":"initial"}}"#)
+    let a = t3.js(r#"{"child":false,"segment":"initial","turn":{"startedAt":"2026-01-01T00:00:01.000Z","turnTokenUsage":{"usageStatus":"complete","inputTokens":5,"outputTokens":2,"models":["m"]}}}"#)
+    let b = t3.js(r#"{"child":true,"segment":"native_child","turn":{"startedAt":"2026-01-01T00:00:02.000Z","turnTokenUsage":{"usageStatus":"partial","inputTokens":7}}}"#)
+    let r = request(open, [a, b], t3.js(r#"{"status":"completed","completedAt":"2026-01-01T00:00:03.000Z"}"#), false, [])
+    assert r.int("inputTokens") == 5 && r.int("childInputTokens") == 7 && r.int("providerTurns") == 1 && r.int("durationMs") == 2000
+    assert r.str("childUsageStatus") == "partial" && r.str("requestKind") == "user" && r.str("serviceTier") == "fast" && !r.has("effort") && !r.has("mixedModels")
+}

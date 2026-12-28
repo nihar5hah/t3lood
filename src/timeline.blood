@@ -1,0 +1,826 @@
+/// One thread's timeline: which rows show, the newest window of them, and the older pages before it.
+namespace t3.timeline
+
+const PAGE_BYTES: i64 = 1048576
+const PROMPT_BYTES: u64 = 262144
+/// Rows a window reads: one screenful, or whole turns while the newest one fits.
+const WINDOW_ROWS: u64 = 77
+const TURN_ROWS: u64 = 502
+const RAW_TURNS: u64 = 150
+
+pub enum Problem {
+    Missing
+    /// The history cursor is not one this server wrote, or points nowhere.
+    Cursor
+}
+
+struct Run {
+    id: str,
+    ordinal: i64,
+    status: str,
+    started: bool,
+    /// Rolled back before it was ever delivered.
+    undelivered: bool,
+    superseded: bool,
+}
+
+struct Attempt { run: str, node: str, id: str, status: str, gave_way: bool }
+
+/// A thread's items without their bodies, and the runs that decide which show.
+struct Thread {
+    id: str,
+    record: str,
+    runs: std.Map<str, Run>,
+    attempts: std.Map<str, Attempt>,
+    /// Every item, shown or not.
+    rows: Vec<t3.fold.Row>,
+    /// Runs someone asked to stop.
+    stopped: std.Set<str>,
+    latest: str,
+}
+
+const ITEMS: str = "SELECT rowid, turn_item_id, ordinal, type, status, run_id, node_id, inline_work_output FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_window_ordinal_idx WHERE thread_id = ?1 AND inline_work_output >= 0 ORDER BY ordinal, turn_item_id"
+const INPUTS: str = "SELECT rowid, json_extract(payload_json, '$.inputIntent'), json_extract(payload_json, '$.createdBy'), json_extract(payload_json, '$.messageId') FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_user_message_idx WHERE thread_id = ?1 AND type = 'user_message'"
+const RUNS: str = "SELECT run_id, ordinal, status, json_extract(payload_json, '$.startedAt') IS NOT NULL FROM orchestration_v2_projection_runs WHERE thread_id = ?1 ORDER BY ordinal"
+
+pub fn record(db: t3.sqlite.Db, id: str) -> Option<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    .Some(t3.item.thread(t3.store.text(db, "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?1", [.Text(id.clone())])? ?? return .None))
+}
+
+// ponytail: reads the whole thread's index for every window and page; seek by ordinal like the original when threads pass about 100,000 items.
+fn load(db: t3.sqlite.Db, id: str) -> Option<Thread> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let t = Thread { id: id.clone(), record: record(db, id)? ?? return .None, runs: std.Map.new(), attempts: std.Map.new(), rows: [], stopped: std.Set.new(), latest: "" }
+    for r in t3.shell_rows.table(db, RUNS, [.Text(id.clone())], 4)? {
+        if r[3] == "1" && r[2] != "rolled_back" { t.latest = r[0].clone() }
+        t.runs.insert(r[0].clone(), Run { id: r[0].clone(), ordinal: number(r[1]), status: r[2].clone(), started: r[3] == "1", undelivered: false, superseded: false })
+    }
+    for a in t3.shell_rows.table(db, "SELECT run_id, root_node_id, attempt_id, status FROM orchestration_v2_projection_run_attempts WHERE thread_id = ?1 ORDER BY run_id, attempt_ordinal", [.Text(id.clone())], 4)? {
+        let old = t.attempts.lookup("${a[0]} ${a[1]}")
+        let gone = a[3] == "superseded" || (if old is .Some(o) { o.gave_way } else { false })
+        t.attempts.insert("${a[0]} ${a[1]}", Attempt { run: a[0].clone(), node: a[1].clone(), id: a[2].clone(), status: a[3].clone(), gave_way: gone })
+        let _ = t.runs.modify(a[0], |mut r| { if a[3] == "superseded" { r.superseded = true }; if a[3] == "cancelled" { r.undelivered = true } })
+    }
+    let inputs: std.Map<str, Vec<str>> = std.Map.new()
+    for u in t3.shell_rows.table(db, INPUTS, [.Text(id.clone())], 4)? { inputs.insert(u[0].clone(), u.clone()) }
+    let errors = t3.shell_rows.column(db, "SELECT turn_item_id FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_failed_error_idx WHERE thread_id = ?1 AND type = 'error' AND status = 'failed' AND parent_item_id IS NULL", [.Text(id.clone())])?
+    let st = db.prepare(ITEMS)?
+    defer st.finish()
+    st.bind_all([.Text(id.clone())])?
+    while st.step()? {
+        let kind = st.text(3)
+        let run = if st.is_null(5) { "" } else { st.text(5) }
+        let r = t3.fold.Row {
+            position: 0, thread: id.clone(), id: st.text(1), rowid: st.i64(0), kind, status: st.text(4), ordinal: st.i64(2), run,
+            node: if st.is_null(6) { "" } else { st.text(6) }, run_status: if t.runs.get_view(run) is .Some(x) { x.status.clone() } else { "" }, inline: st.i64(7) == 1,
+        }
+        if r.kind == "user_message" { if inputs.lookup("${r.rowid}") is .Some(u) { r.intent = u[1].clone(); r.by = u[2].clone(); r.message = u[3].clone() } }
+        if r.kind == "error" { r.top_error = t3.shell_rows.holds(errors, r.id) }
+        if r.kind == "run_interrupt_request" && r.status != "cancelled" { let _ = t.stopped.insert(r.run.clone()) }
+        t.rows.push(r)
+    }
+    .Some(t)
+}
+
+fn number(s: str) -> i64 { s.parse_i64() ?? 0 }
+
+/// Says which attempt of its run each item belongs to.
+fn attribute(db: t3.sqlite.Db, mut t: Thread) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let roots: std.Map<str, str> = std.Map.new()
+    for n in t3.shell_rows.table(db, "SELECT node_id, root_node_id FROM orchestration_v2_projection_nodes WHERE thread_id = ?1 AND root_node_id IS NOT NULL AND root_node_id <> node_id", [.Text(t.id.clone())], 2)? { roots.insert(n[0].clone(), n[1].clone()) }
+    for i in 0..t.rows.len() {
+        let root = roots.lookup(t.rows[i].node) ?? t.rows[i].node.clone()
+        if t.attempts.lookup("${t.rows[i].run} $root") is .Some(a) { t.rows[i].attempt = a.id.clone(); t.rows[i].attempt_status = a.status.clone() }
+    }
+}
+
+/// Whether a row shows in its own thread, or, with `inherited`, in a fork of it: a later rewind does not
+/// take back what a fork already has.
+fn shows(t: Thread, r: t3.fold.Row, inherited: bool) -> bool {
+    if t.runs.get_view(r.run) is .Some(run) {
+        let undone = run.status == "rolled_back"
+        if undone && !inherited { return false }
+        let held = run.status == "queued" || ((run.status == "cancelled" || (undone && run.undelivered)) && !run.started)
+        if held && r.kind == "user_message" && r.intent == "queued_turn" { return false }
+    }
+    if r.kind != "run_interrupt_result" || r.run == "" || r.node == "" || t.stopped.contains(r.run) { return true }
+    if t.attempts.get_view("${r.run} ${r.node}") is .Some(a) { !a.gave_way } else { true }
+}
+
+/// The run a thread was forked from. A side chat shows only its own rows.
+fn fork_of(record: str) -> Option<(str, str)> {
+    let from = t3.doc.raw(record, "forkedFrom")
+    if t3.doc.text(from, "type") != "run" || t3.doc.raw(t3.doc.raw(record, "lineage"), "sideChat") == "true" { return .None }
+    .Some((t3.doc.text(from, "threadId"), t3.doc.text(from, "runId")))
+}
+
+const FORK_RUNS: str = r#"SELECT value FROM json_each((SELECT COALESCE(fork.fork_run_ids_json, (
+  SELECT json_group_array(run.run_id) FROM orchestration_v2_projection_runs AS run
+  WHERE run.thread_id = json_extract(fork.payload_json, '$.forkedFrom.threadId')
+    AND run.ordinal <= (SELECT ordinal FROM orchestration_v2_projection_runs WHERE run_id = json_extract(fork.payload_json, '$.forkedFrom.runId'))
+    AND NOT COALESCE(run.status = 'rolled_back' AND julianday(run.completed_at) < julianday(fork.created_at), 0)
+)) FROM orchestration_v2_projection_threads AS fork WHERE fork.thread_id = ?1))"#
+
+/// Rows of `t` that a fork made at `run` has, given the runs it took along.
+fn inherited(db: t3.sqlite.Db, t: Thread, run: str, fork: str) -> Vec<t3.fold.Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.fold.Row> = []
+    let last = if t.runs.get_view(run) is .Some(r) { r.ordinal } else { return out }
+    let taken: std.Set<str> = std.Set.new()
+    for id in t3.shell_rows.column(db, FORK_RUNS, [.Text(fork.clone())])? { let _ = taken.insert(id.clone()) }
+    let imported = t3.doc.text(t.record, "historyOrigin") == "v1_import"
+    for r in t.rows {
+        let in_time = if r.run == "" { imported } else { taken.contains(r.run) && (if t.runs.get_view(r.run) is .Some(x) { x.ordinal <= last } else { false }) }
+        if in_time && shows(t, r, true) { out.push(r.clone()) }
+    }
+    out
+}
+
+fn marker(record: str, source: str, run: str) -> t3.fold.Row {
+    let thread = t3.doc.text(record, "id")
+    let at = t3.doc.raw(record, "createdAt")
+    let id = "turn-item:fork:$thread"
+    let item = "{\"id\":${std.json.encode(id)},\"threadId\":${std.json.encode(thread)},\"runId\":null,\"nodeId\":null,\"providerTurnId\":null,\"nativeItemRef\":null,\"parentItemId\":null,\"ordinal\":0,\"status\":\"completed\",\"title\":\"Forked from conversation\",\"startedAt\":null,\"completedAt\":$at,\"updatedAt\":$at,\"type\":\"fork\",\"source\":{\"type\":\"run\",\"threadId\":${std.json.encode(source)},\"runId\":${std.json.encode(run)}},\"targetThreadId\":${std.json.encode(thread)}}"
+    t3.fold.Row { position: 0, visibility: "synthetic", thread: source.clone(), id, rowid: 0, kind: "fork", status: "completed", ordinal: 0, run: "", node: "", run_status: "", item }
+}
+
+/// Every row a thread shows, from the start of the threads it was forked from.
+fn timeline(db: t3.sqlite.Db, t: Thread, seen: Vec<str>, attempts: bool) -> Vec<t3.fold.Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.fold.Row> = []
+    if fork_of(t.record) is .Some(from) {
+        if !t3.shell_rows.holds(seen, from.0) {
+            let more = seen.clone()
+            more.push(t.id.clone())
+            if move load(db, from.0)? is .Some(source) {
+                if attempts { attribute(db, mut source)? }
+                out.append_move(passed_on(timeline(db, source, more, attempts)?))
+                if !source.runs.contains(from.1) { out.clear() }
+                for r in inherited(db, source, from.1, t.id)? { let row = r.clone(); row.visibility = "inherited"; out.push(row) }
+            }
+            out.push(marker(t.record, from.0, from.1))
+        }
+    }
+    for r in t.rows { if shows(t, r, false) { out.push(r.clone()) } }
+    for i in 0..out.len() { out[i].position = i.to_i64() }
+    out
+}
+
+/// Every row a thread shows, with its item.
+pub fn all(db: t3.sqlite.Db, id: str) -> Vec<t3.fold.Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let t = load(db, id)? ?? return []
+    let rows = timeline(db, t, [], false)?
+    bodies(db, mut rows)?
+    rows
+}
+
+/// Every row a thread shows, without the items; `bodies` loads those of the rows it is given.
+pub fn index(db: t3.sqlite.Db, id: str) -> Vec<t3.fold.Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } { timeline(db, load(db, id)? ?? return [], [], false)? }
+
+/// What a source shows from further back, for its fork.
+fn passed_on(rows: Vec<t3.fold.Row>) -> Vec<t3.fold.Row> {
+    let out: Vec<t3.fold.Row> = []
+    for r in rows { if r.visibility != "local" { let row = r.clone(); row.visibility = "inherited"; out.push(row) } }
+    out
+}
+
+// ---- Cursors
+
+pub struct Cursor {
+    thread: str,
+    item: str,
+    position: i64,
+    ordinal: Option<i64>,
+    inclusive: bool,
+    /// Opens a folded turn: its replies as well as its work, with its subagents unless `Some(false)`.
+    turn: bool,
+    agents: Option<bool>,
+}
+
+pub fn cursor(seq: i64, thread: str, item: str, position: i64, ordinal: Option<i64>, tail: str) -> str {
+    let o = if ordinal is .Some(n) { ",\"o\":$n" } else { "" }
+    std.enc.base64_str(std.bytes.of_str("{\"v\":1,\"seq\":$seq,\"st\":${std.json.encode(thread)},\"si\":${std.json.encode(item)},\"p\":$position$o$tail}"), .UrlNoPad)
+}
+
+fn turn_flags(agents: bool) -> str { ",\"dt\":true,\"ds\":$agents" }
+
+fn whole(raw: str) -> bool { raw.len > 0 && raw.len < 16 && std.bytes.of_str(raw).all(|b| b >= '0' && b <= '9') }
+fn flag(raw: str) -> bool { raw == "" || raw == "true" || raw == "false" }
+
+pub fn read_cursor(s: str) -> Cursor fails { Problem } {
+    if s == "" || t3.tool.units(s) > 4096 { fail Problem.Cursor }
+    let clean = s.replace("+", "-").replace("/", "_")
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(clean[0..t3.cut.at(clean, clean.find("=") ?? clean.len)]), .UrlNoPad) ?? fail Problem.Cursor
+    let p = std.text.from_utf8_lossy(bytes.view_of())
+    let v = t3.doc.fields(p)
+    if t3.doc.get(v, "v") != "1" || !whole(t3.doc.get(v, "seq")) || !whole(t3.doc.get(v, "p")) || !flag(t3.doc.get(v, "inclusive")) || !flag(t3.doc.get(v, "dt")) || !flag(t3.doc.get(v, "ds")) { fail Problem.Cursor }
+    let o = t3.doc.get(v, "o")
+    if o != "" && !whole(o) { fail Problem.Cursor }
+    let c = Cursor {
+        thread: t3.doc.unquote(t3.doc.get(v, "st")), item: t3.doc.unquote(t3.doc.get(v, "si")), position: number(t3.doc.get(v, "p")), ordinal: if o == "" { .None } else { .Some(number(o)) },
+        inclusive: t3.doc.get(v, "inclusive") == "true", turn: t3.doc.get(v, "dt") == "true", agents: if t3.doc.get(v, "ds") == "" { .None } else { .Some(t3.doc.get(v, "ds") == "true") },
+    }
+    if c.thread == "" || c.item == "" { fail Problem.Cursor }
+    c
+}
+
+/// The index just past the rows before a cursor. Its own row may have gone since.
+fn end_of(rows: Vec<t3.fold.Row>, c: Cursor) -> u64 {
+    for i in 0..rows.len() { if rows[i].id == c.item && rows[i].thread == c.thread { return if c.inclusive { i + 1 } else { i } } }
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let past = if c.ordinal is .Some(o) { r.visibility == "local" && r.thread == c.thread && (r.ordinal > o || (r.ordinal == o && r.id.cmp(c.item) != .Less)) }
+            else if c.inclusive { r.thread == c.thread && r.ordinal > c.position } else { r.position >= c.position }
+        if past { return i }
+    }
+    rows.len()
+}
+
+// ---- Choosing a page
+
+/// How much one page may hold.
+pub struct Limits {
+    user_turns: u64 = 10,
+    rows: u64 = 75,
+    turn_rows: u64 = 500,
+    turns: u64 = RAW_TURNS,
+    bytes: i64 = PAGE_BYTES,
+    trim: bool = false,
+}
+
+fn older() -> Limits { Limits { user_turns: 40, rows: 150, turn_rows: 1000, turns: 300, bytes: 2 * PAGE_BYTES } }
+
+/// The rows `start..end`, and what is before them.
+pub struct Cut {
+    start: u64,
+    end: u64,
+    /// "" when nothing is.
+    next: str = "",
+    more: bool = false,
+    asked_earlier: bool = false,
+}
+
+/// The newest rows before `end` that fit. `before` is how many rows of the timeline `rows` leaves out at its front.
+pub fn choose(rows: Vec<t3.fold.Row>, end: u64, seq: i64, l: Limits, before: Vec<t3.fold.Row>, tail: str, cost: (u64) -> i64) -> Cut {
+    if end == 0 { return Cut { start: 0, end: 0 } }
+    let begun: std.Set<str> = std.Set.new()
+    let user_before = false
+    let human_before = false
+    for r in before {
+        if t3.fold.user_turn(r) { user_before = true }
+        if r.kind == "user_message" && r.by == "user" { human_before = true }
+        if r.run != "" && (r.kind == "user_message" || r.kind == "notification") { let _ = begun.insert(r.run.clone()) }
+    }
+    let starts: Vec<bool> = []
+    let by_turn = user_before
+    for i in 0..end {
+        let r = rows[i].clone()
+        let first = false
+        if r.run != "" && (r.kind == "user_message" || r.kind == "notification") { first = begun.insert(r.run.clone()) }
+        starts.push(if r.kind == "notification" { first } else { t3.fold.turn_start(r) })
+        if t3.fold.user_turn(r) { by_turn = true }
+    }
+    let most = if by_turn { l.turn_rows } else { l.rows }
+    let used: i64 = 0
+    let users: u64 = 0
+    let turns: u64 = 0
+    let at = end
+    while at > 0 {
+        let taken = end - at
+        if taken > 0 && (taken >= most || (by_turn && (users >= l.user_turns || turns >= l.turns))) { break }
+        let bytes = cost(at - 1)
+        if taken > 0 && used + bytes > l.bytes { break }
+        at -= 1
+        used += bytes
+        if t3.fold.user_turn(rows[at]) { users += 1 }
+        if starts[at] { turns += 1 }
+    }
+    if users == 0 && l.trim && end - at > l.rows { at = end - l.rows }
+    if at == 0 { return Cut { start: 0, end } }
+    let steered = false
+    for i in at..end { if rows[i].kind == "user_message" && rows[i].by == "user" { steered = true } }
+    let earlier = user_before || (!steered && human_before)
+    for i in 0..at { if t3.fold.user_turn(rows[i]) || (!steered && rows[i].kind == "user_message" && rows[i].by == "user") { earlier = true } }
+    let r = rows[at].clone()
+    Cut { start: at, end, more: true, asked_earlier: users == 0 && earlier, next: cursor(seq, r.thread, r.id, r.position, if r.visibility == "local" { .Some(r.ordinal) } else { .None }, tail) }
+}
+
+/// Requests to stop that a page's results need: without one, a client hides the result.
+fn requests(all: Vec<t3.fold.Row>, page: Vec<t3.fold.Row>) -> Vec<t3.fold.Row> {
+    let runs: std.Set<str> = std.Set.new()
+    for r in page { if r.kind == "run_interrupt_result" && r.run != "" { let _ = runs.insert(r.run.clone()) } }
+    for r in page { if r.kind == "run_interrupt_request" { let _ = runs.remove(r.run) } }
+    let out: Vec<t3.fold.Row> = []
+    if runs.is_empty() { return out }
+    for r in all { if r.kind == "run_interrupt_request" && runs.contains(r.run) { out.push(r.clone()) } }
+    out
+}
+
+/// What the row that stands for a folded group says about it.
+fn stand(rows: Vec<t3.fold.Row>, g: t3.fold.Group, told: bool) -> str {
+    let last = rows[g.rows[g.rows.len() - 1]].clone()
+    let c = cursor(0, last.thread, last.id, last.ordinal, .None, if g.turn { ",\"inclusive\":true${turn_flags(g.agents)}" } else { ",\"inclusive\":true" })
+    "{\"cursor\":${std.json.encode(c)},\"itemCount\":${g.rows.len()},\"lastOrdinal\":${last.ordinal}${if told { ",\"deferredTurn\":true" } else { "" }}}"
+}
+
+/// Drops the rows that fold and marks those that stand for them. `keep` names an entry that must stay.
+fn folded(db: t3.sqlite.Db, rows: Vec<t3.fold.Row>, p: t3.fold.Plan, keep: str) -> Vec<t3.fold.Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let gone: std.Set<u64> = std.Set.new()
+    let marks: std.Map<u64, str> = std.Map.new()
+    for g in t3.fold.plan(db, rows, p)? {
+        let told = false
+        for k in 1..g.rows.len() {
+            let i = g.rows[k]
+            if keep != "" && (rows[i].id == keep || rows[i].message == keep) { continue }
+            let _ = gone.insert(i)
+            if g.replies && (rows[i].kind == "assistant_message" || rows[i].kind == "subagent") { told = true }
+        }
+        marks.insert(g.rows[0], stand(rows, g, told))
+    }
+    let out: Vec<t3.fold.Row> = []
+    for i in 0..rows.len() {
+        if gone.contains(i) { continue }
+        let r = rows[i].clone()
+        if marks.lookup(i) is .Some(m) { r.deferred = m }
+        out.push(r)
+    }
+    out
+}
+
+// ---- The newest window
+
+pub struct Wanted {
+    /// Items fold: "" for none, "work", or "turn" for replies too.
+    fold: str = "work",
+    /// 0 reads by rows alone.
+    user_turns: u64 = 10,
+    /// Lead the window with the prompt of the turn it is inside.
+    prompt: bool = false,
+    prune: bool = false,
+}
+
+/// A thread's newest rows and the records they need, as stored.
+pub struct Window {
+    seq: i64,
+    record: str,
+    groups: Vec<t3.records.Group>,
+    /// The thread's own rows, shown or not, and those it shows.
+    own: Vec<t3.fold.Row>,
+    shown: Vec<t3.fold.Row>,
+    prompt: Option<t3.fold.Row>,
+    /// Whether anything shows before that prompt.
+    before_prompt: bool,
+}
+
+/// The newest of `rows` that a window holds, with what they need beside them.
+fn newest(db: t3.sqlite.Db, mut t: Thread, rows: Vec<t3.fold.Row>, limit: u64, w: Wanted, base: bool) -> Vec<t3.fold.Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let kept = rows.clone()
+    let from: u64 = 0
+    let latest: Option<i64> = .None
+    if w.user_turns > 0 {
+        let opened: std.Map<str, i64> = std.Map.new()
+        for r in t.rows { if (r.kind == "user_message" || r.kind == "notification") && r.run != "" && !opened.contains(r.run) { opened.insert(r.run.clone(), r.rowid) } }
+        let users: Vec<u64> = []
+        let turns: Vec<u64> = []
+        for i in 0..rows.len() {
+            if t3.fold.user_turn(rows[i]) { users.push(i) }
+            if t3.fold.turn_start(rows[i]) || (rows[i].kind == "notification" && opened.lookup(rows[i].run) == .Some(rows[i].rowid)) { turns.push(i) }
+        }
+        if users.len() > 0 { latest = .Some(rows[users[users.len() - 1]].ordinal) }
+        let span = w.user_turns + 2
+        if users.len() >= span { from = users[users.len() - span] } else if turns.len() >= RAW_TURNS + 2 { from = turns[turns.len() - RAW_TURNS - 2] }
+    }
+    let crowded = false
+    if latest is .Some(start) {
+        if limit > 0 { crowded = t.rows.len() > 500 && long_turn(t, rows, start, w.fold == "turn") }
+        if w.fold != "" && folds(t) && limit > 0 {
+            attribute(db, mut t)?
+            let by_id: std.Map<i64, u64> = std.Map.new()
+            for i in 0..t.rows.len() { by_id.insert(t.rows[i].rowid, i) }
+            for i in 0..kept.len() { if by_id.lookup(kept[i].rowid) is .Some(k) { kept[i].attempt = t.rows[k].attempt.clone(); kept[i].attempt_status = t.rows[k].attempt_status.clone() } }
+            kept = folded(db, kept, t3.fold.Plan { turns: w.fold == "turn" && !crowded, latest: t.latest.clone() }, "")?
+        }
+    }
+    let floor = if from < rows.len() { rows[from].ordinal } else { 0 }
+    let first: u64 = 0
+    while first < kept.len() && kept[first].ordinal < floor { first += 1 }
+    let in_turn: u64 = 0
+    if latest is .Some(start) { for r in kept { if r.ordinal >= start { in_turn += 1 } } }
+    let most = if limit == 0 || crowded || in_turn == 0 || in_turn > 500 { limit } else { TURN_ROWS }
+    if kept.len() > most && kept.len() - most > first { first = kept.len() - most }
+    let out: Vec<t3.fold.Row> = []
+    let stops: std.Set<str> = std.Set.new()
+    let have: std.Set<i64> = std.Set.new()
+    for i in first..kept.len() {
+        if kept[i].kind == "run_interrupt_result" && kept[i].run != "" { let _ = stops.insert(kept[i].run.clone()) }
+        let _ = have.insert(kept[i].rowid)
+        out.push(kept[i].clone())
+    }
+    let more = false
+    for i in 0..t.rows.len() {
+        let r = t.rows[i].clone()
+        let needed = (r.kind == "run_interrupt_request" && r.status != "cancelled" && stops.contains(r.run)) || (base && i + 1 == t.rows.len())
+        if needed && have.insert(r.rowid) { out.push(r); more = true }
+    }
+    if more { out.sort_by(|a, b| if a.ordinal != b.ordinal { a.ordinal.cmp(b.ordinal) } else { a.id.cmp(b.id) }) }
+    out
+}
+
+/// Whether some finished run has enough items to fold.
+fn folds(t: Thread) -> bool {
+    let counts: std.Map<str, u64> = std.Map.new()
+    for r in t.rows { if r.run != "" { counts.insert(r.run.clone(), (counts.lookup(r.run) ?? 0) + 1) } }
+    for e in counts.entries() { if e.1 > t3.fold.INLINE { if t.runs.get_view(e.0) is .Some(r) { if r.status == "completed" || r.superseded { return true } } } }
+    false
+}
+
+/// Whether the newest turn alone, with its finished work folded, is more than a window of whole turns holds.
+fn long_turn(t: Thread, rows: Vec<t3.fold.Row>, start: i64, turns: bool) -> bool {
+    let live = ""
+    let least: i64 = 0
+    for r in t.runs.values() { if t3.records.at_work(r.status) && !r.superseded && (live == "" || r.ordinal < least) { live = r.id.clone(); least = r.ordinal } }
+    let worked: std.Set<str> = std.Set.new()
+    let n: u64 = 0
+    for r in rows {
+        if t3.fold.deferrable(r) { let _ = worked.insert(r.run.clone()) }
+        if r.ordinal < start { continue }
+        let folds_too = turns && r.run_status == "completed" && worked.contains(r.run) && (r.kind == "assistant_message" || r.kind == "subagent" || r.kind == "checkpoint")
+        if (live != "" && r.run == live) || (!t3.fold.work(r.kind) && !folds_too) { n += 1 }
+    }
+    n > 500
+}
+
+fn count_turns(rows: Vec<t3.fold.Row>) -> u64 {
+    let n: u64 = 0
+    for r in rows { if t3.fold.user_turn(r) { n += 1 } }
+    n
+}
+
+/// The rows of `source` that a fork made at `run` shows, from the newest window of them.
+fn behind(db: t3.sqlite.Db, mut source: Thread, run: str, fork: str, limit: u64, w: Wanted, seen: Vec<str>) -> Vec<t3.fold.Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.fold.Row> = []
+    if !source.runs.contains(run) { return out }
+    let had = inherited(db, source, run, fork)?
+    if last_before(source, run) is .Some(bound) { had.retain(|r| r.ordinal <= bound) }
+    let own = newest(db, mut source, had, if had.len() == 0 { 0 } else { limit }, w, false)?
+    let local: Vec<t3.fold.Row> = []
+    for r in own { if shows(source, r, false) { local.push(r.clone()) } }
+    if fork_of(source.record) is .Some(from) {
+        let full = w.user_turns > 0 && limit > 0 && own.len() >= limit && count_turns(own) == 0
+        if !full && !t3.shell_rows.holds(seen, from.0) {
+            let more = seen.clone()
+            more.push(source.id.clone())
+            if move load(db, from.0)? is .Some(next) { out.append_move(behind(db, mut next, from.1, source.id, wider(limit, w, local), w, more)?) }
+            let m = marker(source.record, from.0, from.1)
+            m.visibility = "inherited"
+            out.push(m)
+        }
+    }
+    let ids: std.Set<i64> = std.Set.new()
+    for r in had { let _ = ids.insert(r.rowid) }
+    for r in own { if ids.contains(r.rowid) { let row = r.clone(); row.visibility = "inherited"; out.push(row) } }
+    out
+}
+
+/// The last item of the newest run up to `run` that has any.
+fn last_before(t: Thread, run: str) -> Option<i64> {
+    let last = if t.runs.get_view(run) is .Some(r) { r.ordinal } else { return .None }
+    let newest: i64 = -1
+    let bound: Option<i64> = .None
+    for r in t.rows {
+        let n = if t.runs.get_view(r.run) is .Some(x) { x.ordinal } else { continue }
+        if n <= last && n >= newest { newest = n; bound = .Some(r.ordinal) }
+    }
+    bound
+}
+
+/// A turn of the thread's own makes the page take whole turns, so its source must fill that many rows too.
+fn wider(limit: u64, w: Wanted, local: Vec<t3.fold.Row>) -> u64 {
+    if w.user_turns == 0 || limit == 0 || count_turns(local) == 0 || local.len() + limit >= TURN_ROWS { limit } else { TURN_ROWS - local.len() }
+}
+
+pub fn window(db: t3.sqlite.Db, id: str, w: Wanted) -> Window needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError, Problem } {
+    let t = load(db, id)? ?? fail Problem.Missing
+    if t3.doc.raw(t.record, "deletedAt") != "null" { fail Problem.Missing }
+    let visible: Vec<t3.fold.Row> = []
+    for r in t.rows { if shows(t, r, false) { visible.push(r.clone()) } }
+    let own = newest(db, mut t, visible, WINDOW_ROWS, w, true)?
+    let local: Vec<t3.fold.Row> = []
+    for r in own { if shows(t, r, false) { local.push(r.clone()) } }
+    let turns = count_turns(local)
+    let shown: Vec<t3.fold.Row> = []
+    let offset: u64 = 0
+    let from = fork_of(t.record)
+    if from is .Some(f) {
+        let full = w.user_turns > 0 && ((own.len() >= WINDOW_ROWS && count_turns(own) == 0) || (turns > 0 && local.len() > 500))
+        if !full && f.0 != id {
+            if move load(db, f.0)? is .Some(source) {
+                let older_fork = t3.doc.text(t3.doc.raw(source.record, "forkedFrom"), "type") == "run"
+                if w.user_turns > 0 && turns >= 10 && !older_fork { offset = behind(db, mut source, f.1, id, WINDOW_ROWS, w, [id.clone()])?.len() }
+                else { shown = behind(db, mut source, f.1, id, wider(WINDOW_ROWS, w, local), w, [id.clone()])? }
+            }
+            shown.push(marker(t.record, f.0, f.1))
+        }
+    }
+    for r in local { shown.push(r.clone()) }
+    for i in 0..shown.len() { shown[i].position = (i + offset).to_i64() }
+    let prompt: Option<t3.fold.Row> = .None
+    let earlier = false
+    if w.prompt && from is .None && shown.len() > 0 && count_turns(shown) == 0 {
+        if lead(t, visible, shown[0].ordinal) is .Some(at) {
+            let found: Vec<t3.fold.Row> = [visible[at].clone()]
+            found[0].position = 0
+            if t3.store.int(db, "SELECT octet_length(payload_json) FROM orchestration_v2_projection_turn_items WHERE rowid = ?1", [.Int(visible[at].rowid)])?.to_u64() <= PROMPT_BYTES {
+                bodies(db, mut found)?
+                prompt = .Some(found[0].clone())
+                earlier = at > 0
+            }
+        }
+    }
+    bodies(db, mut own)?
+    bodies(db, mut shown)?
+    let raw = own.map(|r| r.item.clone())
+    let groups = t3.records.beside(db, id, t.record, raw, w.prune)?
+    let have: std.Set<str> = std.Set.new()
+    for r in own { let _ = have.insert(r.id.clone()) }
+    let added = false
+    for p in t3.shell_rows.table(db, CARDS, [.Text(id.clone())], 6)? {
+        if have.contains(p[1]) { continue }
+        added = true
+        own.push(t3.fold.Row { position: 0, thread: id.clone(), id: p[1].clone(), rowid: number(p[0]), kind: p[2].clone(), status: p[3].clone(), ordinal: number(p[4]), run: "", node: "", run_status: "", item: p[5].clone() })
+    }
+    if added { own.sort_by(|a, b| if a.ordinal != b.ordinal { a.ordinal.cmp(b.ordinal) } else { a.id.cmp(b.id) }) }
+    Window { seq: sequence(db, id)?, record: t.record.clone(), groups, own, shown, prompt, before_prompt: earlier }
+}
+
+// Open questions outlive the window of their turn; clients read them from the card.
+const CARDS: str = r#"SELECT item.rowid, item.turn_item_id, item.type, item.status, item.ordinal, item.payload_json
+FROM orchestration_v2_projection_runtime_requests AS request
+CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.node_id = request.node_id AND item.type IN ('approval_request', 'user_input_request')
+  AND json_extract(item.payload_json, '$.requestId') = request.runtime_request_id
+WHERE request.thread_id = ?1 AND request.status = 'pending' AND item.thread_id = ?1"#
+
+pub fn sequence(db: t3.sqlite.Db, thread: str) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    t3.store.int(db, "SELECT MAX(sequence) FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?1", [.Text(thread.clone())])?
+}
+
+/// The prompt of the turn that a window starting at `first` is inside, unless another turn began since.
+fn lead(t: Thread, visible: Vec<t3.fold.Row>, first: i64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..visible.len() { if visible[i].ordinal < first && t3.fold.turn_start(visible[i]) { found = .Some(i) } }
+    let at = found ?? return .None
+    if visible[at].by != "user" { return .None }
+    let ordinal = visible[at].ordinal
+    for r in visible { if r.ordinal > ordinal && r.ordinal <= first && t3.fold.turn_start(r) { return .None } }
+    let begun: std.Set<str> = std.Set.new()
+    for r in t.rows {
+        if (r.kind != "user_message" && r.kind != "notification") || r.run == "" { continue }
+        let opens = begun.insert(r.run.clone())
+        if r.kind == "notification" && opens && r.ordinal > ordinal && r.ordinal <= first && r.run_status != "rolled_back" && r.run_status != "queued" { return .None }
+    }
+    .Some(at)
+}
+
+/// Loads each row's stored item.
+pub fn bodies(db: t3.sqlite.Db, mut rows: Vec<t3.fold.Row>) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let st = db.prepare("SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE rowid = ?1")?
+    defer st.finish()
+    for i in 0..rows.len() {
+        if rows[i].item != "" { continue }
+        st.bind_all([.Int(rows[i].rowid)])?
+        if st.step()? { rows[i].item = st.text(0) }
+        st.reset()
+    }
+}
+
+/// A row's item as clients get it.
+pub fn wire(r: t3.fold.Row) -> str {
+    let item = t3.item.wire(r.item, false)
+    if r.deferred == "" { item } else { "${item[0..t3.cut.at(item, t3.cut.less(item.len, 1))]},\"deferredWork\":${r.deferred}}" }
+}
+
+/// One row of `visibleTurnItems` or a history page.
+pub fn encode(r: t3.fold.Row, position: u64, item: str) -> str {
+    "{\"position\":$position,\"visibility\":\"${r.visibility}\",\"sourceThreadId\":${std.json.encode(r.thread)},\"sourceItemId\":${std.json.encode(r.id)},\"item\":$item}"
+}
+
+// ---- Older pages
+
+pub struct Asked {
+    cursor: str,
+    /// An entry the page must reach.
+    through: str = "",
+    /// Leaves out work, for a reader of the conversation alone.
+    talk: bool = false,
+    /// "", "deferred" or "deferred-turns"; "work" opens a folded group.
+    mode: str = "",
+    /// The client can hold a gap: a far entry gets a page around it.
+    detach: bool = false,
+    /// Reach back to the thread's first entry.
+    start: bool = false,
+}
+
+pub struct Page {
+    seq: i64,
+    rows: Vec<t3.fold.Row>,
+    /// "" when nothing is older.
+    next: str,
+    more: bool,
+    asked_earlier: bool,
+    turn: bool,
+    detached: bool,
+    subagents: Vec<str>,
+    messages: Vec<str>,
+}
+
+fn talk(kind: str) -> bool { kind != "command_execution" && kind != "reasoning" && kind != "file_change" && kind != "dynamic_tool" }
+
+/// Whether a row is the entry a client names: a message by its message id, anything else by itself.
+fn is_entry(r: t3.fold.Row, entry: str) -> bool {
+    if r.kind == "user_message" || r.kind == "assistant_message" { r.message == entry } else { r.id == entry }
+}
+
+/// A page on the way to `through` stops at the user turn that holds it, however many rows that takes.
+fn reach(rows: Vec<t3.fold.Row>, c: Cursor, through: str) -> Limits {
+    if through == "" { return older() }
+    let end = end_of(rows, c)
+    let target: u64 = 0
+    while target < rows.len() && !is_entry(rows[target], through) { target += 1 }
+    if target >= end { return older() }
+    let turns: u64 = if t3.fold.user_turn(rows[target]) { 0 } else { 1 }
+    for i in target..end { if t3.fold.user_turn(rows[i]) { turns += 1 } }
+    Limits { user_turns: turns, rows: 4000, turn_rows: 4000, turns: 1000000000, bytes: 8 * PAGE_BYTES }
+}
+
+/// Names the message of each stored reply that carries `message`, which the index leaves out.
+fn name_message(db: t3.sqlite.Db, mut rows: Vec<t3.fold.Row>, message: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let found = t3.shell_rows.column(db, "SELECT turn_item_id FROM orchestration_v2_projection_turn_items WHERE type = 'assistant_message' AND turn_item_id IN (SELECT turn_item_id FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_message_ordinal_idx WHERE thread_id IN (SELECT value FROM json_each(?2)) AND type IN ('user_message', 'assistant_message') AND json_valid(payload_json) AND json_extract(payload_json, '$.messageId') = ?1)", [.Text(message.clone()), .Text(t3.shell_rows.list_of(threads_of(rows)))])?
+    if found.len() == 0 { return }
+    for i in 0..rows.len() { if rows[i].kind == "assistant_message" && t3.shell_rows.holds(found, rows[i].id) { rows[i].message = message.clone() } }
+}
+
+fn threads_of(rows: Vec<t3.fold.Row>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows { if !t3.shell_rows.holds(out, r.thread) { out.push(r.thread.clone()) } }
+    out
+}
+
+pub fn page(db: t3.sqlite.Db, id: str, q: Asked) -> Page needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError, Problem } {
+    let c = read_cursor(q.cursor)?
+    let t = load(db, id)? ?? fail Problem.Missing
+    if t3.doc.raw(t.record, "deletedAt") != "null" { fail Problem.Missing }
+    if q.mode != "" || q.detach { attribute(db, mut t)? }
+    let rows = timeline(db, t, [], q.mode != "" || q.detach)?
+    let seq = sequence(db, id)?
+    let through = q.through.clone()
+    if q.start && q.mode != "work" {
+        for r in rows { if !q.talk || r.kind == "user_message" || r.kind == "assistant_message" || r.kind == "proposed_plan" { through = r.id.clone(); break } }
+    }
+    if through != "" { name_message(db, mut rows, through)? }
+    if q.mode == "work" { return work_page(db, id, rows, c, through, seq, q.talk)? }
+    let mode = if q.mode == "" && q.detach { "deferred" } else { q.mode.clone() }
+    let plan = t3.fold.Plan { turns: mode == "deferred-turns" && !q.talk, latest: t.latest.clone(), limit: if through == "" || q.detach { t3.fold.INLINE } else { 1 } }
+    if q.detach && through != "" && c.thread == id && t3.doc.text(t3.doc.raw(t.record, "forkedFrom"), "type") != "run" {
+        for at in around(t, c, through) {
+            let r = t.rows[at].clone()
+            let near = Cursor { thread: id.clone(), item: r.id.clone(), position: 0, ordinal: .Some(r.ordinal), inclusive: false, turn: false, agents: .None }
+            let l = Limits { user_turns: 20, rows: 500, trim: false }
+            let p = older_page(db, id, rows, near, seq, mode, plan, l, through, q.talk)?
+            for x in p.rows {
+                if x.id != through && t3.doc.text(x.item, "messageId") != through { continue }
+                p.asked_earlier = false
+                p.detached = true
+                return p
+            }
+        }
+    }
+    older_page(db, id, rows, c, seq, mode, plan, reach(rows, c, through), through, q.talk)?
+}
+
+/// Where a page around a far entry may end: some way past it, or right behind it when that is too much. Empty for a near one.
+fn around(t: Thread, c: Cursor, through: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from = c.ordinal
+    for r in t.rows { if r.id == c.item { from = .Some(r.ordinal) } }
+    let target: Option<u64> = .None
+    for i in 0..t.rows.len() { if t.rows[i].message == through { target = .Some(i); break } }
+    if target is .None { for i in 0..t.rows.len() { if t.rows[i].id == through { target = .Some(i); break } } }
+    let at = target ?? return out
+    let end = from ?? return out
+    let base = t.rows[at].ordinal
+    let past: Vec<u64> = []
+    for i in at..t.rows.len() { if t.rows[i].ordinal > base && t.rows[i].ordinal < end { past.push(i) } }
+    if past.len() <= 1000 { return out }
+    let first = past[350]
+    let turns: Vec<u64> = []
+    for k in 0..351 { if t3.fold.user_turn(t.rows[past[k]]) && turns.len() < 17 { turns.push(k) } }
+    if turns.len() > 0 { let k = turns[turns.len() - 1]; if turns.len() == 17 || k * 2 >= 350 { first = past[k] } }
+    out.push(first)
+    if past[30] != first { out.push(past[30]) }
+    out
+}
+
+/// Loads rows from the newest back until a page is full, keeping the first that no longer fits. Returns each row's cost.
+fn fill(db: t3.sqlite.Db, id: str, rows: Vec<t3.fold.Row>, most: i64, replies: bool) -> (Vec<t3.fold.Row>, Vec<i64>) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.fold.Row> = []
+    let costs: Vec<i64> = []
+    let counted: std.Set<str> = std.Set.new()
+    let used: i64 = 0
+    let at = rows.len()
+    while at > 0 {
+        at -= 1
+        let one: Vec<t3.fold.Row> = [rows[at].clone()]
+        bodies(db, mut one)?
+        let bytes = encode(one[0], out.len(), wire(one[0])).len.to_i64()
+        if one[0].thread == id && one[0].kind == "subagent" {
+            let agent = t3.doc.text(one[0].item, "subagentId")
+            if counted.insert("agent $agent") { bytes += t3.store.int(db, "SELECT octet_length(payload_json) FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 AND subagent_id = ?2", [.Text(id.clone()), .Text(agent)])? }
+        }
+        if replies && one[0].thread == id && one[0].kind == "assistant_message" {
+            let message = t3.doc.text(one[0].item, "messageId")
+            if counted.insert("message $message") { bytes += t3.store.int(db, "SELECT octet_length(payload_json) FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND message_id = ?2", [.Text(id.clone()), .Text(message)])? }
+        }
+        let had = out.len()
+        used += bytes
+        out.push(one[0].clone())
+        costs.push(bytes)
+        if had > 0 && used > most { break }
+    }
+    out.reverse()
+    costs.reverse()
+    (out, costs)
+}
+
+fn older_page(db: t3.sqlite.Db, id: str, all: Vec<t3.fold.Row>, c: Cursor, seq: i64, mode: str, plan: t3.fold.Plan, l: Limits, keep: str, talking: bool) -> Page needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let rows = if mode == "" { all.clone() } else { folded(db, all, plan, keep)? }
+    let stop = end_of(all, c)
+    let end = rows.len()
+    // The cursor's own row may be folded: the page then ends at the first row kept from there on.
+    if stop < all.len() { end = 0; while end < rows.len() && rows[end].position < all[stop].position { end += 1 } }
+    let first = choose(rows, end, seq, l, [], "", |i| 0)
+    let page: Vec<t3.fold.Row> = []
+    for i in first.start..first.end { page.push(rows[i].clone()) }
+    let last = if page.len() > 0 { page[page.len() - 1].position + 1 } else { 0 }
+    let user_turns = false
+    if talking { for r in all { if r.position < last && t3.fold.user_turn(r) { user_turns = true } } }
+    if user_turns { page.retain(|r| talk(r.kind)) }
+    let filled = fill(db, id, page, l.bytes, false)?
+    let from = if filled.0.len() > 0 { filled.0[0].position } else if first.end > first.start { rows[first.start].position } else { 0 }
+    let before: Vec<t3.fold.Row> = []
+    for r in all { if r.position < from { before.push(r.clone()) } }
+    let cut = choose(filled.0, filled.0.len(), seq, l, before, "", |i| filled.1[i])
+    let out: Vec<t3.fold.Row> = []
+    for i in cut.start..cut.end { out.push(filled.0[i].clone()) }
+    let needed = requests(all, out)
+    bodies(db, mut needed)?
+    needed.append_move(out)
+    if talking { needed.retain(|r| talk(r.kind)) }
+    let more = cut.more || first.more
+    let agents = agents_of(db, id, needed)?
+    Page {
+        seq, rows: needed, next: if cut.more { cut.next.clone() } else { first.next.clone() }, more,
+        asked_earlier: if cut.more { cut.asked_earlier } else { first.asked_earlier }, turn: false, detached: false, subagents: agents, messages: [],
+    }
+}
+
+fn agents_of(db: t3.sqlite.Db, id: str, rows: Vec<t3.fold.Row>) -> Vec<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let ids: Vec<str> = []
+    for r in rows { if r.kind == "subagent" && r.thread == id { ids.push(t3.doc.text(r.item, "subagentId")) } }
+    if ids.len() == 0 { return ids }
+    t3.shell_rows.column(db, "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 AND subagent_id IN (SELECT value FROM json_each(?2)) ORDER BY COALESCE(started_at, ''), subagent_id", [.Text(id.clone()), .Text(t3.shell_rows.list_of(ids))])?
+}
+
+/// The rows behind one that stands for a folded group.
+fn work_page(db: t3.sqlite.Db, id: str, all: Vec<t3.fold.Row>, c: Cursor, through: str, seq: i64, talking: bool) -> Page needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError, Problem } {
+    let rows = all.clone()
+    let start: u64 = 0
+    while start < rows.len() && rows[start].id != through { start += 1 }
+    let end = end_of(rows, c)
+    if start >= rows.len() || start >= end { fail Problem.Cursor }
+    let anchor = rows[start].clone()
+    let tail = ""
+    let within: Vec<u64> = []
+    if c.turn {
+        let agents = c.agents != .Some(false)
+        tail = turn_flags(agents)
+        // Undo on a fork's source rolls back a run the fork still has: read it as completed again.
+        if anchor.visibility == "inherited" && anchor.run_status == "rolled_back" { for i in 0..rows.len() { if rows[i].visibility == "inherited" && rows[i].run == anchor.run { rows[i].run_status = "completed" } } }
+        let plan = t3.fold.Plan { limit: 0, turns: true, agents: if agents { .Include } else { .Exclude }, only: if anchor.run == "" { "none" } else { anchor.run.clone() } }
+        for g in t3.fold.plan(db, rows, plan)? { if g.rows[0] == start { for i in g.rows { if i < end { within.push(i) } } } }
+        if within.len() == 0 { fail Problem.Cursor }
+    } else {
+        for i in start..end { let r = rows[i].clone(); if r.thread == anchor.thread && r.run == anchor.run && r.attempt == anchor.attempt && t3.fold.deferrable(r) { within.push(i) } }
+    }
+    let list: Vec<t3.fold.Row> = []
+    for i in within { list.push(all[i].clone()) }
+    let l = older()
+    let first = choose(list, list.len(), seq, l, [], tail, |i| 0)
+    let page: Vec<t3.fold.Row> = []
+    for i in first.start..first.end { page.push(list[i].clone()) }
+    let filled = fill(db, id, page, l.bytes, c.turn)?
+    let cut = choose(filled.0, filled.0.len(), seq, l, [], tail, |i| filled.1[i])
+    let out: Vec<t3.fold.Row> = []
+    for i in cut.start..cut.end { if !talking || talk(filled.0[i].kind) { out.push(filled.0[i].clone()) } }
+    let agents = agents_of(db, id, out)?
+    let ids: Vec<str> = []
+    if c.turn { for r in out { if r.kind == "assistant_message" && r.thread == id { ids.push(t3.doc.text(r.item, "messageId")) } } }
+    let messages = if ids.len() == 0 { ids.clone() } else { t3.shell_rows.column(db, "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND message_id IN (SELECT value FROM json_each(?2)) ORDER BY created_at, message_id", [.Text(id.clone()), .Text(t3.shell_rows.list_of(ids))])? }
+    Page { seq, rows: out, next: if cut.more { cut.next.clone() } else { first.next.clone() }, more: cut.more || first.more, asked_earlier: false, turn: c.turn, detached: false, subagents: agents, messages }
+}

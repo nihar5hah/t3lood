@@ -1,0 +1,143 @@
+/// Signing the server in to GitHub through T3 Code's own app: the original's `GitHubAppSignIn`. The session it leaves is
+/// kept, renewed and used in forge_tokens.blood. Off unless the feature flag `github_app_client_id` names the app.
+namespace t3.sign_in
+
+priv const APP: str = "T3 Code for GitHub"
+pub struct Refused { provider: str = "github", host: str, reason: str, detail: str }
+pub fn Refused.json(e: Refused) -> str { "{\"_tag\":\"SourceControlSignInError\",\"provider\":${t3.q(e.provider)},\"host\":${t3.q(e.host)},\"reason\":\"${e.reason}\",\"detail\":${t3.q(e.detail)}}" }
+
+fn named(host: str) -> str { std.text.ascii_lower_str(host.trim().clone()) }
+
+/// Posts a form; `null` when the host did not answer with JSON.
+fn post(host: str, path: str, fields: [(str, str)]) -> t3.V needs { t3.World } {
+    let body: Vec<str> = []
+    for (k, v) in fields { body.push("$k=${t3.media.component(v)}") }
+    let r = t3.web.ask(.Post, "https://$host$path", [("Accept", "application/json"), ("Content-Type", "application/x-www-form-urlencoded")], std.text.join(body, "&"), 15, 1_000_000) ?? return t3.js_null()
+    if r.status < 200 || r.status > 299 { t3.js_null() } else { t3.js_bytes(r.body.view_of()) }
+}
+
+// ---- The sign-in. `signin:now:<host>` holds the id of the latest; `signin:end:<id>` how it ended, `{}` for well.
+
+fn start(raw: str) -> t3.V needs { t3.World } fails { Refused } {
+    let host = named(raw)
+    let id = t3.forge.app_client()
+    if id == "" { fail Refused { host, reason: "unsupported", detail: "This server is not set up to sign in with $APP." } }
+    if host != "github.com" { fail Refused { host: host.clone(), reason: "unsupported", detail: "$APP only signs in to github.com. Use a token or the GitHub CLI for $host." } }
+    let a = post(host, "/login/device/code", [("client_id", id)])
+    if a.is_null() { fail Refused { host, reason: "failed", detail: "The server could not reach GitHub to start the sign-in." } }
+    if a.str("device_code") == "" || a.str("user_code") == "" || a.str("verification_uri") == "" || !a.has("expires_in") {
+        fail Refused { host, reason: "failed", detail: if a.str("error_description") != "" { a.str("error_description") } else { "GitHub would not start the sign-in (${if a.str("error") != "" { a.str("error") } else { "no reason given" }})." } }
+    }
+    let ends = t3.core.now_ms() + a.int("expires_in") * 1000
+    let one = t3.core.uuid()
+    let old = t3.memory.Memory.get("signin:now:$host")
+    t3.memory.Memory.put("signin:now:$host", std.bytes.of_str(one))
+    if old is .Some(b) { end(host, std.text.from_utf8_lossy(b.view_of()), "failed", "A newer sign-in replaced this one.") }
+    let job = t3.js("{}")
+    job.sets("host", host)
+    job.sets("id", one)
+    job.sets("code", a.str("device_code"))
+    job.seti("ends", ends)
+    job.seti("interval", if a.has("interval") { a.int("interval") } else { 5 })
+    t3.jobs.Jobs.start("clones.sign_in", job.json())
+    let v = t3.js("{}")
+    v.sets("userCode", a.str("user_code"))
+    v.sets("verificationUri", a.str("verification_uri"))
+    v.seti("expiresAt", ends)
+    v
+}
+
+/// Notes how a sign-in ended, unless it already has.
+fn end(host: str, id: str, reason: str, detail: str) needs { t3.World } {
+    t3.git.lock("signin:$host")
+    let _ = t3.memory.Memory.claim("signin:end:$id", std.bytes.of_str("{\"reason\":\"$reason\",\"detail\":${t3.q(detail)}}"))
+    t3.git.unlock("signin:$host")
+    tell(host, id)
+}
+fn over(id: str) -> bool needs { t3.World } { t3.memory.Memory.get("signin:end:$id") is .Some(_) }
+
+/// The job: asks until the user has entered the code.
+pub fn poll(arg: str) needs { t3.World } {
+    let j = t3.js(arg)
+    let host = j.str("host")
+    let id = j.str("id")
+    let wait = j.int("interval")
+    loop {
+        let until = t3.core.now_ms() + wait * 1000
+        while t3.core.now_ms() < until { if over(id) || t3.jobs.Jobs.stopped() { return }; std.sys.Clock.sleep(std.time.millis(100)) }
+        if t3.core.now_ms() >= j.int("ends") { end(host, id, "expired", "The sign-in code expired. Start again."); return }
+        let a = post(host, "/login/oauth/access_token", [("client_id", t3.forge.app_client()), ("device_code", j.str("code")), ("grant_type", "urn:ietf:params:oauth:grant-type:device_code")])
+        if a.is_null() { continue }
+        if a.str("access_token") != "" {
+            // Saved and noted as one, so a cancel cannot report a failure after it.
+            t3.git.lock("signin:$host")
+            if !over(id) { t3.memory.Memory.put("signin:end:$id", std.bytes.of_str(if t3.forge.save_session(host, t3.forge.session_in(a, t3.core.now_ms())) { "{}" } else { "{\"reason\":\"failed\",\"detail\":\"The server could not save the sign-in.\"}" })) }
+            t3.git.unlock("signin:$host")
+            tell(host, id)
+            return
+        }
+        match a.str("error") {
+            "authorization_pending" => {}
+            "slow_down" => { wait = if a.has("interval") { a.int("interval") } else { wait + 5 } }
+            "expired_token" => { end(host, id, "expired", "The sign-in code expired. Start again."); return }
+            "access_denied" => { end(host, id, "denied", "The sign-in was cancelled on GitHub."); return }
+            _ => { end(host, id, "failed", if a.str("error_description") != "" { a.str("error_description") } else { "GitHub refused the sign-in (${if a.str("error") != "" { a.str("error") } else { "no reason given" }})." }); return }
+        }
+    }
+}
+
+/// Answers with the account the sign-in is for once it ends. The request stays open like a stream: holding a worker for
+/// a code's fifteen minutes, some reconnects would use them all up.
+fn wait(c: t3.rpc.Call, raw: str) -> t3.rpc.Reply needs { t3.World } {
+    let host = named(raw)
+    let b = t3.memory.Memory.get("signin:now:$host") ?? return refused(Refused { host, reason: "not-started", detail: "No sign-in is in progress. Start again." })
+    let id = std.text.from_utf8_lossy(b.view_of())
+    // As the caller wrote the host: only the last failure below is reported that way.
+    let r = t3.rpc.stream(c, "signin:$id $raw", [])
+    if over(id) { tell(host, id) }
+    r
+}
+
+/// Answers everybody who waits for a sign-in that has ended.
+fn tell(host: str, id: str) needs { t3.World } {
+    let topic = "signin:$id "
+    let waits = t3.hub.Hub.subs(topic)
+    if waits.len() == 0 { return }
+    let r = if t3.memory.Memory.get("signin:end:$id") is .Some(e) { t3.js_bytes(e.view_of()) } else { return }
+    let login = ""
+    if r.str("reason") == "" {
+        login = t3.forge.app_viewer(host)
+    }
+    for w in waits {
+        if !t3.hub.Hub.unsubscribe(w.slot, w.rid) { continue }
+        t3.rpc.answer(w.slot, w.rid, if login != "" { .Ok(t3.json.bytes("{\"account\":${t3.q(login)}}")) } else if r.str("reason") != "" { refused(Refused { host: host.clone(), reason: r.str("reason"), detail: r.str("detail") }) } else { refused(Refused { host: w.topic[t3.cut.at(w.topic, topic.len)..w.topic.len].clone(), reason: "failed", detail: "Signed in, but GitHub would not say which account it belongs to." }) })
+    }
+}
+fn refused(e: Refused) -> t3.rpc.Reply { .Fail(t3.json.bytes(e.json())) }
+
+fn cancel(raw: str) needs { t3.World } {
+    let host = named(raw)
+    if t3.memory.Memory.get("signin:now:$host") is .Some(b) { end(host, std.text.from_utf8_lossy(b.view_of()), "cancelled", "The sign-in was cancelled.") }
+}
+
+/// Answers `sourceControl.signIn*`, `appAccess`, `starred` and `star`; `None` for any other.
+pub fn rpc(c: t3.rpc.Call, i: t3.V) -> Option<t3.rpc.Reply> needs { t3.World } {
+    let tag = c.tag.clone()
+    let github = i.str("provider") == "github"
+    let host = i.str("host").trim().clone()
+    let name = i.str("repository").trim().clone()
+    if github && tag == "sourceControl.signInWait" { return .Some(wait(c, host)) }
+    let r = try {
+        match tag {
+            // A check that failed nags nobody.
+            "sourceControl.appAccess" => t3.js("{\"status\":\"${if github { t3.forge.reach(named(host), name).replace("unknown", "covered") } else { "signed-out" }}\"}")
+            "sourceControl.starred" | "sourceControl.star" => t3.js_bool(github && t3.github_host.star(host, name, tag == "sourceControl.star"))
+            "sourceControl.signInStart" | "sourceControl.signInWait" | "sourceControl.signInCancel" => {
+                if !github { fail Refused { provider: i.str("provider"), host, reason: "unsupported", detail: "This server cannot sign in to ${i.str("provider")}. Use a token or the host's CLI." } }
+                if tag == "sourceControl.signInStart" { start(host)? } else { cancel(host); t3.js_null() }
+            }
+            _ => return .None
+        }
+    }
+    .Some(match r { .Ok(v) => if v.is_null() { t3.rpc.Reply.Done } else { t3.rpc.Reply.Ok(v.bytes()) }, .Err(e) => refused(e) })
+}

@@ -1,0 +1,676 @@
+/// Projects: create, change and remove them, and the folders this server makes for them.
+namespace t3.projects
+
+const TRACKED_MAX: u64 = 128
+
+/// Why a change was refused: the original's error class, its message, and that error's own cause.
+pub struct Refused {
+    name: str,
+    message: str,
+    cause: t3.V = t3.js_null(),
+}
+
+/// Answers this module's RPC methods; `.Unknown` for any other.
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let ours = match c.tag { "projects.mutate" | "projects.ensureScratch" | "projects.createNew" | "projects.createFromThread" | "threads.moveWorkspace" => true, _ => false }
+    if !ours { return .Unknown }
+    let v = t3.js_bytes(p.raw()?)
+    if c.tag == "projects.mutate" && !(v.str("type") is "project.create" | "project.update" | "project.delete") {
+        return .Die("Expected { readonly \"type\": \"project.create\", ... } | { readonly \"type\": \"project.update\", ... } | { readonly \"type\": \"project.delete\", ... }")
+    }
+    try {
+        let r = match c.tag {
+            "projects.mutate" => mutate(mutation(v) catch { t3.shape.Mismatch { at } => return .Die("The project change does not fit: $at") })?,
+            "projects.ensureScratch" => { let r = t3.js("{}"); r.sets("projectId", scratch()?); r }
+            "projects.createNew" => named(v)?,
+            "projects.createFromThread" => t3.places.promote(v.str("threadId"))?,
+            _ => t3.places.move_thread(v.str("threadId"), v.get("target"))?,
+        }
+        .Ok(r.bytes())
+    } catch {
+        Refused { name, message, cause } => {
+            let d = t3.js("{}")
+            d.sets("name", name)
+            d.sets("message", message)
+            if !cause.is_null() { d.set("cause", cause) }
+            let e = t3.js("{}")
+            e.sets("_tag", if c.tag == "projects.mutate" { "ProjectMutationError" } else { "OrchestrationDispatchCommandError" })
+            if c.tag == "projects.mutate" { e.set("commandId", v.get("commandId")) }
+            e.sets("message", if c.tag != "projects.mutate" || name == "ProjectNotEmptyError" || name == "ProjectInvalidError" { message } else { "Failed to mutate project." })
+            e.set("cause", d)
+            .Fail(e.bytes())
+        }
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+    }
+}
+
+/// Answers this module's HTTP paths; `None` for any other.
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    t3.cli_project.http(req)
+}
+
+/// Runs this module's background job; `false` when `kind` is not its own.
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    let _ = kind
+    let _ = arg
+    false
+}
+
+/// Runs once before the server accepts connections.
+pub fn start() needs { t3.World } {}
+
+/// Runs once a second, on one shared task: start a job for anything slow.
+pub fn tick(now: i64) needs { t3.World } { let _ = now }
+
+/// A project's default model as SQL. The first generation wrote `provider` for `instanceId`; a patch's null takes the old name out.
+const MODEL: str = "json(coalesce(json_patch(default_model_selection_json, json_object('instanceId', coalesce(default_model_selection_json ->> '$.instanceId', default_model_selection_json ->> '$.provider'), 'provider', null)), 'null'))"
+
+/// The stored project as `ProjectService` answers it, deleted ones included; `null` for an unknown id.
+/// `repositoryIdentity` and a found `faviconPath` stay null: clients read both from the shell stream.
+pub fn row(id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.row("""
+        select json_object('id', project_id, 'title', title, 'workspaceRoot', workspace_root, 'repositoryIdentity', null, 'faviconPath', favicon_path,
+          'projectIcon', json(project_icon_json), 'defaultModelSelection', $MODEL, 'defaultThreadEnvMode', default_thread_env_mode,
+          'autoPull', json(iif(auto_pull, 'true', 'false')), 'scripts', json(scripts_json), 'trackedFolders', json(coalesce(tracked_folders_json, '[]')),
+          'pinnedAt', pinned_at, 'archivedAt', archived_at, 'createdAt', created_at, 'updatedAt', updated_at, 'deletedAt', deleted_at)
+        from projection_projects where project_id = ?
+        """, [.Text(id.clone())])?
+}
+/// The active project whose folder is `root`; "" when there is none.
+pub fn owner(root: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.text(t3.store.Store.reader(), "select project_id from projection_projects where workspace_root = ? and deleted_at is null order by created_at limit 1", [.Text(root.clone())])? ?? ""
+}
+/// A project's folder; "" when the project is unknown or removed.
+pub fn root(id: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.text(t3.store.Store.reader(), "select workspace_root from projection_projects where project_id = ? and deleted_at is null", [.Text(id.clone())])? ?? ""
+}
+/// Whether a folder is at `path`, also behind a link.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let s = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if s is .Ok(x) { x.kind == .Dir } else { false }
+}
+/// What a path resolves to, or the path itself.
+pub fn real(path: str) -> str needs { std.sys.Fs } { std.path.resolve(path) catch { std.sys.IoError { .. } => path.clone() } }
+/// Whether `path` is `root` or inside it.
+pub fn within(path: str, root: str) -> bool { path == root || path.starts_with(if root == "/" { "/" } else { "$root/" }) }
+/// `~` and `.` steps resolved, without following links.
+pub fn absolute(path: str) -> str needs { t3.World } {
+    let home = t3.core.Cfg.get().home
+    let p = if path == "~" { home.clone() } else if path.starts_with("~/") { std.path.join(home, path[t3.cut.at(path, 2)..path.len].clone()) } else { path.clone() }
+    if std.path.is_abs(p) { trimmed(std.path.normalize(p)) } else { trimmed(std.path.normalize(std.path.join(t3.core.Cfg.get().cwd, p))) }
+}
+priv fn trimmed(p: str) -> str { if p.len > 1 && p.ends_with("/") { p[0..t3.cut.at(p, t3.cut.less(p.len, 1))].clone() } else { p.clone() } }
+
+priv const FOLDERS: str = "[(path:s,name:n<128)]<128"
+priv const COLORS: str = "'gray|'red|'orange|'amber|'yellow|'lime|'green|'emerald|'teal|'cyan|'sky|'blue|'indigo|'violet|'purple|'fuchsia|'pink|'rose"
+
+/// A `ProjectMutation` as a client sent it, checked and tidied like the original's schema does.
+pub fn mutation(m: t3.V) -> t3.V fails { t3.shape.Mismatch } {
+    let fields = match m.str("type") {
+        "project.create" => "title:n,workspaceRoot:n,createWorkspaceRootIfMissing?:bool,defaultModelSelection?:model|null,scripts?:[script],trackedFolders?:$FOLDERS"
+        "project.update" => "title?:n,workspaceRoot?:n,defaultModelSelection?:model|null,autoPull?:bool,projectIcon?:(kind:'lucide,name:n<64,color:$COLORS)|(kind:'emoji,emoji:n<32)|(kind:'monogram,text:n<32,color:$COLORS)|null,faviconPath?:s|null,defaultThreadEnvMode?:envmode|null,scripts?:[script],trackedFolders?:$FOLDERS,pinned?:bool,archived?:bool,trackFolders?:$FOLDERS,untrackFolders?:[s]"
+        "project.delete" => "force?:bool,expectedThreadIds?:[n],snapshotSequence?:#0.."
+        _ => fail t3.shape.Mismatch { at: "type" }
+    }
+    let out = t3.V { raw: t3.shape.decode("(type:s,commandId:n,projectId:n,$fields)", m.raw)? }
+    if out.has("faviconPath") && out.str("faviconPath").trim().len == 0 { fail t3.shape.Mismatch { at: "faviconPath" } }
+    for list in ["trackedFolders", "trackFolders", "untrackFolders"] {
+        let all = out.get(list)
+        for i in 0..all.len() { let f = all.item(i); let path = if f.raw is .Str(s) { s.clone() } else { f.str("path") }; if path.trim().len == 0 { fail t3.shape.Mismatch { at: list.clone() } } }
+    }
+    let icon = out.get("projectIcon")
+    if icon.str("kind") == "lucide" {
+        let name = icon.str("name")
+        let last: u8 = '-'
+        for i in 0..name.len { let c = name.byte(i); if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && (c != '-' || last == '-') { fail t3.shape.Mismatch { at: "projectIcon.name" } }; last = c }
+        if last == '-' { fail t3.shape.Mismatch { at: "projectIcon.name" } }
+    }
+    // ponytail: looks for ASCII signs only; other alphabets' signs pass until something needs Unicode's classes.
+    if icon.str("kind") == "monogram" { let text = icon.str("text"); for i in 0..text.len { let c = text.byte(i); if c < 128 && !std.text.is_ascii_alnum(c) { fail t3.shape.Mismatch { at: "projectIcon.text" } } } }
+    out
+}
+
+/// `projects.mutate`, for a `mutation` already checked.
+pub fn mutate(m: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let began = t3.spans.now()
+    let ok = false
+    defer t3.metrics.command(m.str("type"), ok, began)
+    let r = try { match m.str("type") { "project.create" => create(m)?, "project.delete" => { let done = delete(m)?; t3.clones.discard(m.str("projectId")); done }, _ => update(m)? } } catch {
+        Refused { name, message, cause } => fail Refused { name, message, cause }
+        t3.sqlite.SqlError { code, message } => { std.sys.Stdio.eprintln("a project change is not stored: $message"); fail operation("dispatch-project-command", m.str("projectId"), "SqlError", t3.sqlite.advice(code)) }
+    }
+    ok = true
+    r
+}
+
+priv fn missing(id: str) -> Refused { Refused { name: "ProjectNotFoundError", message: "Project $id was not found." } }
+priv fn invalid(detail: str) -> Refused { Refused { name: "ProjectInvalidError", message: detail.clone() } }
+priv fn operation(what: str, id: str, name: str, why: str) -> Refused {
+    let c = if name.len > 0 { let o = t3.js("{}"); o.sets("name", name); o.sets("message", why); o } else { t3.js_str(why) }
+    Refused { name: "ProjectOperationError", message: "Project operation '$what' failed for $id.", cause: c }
+}
+
+/// The folder a project will use: absolute, and there (`WorkspacePaths.normalizeWorkspaceRoot`).
+priv fn folder(id: str, given: str, make: bool) -> str needs { t3.World } fails { Refused } {
+    let root = absolute(given.trim())
+    if (try t3.paths.stat(root)) is .Err(_) {
+        if !make { fail operation("normalize-workspace", id, "WorkspaceRootNotExistsError", "Workspace root does not exist: $root") }
+        let made = try std.sys.Fs.make_dir_all(root)
+        if made is .Err(_) { fail operation("normalize-workspace", id, "WorkspaceRootCreateFailedError", "Failed to create workspace root: $root") }
+    }
+    if !is_dir(root) { fail operation("normalize-workspace", id, "WorkspaceRootNotDirectoryError", "Workspace root is not a directory: $root") }
+    if container(root) { fail invalid("$root holds a repository's worktrees but is not a checkout itself. Add one of its worktrees as the project instead.") }
+    root
+}
+
+/// Whether a folder only holds a bare repository and its worktrees (`makeIsWorktreeContainer`).
+priv fn container(root: str) -> bool needs { t3.World } {
+    let file: Option<str> = try std.sys.Fs.read_text(std.path.join(root, ".git"))
+    let text = file ?? ""
+    if !text.starts_with("gitdir: ") { return false }
+    let dir = text[t3.cut.at(text, 8)..text.len].trim()
+    let git_dir = real(if std.path.is_abs(dir) { dir.clone() } else { std.path.join(root, dir) })
+    if git_dir == real(root) || !within(git_dir, real(root)) { return false }
+    let bare = git(root, ["rev-parse", "--is-bare-repository"], 10) ?? return false
+    if bare.trim() != "true" {
+        if git(root, ["rev-parse", "--quiet", "--verify", "HEAD^{commit}"], 10) is .None { return false }
+        if std.sys.Fs.exists(std.path.join(git_dir, "index")) catch { std.sys.IoError { .. } => true } { return false }
+    }
+    let list = git(root, ["worktree", "list", "--porcelain"], 10) ?? return false
+    for l in std.text.split(list, "\n") {
+        if l.starts_with("worktree ") { let w = real(l[t3.cut.at(l, 9)..l.len].clone()); if w != git_dir && w != real(root) && within(w, real(root)) { return true } }
+    }
+    false
+}
+
+/// What a git command prints; `None` when it fails or takes too long.
+pub fn git(cwd: str, args: [str], seconds: u64) -> Option<str> needs { t3.World } {
+    let argv: Vec<str> = [t3.git.program()]
+    for a in args { argv.push(a.clone()) }
+    let out: Option<t3.git.Out> = try t3.git.exec(argv, cwd, t3.git.Options { timeout_ms: seconds.to_i64() * 1000, max: 16_000_000 }) { _, _ => () }
+    if out is .Some(o) { if o.code == 0 && !o.late { return .Some(t3.git.text(o)) } }
+    .None
+}
+
+/// The repositories inside a project folder.
+pub fn discover(root: str) -> t3.V needs { t3.World } {
+    let found = t3.js("[]")
+    for x in t3.folders.discover(root) {
+        let f = t3.js("{}")
+        f.sets("path", x.path)
+        f.sets("name", x.name)
+        f.setb("discovered", true)
+        found.push(f)
+    }
+    found
+}
+
+/// The folders a project works in besides its own: the repositories found in it, then the added ones.
+priv fn merged(root: str, added: t3.V) -> t3.V needs { t3.World } {
+    let found = discover(root)
+    let extra = t3.js("[]")
+    for i in 0..added.len() {
+        let a = added.item(i)
+        let known = a.bool("discovered")
+        for k in 0..found.len() { if found.item(k).str("path") == a.str("path") { known = true } }
+        if !known && extra.len() < TRACKED_MAX { extra.push(a) }
+    }
+    let out = t3.js("[]")
+    for i in 0..found.len() { if i < TRACKED_MAX - extra.len() { out.push(found.item(i)) } }
+    for i in 0..extra.len() { out.push(extra.item(i)) }
+    out
+}
+
+/// Checks the folders a person added (`normalizeTrackedFolders`); `known` ones may have gone missing.
+priv fn tracked(root: str, list: t3.V, known: t3.V) -> t3.V needs { t3.World } fails { Refused } {
+    let good = t3.js("[]")
+    let seen: Vec<str> = []
+    for i in 0..list.len() {
+        let f = list.item(i)
+        if f.bool("discovered") { continue }
+        let given = f.str("path")
+        if !std.path.is_abs(given) { fail invalid("Tracked folder '$given' must be an absolute path.") }
+        let path = trimmed(std.path.normalize(given))
+        let r = real(path)
+        if within(root, path) || within(real(root), r) {
+            fail invalid(if path == root || r == real(root) { "The project's own folder is always part of it; track other folders." } else { "Tracked folder '$path' contains the project's own folder." })
+        }
+        for s in seen { if s == r { fail invalid("Tracked folder '$path' is listed twice.") } }
+        seen.push(r)
+        let n = t3.js("{}")
+        n.sets("path", path)
+        n.set("name", f.get("name"))
+        good.push(n)
+    }
+    if good.len() > TRACKED_MAX { fail invalid("A project tracks at most $TRACKED_MAX added folders; ${good.len()} were given.") }
+    for i in 0..good.len() {
+        let path = good.item(i).str("path")
+        let had = false
+        for k in 0..known.len() { if known.item(k).str("path") == path { had = true } }
+        if !had && !is_dir(path) { fail invalid("'$path' is not a folder on this machine.") }
+    }
+    merged(root, good)
+}
+
+/// A script id as `SCRIPT_RUN_COMMAND_PATTERN` allows it.
+priv fn script_id(id: str) -> bool {
+    if id.len == 0 || id.len > 24 || id.byte(0) == '-' { return false }
+    for i in 0..id.len { let c = id.byte(i); if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false } }
+    true
+}
+priv fn bad_script(scripts: t3.V, have: t3.V) -> str {
+    for i in 0..scripts.len() {
+        let id = scripts.item(i).str("id")
+        let old = false
+        for k in 0..have.len() { if have.item(k).str("id") == id { old = true } }
+        if !old && !script_id(id) { return "Script IDs must be 1-24 lowercase letters, digits or hyphens, starting with a letter or digit (got ${id.len} characters)." }
+    }
+    ""
+}
+
+/// Commits one project event, or the refusal `why` (a `ProjectCommandRejection`), under the command's receipt.
+/// A repeat of the command is answered from its first receipt and changes nothing.
+priv fn store(id: str, command: str, kind: str, event: str, payload: t3.V, why: t3.V) needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let old = receipt(command)?
+    if old.is_null() {
+        if why.is_null() { let _ = t3.events.commit_project(t3.events.ProjectChange { kind: event.clone(), project: id.clone(), payload: payload.bytes(), command: command.clone(), command_type: kind.clone() }, { _ => })?; }
+        else { t3.events.reject("project", id, command, kind, why.json())? }
+        refused(id, why)?
+        return
+    }
+    if old.str("kind") == "thread" {
+        let r = operation("dispatch-project-command", id, "EventSinkWriteError", "Failed to write 1 orchestration V2 event(s).")
+        r.cause.sets("cause", "Command $command was already used by a thread command.")
+        fail move r
+    }
+    if old.str("id") != id || old.str("type") != kind { fail operation("dispatch-project-command", id, "", "Command $command was already used by ${old.str("type")} for ${old.str("id")}.") }
+    refused(id, t3.js(old.str("error")))?
+}
+priv fn receipt(command: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.row("select json_object('kind', aggregate_kind, 'id', aggregate_id, 'type', command_type, 'error', error) from orchestration_command_receipts where command_id = ?", [.Text(command.clone())])?
+}
+/// Raises the refusal a receipt recorded.
+priv fn refused(id: str, why: t3.V) fails { Refused } {
+    match why.str("_tag") {
+        "" => {}
+        "ProjectWorkspaceConflictError" => fail Refused { name: "ProjectConflictError", message: "Workspace ${why.str("workspaceRoot")} already belongs to project ${why.str("conflictingProjectId")}." }
+        "ProjectCommandMissingProjectError" => fail missing(id)
+        _ => fail invalid(why.str("detail"))
+    }
+}
+priv fn invariant(kind: str, detail: str) -> t3.V {
+    let v = t3.js(r#"{"_tag":"ProjectCommandInvariantError"}"#)
+    v.sets("commandType", kind)
+    v.sets("detail", detail)
+    v
+}
+priv fn gone(kind: str, id: str) -> t3.V {
+    let v = t3.js(r#"{"_tag":"ProjectCommandMissingProjectError"}"#)
+    v.sets("commandType", kind)
+    v.sets("projectId", id)
+    v
+}
+/// The refusal for a folder another project already has; `null` when it is free.
+priv fn conflict(id: str, root: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let has = owner(root)?
+    if has.len == 0 || has == id { return t3.js_null() }
+    let v = t3.js(r#"{"_tag":"ProjectWorkspaceConflictError"}"#)
+    v.sets("workspaceRoot", root)
+    v.sets("conflictingProjectId", has)
+    v
+}
+
+pub fn create(m: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let id = m.str("projectId")
+    let kind = "project.create"
+    let root = folder(id, m.str("workspaceRoot"), m.bool("createWorkspaceRootIfMissing"))?
+    let folders = tracked(root, m.get("trackedFolders"), t3.js_null())?
+    {
+        let held = t3.orch.hold(["projects"])
+        defer t3.orch.release(held)
+        let why = t3.js_null()
+        let bad = bad_script(m.get("scripts"), t3.js_null())
+        if !row(id)?.is_null() { why = invariant(kind, "Project '$id' already exists and cannot be created twice.") } else if bad.len > 0 { why = invariant(kind, bad) } else { why = conflict(id, root)? }
+        if why.is_null() && receipt(m.str("commandId"))?.is_null() { save_settings(id, m)? }
+        let now = t3.core.now_iso()
+        let e = t3.js("{}")
+        e.sets("projectId", id)
+        e.set("title", m.get("title"))
+        e.sets("workspaceRoot", root)
+        e.set("defaultModelSelection", m.get("defaultModelSelection"))
+        e.setn("faviconPath")
+        e.setn("projectIcon")
+        e.set("scripts", if m.has("scripts") { m.get("scripts") } else { t3.js("[]") })
+        if folders.len() > 0 { e.set("trackedFolders", folders) }
+        e.sets("createdAt", now)
+        e.sets("updatedAt", now)
+        store(id, m.str("commandId"), kind, "project.created", e, why)?
+    }
+    row(id)?
+}
+
+pub fn update(m: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let id = m.str("projectId")
+    let kind = "project.meta.update"
+    let before = row(id)?
+    if before.is_null() || before.has("deletedAt") { fail missing(id) }
+    let old_root = before.str("workspaceRoot")
+    let new_root = if m.has("workspaceRoot") { folder(id, m.str("workspaceRoot"), false)? } else { old_root }
+    {
+        let held = t3.orch.hold(["projects"])
+        defer t3.orch.release(held)
+        let now = t3.core.now_iso()
+        let have = row(id)?
+        let live = !have.is_null() && !have.has("deletedAt")
+        let e = t3.js("{}")
+        e.sets("projectId", id)
+        if m.defined("title") { e.set("title", m.get("title")) }
+        if new_root != old_root { e.sets("workspaceRoot", new_root) }
+        for k in ["defaultModelSelection", "defaultThreadEnvMode", "autoPull", "faviconPath", "projectIcon", "scripts"] { if m.defined(k) { e.set(k, m.get(k)) } }
+        if live {
+            let was = m.str("expectedMissingWorkspaceRoot")
+            if was.len > 0 && (have.str("workspaceRoot") != was || is_dir(was)) { fail invalid("The project directory is available. Reopen the thread and try again.") }
+            let root = if new_root != old_root { new_root } else { have.str("workspaceRoot") }
+            if m.defined("trackedFolders") || m.get("untrackFolders").len() > 0 || m.get("trackFolders").len() > 0 || root != have.str("workspaceRoot") {
+                e.set("trackedFolders", tracked(root, listed(m, have), have.get("trackedFolders"))?)
+            }
+        }
+        if m.defined("pinned") { if m.bool("pinned") { e.sets("pinnedAt", if have.has("pinnedAt") { have.str("pinnedAt") } else { now }) } else { e.setn("pinnedAt") } }
+        if m.defined("archived") { if m.bool("archived") { e.sets("archivedAt", if have.has("archivedAt") { have.str("archivedAt") } else { now }) } else { e.setn("archivedAt") } }
+        e.sets("updatedAt", now)
+        let why = t3.js_null()
+        let bad = if m.has("scripts") { bad_script(m.get("scripts"), have.get("scripts")) } else { "" }
+        if !live { why = gone(kind, id) }
+        else if m.str("projectIcon.kind") == "monogram" && t3.mutate.letters(m.str("projectIcon.text")) > 2 { why = invariant(kind, "Project monograms must contain at most two characters.") }
+        else if bad.len > 0 { why = invariant(kind, bad) }
+        else if new_root != old_root { why = conflict(id, new_root)? }
+        if why.is_null() && receipt(m.str("commandId"))?.is_null() { save_settings(id, m)? }
+        store(id, m.str("commandId"), kind, "project.meta-updated", e, why)?
+    }
+    row(id)?
+}
+/// The added folders after this change: the list given or kept, less the dropped ones, plus the new ones.
+priv fn listed(m: t3.V, have: t3.V) -> t3.V {
+    let out = t3.js("[]")
+    let from = if m.defined("trackedFolders") { m.get("trackedFolders") } else { have.get("trackedFolders") }
+    let drop = m.get("untrackFolders")
+    let add = m.get("trackFolders")
+    for i in 0..from.len() {
+        let f = from.item(i)
+        let gone = f.bool("discovered")
+        for k in 0..drop.len() { if trimmed(std.path.normalize(drop.item(k).text())) == trimmed(std.path.normalize(f.str("path"))) { gone = true } }
+        if !gone { out.push(f) }
+    }
+    let kept = out.len()
+    for i in 0..add.len() {
+        let have_it = false
+        for k in 0..kept { if trimmed(std.path.normalize(out.item(k).str("path"))) == trimmed(std.path.normalize(add.item(i).str("path"))) { have_it = true } }
+        if !have_it { out.push(add.item(i)) }
+    }
+    out
+}
+
+pub fn delete(m: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let id = m.str("projectId")
+    let have = row(id)?
+    if have.is_null() { fail missing(id) }
+    if !have.has("deletedAt") {
+        let threads = t3.orch.rows("select payload_json from orchestration_v2_projection_threads where project_id = ? and deleted_at is null order by created_at desc", [.Text(id.clone())])?
+        if threads.len() > 0 && !m.bool("force") { fail Refused { name: "ProjectNotEmptyError", message: "Project $id is not empty." } }
+        if m.defined("expectedThreadIds") && m.defined("snapshotSequence") {
+            for t in threads {
+                if t.has("archivedAt") || m.get("expectedThreadIds").holds(t.str("id")) || t.bool("lineage.sideChat") || t.str("lineage.relationshipToParent") == "subagent" || t.bool("lineage.workflowStep") { continue }
+                if t3.orch.count("select max(sequence) from orchestration_events where aggregate_kind = 'thread' and stream_id = ?", [.Text(t.str("id"))])? > m.int("snapshotSequence") { fail invalid("The project has new threads since removal was confirmed. Review them and try again.") }
+            }
+        }
+        // Children go first, so a removal that fails half way can be tried again.
+        for t in threads {
+            let d = t3.js(r#"{"type":"thread.delete"}"#)
+            d.sets("commandId", "${m.str("commandId")}:delete-thread:${t.str("id")}")
+            d.set("threadId", t.get("id"))
+            let r = t3.commands.dispatch(d)?
+            if r is .Err(e) { fail operation("delete-thread", id, e.name, e.message) }
+        }
+    }
+    {
+        let held = t3.orch.hold(["projects"])
+        defer t3.orch.release(held)
+        let now = row(id)?
+        let e = t3.js("{}")
+        e.sets("projectId", id)
+        e.sets("deletedAt", t3.core.now_iso())
+        store(id, m.str("commandId"), "project.delete", "project.deleted", e, if now.has("deletedAt") { gone("project.delete", id) } else { t3.js_null() })?
+    }
+    if !have.has("deletedAt") { forget_settings(id) }
+    row(id)?
+}
+
+/// Scripts and defaults set with a project are kept as its settings overrides (`saveProjectSettings`).
+priv fn save_settings(id: str, m: t3.V) needs { t3.World } fails { Refused } {
+    let touched = false
+    for k in ["scripts", "defaultModelSelection", "defaultThreadEnvMode", "autoPull"] { if m.defined(k) { touched = true } }
+    if !touched { return }
+    let set = t3.js("{}")
+    let drop: Vec<str> = []
+    if m.defined("scripts") { set.set("defaultProjectScripts", m.get("scripts")) }
+    // A cleared project default inherits the machine's setting again.
+    for k in ["defaultModelSelection", "defaultThreadEnvMode"] { if m.has(k) { set.set(k, m.get(k)) } else if m.defined(k) { drop.push(k.clone()) } }
+    if m.defined("autoPull") { set.set("defaultAutoPull", m.get("autoPull")) }
+    t3.settings.update_project(id, set.raw, drop) catch { e => fail operation("dispatch-project-command", id, "ServerSettingsError", t3.settings.message(e)) }
+    t3.config.settings_changed()
+}
+/// Releases what a deleted project's overrides held on to; its clean-up rules stay, for its deleted threads.
+priv fn forget_settings(id: str) needs { t3.World } {
+    let o = t3.orch.settings_file().get("projectSettingsOverrides").get_key(id)
+    if o.is_null() { return }
+    let keep = t3.js_null()
+    if o.has("worktreeCleanup") { keep = t3.js("{}"); keep.set("worktreeCleanup", o.get("worktreeCleanup")); keep.set("providerInstances", t3.js("{}")) }
+    let one = t3.js("{}")
+    one.set(id, keep)
+    let p = t3.js("{}")
+    p.set("projectSettingsOverrides", one)
+    t3.settings.update(p.raw, .Null) catch { e => std.sys.Stdio.eprintln("Failed to clear settings overrides for deleted project $id. ${t3.settings.message(e)}") }
+}
+
+/// Where threads without a project keep their folders; "" while the data directory is inside a repository.
+pub fn scratch_root() -> str needs { t3.World } {
+    let base = t3.core.Cfg.get().base
+    if repository(base).len > 0 { return "" }
+    std.path.join(base, "scratch")
+}
+priv fn repository(dir: str) -> str needs { t3.World } { (git(dir, ["rev-parse", "--show-toplevel"], 10) ?? "").trim() }
+pub fn is_scratch(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = root(id)?
+    if r.len == 0 || (std.path.file_name(r) ?? "") != "scratch" { return false }
+    let at = scratch_root()
+    at.len > 0 && r.len > 0 && (r == at || r == real(at))
+}
+
+/// The project for threads without one, made on first use.
+pub fn scratch() -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let base = t3.core.Cfg.get().base
+    let repo = repository(base)
+    if repo.len > 0 { fail Refused { name: "ScratchUnavailableError", message: "Threads without a project are off because the T3 home $base is inside the Git repository $repo. If that repository was created by mistake, move $repo/.git out of the way; otherwise point T3CODE_HOME (or --base-dir) at a folder outside it. Then restart T3 Code." } }
+    let at = std.path.join(base, "scratch")
+    let made = try std.sys.Fs.make_dir_all(at)
+    if made is .Err(_) { fail Refused { name: "ScratchFolderError", message: "Failed to create the folder for threads without a project." } }
+    let target = real(at)
+    if target != at && owner(target)?.len > 0 { at = target }
+    let (id, new) = bootstrap("scratch-project", "No project", at)?
+    if new {
+        let m = t3.js(r#"{"type":"project.update","projectIcon":{"kind":"lucide","name":"message-square-dashed","color":"gray"}}"#)
+        m.sets("commandId", "scratch-project-icon:$id")
+        m.sets("projectId", id)
+        let _ = update(m)?
+    }
+    id
+}
+
+/// The project that owns `at`, created when none does, and whether it was. `label` starts the command's id.
+pub fn bootstrap(label: str, title: str, at: str) -> (str, bool) needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let has = owner(absolute(at))?
+    if has.len > 0 { return (has, false) }
+    let id = t3.core.uuid()
+    let m = t3.js("{}")
+    m.sets("commandId", "$label:$id")
+    m.sets("projectId", id)
+    m.sets("title", title)
+    m.sets("workspaceRoot", at)
+    let _ = create(m)?
+    (id, true)
+}
+
+/// A new folder for a thread of the No project (`folderForThread`); "" when that project cannot have any.
+pub fn thread_folder(project: str, thread: str, text: str) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    if !is_scratch(project)? { return "" }
+    let at = root(project)?
+    let words = slug(text, 5, 48)
+    let id = slug(thread, 99, 999).replace("-", "")
+    let day = t3.core.now_iso()[0..10].clone()
+    let full = std.path.join(at, if words.len > 0 { "$day-$words-$id" } else { "$day-$id" })
+    let brief = id[t3.cut.at(id, if id.len > 8 { id.len - 8 } else { 0 })..id.len].clone()
+    let short = std.path.join(at, if words.len > 0 { "$day-$words-$brief" } else { "$day-$brief" })
+    for name in [short, full, "$full-${t3.core.uuid()[0..8]}"] { if claim(name) { return name.clone() } }
+    fail Refused { name: "ScratchFolderError", message: "Failed to create the folder for threads without a project." }
+}
+/// Makes a folder nobody else has.
+priv fn claim(path: str) -> bool needs { std.sys.Fs } { let r = try std.sys.Fs.create_dir(path); r is .Ok(_) }
+
+/// Lowercase ASCII words joined by `-`: at most `words` of them and `max` bytes.
+pub fn slug(text: str, words: u64, max: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let gap = true
+    let plain = fold(text)
+    for i in 0..plain.len {
+        let c = plain.byte(i)
+        if c >= 'A' && c <= 'Z' { c = c + 32 }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            if gap { if n == words { break }; if n > 0 { b.push_byte('-') }; n += 1; gap = false }
+            b.push_byte(c)
+        } else { gap = true }
+    }
+    let s = std.bytes.Bytes.into_str_lossy(move b)
+    if s.len > max { s = s[0..t3.cut.at(s, max)].clone() }
+    while s.ends_with("-") { s = s[0..t3.cut.at(s, t3.cut.less(s.len, 1))].clone() }
+    s
+}
+/// Accented Latin letters as plain ones.
+// ponytail: the letters of Latin-1 and Latin Extended-A; others fall out of folder names.
+priv fn fold(text: str) -> str {
+    let table = "a àáâãäåāăą A ÀÁÂÃÄÅĀĂĄ c çćĉċč C ÇĆĈĊČ d ďđð D ĎĐÐ e èéêëēĕėęě E ÈÉÊËĒĔĖĘĚ g ĝğġģ G ĜĞĠĢ h ĥħ H ĤĦ i ìíîïĩīĭįı I ÌÍÎÏĨĪĬĮİ j ĵ J Ĵ k ķ K Ķ l ĺļľŀł L ĹĻĽĿŁ n ñńņňŋ N ÑŃŅŇŊ o òóôõöøōŏő O ÒÓÔÕÖØŌŎŐ r ŕŗř R ŔŖŘ s śŝşš S ŚŜŞŠ t ţťŧ T ŢŤŦ u ùúûüũūŭůűų U ÙÚÛÜŨŪŬŮŰŲ w ŵ W Ŵ y ýÿŷ Y ÝŶŸ z źżž Z ŹŻŽ ss ß ae æ AE Æ oe œ OE Œ th þ TH Þ"
+    let ascii = true
+    for i in 0..text.len { if text.byte(i) > 127 { ascii = false } }
+    if ascii { return text.clone() }
+    let parts = std.text.split(table, " ")
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len {
+        let c = text.byte(i)
+        if c >= 0xc3 && c <= 0xc5 && i + 1 < text.len {
+            let pair = text[t3.cut.from(text, i, i + 2)..t3.cut.at(text, i + 2)]
+            for k in 0..parts.len() / 2 { if parts[k * 2 + 1].contains(pair) { b.push_str(parts[k * 2]) } }
+            i += 2
+            continue
+        }
+        // A letter followed by a combining mark keeps only the letter.
+        if (c == 0xcc || c == 0xcd) && i + 1 < text.len { i += 2; continue }
+        b.push_byte(c)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// `projects.createNew`: a new repository under the data directory, with a readme and an icon.
+fn named(m: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let name = m.str("name")
+    let parent = std.path.join(t3.core.Cfg.get().base, "projects")
+    let broken = Refused { name: "NamedProjectFolderError", message: "Failed to create the project folder." }
+    let ready = try std.sys.Fs.make_dir_all(parent)
+    if ready is .Err(_) { fail broken }
+    let base = slug(name, 999, 64)
+    if base.len == 0 { base = "project" }
+    if reserved(base) { base = "$base-project" }
+    let at = ""
+    for n in 1..101 { let p = std.path.join(parent, if n == 1 { base } else { "$base-$n" }); if claim(p) { at = p; break } }
+    if at.len == 0 { fail broken }
+    let commit = scaffold(at, name) catch { std.sys.IoError { .. } => { let _ = try std.sys.Fs.remove_tree(at); fail Refused { name: "NamedProjectFolderError", message: if git(parent, ["--version"], 10) is .None { "Git isn't installed on this machine. Install Git to create a project." } else { "Failed to create the project folder." } } } }
+    let id = t3.core.uuid()
+    let p = t3.js("{}")
+    p.sets("commandId", "named-project:$id")
+    p.sets("projectId", id)
+    p.sets("title", name)
+    p.sets("workspaceRoot", at)
+    if m.defined("scripts") { p.set("scripts", m.get("scripts")) }
+    let done = attempt(p, broken)
+    if done is .Err(e) {
+        if row(id)?.is_null() { let _ = try std.sys.Fs.remove_tree(at) }
+        fail Refused { name: "NamedProjectCreateError", message: "Failed to create the project.", cause: { let c = t3.js("{}"); c.sets("name", e.name); c.sets("message", e.message); c } }
+    }
+    let r = t3.js("{}")
+    r.sets("projectId", id)
+    r.sets("workspaceRoot", at)
+    if commit.len > 0 { r.sets("commitError", commit) }
+    r
+}
+priv fn reserved(s: str) -> bool {
+    match s { "con" | "prn" | "aux" | "nul" => true, _ => s.len == 4 && (s.starts_with("com") || s.starts_with("lpt")) && s.byte(3) >= '1' && s.byte(3) <= '9' }
+}
+priv fn attempt(p: t3.V, broken: Refused) -> Result<t3.V, Refused> needs { t3.World } {
+    try { .Ok(create(p)?) } catch { Refused { name, message, cause } => .Err(Refused { name, message, cause }), t3.sqlite.SqlError { .. } => .Err(broken.clone()) }
+}
+/// Fills a new project folder and makes its first commit; the text says why there is none.
+priv fn scaffold(at: str, name: str) -> str needs { t3.World } fails { std.sys.IoError } {
+    let failed = std.sys.IoError { kind: .Other { code: 0 }, path: at.clone() }
+    let branch = (git(at, ["config", "--get", "init.defaultBranch"], 10) ?? "").trim()
+    if branch.len == 0 { branch = "main" }
+    if git(at, ["init", "--initial-branch=$branch"], 10) is .None { fail failed }
+    std.sys.Fs.write_atomic("$at/README.md", t3.json.bytes("<img src=\"assets/icon.svg\" width=\"64\" height=\"64\" alt=\"\">\n\n# $name\n\nCreated in [T3 Code](https://t3.codes).\n").view_of())?
+    std.sys.Fs.create_dir("$at/assets")?
+    std.sys.Fs.write_atomic("$at/assets/icon.svg", t3.json.bytes(icon(name)).view_of())?
+    if git(at, ["-c", "core.safecrlf=false", "add", "--force", "--", "README.md", "assets/icon.svg"], 10) is .None { fail failed }
+    let c = std.sys.command(t3.git.program())
+    c.cwd = at.clone()
+    for a in ["commit", "--message", "Initial commit"] { c.args.push(a.clone()) }
+    c.timeout_ns = 30000000000
+    let ok = true
+    let e = ""
+    try { let _ = std.sys.Process.run(c)? } catch { std.sys.Nonzero { output } => { ok = false; e = output.stderr }, std.sys.IoError { .. } => { ok = false } }
+    if !ok {
+        for hint in ["identity unknown", "tell me who you are", "no name was given", "no email was given"] { if std.text.ascii_lower_str(e).contains(hint) { return "Git has no name or email on this machine. Set user.name and user.email, then commit." } }
+        let last = "Git could not make the first commit."
+        for l in std.text.split(e, "\n") { if l.trim().len > 0 { last = l.trim().clone() } }
+        return last
+    }
+    ""
+}
+priv fn icon(name: str) -> str {
+    let colors = ["#dc2626", "#ea580c", "#d97706", "#16a34a", "#059669", "#0d9488", "#0891b2", "#0284c7", "#2563eb", "#4f46e5", "#7c3aed", "#9333ea", "#c026d3", "#db2777", "#e11d48"]
+    let hash: u64 = 0
+    let letters = ""
+    let words: u64 = 0
+    let gap = true
+    for ch in name.chars() {
+        let cp = ch.to_u64()
+        hash = (hash * 31 + cp) % 4294967296
+        let word = cp > 127 || (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+        if word && gap && words < 2 { letters.push_scalar(if cp >= 97 && cp <= 122 { (cp - 32).to_u32() } else { cp.to_u32() }); words += 1 }
+        gap = !word
+    }
+    if words == 0 { letters = "?" }
+    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="COLOR"/>
+  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="SIZE" font-weight="600" fill="#ffffff">LETTERS</text>
+</svg>
+"##.replace("COLOR", colors[hash % 15]).replace("SIZE", if words > 1 { "26" } else { "32" }).replace("LETTERS", letters.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;"))
+}
+
+test "folder names fold accents and drop everything else" {
+    assert slug("My Näme & Co", 999, 64) == "my-name-co"
+    assert slug("  One two three four five six", 5, 48) == "one-two-three-four-five"
+    assert slug("日本", 5, 48) == ""
+    // As long as a message may be: folded once, not once a letter.
+    assert slug(std.text.repeat("日本", 20_000), 5, 48) == ""
+    assert icon("My Näme").contains(">MN<")
+    assert script_id("dev-1") && !script_id("Bad") && !script_id("-a")
+}

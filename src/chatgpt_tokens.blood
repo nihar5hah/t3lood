@@ -1,0 +1,102 @@
+/// Codex fetches a managed account's token itself, by running `t3b __managed-chatgpt-token ENDPOINT INSTANCE ENVIRONMENT PROFILE`.
+/// That asks this server over a private socket, so a token never stands in an argument, a file or an environment.
+namespace t3.chatgpt_tokens
+
+pub const COMMAND: str = "__managed-chatgpt-token"
+const REFUSED: str = "Could not access the managed ChatGPT connection. Reconnect in T3 Code."
+const KEY: str = "chatgpt:tokens"
+
+/// Where Codex asks, opened when the first runtime needs it; `None` when no private place could be made.
+pub fn endpoint() -> Option<str> needs { t3.World } {
+    if t3.memory.Memory.claim("$KEY:opening", []) { t3.jobs.Jobs.start("providers.chatgpt-tokens", "") }
+    for _ in 0..200 {
+        if t3.memory.Memory.get(KEY) is .Some(b) { return .Some(std.text.from_utf8_lossy(b.view_of())) }
+        if t3.memory.Memory.get("$KEY:opening") is .None { return .None }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+/// Answers on the socket until the server stops. An answer may first renew the token, so each has a job of its own.
+pub fn serve() needs { t3.World } {
+    defer { for x in [KEY, "$KEY:opening"] { let _ = t3.memory.Memory.remove(x) } }
+    // macOS allows a socket path of 104 bytes.
+    let dir = private_dir((t3.instances.get(t3.core.Cfg.get().env, "TMPDIR") ?? "/tmp").trim().clone()) ?? private_dir("/tmp") ?? return
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let path = "$dir/s"
+    let l = match provide { std.sys.Unix.Live } { try std.sys.Unix.listen(path, 16) } { .Ok(x) => x, .Err(_) => return }
+    defer std.sys.Net.close_quiet(move l)
+    if t3.instances.run(["/bin/chmod", "600", path.clone()], dir, [], 5) is .Done { code: 0, .. } {} else { return }
+    if (try std.sys.Net.set_nonblocking(l, true)) is .Err(_) { return }
+    let p = std.sys.Poll.open() catch { std.sys.IoError { .. } => return }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    if (try std.sys.Poll.register_fd(mut p, l.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Err(_) { return }
+    t3.memory.Memory.put(KEY, std.bytes.of_str(path).view_of())
+    while !t3.jobs.Jobs.stopped() {
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = try std.sys.Poll.wait(mut p, mut events, .Some(1_000_000_000))
+        if events.len() == 0 { continue }
+        let one = provide { std.sys.Unix.Live } { try std.sys.Unix.accept(l) }
+        // ponytail: one caller at a time; Codex asks every 30 seconds and an answer that needs no renewal takes milliseconds.
+        if move one is .Ok(c) { answer(c); std.sys.Net.close_quiet(move c) }
+    }
+}
+
+priv fn private_dir(base: str) -> Option<str> needs { t3.World } {
+    let dir = "${t3.instances.real(if base.ends_with("/") && base.len > 1 { base[0..t3.cut.at(base, t3.cut.less(base.len, 1))].clone() } else { base })}/t3-token-${t3.core.uuid()[0..8]}"
+    if dir.len > 98 || (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(_) { return .None }
+    .Some(dir)
+}
+
+priv fn answer(c: std.os.Fd) needs { t3.World } {
+    let _ = try std.sys.Net.set_nonblocking(c, true)
+    let line = frame(c, 1024, 5000) ?? return
+    let v = t3.dom.parse(line)
+    let (id, key) = (t3.dom.text(v, "instanceId"), t3.dom.text(v, "profileKey"))
+    if t3.dom.keys(v).len() != 4 || t3.dom.get(v, "version").encode() != "1" || !t3.instances.valid_id(id) || !profile(key) || t3.dom.text(v, "environmentId") != t3.core.Cfg.get().environment_id { return }
+    let r = try t3.chatgpt.access(t3.chatgpt.of(id), key)
+    if r is .Ok(x) {
+        let _ = try std.sys.Net.set_nonblocking(c, false)
+        let _ = try std.sys.Net.send(c, std.bytes.of_str("${t3.dom.of([("token", .Some(t3.dom.get(x, "accessToken")))]).encode()}\n"))
+    }
+}
+
+priv fn profile(s: str) -> bool {
+    for k in 0..s.len { let b = s.byte(k); if !(std.text.is_ascii_digit(b) || (b >= 97 && b <= 102)) { return false } }
+    s.len == 64
+}
+
+/// One line, all there is; `None` when it is longer, late or cut off.
+priv fn frame(c: std.os.Fd, most: u64, ms: i64) -> Option<str> needs { std.sys.Net, std.sys.Clock } {
+    let got = std.bytes.Bytes.new()
+    let waited: i64 = 0
+    while waited < ms {
+        let r = try std.sys.Net.recv_upto(c, mut got, most)
+        if r is .Ok(0) { return .None }
+        if got.len() > most { return .None }
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if (try std.text.find(text, "\n")) is .Ok(at) { return if at == text.len - 1 { .Some(text[0..t3.cut.at(text, at)].clone()) } else { .None } }
+        if r is .Err(_) { std.sys.Clock.sleep(std.time.millis(5)); waited += 5 }
+    }
+    .None
+}
+
+/// Runs the subcommand Codex starts: the bare token on stdout, nothing else. `None` when `args` names another one.
+pub fn command(args: Vec<str>) -> Option<u8> needs { std.sys.Host } {
+    if args.len() == 0 || args[0] != COMMAND { return .None }
+    let token = if args.len() == 5 && args[2].len > 0 && args[3].len > 0 && profile(args[4]) { asked(args) } else { "" }
+    if token.len == 0 { std.sys.Stdio.eprintln(REFUSED); return .Some(1u8) }
+    if (try std.sys.Stdio.write_out(std.bytes.of_str(token).view_of())) is .Err(_) { return .Some(1u8) }
+    .Some(0u8)
+}
+
+priv fn asked(args: Vec<str>) -> str needs { std.sys.Host } {
+    let c = std.sys.Unix.connect(args[1]) catch { std.sys.IoError { .. } => return "" }
+    defer std.sys.Net.close_quiet(move c)
+    let q = t3.dom.of([("version", .Some(t3.dom.of_int(1))), ("instanceId", .Some(t3.dom.of_str(args[2]))), ("environmentId", .Some(t3.dom.of_str(args[3]))), ("profileKey", .Some(t3.dom.of_str(args[4])))])
+    if (try std.sys.Net.send(c, std.bytes.of_str("${q.encode()}\n"))) is .Err(_) { return "" }
+    let _ = try std.sys.Net.set_nonblocking(c, true)
+    let line = frame(c, 65_536, 80_000) ?? return ""
+    let v = t3.dom.parse(line)
+    if t3.dom.keys(v).len() == 1 { t3.dom.text(v, "token") } else { "" }
+}

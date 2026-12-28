@@ -1,0 +1,639 @@
+/// After a restart, or when an agent's process ends: ending what was left open, and going on with
+/// the turns that were cut off.
+namespace t3.recover
+
+/// Whether a run cut off by a restart is about to be continued.
+pub fn pending(run: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.count("select count(*) from orchestration_v2_effect_outbox where effect_id = ? and status in ('pending','running')", [.Text("effect:restart-continuation:$run")])? > 0
+}
+
+// Background work that was lost
+
+/// Text on one line, at most `max` bytes.
+priv fn compact(s: str, max: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for w0 in std.text.split(s, " ") { for w1 in std.text.split(w0, "\n") { for w2 in std.text.split(w1, "\t") { let x = w2.trim(); if x.len > 0 { if b.len() > 0 { b.push_byte(' ') }; b.push_str(x) } } } }
+    let t = std.text.from_utf8_lossy(b.view_of())
+    if t.len <= max { return t }
+    let end = max - 3
+    while end > 0 && t.byte(end) & 0xc0 == 0x80 { end -= 1 }
+    "${t[0..t3.cut.at(t, end)]}…"
+}
+priv fn with_id(name: str, other: str, tail: str) -> str {
+    let room = if tail.len < 158 { 160 - tail.len } else { 2 }
+    let n = compact(name, room)
+    "${if n.len > 0 { n } else { compact(other, room) }}$tail"
+}
+priv fn work(kind: str, label: str, id: str, awaited: bool) -> t3.V {
+    let w = t3.js("{}")
+    w.sets("kind", kind)
+    w.sets("label", label)
+    w.sets("id", id)
+    if awaited { w.setb("awaited", true) }
+    w
+}
+/// What an open item was doing, for the note about it; `null` for items that are not work.
+pub fn of_item(i: t3.V) -> t3.V {
+    match i.str("type") {
+        "subagent" => {
+            let id = if i.str("origin") == "provider_native" { i.str("nativeItemRef.nativeId") } else { "" }
+            let tail = if id.len == 0 { "" } else if i.str("nativeItemRef.driver") == "claudeAgent" { " (id $id; resume it with SendMessage to '$id')" } else { " (id $id)" }
+            work("subagent", with_id(if i.str("title").trim().len > 0 { i.str("title") } else { i.str("prompt") }, "subagent", tail), i.str("id"), false)
+        }
+        "command_execution" => {
+            let l = compact(i.str("input"), 160)
+            if l.len == 0 { l = compact(i.str("title"), 160) }
+            work(if i.bool("monitor") { "monitor" } else { "shell" }, if l.len > 0 { l } else { "background command" }, i.str("id"), i.str("completionWake") == "always")
+        }
+        "dynamic_tool" => {
+            let l = compact(i.str("title"), 160)
+            if l.len == 0 { l = compact(i.str("toolName"), 160) }
+            work(if i.bool("input.persistent") { "monitor" } else { "task" }, if l.len > 0 { l } else { "background tool" }, i.str("id"), false)
+        }
+        _ => t3.js_null()
+    }
+}
+priv fn of_task(t: t3.V) -> t3.V {
+    let id = t.str("taskId")
+    if t.has("parentTaskId") { return work("subagent", with_id(t.str("description"), "background task", " (subagent ${t.str("parentTaskId")})"), t.str("parentTaskId"), false) }
+    let kind = match t.str("kind") { "command" => "shell", "subagent" => "subagent", "monitor" => "monitor", _ => "task" }
+    let d = compact(t.str("description"), 160)
+    work(kind, compact(if d.len > 0 { "$d (id $id)" } else { id.clone() }, 160), id, t.bool("awaited"))
+}
+/// A shell or a watch wakes an agent only when it said it waits for it; most are dev servers.
+priv fn awaited(w: t3.V) -> bool { w.bool("awaited") || (w.str("kind") != "shell" && w.str("kind") != "monitor") }
+priv fn any_awaited(list: t3.V) -> bool {
+    for i in 0..list.len() { if awaited(list.item(i)) { return true } }
+    false
+}
+/// Both lists without what is in there twice.
+pub fn merged(a: t3.V, b: t3.V) -> t3.V {
+    let seen = t3.js("[]")
+    let out = t3.js("[]")
+    for l in [a.clone(), b.clone()] {
+        for i in 0..l.len() {
+            let w = l.item(i)
+            let k = if !w.has("id") { "label:${w.str("kind")}:${w.str("label")}" } else if w.str("kind") == "subagent" { "subagent:${w.str("id")}" } else { "work:${w.str("id")}" }
+            if seen.holds(k) { continue }
+            seen.push(t3.js_str(k))
+            out.push(w)
+        }
+    }
+    out
+}
+priv fn note(list: t3.V, exited: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Note: ${if exited { "the agent runtime process exited" } else { "the T3 server restarted" }}, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:")
+    for i in 0..list.len() { if i < 10 { b.push_str("\n- ${list.item(i).str("kind")}: ${list.item(i).str("label")}") } }
+    if list.len() > 10 { b.push_str("\n- and ${list.len() - 10} more") }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Whether an agent finished a turn of this run.
+priv fn turned(run: str, status: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_run_attempts a on a.attempt_id = u.run_attempt_id where a.run_id = ? and u.status = ?", [.Text(run.clone()), .Text(status.clone())])? > 0
+}
+/// What a run's next prompt has to say about work that was lost before it; "" for nothing.
+pub fn lost(run: t3.V, runs: Vec<t3.V>) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    if run.has("restartContinuationOfRunId") { return "" }
+    let list = t3.js("[]")
+    for r in runs {
+        if r.str("providerThreadId") != run.str("providerThreadId") || r.str("id") == run.str("id") || !t3.queue.after(run, r) { continue }
+        // Whatever completed after the loss has told the agent.
+        let work = r.get("restartCancelledBackgroundWork")
+        if r.str("status") != "rolled_back" && turned(r.str("id"), "completed")? { list = t3.js("[]") }
+        if work.len() > 0 { list = merged(list, work) }
+    }
+    if list.len() == 0 { "" } else { note(list, false) }
+}
+
+/// The run that carries what was lost on a provider thread.
+priv fn carrier(thread: str, home: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let last = t3.js_null()
+    for r in t3.orch.all("runs", thread)? {
+        if r.str("providerThreadId") != home || r.str("status") == "queued" || r.str("status") == "rolled_back" || (!r.has("startedAt") && !r.has("restartContinuationOfRunId")) { continue }
+        if last.is_null() || t3.queue.after(r, last) { last = r.clone() }
+    }
+    last
+}
+/// Notes lost work on its run, and wakes the agent when it waited for some of it. `true` when it does.
+priv fn record(mut p: t3.orch.Plan, home: str, list: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = carrier(p.thread, home)?
+    if r.is_null() || list.len() == 0 { return t3.js_null() }
+    let v = t3.js("{}")
+    v.set("runId", r.get("id"))
+    v.set("restartCancelledBackgroundWork", merged(r.get("restartCancelledBackgroundWork"), list))
+    p.emit("run.background-work-cancelled", v, r.str("id"), "", "", r.str("providerInstanceId"))
+    r
+}
+priv fn go_on(mut p: t3.orch.Plan, r: t3.V, list: t3.V) {
+    let s = r.str("status")
+    if !any_awaited(list) || (s != "completed" && s != "waiting") { return }
+    let was = p.id.clone()
+    p.id = "command:provider-exit-continuation:${r.str("id")}"
+    p.effect(t3.js("{\"type\":\"provider-runtime.continue\",\"sourceRunId\":${t3.q(r.str("id"))},\"cause\":\"provider_exit\"}"), "", "effect:restart-continuation:${r.str("id")}")
+    p.id = was
+}
+/// `background_work.lost`: an agent's process ended after its turn, with work still running.
+pub fn gone(thread: str, home: str, tasks: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let held = t3.orch.hold([thread.clone()])
+    defer t3.orch.release(held)
+    let p = t3.orch.system(thread)
+    let list = t3.js("[]")
+    for i in 0..tasks.len() { list.push(of_task(tasks.item(i))) }
+    let r = record(mut p, home, list)?
+    if !r.is_null() { go_on(mut p, r, list) }
+    p.settle()?
+}
+
+/// What a session that ended leaves behind in the plan's thread: questions nobody can answer, and lost work.
+pub fn closed(mut p: t3.orch.Plan, session: str, how: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let broke = how == "runtime_error"
+    let homes = t3.orch.rows("select payload_json from orchestration_v2_projection_provider_threads where provider_session_id = ? and json_extract(payload_json,'$.appThreadId') = ? order by rowid", [.Text(session.clone()), .Text(p.thread.clone())])?
+    let driver = t3.orch.one("provider_sessions", "provider_session_id", session)?.str("driver")
+    let asks = t3.orch.rows("select payload_json from orchestration_v2_projection_runtime_requests where thread_id = ?1 and (status = 'pending' or runtime_request_id in (select json_extract(payload_json,'$.requestId') from orchestration_v2_projection_turn_items where thread_id = ?1 and status = 'waiting')) and json_extract(payload_json,'$.responseCapability.type') = 'live' and json_extract(payload_json,'$.responseCapability.providerSessionId') = ?2 order by rowid", [.Text(p.thread.clone()), .Text(session.clone())])?
+    let shut = how == "server_shutdown"
+    for r in asks {
+        // The last pass decides which questions can still be answered later.
+        if shut && r.str("kind") == "user_input" { continue }
+        let x = r.clone()
+        x.sets("status", if how == "manual_shutdown" || shut { "cancelled" } else { "expired" })
+        x.set("responseCapability", t3.js("{\"type\":\"not_resumable\",\"reason\":\"Provider session ${if broke { "failed" } else { "was closed" }} before this runtime request was resolved.\"}"))
+        x.sets("resolvedAt", p.now)
+        // One the agent took back with its last word may have left its card open.
+        if r.str("status") == "pending" { p.emit("runtime-request.updated", x, "", r.str("nodeId"), driver) }
+        let end = if broke { "failed" } else { "cancelled" }
+        let n = t3.orch.one("nodes", "node_id", r.str("nodeId"))?
+        if t3.orch.unfinished(n.str("status")) { n.sets("status", end); n.sets("completedAt", p.now); p.emit("node.updated", n, n.str("runId"), n.str("id"), driver) }
+        let i = t3.requests.card(p.thread, r.str("id"))?
+        if !i.is_null() && t3.orch.unfinished(i.str("status")) { i.sets("status", end); i.sets("completedAt", p.now); i.sets("updatedAt", p.now); p.emit("turn-item.updated", i, i.str("runId"), i.str("nodeId"), driver) }
+    }
+    if shut { return }
+    for h in homes {
+        let list = t3.js("[]")
+        let named = t3.js("[]")
+        for i in t3.background.items(p.thread)? {
+            if i.str("origin") == "app_owned" { continue }
+            let run = t3.orch.one("runs", "run_id", i.str("runId"))?
+            if i.str("providerThreadId") != h.str("id") && run.str("providerThreadId") != h.str("id") { continue }
+            // A run still going ends with its own events.
+            if t3.orch.active(run.str("status")) { continue }
+            list.push(of_item(i))
+            if i.has("nativeItemRef.nativeId") { named.push(i.get("nativeItemRef.nativeId")) }
+            finished(mut p, i, "interrupted", run.str("providerInstanceId"))?
+        }
+        let tasks = h.get("pendingBackgroundTasks")
+        for i in 0..tasks.len() { let t = tasks.item(i); if !named.holds(t.str("taskId")) && !named.holds(t.str("parentTaskId")) { list.push(of_task(t)) } }
+        if tasks.len() > 0 {
+            let x = h.clone()
+            x.set("pendingBackgroundTasks", t3.js("[]"))
+            x.sets("updatedAt", p.now)
+            p.emit("provider-thread.updated", x, "", "", h.str("driver"), h.str("providerInstanceId"))
+        }
+        // Only an agent that broke down is told what it lost; one that was put away is not woken for it.
+        if !broke || h.str("ownerNodeId").len > 0 { continue }
+        let r = record(mut p, h.str("id"), list)?
+        if !r.is_null() { go_on(mut p, r, list) }
+    }
+}
+/// Ends an open item with its node, and with the agent it stands for.
+priv fn finished(mut p: t3.orch.Plan, i: t3.V, status: str, inst: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let x = i.clone()
+    x.sets("status", status)
+    x.sets("completedAt", p.now)
+    x.sets("updatedAt", p.now)
+    if x.defined("streaming") { x.setb("streaming", false) }
+    if x.str("type") == "secret_request" && x.str("secretStatus") == "pending" { x.sets("secretStatus", "cancelled") }
+    p.emit("turn-item.updated", x, i.str("runId"), i.str("nodeId"), "", inst)
+    let a = if i.str("type") == "subagent" { t3.orch.one("subagents", "subagent_id", i.str("subagentId"))? } else { t3.js_null() }
+    if !a.is_null() && t3.orch.unfinished(a.str("status")) { t3.stop.native_ended(mut p, a, status, p.now.clone(), t3.js_null(), i.str("id"))?; return }
+    let n = t3.orch.one("nodes", "node_id", i.str("nodeId"))?
+    if n.str("kind") == "root_turn" || !t3.orch.unfinished(n.str("status")) || !p.latest("node", n.str("id")).is_null() { return }
+    n.sets("status", status)
+    n.sets("completedAt", p.now)
+    p.emit("node.updated", n, i.str("runId"), n.str("id"), "", inst)
+}
+
+// Going on after a restart
+
+/// Why a run must not be continued now; "" when it may.
+priv fn blocked(t: t3.V, r: t3.V, settled: bool, now: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    if t.has("archivedAt") { return "archived" }
+    if t.has("deletedAt") { return "deleted" }
+    if t.str("settledOverride") == "settled" { return "settled" }
+    if t.str("snoozedUntil") > now { return "snoozed" }
+    let u = t3.orch.row("select payload_json from orchestration_v2_projection_provider_turns where run_attempt_id = ? order by ordinal desc limit 1", [.Text(r.str("activeAttemptId"))])?
+    let s = u.str("status")
+    if !settled && (s == "completed" || s == "failed" || s == "interrupted") { return "provider-turn-ended" }
+    for q in move t3.orch.rows("select payload_json from orchestration_v2_projection_runtime_requests where thread_id = ?", [.Text(t.str("id"))])? {
+        let k = q.str("kind")
+        if k == "dynamic_tool_call" || k == "auth_refresh" || q.str("responseCapability.type") == "message" { continue }
+        if q.str("status") == "pending" || ((q.str("status") == "expired" || q.str("status") == "cancelled") && q.str("responseCapability.type") == "not_resumable" && !u.is_null() && q.str("providerTurnId") == u.str("id")) { return "runtime-request" }
+    }
+    if t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$.type') = 'secret_request' and (json_extract(payload_json,'$.secretStatus') = 'pending' or (json_extract(payload_json,'$.secretStatus') = 'cancelled' and json_extract(payload_json,'$.completedAt') = ?))", [.Text(r.str("id")), .Text(r.str("completedAt"))])? > 0 { return "secret-request" }
+    ""
+}
+priv fn allowed(project: str) -> bool needs { t3.World } {
+    let s = t3.orch.settings()
+    let own = s.get("projectSettingsOverrides").get_key(project)
+    if own.has("continueThreadsAfterServerUpdate") { return own.bool("continueThreadsAfterServerUpdate") }
+    !s.has("continueThreadsAfterServerUpdate") || s.bool("continueThreadsAfterServerUpdate")
+}
+/// Whether the person, or the thread that asked for the work, stopped this run.
+priv fn stopped(t: t3.V, r: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    if t3.send.stopping(r.str("id"))? { return true }
+    if t.str("lineage.relationshipToParent") != "subagent" { return false }
+    let task = t3.orch.one("subagents", "subagent_id", if r.has("delegatedTaskId") { r.str("delegatedTaskId") } else { t.str("forkedFrom.nodeId") })?
+    if !task.has("runId") || task.has("result") || !t3.orch.unfinished(task.str("status")) { return false }
+    t3.send.stopping(task.str("runId"))?
+}
+
+/// `provider-runtime.continue`: sends the turn a restart cut off again, as a note to go on.
+pub fn resume(thread: str, request: t3.V, last: bool) needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let id = request.str("sourceRunId")
+    try { again(thread, id, request)? } catch {
+        t3.effects.Failed { message, done, tag } => { if !last { fail t3.effects.Failed { message, done, tag } } }
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+    }
+    // A child that is not continued still owes its parent a result.
+    let runs = t3.orch.all("runs", thread)?
+    for r in runs { if r.str("restartContinuationOfRunId") == id { return } }
+    report(thread, t3.orch.find(runs, id))?
+}
+priv fn again(thread: str, id: str, request: t3.V) needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let t = t3.orch.thread(thread)?
+    let message = "message:restart-continuation:$id"
+    if t.is_null() || !allowed(t.str("projectId")) || !t3.orch.one("messages", "message_id", message)?.is_null() { return }
+    let runs = t3.orch.all("runs", thread)?
+    let r = t3.orch.find(runs, id)
+    if r.is_null() { return }
+    let s = r.str("status")
+    let work = r.get("restartCancelledBackgroundWork")
+    let quiet = (s == "completed" || s == "waiting" || s == "cancelled") && work.len() > 0 && !turned(id, "cancelled")?
+    let unread = s == "failed" && r.has("restartContinuationOfRunId") && t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns where run_attempt_id = ? and coalesce(json_extract(payload_json,'$.promptDropped'),0) = 0", [.Text(r.str("activeAttemptId"))])? == 0
+    if !(if quiet { any_awaited(work) } else { s == "cancelled" }) && !unread { return }
+    if blocked(t, r, quiet, t3.core.now_iso())?.len > 0 { return }
+    for x in runs { if x.str("id") != id && x.str("status") != "queued" && !(x.str("status") == "cancelled" && !x.has("startedAt") && !x.has("restartContinuationOfRunId")) && t3.queue.after(x, r) { return } }
+    if t.str("providerInstanceId") != r.str("providerInstanceId") { return }
+    // A turn that keeps crashing the server would otherwise restart it forever.
+    let chain: i64 = 0
+    let from = t3.core.parse_iso(if r.has("completedAt") { r.str("completedAt") } else { r.str("requestedAt") }) - 300000
+    let c = r.clone()
+    while c.has("restartContinuationOfRunId") && chain < 3 {
+        if t3.core.parse_iso(c.str("requestedAt")) < from { break }
+        chain += 1
+        c = t3.orch.find(runs, c.str("restartContinuationOfRunId"))
+    }
+    if if request.has("processLossCount") { request.int("processLossCount") > 3 } else { chain >= 3 } { std.sys.Stdio.eprintln("run $id is not continued: too many restarts"); return }
+    if stopped(t, r)? { return }
+    let m = t3.orch.one("messages", "message_id", r.str("userMessageId"))?
+    let w = std.text.ascii_lower_str(m.str("text").trim())
+    if m.get("attachments").len() == 0 && (w == "/compact" || w == "/logout") { return }
+    // Notes no agent has read yet are carried on from run to run.
+    let list = work.clone()
+    let at = r.clone()
+    while at.has("restartContinuationOfRunId") && !turned(at.str("id"), "completed")? { at = t3.orch.find(runs, at.str("restartContinuationOfRunId")); if at.is_null() { break }; list = merged(at.get("restartCancelledBackgroundWork"), list) }
+    let exited = request.str("cause") == "provider_exit"
+    let ask = "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it."
+    let text = if list.len() == 0 { ask } else if quiet { note(list, exited) } else { "${note(list, exited)}\n\n$ask" }
+    let v = t3.js(r#"{"type":"message.dispatch"}"#)
+    v.sets("commandId", "command:restart-continuation:$id")
+    v.sets("threadId", thread)
+    v.sets("messageId", message)
+    v.sets("text", text)
+    let n = t3.js(r#"{"source":{"kind":"system"},"outcome":"updated"}"#)
+    n.sets("summary", if exited { "The agent runtime exited and stopped background work" } else if quiet { "T3 Code restarted and stopped background work" } else { "T3 Code restarted and resumed this turn" })
+    n.sets("detail", text)
+    v.set("notification", n)
+    v.set("attachments", t3.js("[]"))
+    v.set("modelSelection", r.get("modelSelection"))
+    v.set("dispatchMode", t3.js(r#"{"type":"start_immediately"}"#))
+    v.sets("createdBy", "agent")
+    v.sets("creationSource", "server")
+    v.sets("restartContinuationOfRunId", id)
+    match t3.commands.dispatch(v)? {
+        .Ok(_) => {}
+        .Err(e) => { if e.name != "ThreadManagementProviderInstanceDisabledError" && e.name != "OrchestratorRuntimeModeAboveCeilingError" { fail t3.effects.Failed { message: e.text() } } }
+    }
+}
+
+/// A run ended: a cut-off continuation tries again later, and a thread that asked for the work is told.
+pub fn report(thread: str, run: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if run.is_null() { return }
+    if run.str("status") == "failed" && run.has("restartContinuationOfRunId") {
+        let class = t3.queue.failure(run)?.str("class")
+        let fails: i64 = 0
+        let r = run.clone()
+        while r.str("status") == "failed" && r.has("restartContinuationOfRunId") && !turned(r.str("id"), "completed")? && !turned(r.str("id"), "failed")? && fails < 3 { fails += 1; r = t3.orch.one("runs", "run_id", r.str("restartContinuationOfRunId"))? }
+        if fails > 0 && fails < 3 && class != "usage_limit" && class != "permission_error" && class != "validation_error" {
+            let p = t3.orch.system(thread)
+            p.id = "command:restart-continuation-retry:${run.str("id")}"
+            p.effect(t3.js("{\"type\":\"provider-runtime.continue\",\"sourceRunId\":${t3.q(run.str("id"))}}"), "", "effect:restart-continuation:${run.str("id")}", t3.core.now_ms() + if fails == 1 { 60000 } else { 180000 })
+            p.settle()?
+            return
+        }
+    }
+    t3.delegate.child_ended(thread)?
+}
+
+// The start of the server
+
+/// Ends what the last server left open, in every thread that has anything open.
+pub fn start(shut: bool = false) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let live = t3.js("[]")
+    for s in move t3.orch.rows("select json_quote(provider_session_id) from orchestration_v2_projection_provider_sessions where status not in ('stopped','error')", [])? { live.push(s) }
+    let again: Vec<t3.events.Effect> = []
+    for t in move t3.orch.rows("""
+        select json_quote(thread_id) from orchestration_v2_projection_threads t where t.deleted_at is null and (
+        exists (select 1 from orchestration_v2_projection_runs r where r.thread_id = t.thread_id and r.status in ('queued','preparing','starting','running','waiting'))
+        or exists (select 1 from orchestration_v2_projection_runtime_requests q where q.thread_id = t.thread_id and q.status = 'pending')
+        or exists (select 1 from orchestration_v2_projection_turn_items i where i.thread_id = t.thread_id and i.status in ('pending','running','waiting'))
+        or exists (select 1 from orchestration_v2_projection_subagents a where a.thread_id = t.thread_id and a.status in ('pending','running','waiting'))
+        or exists (select 1 from orchestration_v2_projection_provider_threads h where h.thread_id = t.thread_id and (h.status = 'active' or json_array_length(h.payload_json,'$.pendingBackgroundTasks') > 0))
+        or exists (select 1 from orchestration_v2_projection_provider_session_bindings b join orchestration_v2_projection_provider_sessions s using (provider_session_id) where b.thread_id = t.thread_id and s.status not in ('stopped','error')))
+        order by t.updated_at
+        """, [])? { clean(t.text(), live, shut, mut again)? }
+    // Whatever needed the old process is over; the rest runs again.
+    let now = t3.core.now_iso()
+    let why = lost_work(shut)
+    let _: i64 = t3.store.tx { db =>
+        for k in move t3.effects.bound_kinds() { db.exec("update orchestration_v2_effect_outbox set status = 'cancelled', last_error = ?1, completed_at = ?2, updated_at = ?2, lease_owner = null, lease_expires_at = null where status in ('pending','running') and effect_type = ?3", [.Text(why.clone()), .Text(now.clone()), .Text(k)])? }
+        let _ = db.exec("update orchestration_v2_effect_outbox set status = 'pending', updated_at = ?, lease_owner = null, lease_expires_at = null where status = 'running'", [.Text(now.clone())])?
+        0
+    }?
+    if again.len() > 0 { let _ = t3.events.commit(t3.events.Commit { thread: again[0].thread.clone(), events: [], effects: again }, { _ => })? }
+    if shut { return }
+    for t in move t3.orch.rows("select distinct json_quote(i.thread_id) from orchestration_v2_projection_turn_items i join orchestration_v2_projection_runs r on r.run_id = i.run_id where i.status = 'pending' and r.status in ('completed','failed','interrupted','cancelled') and json_extract(i.payload_json,'$.type') in ('user_message','notification')", [])? { t3.finish.unread(t.text())? }
+    t3.delegate.recover()?
+    for t in move t3.orch.rows("select distinct json_quote(q.thread_id) from orchestration_v2_projection_runs q where q.status = 'queued' and not exists (select 1 from orchestration_v2_projection_runs a where a.thread_id = q.thread_id and a.status in ('preparing','starting','running','waiting'))", [])? { let _ = t3.queue.start_next(t.text())? }
+}
+
+priv fn lost_work(shut: bool) -> str { "Cancelled because the server ${if shut { "shut down" } else { "restarted" }} before the provider work completed." }
+
+/// The end of the server: agents that were at work go on after the next start, where the settings allow it.
+pub fn stop() needs { t3.World } fails { t3.sqlite.SqlError } {
+    let live = t3.orch.rows("select json_quote(provider_session_id) from orchestration_v2_projection_provider_sessions where status not in ('stopped','error')", [])?
+    let on = t3.js("[]")
+    for s in live { on.push(s.clone()) }
+    for t in move t3.orch.rows("select distinct json_quote(b.thread_id) from orchestration_v2_projection_provider_session_bindings b join orchestration_v2_projection_provider_sessions s using (provider_session_id) where s.status not in ('stopped','error')", [])? {
+        let thread = t.text()
+        let x = t3.orch.thread(thread)?
+        if !allowed(x.str("projectId")) { continue }
+        let runs: Vec<t3.V> = []
+        for r in move t3.orch.all("runs", thread)? { runs.push(rewound(r)?) }
+        let r = source(x, runs, t3.orch.all("provider_threads", thread)?, on, [], t3.core.now_iso())?
+        if r.is_null() { continue }
+        let id = "command:restart-prepare:${r.str("id")}"
+        let _ = t3.events.commit(t3.events.Commit { thread: thread.clone(), events: [], effects: [t3.events.Effect { kind: "provider-runtime.continue", payload: t3.js("{\"type\":\"provider-runtime.continue\",\"sourceRunId\":${t3.q(r.str("id"))},\"processLossCount\":0}").bytes(), id: "effect:restart-continuation:${r.str("id")}", thread: thread.clone(), command: id }] }, { _ => })?
+    }
+    for s in live { t3.turns.release(s.text(), "server_shutdown", "")? }
+    start(true)?
+}
+
+/// A run is marked as running before its agent takes the prompt: without a turn it never started.
+priv fn rewound(r0: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = r0.clone()
+    let s = r.str("status")
+    if (s == "running" || (s == "starting" && r.has("startedAt"))) && t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_run_attempts a on a.attempt_id = u.run_attempt_id where a.run_id = ?", [.Text(r.str("id"))])? == 0 { r.sets("status", "starting"); r.setn("startedAt") }
+    r
+}
+
+priv fn clean(thread: str, live: t3.V, shut: bool, mut again: Vec<t3.events.Effect>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t3.orch.thread(thread)?
+    let p = t3.orch.system(thread)
+    let now = p.now.clone()
+    let on = allowed(t.str("projectId"))
+    let why = lost_work(shut)
+    let trigger = if shut { "shutdown" } else { "startup" }
+    let runs = t3.orch.all("runs", thread)?
+    let cut: Vec<t3.V> = []
+    let waiting: Vec<t3.V> = []
+    for r0 in runs {
+        let r = rewound(r0)?
+        let s = r0.str("status")
+        if s == "queued" { waiting.push(r); continue }
+        if !t3.orch.active(s) { continue }
+        if s == "waiting" && t3.orch.count("select count(*) from orchestration_v2_effect_outbox where command_id = ? and effect_type = 'checkpoint.capture' and status in ('pending','running')", [.Text("command:effect:checkpoint.capture:${r.str("id")}")])? > 0 { continue }
+        cut.push(r)
+    }
+    let asks = t3.orch.rows("select payload_json from orchestration_v2_projection_runtime_requests where thread_id = ? and status = 'pending' order by rowid", [.Text(thread.clone())])?
+    let kept = t3.js("[]")
+    let nodes = t3.js("[]")
+    let questions: Vec<t3.V> = []
+    let dead: Vec<t3.V> = []
+    for q in asks {
+        let i = t3.requests.card(thread, q.str("id"))?
+        let asked = i.get("questions")
+        let plain = asked.len() > 0
+        for j in 0..asked.len() { if asked.item(j).str("question").trim().len == 0 { plain = false } }
+        let native = t.str("lineage.relationshipToParent") == "subagent" && runs.len() == 0
+        if q.str("kind") == "user_input" && q.str("responseCapability.type") == "live" && i.str("nodeId") == q.str("nodeId") && plain && !native { questions.push(q.clone()); kept.push(q.get("id")); nodes.push(q.get("nodeId")) } else if q.str("responseCapability.type") == "message" && (q.str("kind") != "user_input" || i.str("nodeId") == q.str("nodeId")) { kept.push(q.get("id")); nodes.push(q.get("nodeId")) } else { dead.push(q.clone()) }
+    }
+    // Prompts nobody took: a first prompt, or one no person watches, goes again; others wait for the person.
+    let hold: Vec<t3.V> = []
+    let gone: Vec<t3.V> = []
+    for r in cut {
+        let m = t3.orch.one("messages", "message_id", r.str("userMessageId"))?
+        let fresh = r.str("status") == "starting" && !r.has("startedAt") && !r.has("restartContinuationOfRunId")
+        for q in asks { if t3.orch.one("nodes", "node_id", q.str("nodeId"))?.str("runId") == r.str("id") { fresh = false } }
+        let own = m.str("createdBy") == "user" && !m.has("scheduledTaskId") && !m.has("notification") && !m.has("delegatedCompletion")
+        let machine = !own && !m.has("notification") && !m.has("delegatedCompletion") && (m.has("scheduledTaskId") || m.str("creationSource") == "mcp")
+        // The person's own first prompt goes again only around a planned restart.
+        let first = own && r.int("ordinal") == 1 && runs.len() == 1 && runs[0].str("status") == "starting" && !runs[0].has("startedAt") && !r.bool("queueHeld") && asks.len() == 0 && (shut || t3.orch.count("select count(*) from orchestration_v2_effect_outbox where command_id = ? and status = 'pending' and attempt_count = 0 and created_at >= ?", [.Text("command:restart-resend:${r.str("id")}"), .Text(t3.core.iso(t3.core.now_ms() - 300000))])? > 0)
+        if fresh && on && (machine || first) && blocked(t, r, false, now)?.len == 0 && !stopped(t, r)? && t3.orch.count("select count(*) from orchestration_v2_effect_outbox where command_id = ? and attempt_count > 0", [.Text("command:restart-resend:${r.str("id")}")])? < 3 {
+            p.emit("run.updated", r, r.str("id"), "", "", r.str("providerInstanceId"))
+            restarted(mut p, r)?
+            again.push(t3.events.Effect { kind: "provider-turn.start", payload: t3.js("{\"type\":\"provider-turn.start\",\"runId\":${t3.q(r.str("id"))}}").bytes(), id: "effect:restart-resend:${r.str("id")}:command:runtime-reconcile:$trigger:$thread:$now", thread: thread.clone(), command: "command:restart-resend:${r.str("id")}" })
+        } else if fresh && own { restarted(mut p, r)?; hold.push(r.clone()) } else { gone.push(r.clone()) }
+    }
+    let held = hold.len() > 0
+    for r in hold {
+        for i in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$.type') = 'user_message' and json_extract(payload_json,'$.messageId') = ?", [.Text(r.str("id")), .Text(r.str("userMessageId"))])? {
+            i.sets("inputIntent", "queued_turn")
+            i.sets("status", "pending")
+            i.setn("startedAt")
+            i.setn("completedAt")
+            i.sets("updatedAt", now)
+            p.emit("turn-item.updated", i, r.str("id"))
+        }
+    }
+    for q in move t3.queue.order(waiting)? { hold.push(q) }
+    let n: i64 = 0
+    for r in hold {
+        n += 1
+        let m = t3.orch.one("messages", "message_id", r.str("userMessageId"))?
+        if m.str("notification.source.kind") == "monitor" && m.str("createdBy") == "agent" && m.str("creationSource") == "provider" { gone.push(r.clone()); continue }
+        if r.bool("queueHeld") && !held { continue }
+        let x = r.clone()
+        x.sets("status", "queued")
+        x.setb("queueHeld", true)
+        if held { x.seti("queuePosition", n) }
+        p.emit("run.updated", x, r.str("id"), "", "", r.str("providerInstanceId"))
+    }
+    // The server sends an unsent resume again itself; the copy leaves the transcript as cancelled queued input does.
+    let unsent: Vec<t3.V> = []
+    for r in gone { if r.str("status") != "queued" && !r.has("startedAt") && r.has("usageLimitContinuationOfRunId") { unsent.push(r.clone()) } }
+    if unsent.len() > 0 && t.bool("limitRecovery.autoResume") {
+        let x = t.clone()
+        let l = t.get("limitRecovery")
+        l.sets("requestId", p.id)
+        x.set("limitRecovery", l)
+        x.sets("updatedAt", now)
+        p.emit("thread.metadata-updated", x)
+    }
+    for r in unsent {
+        for i in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and type = 'user_message' order by ordinal", [.Text(r.str("id"))])? {
+            if t3.orch.active(i.str("status")) || i.str("status") == "pending" { i.sets("status", "cancelled"); i.sets("completedAt", now) }
+            i.sets("inputIntent", "queued_turn")
+            i.sets("updatedAt", now)
+            p.emit("turn-item.updated", i, r.str("id"))
+        }
+    }
+    for q in questions { let x = q.clone(); x.set("responseCapability", t3.js(r#"{"type":"message"}"#)); p.emit("runtime-request.updated", x, "", q.str("nodeId")) }
+    for q in dead {
+        let x = q.clone()
+        x.sets("status", if shut { "cancelled" } else { "expired" })
+        x.set("responseCapability", t3.js("{\"type\":\"not_resumable\",\"reason\":\"The server ${if shut { "shut down" } else { "restarted" }} before this runtime request was resolved.\"}"))
+        x.sets("resolvedAt", now)
+        p.emit("runtime-request.updated", x, "", q.str("nodeId"))
+    }
+    let lists: Vec<(str, t3.V)> = []
+    let named = t3.js("[]")
+    let ended = t3.js("[]")
+    for r in gone {
+        let id = r.str("id")
+        ended.push(r.get("id"))
+        let x = r.clone()
+        x.sets("status", "cancelled")
+        x.setn("queuePosition")
+        x.sets("completedAt", now)
+        p.run_event("run.updated", x, r)
+        for a in move t3.orch.rows("select payload_json from orchestration_v2_projection_run_attempts where run_id = ? and status in ('pending','running') order by attempt_ordinal", [.Text(id.clone())])? { over(mut p, "run-attempt.updated", a, r, a.str("rootNodeId")) }
+        for m in move t3.orch.rows("select payload_json from orchestration_v2_projection_nodes where run_id = ? and thread_id = ? and status in ('pending','running','waiting') order by rowid", [.Text(id.clone()), .Text(thread.clone())])? { if !nodes.holds(m.str("id")) && !own_task(m.str("id"))? { over(mut p, "node.updated", m, r, m.str("id")) } }
+        for u in move t3.orch.rows("select u.payload_json from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_run_attempts a on a.attempt_id = u.run_attempt_id where a.run_id = ? and u.status in ('pending','running') order by u.ordinal", [.Text(id.clone())])? { over(mut p, "provider-turn.updated", u, r, u.str("nodeId")) }
+        for m in move t3.orch.rows("select payload_json from orchestration_v2_projection_messages where run_id = ? and thread_id = ? and json_extract(payload_json,'$.streaming') = 1", [.Text(id.clone()), .Text(thread.clone())])? { m.setb("streaming", false); m.sets("updatedAt", now); p.run_event("message.updated", m, r, m.str("nodeId")) }
+        for i in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and thread_id = ? and status in ('pending','running','waiting') order by ordinal", [.Text(id.clone()), .Text(thread.clone())])? {
+            let k = i.str("type")
+            if k == "user_message" && unsent.any({ u => u.str("id") == id }) { continue }
+            if nodes.holds(i.str("nodeId")) || i.str("origin") == "app_owned" || k == "link_request" || k == "feedback_request" || k == "handoff_request" { continue }
+            if i.str("status") == "pending" && ((k == "user_message" && (i.str("inputIntent") == "steer" || i.str("inputIntent") == "promoted_queued_to_steer")) || (k == "notification" && i.has("source.launchedThreadId"))) { continue }
+            if r.str("status") == "waiting" || k == "subagent" { let w = of_item(i); if !w.is_null() { put(mut lists, r.str("providerThreadId"), w); if i.has("nativeItemRef.nativeId") { named.push(i.get("nativeItemRef.nativeId")) } } }
+            finished_item(mut p, i, r)
+        }
+        if r.str("status") == "queued" || unsent.any({ u => u.str("id") == id }) { continue }
+        let i = t3.finish.signal(r, r.str("rootNodeId"), r.str("providerThreadId"), "server-recovery", "completed", if shut { "Server shut down" } else { "Server restarted" }, now)
+        i.seti("ordinal", 0)
+        i.sets("type", "system_notice")
+        i.sets("message", why)
+        p.run_event("turn-item.updated", i, r, r.str("rootNodeId"))
+    }
+    let tasks = t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where thread_id = ? and status in ('pending','running','waiting') order by rowid", [.Text(thread.clone())])?
+    for a in tasks {
+        if a.str("origin") != "app_owned" || !ended.holds(a.str("runId")) || a.str("completionWake") != "settled_only" { continue }
+        let x = a.clone()
+        x.sets("completionWake", "always")
+        x.sets("updatedAt", now)
+        p.emit("subagent.updated", x, a.str("runId"), a.str("id"), a.str("driver"), a.str("providerInstanceId"))
+    }
+    let cuts = p.events.len()
+    for i in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and status in ('pending','running','waiting') and json_extract(payload_json,'$.type') in ('command_execution','dynamic_tool','subagent') order by ordinal", [.Text(thread.clone())])? {
+        if ended.holds(i.str("runId")) || i.str("origin") == "app_owned" { continue }
+        let r = t3.orch.find(runs, i.str("runId"))
+        put(mut lists, if i.str("type") == "subagent" && r.has("providerThreadId") { r.str("providerThreadId") } else if i.has("providerThreadId") { i.str("providerThreadId") } else { r.str("providerThreadId") }, of_item(i))
+        if i.has("nativeItemRef.nativeId") { named.push(i.get("nativeItemRef.nativeId")) }
+        finished(mut p, i, "cancelled", if r.is_null() { t.str("providerInstanceId") } else { r.str("providerInstanceId") })?
+    }
+    for a in tasks { if a.str("origin") == "provider_native" && p.latest("subagent", a.str("id")).is_null() { t3.stop.native_ended(mut p, a, "cancelled", now, t3.js_null(), "")? } }
+    let homes = t3.orch.all("provider_threads", thread)?
+    for h in homes {
+        let list = h.get("pendingBackgroundTasks")
+        if h.str("status") != "active" && list.len() == 0 { continue }
+        if !h.has("ownerNodeId") { for i in 0..list.len() { let w = list.item(i); if !named.holds(w.str("taskId")) && !named.holds(w.str("parentTaskId")) { named.push(w.get("taskId")); put(mut lists, h.str("id"), of_task(w)) } } }
+        let x = h.clone()
+        if h.str("status") == "active" { x.sets("status", "idle") }
+        x.set("pendingBackgroundTasks", t3.js("[]"))
+        x.sets("updatedAt", now)
+        p.emit("provider-thread.updated", x, "", "", h.str("driver"), h.str("providerInstanceId"))
+    }
+    for s in t3.orch.sessions(thread)? {
+        let bad = s.str("status") == "error"
+        if s.str("status") == "stopped" || (bad && s.get("extensionStatuses").len() == 0) { continue }
+        let x = s.clone()
+        if !bad { x.sets("status", "stopped"); x.setn("lastError") }
+        x.set("extensionStatuses", t3.js("[]"))
+        x.sets("updatedAt", now)
+        p.emit("provider-session.updated", x, "", "", s.str("driver"), s.str("providerInstanceId"))
+    }
+    for (home, list) in lists { let _ = record(mut p, home, list)? }
+    for i in cuts..p.events.len() { p.events[i].cleanup = true }
+    let r = if on && !shut { source(t, runs, homes, live, lists, now)? } else { t3.js_null() }
+    p.id = "command:runtime-reconcile:$trigger:$thread:$now"
+    p.kind = "provider-runtime.reconcile"
+    if !r.is_null() {
+        let losses: i64 = 1
+        if r.has("restartContinuationOfRunId") && r.str("status") != "completed" && r.str("status") != "waiting" { losses += t3.orch.row("select payload_json from orchestration_v2_effect_outbox where effect_id = ?", [.Text("effect:restart-continuation:${r.str("restartContinuationOfRunId")}")])?.int("processLossCount") }
+        p.effect(t3.js("{\"type\":\"provider-runtime.continue\",\"sourceRunId\":${t3.q(r.str("id"))},\"processLossCount\":$losses}"), "", "effect:restart-continuation:${r.str("id")}")
+    }
+    p.cancel.push(t3.events.Cancel { threads: [thread.clone()], kinds: t3.effects.bound_kinds(), reason: why })
+    if p.events.len() > 0 { let _ = p.commit()? }
+}
+priv fn over(mut p: t3.orch.Plan, kind: str, e: t3.V, r: t3.V, node: str) {
+    let x = e.clone()
+    x.sets("status", "cancelled")
+    x.sets("completedAt", p.now)
+    p.run_event(kind, x, r, node)
+}
+priv fn finished_item(mut p: t3.orch.Plan, i: t3.V, r: t3.V) {
+    let x = i.clone()
+    x.sets("status", "cancelled")
+    if x.str("type") == "secret_request" && x.str("secretStatus") == "pending" { x.sets("secretStatus", "cancelled") } else if x.defined("streaming") { x.setb("streaming", false) }
+    x.sets("completedAt", p.now)
+    x.sets("updatedAt", p.now)
+    p.run_event("turn-item.updated", x, r, i.str("nodeId"))
+}
+priv fn own_task(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { let a = t3.orch.one("subagents", "subagent_id", id)?; a.str("origin") == "app_owned" && (a.has("childThreadId") || a.has("remoteChild")) }
+/// A run whose prompt was on its way goes back to where it had not been sent.
+priv fn restarted(mut p: t3.orch.Plan, r: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let a = t3.orch.one("run_attempts", "attempt_id", r.str("activeAttemptId"))?
+    if a.str("status") == "running" { a.sets("status", "pending"); a.setn("startedAt"); p.run_event("run-attempt.updated", a, r, a.str("rootNodeId")) }
+    let n = t3.orch.one("nodes", "node_id", r.str("rootNodeId"))?
+    if n.str("status") == "running" { n.sets("status", "pending"); n.setn("startedAt"); p.run_event("node.updated", n, r, n.str("id")) }
+}
+priv fn put(mut lists: Vec<(str, t3.V)>, home: str, w: t3.V) {
+    if home.len == 0 { return }
+    for i in 0..lists.len() { if lists[i].0 == home { lists[i].1.push(w); return } }
+    let l = t3.js("[]")
+    l.push(w)
+    lists.push((home.clone(), l))
+}
+/// The run to go on with after a restart, `null` for none (`restartContinuationRun`).
+priv fn source(t: t3.V, runs: Vec<t3.V>, homes: Vec<t3.V>, live: t3.V, lists: Vec<(str, t3.V)>, now: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = t3.js_null()
+    for x in runs {
+        if x.str("status") == "queued" || (!x.has("startedAt") && !x.has("restartContinuationOfRunId")) { continue }
+        if r.is_null() || t3.queue.after(x, r) { r = x.clone() }
+    }
+    if r.is_null() { return r }
+    let s = r.str("status")
+    let ready = s == "starting" && r.has("restartContinuationOfRunId")
+    let quiet = s == "completed" || s == "waiting"
+    if s != "running" && !ready && !quiet { return t3.js_null() }
+    if blocked(t, r, quiet, now)?.len > 0 || t.str("providerInstanceId") != r.str("providerInstanceId") { return t3.js_null() }
+    let h = t3.orch.find(homes, r.str("providerThreadId"))
+    if h.is_null() || h.has("ownerNodeId") || h.str("nativeThreadRef.nativeId").len == 0 || h.str("nativeThreadRef.strength") != "strong" || (s == "running" && h.str("status") != "active") || h.str("status") == "closed" || h.str("status") == "archived" { return t3.js_null() }
+    if !ready && !live.holds(h.str("providerSessionId")) { return t3.js_null() }
+    if quiet {
+        for (home, list) in lists { if home == h.str("id") && any_awaited(list) { return r } }
+        return t3.js_null()
+    }
+    if s == "running" && t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns where run_attempt_id = ? and status = 'running'", [.Text(r.str("activeAttemptId"))])? == 0 { return t3.js_null() }
+    r
+}
+
+test "recover: a note names what was lost once" {
+    let a = t3.js("[]")
+    a.push(of_task(t3.js(r#"{"taskId":"t1","kind":"command","description":"npm  run\n dev"}"#)))
+    let l = merged(a, a)
+    assert l.len() == 1 && !any_awaited(l)
+    assert note(l, true).ends_with("wait for its result:\n- shell: npm run dev (id t1)")
+}

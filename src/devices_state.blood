@@ -1,0 +1,274 @@
+/// The one device state every client sees, the hosts behind it, and the errors device work ends in.
+/// The original keeps all of this in `DeviceService`; here it lives in `t3.memory` under `devices:`.
+namespace t3.devices
+
+priv const TOPIC: str = "devices:state"
+priv const LOCAL: str = "local"
+priv const LOCAL_LABEL: str = "This machine"
+
+/// A device error as the original's tagged error, with the sentence an agent reads.
+pub struct Failed {
+    body: t3.V,
+    message: str,
+}
+
+pub fn Failed.tag(f: Failed) -> str { f.body.str("_tag") }
+/// What a host's status shows for it.
+pub fn Failed.detail(f: Failed) -> str { if f.tag() == "DeviceHostUnavailableError" { f.body.str("reason") } else { f.message.clone() } }
+
+/// An error of the original's as it travels inside another one's `cause`.
+priv fn caused(name: str, message: str, cause: t3.V) -> t3.V {
+    let v = t3.js("{}")
+    v.sets("name", name)
+    v.sets("message", message)
+    if !cause.is_null() { v.set("cause", cause) }
+    v
+}
+
+priv fn unavailable(id: str, label: str, reason: str, cause: t3.V) -> Failed {
+    let v = t3.js("{\"_tag\":\"DeviceHostUnavailableError\"}")
+    v.sets("hostId", id)
+    if label.len > 0 { v.sets("hostLabel", label) }
+    v.sets("reason", reason)
+    if !cause.is_null() { v.set("cause", cause) }
+    Failed { body: v, message: "${if label.len > 0 { label.clone() } else { "Device host $id" }} is unavailable: $reason" }
+}
+
+priv fn platform_missing(id: str, platform: str, reason: str) -> Failed {
+    let v = t3.js("{\"_tag\":\"DevicePlatformUnavailableError\"}")
+    v.sets("hostId", id)
+    v.sets("platform", platform)
+    v.sets("reason", reason)
+    Failed { body: v, message: "$platform devices are unavailable on host $id: $reason" }
+}
+
+priv fn not_found(id: str, device: str) -> Failed {
+    let v = t3.js("{\"_tag\":\"DeviceNotFoundError\"}")
+    v.sets("hostId", id)
+    v.sets("deviceId", device)
+    Failed { body: v, message: "Device $device was not found on host $id." }
+}
+
+priv fn boot_failed(id: str, device: str, reason: str, diagnostics: str, cause: t3.V) -> Failed {
+    let v = t3.js("{\"_tag\":\"DeviceBootError\"}")
+    v.sets("hostId", id)
+    v.sets("deviceId", device)
+    v.sets("reason", reason)
+    if diagnostics.len > 0 { v.sets("diagnostics", diagnostics) }
+    v.set("cause", cause)
+    let why = match reason {
+        "disk_space" => "There is not enough free disk space on its device host."
+        "timeout" => "The device did not become ready in time."
+        _ => "The simulator or emulator could not start."
+    }
+    let rest = if diagnostics.len > 0 { "\n\n$diagnostics" } else { " The device host sent no details. Try again or open another device; if it keeps failing, check the device on that host." }
+    Failed { body: v, message: "Device $device failed to boot: $why$rest" }
+}
+
+/// `exit` below 0 is no exit code.
+priv fn operation(name: str, reason: str, exit: i64, cause: t3.V) -> Failed {
+    let v = t3.js("{\"_tag\":\"DeviceOperationError\"}")
+    v.sets("operation", name)
+    v.sets("reason", reason)
+    if exit >= 0 { v.seti("exitCode", exit) }
+    v.set("cause", cause)
+    let why = match reason {
+        "command_failed" => "The device command failed${if exit >= 0 { " (exit code $exit)" } else { "" }}."
+        "request_failed" => "Could not communicate with device support. Try refreshing devices."
+        "invalid_payload" => "The device request could not be encoded."
+        "settings_failed" => "Could not read or save device settings."
+        "hub_rejected" => "The device hub could not complete the request."
+        _ => NPM_MISSING
+    }
+    Failed { body: v, message: "Device $name failed: $why" }
+}
+
+priv fn unsupported(name: str, platform: str, helper: bool) -> Failed {
+    let v = t3.js("{\"_tag\":\"DeviceActionUnavailableError\"}")
+    v.sets("operation", name)
+    v.sets("platform", platform)
+    v.sets("reason", if helper { "helper_missing" } else { "unsupported" })
+    Failed { body: v, message: if helper { "Device $name requires a helper missing from this install. Set up device support again." } else { "Device $name is not supported on $platform." } }
+}
+
+/// A list that failed, or was incomplete, where a device was looked for.
+priv fn unlisted(device: str, hosts: str) -> str { "Device $device is not in the last device list, and listing devices failed on $hosts." }
+
+// Locks. Each guards what one of the original's semaphores does.
+// ponytail: a waiter polls every 5 ms; use a condition variable if these ever get busy.
+
+priv fn hold(what: str) needs { t3.World } { while !t3.memory.Memory.claim("devices:lock:$what", []) { std.sys.Clock.sleep(std.time.millis(5)) } }
+priv fn free(what: str) needs { t3.World } { let _ = t3.memory.Memory.remove("devices:lock:$what") }
+
+priv fn kept(key: str) -> t3.V needs { t3.memory.Memory } {
+    if t3.memory.Memory.get("devices:$key") is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js_null() }
+}
+priv fn keep(key: str, v: t3.V) needs { t3.memory.Memory } { t3.memory.Memory.put("devices:$key", v.bytes().view_of()) }
+priv fn drop(key: str) needs { t3.memory.Memory } { let _ = t3.memory.Memory.remove("devices:$key") }
+
+// The state.
+
+/// The whole state as clients read it, except that every host is still in `hosts`.
+pub fn state() -> t3.V needs { t3.memory.Memory } { kept("state") }
+
+/// Hosts of a kind older clients cannot read travel in lists of their own.
+priv fn wire(s: t3.V) -> t3.V {
+    let out = t3.js("{}")
+    for key in ["supportsHostRetry", "supportsToolUpdate", "supportsToolInspection", "supportsEasHosts", "supportsSimlockHosts", "hostStatus", "hostStatusDetail", "hostStatuses", "devices", "sessions", "bootingDevices", "onboardingCompleted", "agentAccessEnabled", "hubBasePath", "revision"] {
+        if s.defined(key) { out.set(key, s.get_key(key)) }
+    }
+    for (name, kinds) in [("hosts", " local ssh "), ("easHosts", " eas "), ("simlockHosts", " simlock ")] {
+        let some = t3.js("[]")
+        for h in each(s.get("hosts")) { if kinds.contains(" ${h.str("kind")} ") { some.push(h) } }
+        out.set(name, some)
+    }
+    out
+}
+
+/// Starts a change of the state: change what it returns, then `commit` it. Nothing in between may fail.
+priv fn begin() -> t3.V needs { t3.World } { hold("state"); state() }
+
+/// Stores and sends a changed state. A session that went retires its launcher.
+priv fn commit(next: t3.V) needs { t3.World } {
+    let was = state()
+    let now = next.clone()
+    let n = was.int("revision") + 1
+    now.seti("revision", n)
+    keep("state", now)
+    t3.hub.Hub.publish(TOPIC, n, wire(now).bytes().view_of())
+    free("state")
+    let left = now.get("sessions")
+    for x in each(was.get("sessions")) { if !includes(left, x) { prune_launchers(); return } }
+}
+
+/// The items of a list.
+priv fn each(v: t3.V) -> Vec<t3.V> {
+    let out: Vec<t3.V> = []
+    for i in 0..v.len() { out.push(v.item(i)) }
+    out
+}
+priv fn list_of(all: Vec<t3.V>) -> t3.V {
+    let out = t3.js("[]")
+    for x in all { out.push(x) }
+    out
+}
+priv fn includes(list: t3.V, x: t3.V) -> bool {
+    for y in each(list) { if y.same(x) { return true } }
+    false
+}
+priv fn strings(all: Vec<str>) -> t3.V {
+    let out = t3.js("[]")
+    for x in all { out.push(t3.js_str(x)) }
+    out
+}
+
+/// Whether two entries name the same device of the same host. Works for devices and sessions.
+priv fn at_device(x: t3.V, host: str, device: str) -> bool { x.str("hostId") == host && (if x.defined("deviceId") { x.str("deviceId") } else { x.str("id") }) == device }
+
+priv fn set_status(h: Host, status: t3.V) needs { t3.World } {
+    if !current(h) { return }
+    let s = begin()
+    let all = s.get("hostStatuses")
+    let was = all.get_key(h.id)
+    let detail = status.str("detail")
+    if detail.len == 0 && status.str("status") == "ready" && (was.has("incompletePlatforms") || was.bool("androidDiscoveryIncomplete")) { detail = kept("discovery:${h.id}").text() }
+    if h.id == LOCAL { s.sets("hostStatus", status.str("status")); s.setq("hostStatusDetail", detail) }
+    let one = t3.js("{}")
+    if was.bool("androidDiscoveryIncomplete") { one.setb("androidDiscoveryIncomplete", true) }
+    if was.has("incompletePlatforms") { one.set("incompletePlatforms", was.get("incompletePlatforms")) }
+    one.merge(status)
+    if detail.len > 0 { one.sets("detail", detail) }
+    all.set(h.id, one)
+    s.set("hostStatuses", all)
+    commit(s)
+}
+
+/// A phase of getting ready. The original names the missing detail, so clients see a `null`.
+priv fn phase(h: Host, status: str, detail: str) needs { t3.World } {
+    let v = t3.js("{}")
+    v.sets("status", status)
+    v.setq("detail", detail)
+    set_status(h, v)
+}
+priv fn failed_status(h: Host, detail: str) needs { t3.World } { set_status(h, t3.js("{\"status\":\"failed\",\"detail\":${t3.q(detail)}}")) }
+
+// The hosts.
+
+/// A place devices run: this computer, one reached over SSH, Expo's cloud or a Simlock gateway.
+pub struct Host {
+    id: str,
+    label: str,
+    /// `local`, `ssh`, `eas` or `simlock`.
+    kind: str,
+    /// Its settings; `null` for this computer.
+    config: t3.V,
+    /// Names this one life of the host: a changed setting makes a new one.
+    key: str,
+}
+
+priv fn hosts() -> Vec<Host> needs { t3.memory.Memory } {
+    let out: Vec<Host> = []
+    for v in each(kept("hosts")) { out.push(Host { id: v.str("id"), label: v.str("label"), kind: v.str("kind"), config: v.get("config"), key: v.str("key") }) }
+    out
+}
+pub fn Host.json(h: Host) -> t3.V {
+    let v = t3.js("{}")
+    v.sets("id", h.id)
+    v.sets("label", h.label)
+    v.sets("kind", h.kind)
+    v.set("config", h.config)
+    v.sets("key", h.key)
+    v
+}
+priv fn current(h: Host) -> bool needs { t3.memory.Memory } {
+    for x in hosts() { if x.id == h.id { return x.key == h.key } }
+    false
+}
+/// The host called `id`; "" is this computer.
+priv fn host(id: str) -> Host needs { t3.memory.Memory } fails { Failed } {
+    let want = if id.len == 0 { LOCAL.clone() } else { id.clone() }
+    for x in hosts() { if x.id == want { return x.clone() } }
+    fail unavailable(want, "", "Unknown host.", t3.js_null())
+}
+priv fn changed_host(h: Host) -> Failed { unavailable(h.id, h.label, "Host configuration changed. Retry the operation.", t3.js_null()) }
+
+/// A ready host: where its hub listens and what this server found there.
+pub struct Ready {
+    host: Host,
+    node: str = "",
+    origin: str = "",
+    token: str = "",
+    /// serve-sim's helper programs, "" when they are missing.
+    ax: str = "",
+    cli: str = "",
+    /// The agent daemon, `null` while there is none: `{baseUrl, token, entryPath}`.
+    agent: t3.V,
+}
+
+/// Why a host is not ready: the original's error, and what a client is told about it.
+pub struct Unready {
+    name: str,
+    /// What it was doing, "" for an error that names none.
+    step: str = "",
+    message: str,
+    cause: t3.V,
+    /// What an operation that needed the host answers.
+    reason: str,
+    /// What the host's status shows.
+    shown: str,
+}
+
+priv fn stuck(id: str, step: str, cause: t3.V) -> Unready {
+    let message = "Device host $id failed while $step."
+    Unready { name: "DeviceHostError", step: step.clone(), message: message.clone(), cause: cause.clone(), reason: "Device support failed during $step.", shown: message }
+}
+/// The same, with a sentence that says what to do.
+pub fn Unready.advise(e: Unready, text: str) -> Unready { Unready { name: e.name.clone(), step: e.step.clone(), message: e.message.clone(), cause: e.cause.clone(), reason: text.clone(), shown: text.clone() } }
+pub fn Unready.wrap(e: Unready) -> t3.V { caused(e.name, e.message, e.cause) }
+
+/// The first 24 hex digits of a text's SHA-256, which the original names files and sessions by.
+priv fn short(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))[0..24].clone() }
+
+/// The agent-device session of one thread on one device.
+priv fn session_name(thread: str, h: str, device: str) -> str { "t3-${short("[${t3.q(thread)},${t3.q(h)},${t3.q(device)}]")}" }
+priv fn session_of(s: t3.V) -> str { session_name(s.str("threadId"), s.str("hostId"), s.str("deviceId")) }

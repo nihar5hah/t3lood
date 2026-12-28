@@ -1,0 +1,447 @@
+/// This computer as a device host: its SDKs, the hub process it runs and the agent-device daemon beside it.
+/// `devices:local` in memory describes the running hub: `{pid, node, origin, token, started, extra, stamp, entry, ax, cli, agent}`.
+namespace t3.devices
+
+pub struct Sdk { root: str, adb: bool, emulator: bool }
+
+priv fn has_file(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The Android SDK to use, as whole as can be found; `root` is "" when there is none.
+// ponytail: macOS and Linux paths only.
+priv fn sdk() -> Sdk needs { t3.World } {
+    let cfg = t3.core.Cfg.get()
+    let explicit: Vec<str> = []
+    for name in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        let v = t3.program.env_of(cfg.env, name).trim().clone()
+        if v.len > 0 { explicit.push(v) }
+    }
+    let all = explicit.clone()
+    for rest in ["Library/Android/sdk", "Android/Sdk", "AppData/Local/Android/Sdk"] { all.push("${cfg.home}/$rest") }
+    let adb_only: Option<Sdk> = .None
+    let emulator_only: Option<Sdk> = .None
+    for root in all {
+        let s = sdk_at(root)
+        if s.adb && s.emulator { return s }
+        if s.adb && adb_only is .None { adb_only = .Some(s) } else if s.emulator && emulator_only is .None { emulator_only = .Some(s) }
+    }
+    if adb_only is .Some(s) { return s }
+    for dir in std.text.split(t3.program.env_of(cfg.env, "PATH"), ":") {
+        if dir.len == 0 || !has_file("$dir/adb") { continue }
+        let real = std.sys.Fs.resolve("$dir/adb") ?? "$dir/adb"
+        let s = sdk_at(folder(folder(real)))
+        if s.adb || s.emulator { return s }
+    }
+    if emulator_only is .Some(s) { return s }
+    if explicit.len() > 0 { sdk_at(explicit[0]) } else { Sdk { root: "", adb: false, emulator: false } }
+}
+priv fn sdk_at(root: str) -> Sdk needs { std.sys.Fs } { Sdk { root: root.clone(), adb: has_file("$root/platform-tools/adb"), emulator: has_file("$root/emulator/emulator") } }
+priv fn folder(path: str) -> str { path[0..t3.cut.at(path, path.rfind("/") ?? 0)].clone() }
+
+/// The environment device tools run in: this server's, with the SDK's own tools first.
+priv fn local_env() -> Vec<str> needs { t3.World } {
+    let env = t3.core.Cfg.get().env.clone()
+    let root = sdk().root
+    if root.len > 0 {
+        let path = t3.program.env_of(env, "PATH")
+        t3.program.set(mut env, "ANDROID_HOME", root)
+        t3.program.set(mut env, "PATH", "$root/platform-tools:$root/emulator:$path")
+    }
+    env
+}
+
+/// Whether this computer can run a platform's devices: `{platform, available[, reason]}`.
+priv fn local_platform(platform: str) -> t3.V needs { t3.World } {
+    let v = t3.js("{}")
+    v.sets("platform", platform)
+    let reason = ""
+    if platform == "ios" {
+        if std.os.linux() { reason = "iOS Simulators need macOS with Xcode." }
+        else if t3.program.located("xcrun", t3.core.Cfg.get().env).len == 0 { reason = "Xcode command line tools were not found." }
+    } else {
+        let s = sdk()
+        if s.root.len == 0 { reason = "Android SDK was not found. Install it with Android Studio or set ANDROID_HOME to your SDK directory." }
+        else if !s.adb { reason = "Android SDK Platform-Tools are missing from ${s.root}. Install them in Android Studio's SDK Manager." }
+    }
+    v.setb("available", reason.len == 0)
+    if reason.len > 0 { v.sets("reason", reason) }
+    v
+}
+
+priv fn local_summary() -> t3.V needs { t3.World } {
+    let run = kept("local")
+    let daemon = if run.has("agent") { daemon_file() } else { t3.js_null() }
+    let agent = if daemon.int("pid") > 0 && alive(daemon.int("pid")) { daemon.str("version") } else { "" }
+    let hub = hub_tool()
+    let cli = agent_tool(AGENT_VERSION)
+    let v = t3.js("{\"id\":\"local\",\"label\":\"This machine\"}")
+    v.set("platforms", list_of([local_platform("ios"), local_platform("android")]))
+    let tools = t3.js("{}")
+    tools.set("hub", hub.versions(if hub_alive(run) { HUB_VERSION } else { "" }))
+    tools.set("agent", cli.versions(agent))
+    v.set("tools", tools)
+    v.setb("hubInstalled", hub.installed())
+    v.setb("agentDeviceInstalled", cli.installed())
+    v.sets("kind", "local")
+    v
+}
+
+// The hub.
+
+priv fn hub_alive(run: t3.V) -> bool needs { t3.memory.Memory } { !run.is_null() && t3.memory.Memory.get("devices:hub:${run.int("pid")}") is .Some(_) }
+priv fn hub_record() -> str needs { t3.core.Cfg } { device_dir("agent-device/hub.json") }
+
+/// Changes when the emulator does, whose camera options the hub was started with. "" without one.
+priv fn emulator_stamp() -> str needs { t3.World } {
+    let s = sdk()
+    if s.root.len == 0 { return "" }
+    let real = std.sys.Fs.resolve("${s.root}/emulator/emulator") ?? return ""
+    let have: Option<std.sys.Stat> = try std.sys.Fs.stat(real)
+    if have is .Some(x) { "${x.modified.ns / 1_000_000}:${x.len}" } else { "" }
+}
+
+/// The hub wires imagefile cameras, which older emulators reject: what to start such an emulator with instead.
+priv fn hub_env() -> Vec<str> needs { t3.World } {
+    let env = local_env()
+    t3.program.set(mut env, "FORCE_COLOR", "0")
+    t3.program.set(mut env, "NO_COLOR", "1")
+    let root = t3.program.env_of(env, "ANDROID_HOME")
+    if root.len == 0 { return env }
+    let extra: Vec<str> = []
+    for facing in ["front", "back"] {
+        let r = exec(["$root/emulator/emulator", "-help-camera-$facing"], "", env, "", 5000)
+        let help = "${r.text()}\n${r.complaint()}"
+        if r.code == 0 && word_in(help, "emulated") && !word_in(help, "imagefile") { extra.push("-camera-$facing emulated") }
+    }
+    if extra.len() > 0 {
+        let own = t3.program.env_of(env, EXTRA_ARGS)
+        if own.len > 0 { extra.push(own) }
+        t3.program.set(mut env, EXTRA_ARGS, std.text.join(extra, " "))
+    }
+    env
+}
+priv const EXTRA_ARGS: str = "EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS"
+
+priv fn word_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == 95 }
+/// Whether `word` stands on its own somewhere in `text`.
+priv fn word_in(text: str, word: str) -> bool {
+    let b = std.bytes.of_str(text)
+    let from: u64 = 0
+    while (try text[t3.cut.at(text, from)..text.len].find(word)) is .Ok(i) {
+        let at = from + i
+        let end = at + word.len
+        if (at == 0 || !word_byte(b[at - 1])) && (end == b.len() || !word_byte(b[end])) { return true }
+        from = end
+    }
+    false
+}
+
+/// Stops a hub an earlier server left behind, if it is still that hub.
+priv fn reap_hub() needs { t3.World } {
+    let text: Option<str> = try std.sys.Fs.read_text(hub_record())
+    if text is .None { return }
+    let was = t3.js(text ?? "")
+    let pid = was.int("pid")
+    if was.str("entryPath").len > 0 && alive(pid) {
+        let line = exec(["ps", "-o", "command=", "-p", "$pid"], "", t3.core.Cfg.get().env, "", 5000).text()
+        if line.contains(was.str("entryPath")) { let _ = std.sys.ProcSys.kill(pid.to_i32(), t3.child.TERM) }
+    }
+    let _ = try std.sys.Fs.remove(hub_record())
+}
+
+/// Starts the hub and waits for it to answer. Returns `{pid, node, origin, token, started, extra, stamp, entry}`.
+priv fn start_hub(entry: str, node: str, env: Vec<str>) -> t3.V needs { t3.World } fails { Unready } {
+    reap_hub()
+    let stamp = emulator_stamp()
+    let none = t3.js_null()
+    for dir in ["agent-device", "hub"] { private_dir(device_dir(dir)) catch { std.sys.IoError { .. } => fail stuck(LOCAL, "preparing the device state directory", none) } }
+    let port = free_port() catch { std.sys.IoError { .. } => fail stuck(LOCAL, "reserving a port for the device hub", none) }
+    let own = env.clone()
+    t3.program.set(mut own, "EXPO_DEVICE_HUB_STATE_DIR", device_dir("hub"))
+    let argv: Vec<str> = [node.clone(), entry.clone(), "--port", "$port", "--host", "127.0.0.1", "--require-token", "--hide-sidebar", "--hide-boot-device"]
+    let c = t3.child.spawn(argv, t3.core.Cfg.get().cwd, own) catch { std.os.Errno { .. } => fail stuck(LOCAL, "starting the device hub", caused("PlatformError", "Could not start $node", none)) }
+    let pid = c.pid.to_i64()
+    keep("hub:$pid", none)
+    t3.jobs.Jobs.start("devices.hub", "{\"pid\":$pid,\"in\":${c.stdin},\"out\":${c.stdout},\"err\":${c.stderr}}")
+    let origin = "http://127.0.0.1:$port"
+    let until = t3.core.now_ms() + 30_000
+    let up = false
+    let token = ""
+    while t3.core.now_ms() < until && t3.memory.Memory.get("devices:hub:$pid") is .Some(_) && !t3.jobs.Jobs.stopped() {
+        if !up { up = healthy("$origin/readyz", "", 5) }
+        token = kept("hub-token:$pid").text()
+        if up && token.len > 0 { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    drop("hub-token:$pid")
+    if !up || token.len == 0 {
+        let _ = std.sys.ProcSys.kill(c.pid, t3.child.TERM)
+        fail if up { stuck(LOCAL, "reading the device hub's session token", caused("Error", "The device hub did not print a session token.", none)) } else { stuck(LOCAL, "waiting for the device hub to answer", none) }
+    }
+    let v = t3.js("{}")
+    v.seti("pid", pid)
+    v.sets("node", node)
+    v.sets("origin", origin)
+    v.sets("token", token)
+    v.seti("started", t3.core.now_ms())
+    v.sets("extra", t3.program.env_of(env, EXTRA_ARGS))
+    v.sets("stamp", stamp)
+    v.sets("entry", entry)
+    let _ = try t3.settings.replace_file(hub_record(), "{\"pid\":$pid,\"port\":$port,\"entryPath\":${t3.q(entry)}}", 0o600)
+    v
+}
+
+/// The hub's lifetime: reads what it prints, which holds its token, and starts another when it ends unasked.
+priv fn watch_hub(arg: str) needs { t3.World } {
+    let a = t3.js(arg)
+    let pid = a.int("pid")
+    let out = a.int("out").to_i32()
+    let err = a.int("err").to_i32()
+    let seen = std.bytes.Bytes.new()
+    let open: [bool; 2] = [true, true]
+    // What it started may hold its output open after it is gone.
+    let gone = false
+    while open[0] || open[1] {
+        let p = std.os.poll_batch(if open[0] { out } else { -1 }, std.os.POLLIN)
+        p.items[1] = std.os.PollFd { fd: if open[1] { err } else { -1 }, events: std.os.POLLIN, revents: 0 }
+        let n = t3.child.ready(mut p, 2, if gone { 0 } else { 500 })
+        if gone { if n == 0 { break } } else { gone = ended(pid.to_i32()) is .Some(_) }
+        for i in 0..2 {
+            if !open[i] || p.items[i].revents == 0 { continue }
+            if t3.child.read(if i == 0 { out } else { err }, mut seen) == 0 { open[i] = false }
+        }
+        let text = std.text.from_utf8_lossy(seen.view_of())
+        let token = announced(text)
+        if token.len > 0 { keep("hub-token:$pid", t3.js_str(token)) }
+        // Only a line still being written can hold a token not seen yet.
+        let from = text.rfind("\n") ?? 0
+        let rest = std.bytes.Bytes.new()
+        if token.len == 0 && text.len - from < 65536 { rest.push_bytes(std.bytes.of_str(text[t3.cut.at(text, from)..text.len])) }
+        seen = move rest
+    }
+    if !gone { let _ = t3.child.wait(pid.to_i32()) }
+    for name in ["in", "out", "err"] { t3.child.close(a.int(name).to_i32()) }
+    drop("hub:$pid")
+    drop("hub-token:$pid")
+    let run = kept("local")
+    if run.int("pid") != pid || t3.jobs.Jobs.stopped() { return }
+    let now = t3.core.now_ms()
+    let was = kept("hub-delay").text()
+    let delay = if now - run.int("started") >= 60_000 { 0 } else { std.text.parse_i64(was) ?? 0 }
+    let next = if now - run.int("started") >= 60_000 { 0 } else if delay == 0 { 1000 } else if delay * 2 > 30_000 { 30_000 } else { delay * 2 }
+    keep("hub-delay", t3.js_str("$next"))
+    let until = now + delay
+    while t3.core.now_ms() < until && !t3.jobs.Jobs.stopped() { std.sys.Clock.sleep(std.time.millis(50)) }
+    hold("start")
+    defer free("start")
+    let still = kept("local")
+    if still.int("pid") != pid || t3.jobs.Jobs.stopped() { return }
+    let made = start_hub(still.str("entry"), still.str("node"), hub_env()) catch { Unready { message, .. } => { std.sys.Stdio.eprintln("Device hub supervisor failed: $message"); return } }
+    for key in ["ax", "cli", "agent"] { made.set(key, still.get(key)) }
+    keep("local", made)
+}
+
+/// The session token in the link a hub prints, once its line is complete enough to tell.
+priv fn announced(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let from: u64 = 0
+    while (try text[t3.cut.at(text, from)..text.len].find("token=")) is .Ok(i) {
+        let at = from + i
+        let end = at + 6
+        while end < b.len() && (word_byte(b[end]) || b[end] == 46 || b[end] == 126 || b[end] == 45) { end += 1 }
+        if end > at + 6 && end < b.len() && (at == 0 || !word_byte(b[at - 1])) { return text[t3.cut.from(text, at + 6, end)..t3.cut.at(text, end)].clone() }
+        from = at + 6
+    }
+    ""
+}
+
+/// Stops a hub and waits until it is gone.
+priv fn stop_hub(pid: i64) needs { t3.World } {
+    let _ = std.sys.ProcSys.kill(pid.to_i32(), t3.child.TERM)
+    // ponytail: the original waits without limit; a hub deaf to SIGTERM is killed after 10 s.
+    for i in 0..1000 {
+        if t3.memory.Memory.get("devices:hub:$pid") is .None { return }
+        if i == 999 { let _ = std.sys.ProcSys.kill(pid.to_i32(), t3.child.KILL) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// The running hub, started when there is none. `start` is held.
+priv fn local_hub(h: Host) -> t3.V needs { t3.World } fails { Unready } {
+    let run = kept("local")
+    let env: Option<Vec<str>> = .None
+    if hub_alive(run) {
+        let stamp = emulator_stamp()
+        if stamp == run.str("stamp") { return run }
+        let e = hub_env()
+        if t3.program.env_of(e, EXTRA_ARGS) == run.str("extra") { run.sets("stamp", stamp); keep("local", run); return run }
+        env = .Some(e)
+        // Its watcher sees that this one was meant to end.
+        let going = run.clone()
+        going.seti("pid", 0)
+        keep("local", going)
+        stop_hub(run.int("pid"))
+    }
+    let program = node(local_env())
+    if program.len == 0 { fail nodeless("Local device support") }
+    let tool = hub_tool()
+    if !tool.installed() { phase(h, "installing", installing("device hub", local_summary().get("tools.hub"))) }
+    let entry = install(tool) catch { Uninstalled { message, cause, exit, npm } => {
+        let e = Uninstalled { message, cause, exit, npm }
+        let u = stuck(LOCAL, "installing device support", e.wrap())
+        fail if e.npm { u.advise(NPM_MISSING) } else { u }
+    } }
+    phase(h, "starting", "")
+    let made = start_hub(entry, program, env ?? hub_env())?
+    prune(tool, program)
+    let dist = "${tool.dir()}/node_modules/expo-device-hub/vendor/serve-sim/dist"
+    made.sets("ax", if has_file("$dist/simax/serve-sim-ax-settings") { "$dist/simax/serve-sim-ax-settings" } else { "" })
+    made.sets("cli", if has_file("$dist/serve-sim.js") { "$dist/serve-sim.js" } else { "" })
+    made.set("agent", run.get("agent"))
+    keep("local", made)
+    drop("hub-delay")
+    made
+}
+
+priv fn local_ready(h: Host, run: t3.V) -> Ready {
+    Ready { host: h.clone(), node: run.str("node"), origin: run.str("origin"), token: run.str("token"), ax: run.str("ax"), cli: run.str("cli"), agent: run.get("agent") }
+}
+
+priv fn local_ensure(h: Host, agent: bool) -> Ready needs { t3.World } fails { Unready } {
+    hold("start")
+    defer free("start")
+    let run = local_hub(h)?
+    if !agent { return local_ready(h, run) }
+    let entry = run.str("agent.entryPath")
+    let fresh = entry.len == 0
+    let tool = agent_tool(AGENT_VERSION)
+    if fresh {
+        if !tool.installed() { phase(h, "installing", installing("agent tools", local_summary().get("tools.agent"))) }
+        entry = install(tool) catch { Uninstalled { message, cause, exit, npm } => {
+            let e = Uninstalled { message, cause, exit, npm }
+            let u = stuck(LOCAL, "installing agent tools", e.wrap())
+            fail if e.npm { u.advise(NPM_MISSING) } else { u }
+        } }
+        phase(h, "starting", "")
+    }
+    let made = start_daemon(entry, run.str("node"))?
+    if fresh { prune(tool, run.str("node")) }
+    let next = kept("local")
+    next.set("agent", made)
+    keep("local", next)
+    local_ready(h, next)
+}
+
+// The agent-device daemon, which outlives the server that started it.
+
+priv fn daemon_path() -> str needs { t3.core.Cfg } { device_dir("agent-device/daemon.json") }
+/// What the daemon wrote about itself: `{httpPort, token, pid?, processStartTime?, version?}`, `null` when it is not there or makes no sense.
+priv fn daemon_file() -> t3.V needs { t3.World } {
+    let text: Option<str> = try std.sys.Fs.read_text(daemon_path())
+    let v = t3.js(text ?? "")
+    if t3.shape.fits("(httpPort:#0..,token:s,pid?:#0..,processStartTime?:s|null,version?:s)", v.raw) { v } else { t3.js_null() }
+}
+
+priv fn started_error(state: str, exit: i64, why: str, cause: t3.V) -> Unready {
+    let detail = match why {
+        "daemon_lock_not_directory" => "Daemon registration ownership could not be verified: daemon.lock is not a directory."
+        "daemon_registration_unproven" => "Daemon registration ownership could not be verified."
+        "daemon_retirement_unconfirmed" => "Daemon replacement could not be confirmed."
+        _ => "The AgentDevice startup command failed."
+    }
+    let recovery = if why == "command_failed" { "Inspect daemon diagnostics in $state." } else { "Inspect daemon.lock and daemon diagnostics in $state. Stop older clients and daemons with their original CLI before manually repairing retained state." }
+    let m = "Agent tools failed to start${if exit >= 0 { " (exit code $exit)" } else { "" }}. $detail $recovery"
+    Unready { name: "AgentDeviceStartError", message: m.clone(), cause: cause.clone(), reason: m.clone(), shown: m }
+}
+priv fn slow_daemon(id: str, ms: i64) -> Unready {
+    let m = "Device host $id did not start agent tools within $ms ms."
+    Unready { name: "DeviceHostTimeoutError", message: m.clone(), cause: t3.js_null(), reason: "Agent tools did not start within $ms ms.", shown: m }
+}
+
+priv fn endpoint(f: t3.V, entry: str) -> t3.V {
+    let v = t3.js("{}")
+    v.sets("baseUrl", "http://127.0.0.1:${f.int("httpPort")}")
+    v.sets("token", f.str("token"))
+    v.sets("entryPath", entry)
+    v
+}
+
+/// The daemon's address, starting it when it does not answer: `{baseUrl, token, entryPath}`.
+priv fn start_daemon(entry: str, node: str) -> t3.V needs { t3.World } fails { Unready } {
+    let dir = device_dir("agent-device")
+    private_dir(dir) catch { std.sys.IoError { .. } => fail stuck(LOCAL, "preparing the device state directory", t3.js_null()) }
+    let was = daemon_file()
+    if !was.is_null() {
+        let up = healthy("http://127.0.0.1:${was.int("httpPort")}/health", "", 2)
+        if up && (!was.has("version") || was.str("version") == AGENT_VERSION) { return endpoint(was, entry) }
+        // One of another version keeps its file: the pinned CLI retires it, once it holds no work.
+        if !up { let _ = try std.sys.Fs.remove(daemon_path()) }
+    }
+    let env = local_env()
+    for (name, value) in [("AGENT_DEVICE_STATE_DIR", dir.clone()), ("AGENT_DEVICE_DAEMON_SERVER_MODE", "http"), ("AGENT_DEVICE_DAEMON_IDLE_TIMEOUT_MS", "0"), ("AGENT_DEVICE_NO_UPDATE_NOTIFIER", "1"), ("FORCE_COLOR", "0"), ("NO_COLOR", "1")] { t3.program.set(mut env, name, value) }
+    let r = exec([node.clone(), entry.clone(), "devices", "--json"], "", env, "", 30_000)
+    let now = daemon_file()
+    if !now.is_null() && (r.code == 0 || healthy("http://127.0.0.1:${now.int("httpPort")}/health", "", 2)) { return endpoint(now, entry) }
+    if r.missing { fail stuck(LOCAL, "starting agent tools", caused("ProcessSpawnError", "Failed to spawn process $node", t3.js_null())) }
+    if r.timed_out() && !now.is_null() && now.str("processStartTime").trim().len == 0 { fail started_error(dir, -1, "daemon_registration_unproven", r.full()) }
+    if r.timed_out() { fail slow_daemon(LOCAL, 30_000) }
+    if r.code != 0 {
+        let said = t3.js(r.text()).get("error.details")
+        let why = match said.str("reason") {
+            "daemon_registration_unproven" => if said.str("inspection.reason") == "non-directory" { "daemon_lock_not_directory" } else { "daemon_registration_unproven" }
+            "daemon_retirement_unconfirmed" => "daemon_retirement_unconfirmed"
+            _ => "command_failed"
+        }
+        fail started_error(dir, r.code, why, r.full())
+    }
+    let until = t3.core.now_ms() + 30_000
+    loop {
+        let f = daemon_file()
+        if !f.is_null() { return endpoint(f, entry) }
+        if t3.core.now_ms() > until { fail slow_daemon(LOCAL, 30_000) }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Stops the daemon, also one an earlier server left, with the tool that started it.
+priv fn stop_daemon() needs { t3.World } {
+    if !has_file(daemon_path()) { return }
+    let f = daemon_file()
+    if f.int("pid") > 0 && !alive(f.int("pid")) { let _ = try std.sys.Fs.remove(daemon_path()); return }
+    let tool = agent_tool(AGENT_VERSION)
+    if is_version(f.str("version")) && agent_tool(f.str("version")).installed() { tool = agent_tool(f.str("version")) }
+    if !tool.installed() { return }
+    let env = local_env()
+    t3.program.set(mut env, "AGENT_DEVICE_NO_UPDATE_NOTIFIER", "1")
+    let _ = exec([node(env), tool.path(), "daemon", "stop", "--state-dir", device_dir("agent-device")], "", env, "", 10_000)
+}
+
+priv fn local_stop_agent() needs { t3.World } {
+    hold("start")
+    defer free("start")
+    stop_daemon()
+    let run = kept("local")
+    if !run.is_null() { run.setn("agent"); keep("local", run) }
+}
+
+/// Stops the helpers. Devices keep running: they are the user's.
+priv fn local_stop() needs { t3.World } {
+    hold("start")
+    defer free("start")
+    let run = kept("local")
+    drop("local")
+    // The first stop also ends a daemon an earlier server left.
+    if run.is_null() && !t3.memory.Memory.claim("devices:local-stopped", []) { return }
+    t3.memory.Memory.put("devices:local-stopped", [])
+    if run.int("pid") > 0 { stop_hub(run.int("pid")) }
+    let _ = try std.sys.Fs.remove(hub_record())
+    stop_daemon()
+}
+
+/// Runs a device command here.
+priv fn local_run(argv: Vec<str>, stdin: str, ms: i64) -> Ran needs { t3.World } {
+    let words = argv.clone()
+    if words[0] == "emulator" { let root = sdk().root; if root.len > 0 { words[0] = "$root/emulator/emulator" } }
+    let r = exec(words, t3.core.Cfg.get().cwd, local_env(), stdin, ms)
+    if r.timed_out() { r.out.clear(); r.err.clear() }
+    r
+}

@@ -1,0 +1,474 @@
+/// Issues on GitHub: the original's `GitHubIssueTracker` and `gitHubIssueJson`, behind `t3.trackers`.
+namespace t3.issues_github
+
+priv fn plain_fail(at: t3.trackers.At, op: str, kind: str, detail: str) -> t3.trackers.Failed {
+    t3.trackers.Failed { tracker: "github", op: op.clone(), kind: kind.clone(), detail: detail.clone(), host: at.host.clone() }
+}
+priv fn missing(at: t3.trackers.At, op: str) -> t3.trackers.Failed { plain_fail(at, op, "not-found", "GitHub could not find the requested issue.") }
+
+/// A refused request in the tracker's words; what GitHub said goes along as the cause.
+priv fn refused(at: t3.trackers.At, op: str, e: t3.forge.Failed) -> t3.trackers.Failed {
+    let detail = match e.kind { "missing-tool" => "GitHub CLI is not installed.", "unauthenticated" => "GitHub authentication is unavailable. Sign in and retry.", "rate-limited" => "GitHub API rate limit exceeded.", "not-found" => "GitHub could not find the requested issue.", _ => "The GitHub issue request failed." }
+    let f = plain_fail(at, op, e.kind, detail)
+    f.retry_at = e.retry_at
+    f.cause = "{\"name\":\"${t3.github_host.error(e)}\",\"message\":${t3.q(e.message())}}"
+    f
+}
+
+priv fn repository(at: t3.trackers.At, op: str) -> (str, str) fails { t3.trackers.Failed } {
+    let bad = plain_fail(at, op, "failed", "A repository was named that GitHub cannot address.")
+    let slash = at.scope.find("/") ?? fail bad
+    let owner = at.scope[0..t3.cut.at(at.scope, slash)].clone()
+    let name = at.scope[t3.cut.at(at.scope, slash + 1)..at.scope.len].clone()
+    if owner == "" || owner.starts_with("-") || !word(owner, false) || name == "" || name == "." || name == ".." || !word(name, true) { fail bad }
+    (owner, name)
+}
+priv fn word(s: str, loose: bool) -> bool {
+    for i in 0..s.len {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || (loose && (b == 46 || b == 95))) { return false }
+    }
+    true
+}
+
+priv struct Issue { owner: str, name: str, number: i64 }
+priv fn Issue.path(i: Issue) -> str { "/repos/${i.owner}/${i.name}/issues/${i.number}" }
+priv fn Issue.vars(i: Issue) -> str { "\"owner\":${t3.q(i.owner)},\"name\":${t3.q(i.name)},\"number\":${i.number}" }
+
+priv fn issue(at: t3.trackers.At, key: str, op: str) -> Issue fails { t3.trackers.Failed } {
+    let (owner, name) = repository(at, op)?
+    if key == "" || key.starts_with("0") || key.len > 10 { fail missing(at, op) }
+    let n = std.text.parse_u64(key) ?? fail missing(at, op)
+    if n > 2147483647 || "$n" != key { fail missing(at, op) }
+    Issue { owner, name, number: n.to_i64() }
+}
+
+priv fn sent(at: t3.trackers.At, query: str, vars: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    t3.forge.strict(t3.forge.Via { host: at.host.clone(), repository: at.scope.clone(), interactive: at.interactive }, query, "{$vars}", 8388608)?.data.clone()
+}
+/// Runs a query with the members of its variables object.
+priv fn ask(at: t3.trackers.At, op: str, query: str, vars: str) -> t3.V needs { t3.World } fails { t3.trackers.Failed } {
+    let r = try sent(at, query, vars)
+    match r { .Ok(v) => v, .Err(e) => fail refused(at, op, e) }
+}
+
+/// Issue statuses are a preview of github.com: an account it skips is refused the fields themselves, and is asked without them.
+priv fn asks_statuses(at: t3.trackers.At) -> bool { std.text.ascii_lower_str(at.host) == "github.com" }
+priv fn with_status(at: t3.trackers.At, op: str, query: str, plain: str, vars: str) -> (t3.V, bool) needs { t3.World } fails { t3.trackers.Failed } {
+    if !asks_statuses(at) { return (ask(at, op, plain, vars)?, false) }
+    let r = try sent(at, query, vars)
+    match r {
+        .Ok(v) => (v, true)
+        .Err(e) => {
+            if e.kind != "failed" || !statusless(e.detail) { fail refused(at, op, e) }
+            if plain == "" { return (t3.js_null(), false) }
+            (ask(at, op, plain, vars)?, false)
+        }
+    }
+}
+priv fn statusless(said: str) -> bool {
+    let s = std.text.ascii_lower_str(said)
+    if s.contains("planningstatus") || s.contains("viewercansetstatus") { return true }
+    let from: u64 = 0
+    while (try s.find_from("status", from)) is .Ok(i) {
+        let before = i == 0 || (s.byte(i - 1) & 128 != 0) || !word(s[t3.cut.from(s, t3.cut.less(i, 1), i)..t3.cut.at(s, i)], true) || s.byte(i - 1) == 45 || s.byte(i - 1) == 46
+        let end = i + 6
+        if before && (end == s.len || (s.byte(end) & 128 != 0) || !word(s[t3.cut.from(s, end, end + 1)..t3.cut.at(s, end + 1)], true) || s.byte(end) == 45 || s.byte(end) == 46) { return true }
+        from = end
+    }
+    false
+}
+
+pub fn viewer(at: t3.trackers.At) -> str needs { t3.World } fails { t3.trackers.Failed } { ask(at, "getViewer", t3.issues_queries.ISSUE_VIEWER, "")?.str("viewer.login") }
+
+/// Quoted, so nothing in it can start a qualifier of its own.
+priv fn term(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+priv fn search(at: t3.trackers.At, f: t3.trackers.Filter) -> str {
+    let q = "is:issue repo:${at.scope.trim()}"
+    if f.state != "all" { q.push(" is:${f.state}") }
+    match f.involvement { "assigned" => q.push(" assignee:${f.viewer}"), "authored" => q.push(" author:${f.viewer}"), "mentioned" => q.push(" mentions:${f.viewer}"), _ => {} }
+    for l in f.labels { q.push(" label:${term(l)}") }
+    if f.assignee is .Some(a) { q.push(" assignee:${term(a)}") }
+    q.push(" sort:${f.sort}-desc")
+    for w in f.query.split_whitespace() { q.push(" ${term(w)}") }
+    q
+}
+
+pub fn list(at: t3.trackers.At, f: t3.trackers.Filter) -> t3.trackers.Page needs { t3.World } fails { t3.trackers.Failed } {
+    let _ = repository(at, "listIssues")?
+    let rows = if f.limit < 1 { 1 } else if f.limit > 100 { 100 } else { f.limit }
+    let cursor = if f.cursor != "" { ",\"cursor\":${t3.q(f.cursor)}" } else { "" }
+    let (v, _) = with_status(at, "listIssues", t3.issues_queries.ISSUE_SEARCH_WITH_STATUS, t3.issues_queries.ISSUE_SEARCH, "\"q\":${t3.q(search(at, f))}$cursor,\"rows\":$rows")?
+    let found = v.get("search")
+    let out = t3.trackers.Page { next: if found.bool("pageInfo.hasNextPage") { found.str("pageInfo.endCursor") } else { "" } }
+    let nodes = found.get("nodes")
+    for i in 0..nodes.len() {
+        let n = nodes.item(i)
+        if n.str("__typename") == "Issue" { out.items.push(t3.trackers.Item { json: summary(n), created: n.str("createdAt"), updated: n.str("updatedAt") }) }
+    }
+    out
+}
+
+pub fn detail(at: t3.trackers.At, key: str) -> t3.trackers.Detail needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "getIssue"
+    let it = issue(at, key, op)?
+    let (v, asked) = with_status(at, op, t3.issues_queries.ISSUE_DETAIL_WITH_STATUS, t3.issues_queries.ISSUE_DETAIL, it.vars())?
+    let raw = v.get("repository.issue")
+    if raw.is_null() { fail missing(at, op) }
+    // Editing replaces labels and assignees, and a closing reference can sit past the first page: finish their pages first.
+    let names = ["labels", "assignees", "closedByPullRequestsReferences"]
+    let pages: Vec<t3.V> = []
+    let nodes: Vec<t3.V> = []
+    for n in names { let p = raw.get(n); pages.push(p.get("pageInfo")); let list = p.get("nodes"); nodes.push(if list.is_null() { t3.js("[]") } else { list }) }
+    let seen: Set<str> = Set.new<str>()
+    while pages.any({ p => p.bool("hasNextPage") }) {
+        let at_page: Vec<str> = []
+        for p in pages { at_page.push(if p.bool("hasNextPage") { p.str("endCursor") } else { "" }) }
+        let stuck = !seen.insert(std.text.join(at_page, " "))
+        for i in 0..3 { if pages[i].bool("hasNextPage") && at_page[i] == "" { stuck = true } }
+        if stuck { fail plain_fail(at, op, "failed", "GitHub did not return complete issue labels, assignees or linked pull requests.") }
+        let more = ask(at, op, t3.issues_queries.ISSUE_COLLECTIONS, "${it.vars()},\"labelsCursor\":${t3.qn(at_page[0])},\"assigneesCursor\":${t3.qn(at_page[1])},\"closingPullRequestsCursor\":${t3.qn(at_page[2])},\"withLabels\":${at_page[0] != ""},\"withAssignees\":${at_page[1] != ""},\"withClosingPullRequests\":${at_page[2] != ""}")?.get("repository.issue")
+        if more.is_null() { fail missing(at, op) }
+        for i in 0..3 {
+            if at_page[i] == "" { continue }
+            let p = more.get(names[i])
+            if p.is_null() { fail plain_fail(at, op, "failed", "GitHub did not return complete ${["issue labels", "issue assignees", "linked pull requests"][i]}.") }
+            pages[i] = p.get("pageInfo")
+            let list = p.get("nodes")
+            let all = nodes[i].clone()
+            for k in 0..list.len() { all.push(list.item(k)) }
+            nodes[i] = all
+        }
+    }
+    let viewer = v.str("viewer.login").trim()
+    let statuses = if asked { statuses_of(v) } else { [] }
+    raw.set("labels", t3.js("{\"nodes\":${nodes[0].json()}}"))
+    raw.set("assignees", t3.js("{\"nodes\":${nodes[1].json()}}"))
+
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kraw(mut b, "viewerPermissions", std.bytes.of_str(permissions(v, raw, asked && statuses.len() > 0)))
+    t3.json.key(mut b, "states")
+    t3.json.arr(mut b)
+    if statuses.len() > 0 { for s in statuses { t3.json.raw(mut b, std.bytes.of_str(planning(s))) } } else { for s in STATES { t3.json.raw(mut b, std.bytes.of_str(state_json(s.0, s.1, s.2))) } }
+    t3.json.end_arr(mut b)
+    word_or_null(mut b, "viewer", viewer)
+    t3.json.kstr(mut b, "body", raw.str("body"))
+    t3.json.kraw(mut b, "reactions", std.bytes.of_str(reactions(raw, viewer)))
+    t3.json.kraw(mut b, "comments", std.bytes.of_str(comments(raw.get("comments.nodes"), viewer)))
+    word_or_null(mut b, "commentsCursor", if raw.bool("comments.pageInfo.hasPreviousPage") { raw.str("comments.pageInfo.startCursor") } else { "" })
+    history(mut b, raw.get("timelineItems.nodes"), nodes[2])
+    t3.json.end_obj(mut b)
+    let tail = std.bytes.Bytes.into_str_lossy(move b)
+    t3.trackers.Detail { head: summary(raw), tail: tail[t3.cut.from(tail, 1, t3.cut.less(tail.len, 1))..t3.cut.at(tail, t3.cut.less(tail.len, 1))].clone(), link: t3.trackers.Link { display: "#${it.number}", title: raw.str("title").trim().clone(), url: raw.str("url") } }
+}
+
+/// Only what a link to an issue shows.
+pub fn link(at: t3.trackers.At, key: str) -> t3.trackers.Link needs { t3.World } fails { t3.trackers.Failed } {
+    let it = issue(at, key, "getIssue")?
+    let v = ask(at, "getIssue", t3.issues_queries.ISSUE_LINK_METADATA, it.vars())?.get("repository.issue")
+    if v.is_null() { fail missing(at, "getIssue") }
+    t3.trackers.Link { display: "#${v.int("number")}", title: v.str("title").trim().clone(), url: v.str("url") }
+}
+
+pub fn comments_before(at: t3.trackers.At, key: str, cursor: str) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let it = issue(at, key, "getComments")?
+    let v = ask(at, "getComments", t3.issues_queries.ISSUE_COMMENTS, "${it.vars()},\"cursor\":${t3.q(cursor)}")?
+    let c = v.get("repository.issue.comments")
+    if v.get("repository.issue").is_null() { fail missing(at, "getComments") }
+    "{\"comments\":${comments(c.get("nodes"), v.str("viewer.login"))},\"nextCursor\":${t3.qn(if c.bool("pageInfo.hasPreviousPage") { c.str("pageInfo.startCursor") } else { "" })}}"
+}
+
+pub fn templates(at: t3.trackers.At) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "listTemplates"
+    let (owner, name) = repository(at, op)?
+    let v = ask(at, op, t3.issues_queries.ISSUE_TEMPLATES, "\"owner\":${t3.q(owner)},\"name\":${t3.q(name)}")?.get("repository")
+    if v.is_null() { fail missing(at, op) }
+    let r = try t3.issue_forms.read(v)
+    match r { .Ok(s) => s, .Err(why) => fail plain_fail(at, op, "failed", why.detail) }
+}
+
+pub fn candidates(at: t3.trackers.At) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "listCandidates"
+    let (owner, name) = repository(at, op)?
+    let v = ask(at, op, t3.issues_queries.ISSUE_CANDIDATES, "\"owner\":${t3.q(owner)},\"name\":${t3.q(name)}")?.get("repository")
+    if v.is_null() { fail missing(at, op) }
+    let labels: Vec<str> = []
+    let ln = v.get("labels.nodes")
+    for i in 0..ln.len() { let l = ln.item(i); if !l.is_null() { labels.push("{\"name\":${t3.q(l.str("name"))},\"color\":${l.get("color").json()},\"description\":${l.get("description").json()}}") } }
+    let people: Vec<str> = []
+    let un = v.get("assignableUsers.nodes")
+    for i in 0..un.len() { let a = actor(un.item(i)); if a != "null" { people.push("${a[0..t3.cut.at(a, t3.cut.less(a.len, 1))]},\"id\":${t3.q(un.item(i).str("login").trim())}}") } }
+    "{\"labels\":[${std.text.join(labels, ",")}],\"assignees\":[${std.text.join(people, ",")}],\"truncated\":${v.bool("labels.pageInfo.hasNextPage") || v.bool("assignableUsers.pageInfo.hasNextPage")}}"
+}
+
+priv fn send(at: t3.trackers.At, op: str, method: http.Method, path: str, body: str) -> t3.V needs { t3.World } fails { t3.trackers.Failed } {
+    let r = try t3.forge.rest(t3.forge.Ask { host: at.host.clone(), repository: at.scope.clone(), method, path: path.clone(), body: body.clone(), interactive: at.interactive })
+    match move r { .Ok(a) => t3.js_bytes(a.body.view_of()), .Err(e) => fail refused(at, op, e) }
+}
+
+/// The new issue as `{key, displayKey, url}`.
+pub fn create(at: t3.trackers.At, title: str, body: str, labels: t3.V, assignees: t3.V) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let (owner, name) = repository(at, "create")?
+    let more = "${if labels.is_null() { "" } else { ",\"labels\":${labels.json()}" }}${if assignees.is_null() { "" } else { ",\"assignees\":${assignees.json()}" }}"
+    let v = send(at, "create", .Post, "/repos/$owner/$name/issues", "{\"title\":${t3.q(title)},\"body\":${t3.q(body)}$more}")?
+    let n = v.int("number")
+    if n == 0 || v.str("html_url").trim() == "" { fail plain_fail(at, "create", "failed", "GitHub returned an unreadable create response.") }
+    "{\"key\":\"$n\",\"displayKey\":\"#$n\",\"url\":${t3.q(v.str("html_url").trim())}}"
+}
+
+/// REST issue paths also take pull requests: make sure it is an issue before writing.
+priv fn real(at: t3.trackers.At, key: str, op: str) -> (Issue, t3.V) needs { t3.World } fails { t3.trackers.Failed } {
+    let it = issue(at, key, op)?
+    let v = ask(at, op, t3.issues_queries.ISSUE_NODE_ID, it.vars())?.get("repository.issue")
+    if v.is_null() { fail missing(at, op) }
+    (it, v)
+}
+
+pub fn comment(at: t3.trackers.At, key: str, body: str) needs { t3.World } fails { t3.trackers.Failed } {
+    let (it, _) = real(at, key, "comment")?
+    let _ = send(at, "comment", .Post, "${it.path()}/comments", "{\"body\":${t3.q(body)}}")?
+}
+
+/// `change` holds any of `title`, `body`, `labels` and `assignees`.
+pub fn update(at: t3.trackers.At, key: str, change: t3.V) needs { t3.World } fails { t3.trackers.Failed } {
+    let (it, _) = real(at, key, "update")?
+    let v = send(at, "update", .Patch, it.path(), change.json())?
+    // Without triage access GitHub drops labels and assignees and still answers with success.
+    let readable = v.get("labels").raw.is_array() && v.get("assignees").raw.is_array()
+    if readable && (!applied(change.get("labels"), v.get("labels"), "name") || !applied(change.get("assignees"), v.get("assignees"), "login")) {
+        fail plain_fail(at, "update", "failed", "GitHub did not apply the labels or assignees. Changing them needs triage access to the repository.")
+    }
+}
+
+/// Whether the names asked for are the ones there now, as sets; true when none were asked for.
+priv fn applied(wanted: t3.V, have: t3.V, field: str) -> bool {
+    if wanted.is_null() { return true }
+    let a: Set<str> = Set.new<str>()
+    let b: Set<str> = Set.new<str>()
+    for i in 0..wanted.len() { let _ = a.insert(std.text.lower(wanted.item(i).text().trim())) }
+    for i in 0..have.len() { let x = have.item(i); let _ = b.insert(std.text.lower((if x.text() != "" { x.text() } else { x.str(field) }).trim())) }
+    if a.len() != b.len() { return false }
+    for x in a.items_view() { if !b.contains(x) { return false } }
+    true
+}
+
+pub fn set_state(at: t3.trackers.At, key: str, to: str) needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "setState"
+    let (it, now) = real(at, key, op)?
+    let statuses: Vec<t3.V> = []
+    if asks_statuses(at) { let (v, _) = with_status(at, op, t3.issues_queries.ISSUE_STATUSES, "", it.vars())?; statuses = statuses_of(v) }
+    let category = ""
+    let reason = ""
+    for s in statuses {
+        if s.str("name") != to { continue }
+        // A duplicate names the original issue, which nothing here does; closing over REST leaves the status to GitHub.
+        if s.str("category.key") != "duplicate" { let _ = ask(at, op, t3.issues_queries.SET_ISSUE_STATUS, "\"issueId\":${t3.q(now.str("id"))},\"statusId\":${t3.q(s.str("id"))}")?; return }
+        let p = t3.js(planning(s))
+        category = p.str("category")
+        reason = p.str("closeReason")
+        break
+    }
+    if category == "" && statuses.len() > 0 { fail plain_fail(at, op, "failed", "This repository has no \"$to\" issue status.") }
+    if category == "" { for s in STATES { if s.1 == to { category = s.0.clone(); reason = s.2.clone() } } }
+    if category == "" { fail plain_fail(at, op, "failed", "A GitHub issue has no \"$to\" state.") }
+    if (try reason.find("-")) is .Ok(i) { reason = "${reason[0..t3.cut.at(reason, i)]}_${reason[t3.cut.at(reason, i + 1)..reason.len]}" }
+    // GitHub ignores the reason unless the state changes, and would answer with success.
+    if reason != "" && now.str("state") == "CLOSED" && std.text.ascii_lower_str(now.str("stateReason")) != reason { fail plain_fail(at, op, "failed", "GitHub cannot change why a closed issue was closed. Reopen it, then close it again.") }
+    let _ = send(at, op, .Patch, it.path(), "{\"state\":${t3.q(category)}${if reason != "" { ",\"state_reason\":${t3.q(reason)}" } else { "" }}}")?
+}
+
+/// Adds or removes the viewer's reaction on the issue, or on its comment `subject`.
+pub fn react(at: t3.trackers.At, key: str, subject: str, content: str, on: bool) needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "setReaction"
+    let id = subject.clone()
+    if id == "" { let (_, v) = real(at, key, op)?; id = v.str("id") } else {
+        let it = issue(at, key, op)?
+        // Node ids are global: the comment has to belong to this issue.
+        let v = ask(at, op, t3.issues_queries.ISSUE_COMMENT_SCOPE, "${it.vars()},\"commentId\":${t3.q(subject)}")?
+        let own = v.str("repository.issue.id")
+        if own == "" || v.str("node.__typename") != "IssueComment" || v.str("node.issue.id") != own { fail plain_fail(at, op, "failed", "The comment does not belong to the selected issue.") }
+    }
+    let name = ""
+    for (gh, ours) in REACTIONS { if ours == content { name = gh.clone() } }
+    let _ = ask(at, op, if on { t3.issues_queries.ADD_REACTION } else { t3.issues_queries.REMOVE_REACTION }, "\"subjectId\":${t3.q(id)},\"content\":${t3.q(name)}")?
+}
+
+// ---- GitHub's answers in our words
+
+/// `category`, name and close reason of what an issue can be moved to in a repository without statuses.
+priv const STATES: [(str, str, str); 4] = [("open", "Open", ""), ("closed", "Completed", "completed"), ("closed", "Not planned", "not-planned"), ("closed", "Duplicate", "duplicate")]
+priv const REACTIONS: [(str, str); 8] = [("THUMBS_UP", "thumbs-up"), ("THUMBS_DOWN", "thumbs-down"), ("LAUGH", "laugh"), ("HOORAY", "hooray"), ("CONFUSED", "confused"), ("HEART", "heart"), ("ROCKET", "rocket"), ("EYES", "eyes")]
+
+priv fn word_or_null(mut b: std.bytes.Bytes, k: str, v: str) { t3.json.kraw(mut b, k, std.bytes.of_str(t3.qn(v))) }
+
+priv fn state_json(category: str, name: str, reason: str) -> str { "{\"category\":${t3.q(category)},\"name\":${t3.q(name)}${if reason != "" { ",\"closeReason\":${t3.q(reason)}" } else { "" }}}" }
+
+/// A status's category decides whether it opens or closes the issue, and why it closed.
+priv fn planning(s: t3.V) -> str {
+    if s.str("category.state") != "CLOSED" { return state_json("open", s.str("name"), "") }
+    let r = s.str("category.stateReason")
+    if r == "REOPENED" { r = "" }
+    if (try r.find("_")) is .Ok(i) { r = "${r[0..t3.cut.at(r, i)]}-${r[t3.cut.at(r, i + 1)..r.len]}" }
+    state_json("closed", s.str("name"), std.text.ascii_lower_str(r))
+}
+priv fn statuses_of(v: t3.V) -> Vec<t3.V> {
+    let out: Vec<t3.V> = []
+    let nodes = v.get("repository.planningStatuses.nodes")
+    for i in 0..nodes.len() { let n = nodes.item(i); if !n.is_null() { out.push(n) } }
+    out
+}
+
+priv fn state(raw: t3.V) -> str {
+    if raw.has("status") { return planning(raw.get("status")) }
+    if raw.str("state").trim() != "CLOSED" { return state_json("open", "Open", "") }
+    match std.text.ascii_lower_str(raw.str("stateReason").trim()) {
+        "completed" => state_json("closed", "Completed", "completed")
+        "not_planned" => state_json("closed", "Not planned", "not-planned")
+        "duplicate" => state_json("closed", "Duplicate", "duplicate")
+        _ => state_json("closed", "Closed", "")
+    }
+}
+
+priv fn actor(v: t3.V) -> str {
+    let login = v.str("login").trim()
+    if login == "" { return "null" }
+    "{\"login\":${t3.q(login)},\"name\":${t3.qn(v.str("name").trim())},\"avatarUrl\":${t3.qn(v.str("avatarUrl").trim())}}"
+}
+
+/// The members every list of issues shares, from `key` to `commentCount`.
+priv fn summary(n: t3.V) -> str {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "key", "${n.int("number")}")
+    t3.json.kstr(mut b, "displayKey", "#${n.int("number")}")
+    t3.json.kstr(mut b, "title", n.str("title").trim())
+    t3.json.kstr(mut b, "url", n.str("url"))
+    t3.json.kraw(mut b, "author", std.bytes.of_str(actor(n.get("author"))))
+    t3.json.kraw(mut b, "state", std.bytes.of_str(state(n)))
+    t3.json.kstr(mut b, "createdAt", n.str("createdAt"))
+    t3.json.kstr(mut b, "updatedAt", n.str("updatedAt"))
+    word_or_null(mut b, "closedAt", n.str("closedAt").trim())
+    t3.json.key(mut b, "assignees")
+    t3.json.arr(mut b)
+    let people = n.get("assignees.nodes")
+    for i in 0..people.len() { let a = actor(people.item(i)); if a != "null" { t3.json.raw(mut b, std.bytes.of_str(a)) } }
+    t3.json.end_arr(mut b)
+    t3.json.key(mut b, "labels")
+    t3.json.arr(mut b)
+    let labels = n.get("labels.nodes")
+    for i in 0..labels.len() {
+        let l = labels.item(i)
+        if l.str("name").trim() != "" { t3.json.raw(mut b, std.bytes.of_str("{\"name\":${t3.q(l.str("name").trim())},\"color\":${t3.qn(l.str("color").trim())}}")) }
+    }
+    t3.json.end_arr(mut b)
+    let count = n.int("comments.totalCount")
+    t3.json.kint(mut b, "commentCount", if count > 0 { count } else { 0 })
+    let s = std.bytes.Bytes.into_str_lossy(move b)
+    s[t3.cut.at(s, 1)..s.len].clone()
+}
+
+/// The viewer counts in `count` but is left out of `actors`, where "You" stands for them.
+priv fn reactions(of: t3.V, viewer: str) -> str {
+    let out: Vec<str> = []
+    let groups = of.get("reactionGroups")
+    for i in 0..groups.len() {
+        let g = groups.item(i)
+        let content = ""
+        for (gh, ours) in REACTIONS { if gh == g.str("content").trim() { content = ours.clone() } }
+        if content == "" { continue }
+        let who: Vec<str> = []
+        let logins: i64 = 0
+        let nodes = g.get("reactors.nodes")
+        for k in 0..nodes.len() {
+            let login = nodes.item(k).str("login").trim()
+            if login == "" { continue }
+            logins += 1
+            if std.text.lower(login) != std.text.lower(viewer) { who.push(t3.q(login)) }
+        }
+        let count = g.int("reactors.totalCount")
+        if logins > count { count = logins }
+        if count > 0 { out.push("{\"content\":${t3.q(content)},\"count\":$count,\"actors\":[${std.text.join(who, ",")}],\"viewerHasReacted\":${g.bool("viewerHasReacted")}}") }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn comments(nodes: t3.V, viewer: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..nodes.len() {
+        let c = nodes.item(i)
+        let id = c.str("id").trim()
+        if id != "" { out.push("{\"id\":${t3.q(id)},\"author\":${actor(c.get("author"))},\"body\":${t3.q(c.str("body"))},\"createdAt\":${t3.q(c.str("createdAt"))},\"url\":${t3.qn(c.str("url").trim())},\"reactions\":${reactions(c, viewer)}}") }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn permissions(v: t3.V, raw: t3.V, statuses: bool) -> str {
+    let triage = ["ADMIN", "MAINTAIN", "WRITE", "TRIAGE"].any({ p => p == std.text.ascii_upper_str(v.str("repository.viewerPermission").trim()) })
+    // Triage may close and reopen an issue it may not edit, so this is not `viewerCanUpdate`.
+    let set = if statuses && raw.has("viewerCanSetStatus") { raw.bool("viewerCanSetStatus") } else if raw.str("state") == "CLOSED" { raw.bool("viewerCanReopen") } else { raw.bool("viewerCanClose") }
+    "{\"setState\":$set,\"comment\":true,\"edit\":${raw.bool("viewerCanUpdate")},\"labels\":$triage,\"assignees\":$triage}"
+}
+
+priv fn pull(n: t3.V, closes: bool) -> str {
+    let state = match std.text.ascii_upper_str(n.str("state").trim()) { "MERGED" => "merged", "CLOSED" => "closed", _ => "open" }
+    "{\"repository\":${t3.q(n.str("repository.nameWithOwner"))},\"number\":${n.int("number")},\"title\":${t3.q(n.str("title").trim())},\"url\":${t3.q(n.str("url"))},\"state\":\"$state\",\"isDraft\":${n.bool("isDraft")},\"closesIssue\":$closes}"
+}
+
+/// `events` and `linkedPullRequests`: closing references lead, and one seen twice keeps the stronger relation.
+priv fn history(mut b: std.bytes.Bytes, items: t3.V, closing: t3.V) {
+    let links: Vec<(str, str)> = []
+    for i in 0..closing.len() {
+        let n = closing.item(i)
+        if n.is_null() { continue }
+        let key = "${std.text.lower(n.str("repository.nameWithOwner"))}#${n.int("number")}"
+        if links.find_index({ l => l.0 == key }) is .Some(k) { links[k] = (key, pull(n, true)) } else { links.push((key, pull(n, true))) }
+    }
+    t3.json.key(mut b, "events")
+    t3.json.arr(mut b)
+    for i in 0..items.len() {
+        let e = items.item(i)
+        let from = e.get("source")
+        let of = from.str("__typename")
+        if of == "PullRequest" {
+            let key = "${std.text.lower(from.str("repository.nameWithOwner"))}#${from.int("number")}"
+            if !links.any({ l => l.0 == key }) { links.push((key, pull(from, false))) }
+        }
+        let detail = ""
+        let reference = ""
+        let kind = match e.str("__typename") {
+            "ClosedEvent" => "closed"
+            "ReopenedEvent" => "reopened"
+            "LabeledEvent" => { detail = e.str("label.name"); "labeled" }
+            "UnlabeledEvent" => { detail = e.str("label.name"); "unlabeled" }
+            "AssignedEvent" => { detail = e.str("assignee.login"); "assigned" }
+            "UnassignedEvent" => { detail = e.str("assignee.login"); "unassigned" }
+            "RenamedTitleEvent" => { detail = e.str("currentTitle"); "renamed" }
+            "CrossReferencedEvent" => {
+                let repo = from.str("repository.nameWithOwner").trim()
+                let n = from.int("number")
+                if (of == "PullRequest" || of == "Issue") && repo != "" && n > 0 {
+                    detail = "$repo#$n"
+                    let url = from.str("url").trim()
+                    if url != "" { reference = "{\"repository\":${t3.q(repo)},\"number\":$n,\"kind\":\"${if of == "PullRequest" { "pull-request" } else { "issue" }}\",\"url\":${t3.q(url)}}" }
+                }
+                "referenced"
+            }
+            _ => ""
+        }
+        if kind == "" || e.str("id").trim() == "" || e.str("createdAt").trim() == "" { continue }
+        t3.json.obj(mut b)
+        t3.json.kstr(mut b, "id", e.str("id").trim())
+        t3.json.kstr(mut b, "kind", kind)
+        t3.json.kraw(mut b, "actor", std.bytes.of_str(actor(e.get("actor"))))
+        t3.json.kstr(mut b, "createdAt", e.str("createdAt").trim())
+        word_or_null(mut b, "detail", detail.trim())
+        if reference != "" { t3.json.kraw(mut b, "reference", std.bytes.of_str(reference)) }
+        t3.json.end_obj(mut b)
+    }
+    t3.json.end_arr(mut b)
+    let all: Vec<str> = []
+    for l in links { all.push(l.1.clone()) }
+    t3.json.kraw(mut b, "linkedPullRequests", std.bytes.of_str("[${std.text.join(all, ",")}]"))
+}

@@ -1,0 +1,209 @@
+/// Cursor Origin's API, with the session of the `origin` command line tool, and that tool itself. The original's `OriginCli`.
+namespace t3.host_origin
+
+priv const HOST: str = "origin.cursor.com"
+priv const API: str = "https://api.cursor.com"
+priv const SIGN_IN: str = "Cursor Origin CLI is not signed in. Run `origin auth login` and retry."
+priv const MINUTES: i64 = 300_000
+
+priv fn bad(detail: str, kind: str = "failed", status: i64 = 0) -> t3.forge.Failed { t3.forge.Failed { tag: "OriginCliError", host: HOST, kind: kind.clone(), detail: detail.clone(), status } }
+priv fn unreadable() -> t3.forge.Failed { bad("Cursor Origin returned a response this version cannot read.") }
+/// The original names the request it made in the message behind the answer.
+priv fn within(e: t3.forge.Failed, request: str) -> t3.forge.Failed { let f = e.clone(); if f.message == "" { f.message = "Cursor Origin failed in $request: ${e.detail}" }; f }
+
+// The tool.
+
+priv fn ran(cwd: str, args: Vec<str>) -> t3.forge.Ran needs { t3.World } fails { t3.forge.Failed } {
+    let line: Vec<str> = ["origin"]
+    for a in args { line.push(a.clone()) }
+    t3.forge.cli(line, cwd, [("NO_COLOR", "1")], "", 30, 8_000_000) catch { e => fail if e.kind == "missing-tool" { bad("Cursor Origin CLI (`origin`) is required but not available on PATH.", "missing-tool") } else { bad("Cursor Origin CLI could not be run.") } }
+}
+/// What it printed. A `token` it cannot hand over is told in words of ours.
+priv fn origin(cwd: str, args: Vec<str>, token: bool = false) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let r = ran(cwd, args)?
+    if r.code != 0 { fail grumbled(r, token) }
+    r.out
+}
+/// Why it failed, from what it printed.
+priv fn grumbled(r: t3.forge.Ran, token: bool = false) -> t3.forge.Failed {
+    let text = std.text.lower("${r.err}\n${r.out}")
+    if ["not authenticated", "not logged in", "not signed in", "origin auth login", "unauthenticated", "unauthorized"].any({ w => text.contains(w) }) { return bad(SIGN_IN, "unauthenticated") }
+    let kind = if ["rate limit", "rate-limit", "rate_limit", "ratelimit", "too many requests"].any({ w => text.contains(w) }) || t3.acp_probe.word(text, "429") { "rate-limited" } else if t3.acp_probe.word(text, "not found") || t3.acp_probe.word(text, "not_found") { "not-found" } else { "failed" }
+    if token { return bad("Cursor Origin CLI could not hand over a session token. Check `origin auth status`.", kind) }
+    let first = ""
+    for l in r.err.split("\n") { if l.trim() != "" { first = l.trim().clone(); break } }
+    if first.starts_with("Error:") { first = first[t3.cut.at(first, 6)..first.len].trim_start().clone() }
+    bad(said(r.out) ?? if first == "" { "Cursor Origin CLI command failed." } else { first }, kind)
+}
+/// The words of an error's JSON.
+priv fn said(text: str) -> Option<str> {
+    let v = t3.js(text)
+    for at in ["message", "error", "error.message"] { if v.get(at).raw.as_str() is .Some(s) { return .Some(s.clone()) } }
+    .None
+}
+
+// The session.
+
+priv const TOKEN: str = "origin:token"
+priv const VIEWER: str = "origin:viewer"
+
+/// The session's token: held for some minutes or until it is refused, and that there is none for a few seconds. One caller asks the tool for all. Never log or store it.
+priv fn token(cwd: str) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let v = t3.forge.kept(TOKEN, "", 1, { v => if v.str("token") == "" { 10_000 } else { MINUTES } }, { _ =>
+        let r = try origin(cwd, ["auth", "token"], true)
+        .Ok(match r { .Ok(s) => t3.js("{\"token\":${t3.q(s.trim())}}"), .Err(e) => t3.js("{\"failed\":${t3.github.packed(e)}}") })
+    })?
+    if v.has("failed") { fail within(t3.github.unpacked(v.get("failed")), "authToken") }
+    if v.str("token") == "" { fail within(bad(SIGN_IN, "unauthenticated"), "authToken") }
+    v.str("token")
+}
+/// A late refusal of an old token leaves a newer one alone.
+priv fn forget(refused: str) needs { t3.World } {
+    t3.github.hold("$TOKEN\t")
+    if t3.forge.peek(TOKEN, "") is .Some(v) { if v.str("token") == refused { t3.forge.drop_group(TOKEN); t3.forge.drop_group(VIEWER); let _ = t3.memory.Memory.add("origin:session", 1) } }
+    t3.github.let_go("$TOKEN\t")
+}
+
+/// Who is signed in, by the tool's word: `{authenticated, tokenValid?, account?}`; `None` when it printed something else.
+priv fn status_of(text: str) -> Option<t3.V> { let v = t3.js(text); if v.get("authenticated").raw.is_bool() { .Some(v) } else { .None } }
+priv fn signed_in(v: t3.V) -> bool { v.bool("authenticated") && (!v.has("tokenValid") || v.bool("tokenValid")) }
+
+/// The account's address, held for some minutes. The token and the pictures the first list needs are fetched meanwhile, as the tool takes most of a second.
+priv fn viewer(cwd: str) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let v = t3.forge.kept(VIEWER, "", 1, { _ => MINUTES }, { _ => try account(cwd) }) catch { e => fail within(e, "viewer") }
+    v.text()
+}
+priv fn account(cwd: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    scope {
+        let warm = fork { let _ = try token(cwd) }
+        let seen = fork { if remote_path(t3.source.at(cwd)) is .Some(r) { first_pictures(cwd, ["pr", "list", "-R", r, "-s", "all", "-L", "100", "--json", "author"]) } }
+        let read = try {
+            let who = ""
+            // A token refused in the meantime takes this answer with it.
+            for turn in 0..3 {
+                if turn == 2 { fail bad("The Cursor Origin session changed. Retry the request.") }
+                let session = t3.memory.Memory.add("origin:session", 0)
+                let r = ran(cwd, ["auth", "status", "--json"]) catch { e => fail within(e, "authStatus") }
+                let v = status_of(r.out) ?? fail within(if r.code != 0 { grumbled(r) } else { bad("Cursor Origin returned an unreadable auth status.") }, "authStatus")
+                if t3.memory.Memory.add("origin:session", 0) != session { continue }
+                who = if signed_in(v) { t3.github.trimmed(v, "account.email") } else { "" }
+                if who == "" { fail bad(SIGN_IN, "unauthenticated") }
+                break
+            }
+            t3.js_str(who)
+        }
+        std.tasks.Task.join_ok(move warm)
+        std.tasks.Task.join_ok(move seen)
+        read?
+    }
+}
+
+/// The user's own namespace, which owns their repositories.
+priv fn namespace_of(cwd: str) -> str needs { t3.World } fails { t3.forge.Failed } {
+    for n in t3.github.items_of((api(cwd, .Get, "/v1/origin/namespaces") catch { e => fail within(e, "personalNamespace") }).get("namespaces")) { if n.str("namespace.type") == "user" && n.str("namespace.slug") != "" { return n.str("namespace.slug") } }
+    fail within(bad("This Cursor account has no Origin namespace. Claim one at cursor.com/codebase.", "not-found"), "personalNamespace")
+}
+
+// Requests.
+
+/// One request, and its answer's JSON. A token that is refused may have been replaced by a new sign-in, so it is read once more.
+priv fn api(cwd: str, method: http.Method, to: str, body: str = "") -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let held = token(cwd)?
+    let a = send(method, to, body, held)?
+    if a.status == 401 { forget(held); a = send(method, to, body, token(cwd)?)? }
+    let text = std.text.from_utf8_lossy(a.body.view_of())
+    if a.status < 200 || a.status > 299 { fail refused(a.status.to_i64(), text, a.headers) }
+    if text.trim() == "" { return t3.js("{}") }
+    let v = t3.js(text)
+    if v.is_null() { fail unreadable() }
+    v
+}
+priv fn send(method: http.Method, to: str, body: str, held: str) -> t3.web.Answer needs { t3.World } fails { t3.forge.Failed } {
+    let kind: Vec<(str, str)> = [("Accept", "application/json")]
+    if body != "" { kind.push(("Content-Type", "application/json")) }
+    t3.forge.fetch(t3.forge.Sent { method, url: "$API$to", headers: kind, secrets: [("Authorization", "Bearer $held")], body: body.clone(), max: 8_000_000, unreached: bad("Could not reach Cursor Origin.") }) catch { e => fail if e.tag == "TooLarge" { bad("Cursor Origin sent a response too large to read.") } else { e } }
+}
+priv fn refused(status: i64, text: str, h: http.ClientHeaders) -> t3.forge.Failed needs { t3.World } {
+    match status {
+        401 => bad(SIGN_IN, "unauthenticated", 401)
+        429 => { let e = bad("Cursor Origin API rate limit exceeded.", "rate-limited", 429); e.retry_at = t3.forge.retry_at(h, t3.core.now_ms()); e }
+        _ => bad(said(text) ?? "Cursor Origin request failed (HTTP $status).", if status == 404 { "not-found" } else { "failed" }, status)
+    }
+}
+
+/// Every page of a list, ten at most, and whether more follow. An item without one of the texts in `must` makes the answer unreadable.
+priv fn pages(cwd: str, to: str, field: str, must: Vec<str>) -> (Vec<t3.V>, bool) needs { t3.World } fails { t3.forge.Failed } {
+    let (all, seen, next): (Vec<t3.V>, Vec<str>, str) = ([], [], "")
+    for _ in 0..10 {
+        let v = api(cwd, .Get, "$to?pageSize=100${if next == "" { "" } else { "&pageToken=${t3.media.form(next)}" }}")?
+        for x in t3.github.items_of(v.get(field)) { if must.any({ m => !is_text(x, m) }) { fail unreadable() }; all.push(x.clone()) }
+        next = v.str("nextPageToken")
+        if next == "" { return (all, false) }
+        // A page seen before would only bring the same again.
+        if seen.contains(next) { break }
+        seen.push(next.clone())
+    }
+    (all, true)
+}
+
+priv fn is_text(v: t3.V, path: str) -> bool { v.get(path).raw.as_str() is .Some(_) }
+/// A whole number, which the API writes as text too; 0 without one.
+priv fn count(v: t3.V, path: str) -> i64 { let x = v.get(path); if x.raw.is_number() { x.raw.as_i64() ?? 0 } else { std.text.parse_i64(x.text()) ?? 0 } }
+
+/// Where a repository is below the API's root.
+priv fn path_to(repository: str) -> str { let p: Vec<str> = []; for x in std.text.split(repository, "/") { p.push(t3.media.component(x)) }; "/v1/origin/repos/${std.text.join(p, "/")}" }
+/// The repository a remote names, `None` on another host.
+priv fn remote_path(a: t3.source.At) -> Option<str> { let (host, path) = t3.pulls.split_url(a.url); if host == HOST && path != "" { .Some(path) } else { .None } }
+
+// Pictures: only the tool's answers carry them, by the id of who acted.
+
+priv const PICTURES: str = "origin:picture"
+
+priv fn id_of(actor: t3.V) -> str { for k in ["user.id", "app.id", "serviceAccount.id"] { let s = t3.github.trimmed(actor, k); if s != "" { return s } }; "" }
+priv fn picture(id: str) -> Option<str> needs { t3.World } { if id == "" { .None } else if t3.forge.peek(PICTURES, id) is .Some(v) { .Some(v.text()) } else { .None } }
+
+/// Before anything is known: one answer of the tool with many people in it, asked for once. Without it a page shows initials.
+priv fn first_pictures(cwd: str, args: Vec<str>) needs { t3.World } {
+    if t3.memory.Memory.keys("$PICTURES\t").len() > 0 { return }
+    t3.github.hold(PICTURES)
+    if t3.memory.Memory.keys("$PICTURES\t").len() == 0 { look(cwd, args) }
+    t3.github.let_go(PICTURES)
+}
+/// Makes sure that the pictures of all these are known, or that there is none.
+priv fn pictures(cwd: str, actors: Vec<t3.V>, args: Vec<str>) needs { t3.World } {
+    if actors.all({ a => id_of(a) == "" || picture(id_of(a)) is .Some(_) }) { return }
+    t3.github.hold(PICTURES)
+    let missing: Vec<str> = []
+    for a in actors { let id = id_of(a); if id != "" && picture(id) is .None { missing.push(id) } }
+    if missing.len() > 0 && look(cwd, args) { for id in missing { if picture(id) is .None { t3.github.note("$PICTURES\t$id", 86_400_000, t3.js_str(""), 4096) } } }
+    t3.github.let_go(PICTURES)
+}
+priv fn look(cwd: str, args: Vec<str>) -> bool needs { t3.World } {
+    let r = try origin(cwd, args)
+    let v = if r is .Ok(text) { t3.js(text) } else { return false }
+    if v.is_null() { return false }
+    gather(v)
+    true
+}
+priv fn gather(v: t3.V) needs { t3.World } {
+    if is_text(v, "id") && is_text(v, "avatarUrl") { t3.github.note("$PICTURES\t${v.str("id")}", 86_400_000, t3.js_str(t3.github.trimmed(v, "avatarUrl")), 4096) }
+    if v.raw.is_array() { for x in t3.github.items_of(v) { gather(x) } } else if v.raw.is_object() { for k in v.keys() { gather(v.get_key(k)) } }
+}
+
+/// This host's entry of `server.discoverSourceControl`. The account is the name its repositories go under, not the address the tool tells.
+pub fn discover() -> t3.V needs { t3.World } {
+    let t = t3.discovery.Tool { kind: KIND, label: "Cursor Origin", program: "origin", args: ["--version"], auth: ["auth", "status", "--json"], hint: "Install the Origin CLI with `curl -fsSL https://downloads.cursor.com/origin/install.sh | sh`, then run `origin auth login`." }
+    t3.discovery.tool(t, { _, out, _ =>
+        let v = status_of(out) ?? return t3.discovery.auth("unknown", "", "", "")
+        if !signed_in(v) { return t3.discovery.auth("unauthenticated", "", "", "Run `origin auth login` to sign in to Cursor Origin.") }
+        t3.discovery.auth("authenticated", namespace_of(t3.core.Cfg.get().cwd) catch { _ => "" }, HOST, "")
+    })
+}
+
+priv fn heard(err: str, out: str) -> t3.forge.Failed { grumbled(t3.forge.Ran { code: 1, out: out.clone(), err: err.clone() }) }
+test "what the tool says when it fails" {
+    assert heard("Error: You are not logged in.", "").kind == "unauthenticated" && heard("", "").detail == "Cursor Origin CLI command failed."
+    let gone = heard("\n  Error: no such pull request\n", "{\"error\":{\"message\":\"pull request not found\"}}")
+    assert gone.kind == "not-found" && gone.detail == "pull request not found"
+    assert heard("Error:  HTTP 429", "").kind == "rate-limited" && heard("Error:  HTTP 429", "").detail == "HTTP 429" && heard("error: no", "").detail == "error: no" && heard("port 14290", "").kind == "failed"
+}

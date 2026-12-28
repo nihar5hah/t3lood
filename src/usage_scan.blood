@@ -1,0 +1,544 @@
+/// Finds the session files of agents, reads what is new in them, and keeps what every file said in a database of its own, so
+/// that the next look only reads what changed: `usage/usageTranscriptReader.ts` and `usageScanCache.ts`.
+namespace t3.usage_scan
+
+/// A place where an agent keeps its history, and what came of reading it.
+pub struct Dir {
+    provider: str,
+    dir: str,
+    volume: str = "",
+    /// Folders that count as this one; the first must be there for the history to be whole.
+    roots: Vec<str>,
+    /// The only file name to read, "" for every session file.
+    only: str = "",
+    host: str = "",
+    /// What went wrong, "" when nothing did.
+    message: str = "",
+    /// `partial`, or "" when all was read.
+    status: str = "",
+    /// No folder to read.
+    none: bool = false,
+    /// Read by session files, so it can be answered from what is kept.
+    lines: bool = true,
+    refreshing: bool = false,
+    files: Vec<File> = [],
+}
+/// What one file said.
+pub struct File {
+    path: str,
+    all: Vec<t3.usage_records.Rec>,
+    /// When its broken records are from.
+    bad: Vec<f64>,
+    /// It ends in an unfinished line, so its numbers can still change.
+    open: bool = false,
+}
+
+// ---- the database ----
+
+const TABLES: str = """
+    pragma journal_mode = wal;
+    pragma synchronous = normal;
+    create table if not exists files(provider text not null, path text not null, size integer not null, mtime integer not null,
+        seq integer not null, inode text not null, at integer not null, guard text not null, first real, last real, keyed integer not null, unsure integer not null,
+        bad text not null, state text not null, tail text not null, recs text not null, primary key(provider, path));
+    create table if not exists stores(provider text not null, path text not null, stamp text not null, since real not null, note text not null, data text not null, primary key(provider, path));
+    create table if not exists found(provider text not null, dir text not null, n integer not null, path text not null, recs text not null, primary key(provider, dir, n));
+    create table if not exists messages(path text not null, kind text not null, row integer not null, id text not null, updated text not null, size integer not null, rec text not null, primary key(path, kind, row)) without rowid;
+    create table if not exists facts(name text primary key, value text not null) without rowid;
+    """
+
+pub fn open() -> t3.sqlite.Db needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.sqlite.Db.open("${t3.core.Cfg.get().state}/usage-cache.sqlite", false)?
+    db.script(TABLES)?
+    db
+}
+/// Drops a database that is damaged.
+pub fn forget() needs { t3.World } { for end in ["", "-wal", "-shm"] { let _ = try std.sys.Fs.remove("${t3.core.Cfg.get().state}/usage-cache.sqlite$end") } }
+pub fn fact(db: t3.sqlite.Db, name: str) -> Option<str> needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.text(db, "select value from facts where name = ?", [.Text(name.clone())])? }
+pub fn note(db: t3.sqlite.Db, name: str, value: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = db.exec("insert into facts values (?1, ?2) on conflict(name) do update set value = ?2 where value <> ?2", [.Text(name.clone()), .Text(value.clone())])?
+}
+/// Changes whenever kept usage does.
+pub fn version(db: t3.sqlite.Db) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } { std.text.parse_i64(fact(db, "version")? ?? "0") ?? 0 }
+pub fn changed(db: t3.sqlite.Db) needs { t3.World } fails { t3.sqlite.SqlError } { note(db, "version", "${version(db)? + 1}")? }
+
+// ---- walking ----
+
+priv struct Seen { path: str, size: u64, mtime: i64, inode: str }
+priv struct Walk {
+    walked: Vec<str>,
+    files: Vec<Seen>,
+    links: Vec<str>,
+    been: Set<str>,
+    failed: u64 = 0,
+}
+
+priv fn missing(e: std.sys.IoError) -> bool { e.kind is .NotFound }
+
+/// Lists a folder's session files in the order the original meets them: names by their bytes, a folder's files in its place.
+priv fn Walk.folder(mut w: Walk, dir: str, real: str, only: str, since: f64) needs { t3.World } {
+    if w.been.contains(real) { return }
+    let _ = w.been.insert(real.clone())
+    let list = std.sys.Fs.list(dir) catch { _ => { w.failed += 1; return } }
+    list.sort_by { a, b => a.name.cmp(b.name) }
+    for e in list {
+        let child = "$dir/${e.name}"
+        if e.kind is .Dir { w.folder(child, "$real/${e.name}", only, since); continue }
+        if if only.len > 0 { e.name == only } else { e.name.ends_with(".jsonl") || e.name.ends_with(".jsonl.zst") } {
+            w.walked.push(child.clone())
+            let s = t3.paths.stat(child) catch { x => { if !missing(x) { w.failed += 1 }; continue } }
+            if s.kind is .File && s.modified.ns.to_f64() / 1.0e6 >= since { w.files.push(Seen { path: child, size: s.len, mtime: s.modified.ns, inode: "${s.dev}:${s.inode}" }) }
+            continue
+        }
+        if e.kind is .Symlink {
+            let s = t3.paths.stat(child) catch { x => { if !missing(x) { w.failed += 1 }; continue } }
+            if s.kind is .Dir { w.links.push(child) }
+        }
+    }
+}
+/// A linked folder is walked after the others, so the same one of its names is always the one that is read.
+priv fn walk(roots: Vec<str>, only: str, since: f64) -> Walk needs { t3.World } {
+    let w = Walk { walked: [], files: [], links: [], been: Set.new<str>() }
+    let left = roots.clone()
+    while left.len() > 0 {
+        for dir in std.mem.take(mut left) {
+            let real = std.sys.Fs.resolve(dir) catch { _ => { w.failed += 1; continue } }
+            w.folder(dir, real, only, since)
+        }
+        left = std.mem.take(mut w.links)
+    }
+    w
+}
+
+// ---- reading ----
+
+const PIECE: u64 = 4_194_304
+const GUARD: u64 = 64
+
+priv struct Kept { size: i64, inode: str, at: u64, guard: str, state: str, tail: str, recs: str }
+priv struct Work { seen: Seen, provider: str, kept: Option<Kept> }
+priv struct Read { all: Vec<t3.usage_records.Rec>, tail: Vec<t3.usage_records.Rec>, bad: Vec<f64>, state: str, at: u64, guard: str }
+
+priv fn guard(fd: std.os.Fd, at: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = std.num.min(at, GUARD)
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, at - n, n, mut b)?
+    if b.len() < n { return "" }
+    std.enc.base64_str(std.crypto.sha256(b.view_of()), .UrlNoPad)
+}
+
+/// Feeds whole lines to the reader and keeps the rest in `rest`; returns how many bytes were lines.
+priv fn feed(provider: str, mut rest: std.bytes.Bytes, mut s: t3.usage_formats.State, mut out: Vec<t3.usage_records.Rec>) -> u64 needs { std.sys.Clock } {
+    let b = rest.view_of()
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(b, from, b.len, '\n')
+        if end >= b.len { break }
+        t3.usage_formats.line(provider, b[from..end], mut s, mut out)
+        from = end + 1
+    }
+    if from > 0 {
+        let left = std.bytes.Bytes.with_capacity(PIECE + b.len - from)
+        left.push_bytes(b[from..b.len])
+        rest = left
+    }
+    from
+}
+
+priv fn read(w: Work) -> Option<Read> needs { t3.World } {
+    let done: Option<Read> = try read_file(w)
+    done
+}
+priv fn read_file(w: Work) -> Read needs { t3.World } fails { std.sys.IoError, std.compress.zstd.Error } {
+    let packed = w.seen.path.ends_with(".zst")
+    let fd = std.sys.Fs.open(w.seen.path, .Read)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let s = t3.usage_formats.State.new()
+    let all: Vec<t3.usage_records.Rec> = []
+    let at: u64 = 0
+    // Only a file that grew goes on where it stopped; any other change means it was written again.
+    if w.kept is .Some(k) {
+        if !packed && w.seen.size.to_i64() > k.size && k.at > 0 && k.inode == w.seen.inode && k.guard.len > 0 {
+            if guard(fd, k.at)? == k.guard {
+                s = t3.usage_formats.State.unpack(w.provider, k.state)
+                all = t3.usage_records.unpack(std.bytes.of_str(k.recs))
+                at = k.at
+            }
+        }
+    }
+    let resumed = at > 0
+    let base = all.len()
+    let rest = std.bytes.Bytes.with_capacity(std.num.min(PIECE, w.seen.size + 1))
+    if packed {
+        // ponytail: an archive is unpacked in memory; feed a `Decoder` piece by piece if one ever outgrows it.
+        let raw = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(w.seen.path, mut raw)?
+        if raw.len() == 0 { fail std.compress.zstd.Error.Truncated }
+        rest.push_bytes(std.compress.zstd.decompress(raw.view_of(), 4_294_967_296)?)
+        let _ = feed(w.provider, mut rest, mut s, mut all)
+    } else {
+        let from = at
+        loop {
+            if std.sys.Fs.read_at(fd, from, PIECE, mut rest)? == 0 { break }
+            from = at + rest.len()
+            at += feed(w.provider, mut rest, mut s, mut all)
+        }
+    }
+    let state = s.pack(w.provider)
+    let tail: Vec<t3.usage_records.Rec> = []
+    if rest.len() > 0 {
+        // An unfinished line is counted, and read again once it is whole.
+        s = t3.usage_formats.State.unpack(w.provider, state)
+        t3.usage_formats.line(w.provider, rest.view_of(), mut s, mut tail)
+    }
+    let kept = if w.kept is .Some(k) { t3.usage_records.unpack(std.bytes.of_str(k.tail)) } else { [] }
+    if resumed {
+        for i in 0..kept.len() {
+            let to = base + i
+            if to < all.len() { settle(mut all[to], kept[i]) } else if to - all.len() < tail.len() { settle(mut tail[to - all.len()], kept[i]) }
+        }
+    } else if w.kept is .Some(k) {
+        // Read whole again: a request whose tier was found out keeps it, as what told it can be gone.
+        let known = Map.new<str, Vec<t3.usage_records.Rec>>()
+        for r in t3.usage_records.unpack(std.bytes.of_str(k.recs)) { recall(mut known, r) }
+        for r in kept { recall(mut known, r) }
+        for i in 0..all.len() { remind(mut known, mut all[i]) }
+        for i in 0..tail.len() { remind(mut known, mut tail[i]) }
+    }
+    Read { all: t3.usage_records.dedupe(all), tail, bad: s.codex.bad.clone(), state: if packed { "" } else { state }, at: if packed { 0 } else { at }, guard: if packed || at == 0 { "" } else { guard(fd, at)? } }
+}
+priv fn settle(mut r: t3.usage_records.Rec, known: t3.usage_records.Rec) {
+    if r.turn.len > 0 && known.turn.len == 0 && t3.usage_records.identity(r) == t3.usage_records.identity(known) { r.turn = ""; r.speed = known.speed }
+}
+priv fn recall(mut known: Map<str, Vec<t3.usage_records.Rec>>, r: t3.usage_records.Rec) {
+    let key = t3.usage_records.identity(r)
+    let list = known.lookup(key) ?? []
+    list.push(r.clone())
+    let _ = known.insert(key, list)
+}
+priv fn remind(mut known: Map<str, Vec<t3.usage_records.Rec>>, mut r: t3.usage_records.Rec) {
+    if r.turn.len == 0 { return }
+    let key = t3.usage_records.identity(r)
+    let list = known.lookup(key) ?? return
+    if list.len() == 0 { return }
+    if (try list.remove(0)) is .Ok(first) { settle(mut r, first) }
+    let _ = known.insert(key, list)
+}
+
+// ---- a place as a whole ----
+
+pub fn within(path: str, dir: str) -> bool { path == dir || (path.len > dir.len && path.starts_with(dir) && (path.byte(dir.len) == '/' || dir == "/")) }
+priv fn Dir.holds(d: Dir, path: str) -> bool {
+    for r in d.roots { if within(path, r) { return true } }
+    false
+}
+/// Whether none of its folders is there.
+pub fn Dir.gone(d: Dir) -> bool needs { t3.World } {
+    for r in d.roots { if there(r) { return false } }
+    true
+}
+/// A file with requests whose service tier is not known yet.
+pub struct Unsure { path: str, all: Vec<t3.usage_records.Rec>, tail: Vec<t3.usage_records.Rec> }
+pub fn Dir.unsure(d: Dir, db: t3.sqlite.Db, since: f64) -> Vec<Unsure> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<Unsure> = []
+    let st = db.prepare("select path, tail, recs from files where provider = ? and unsure = 1 and mtime >= ? and last >= ?")?
+    defer st.finish()
+    st.bind_all([.Text(d.provider.clone()), .Int((since * 1.0e6).to_i64()), .Real(since)])?
+    while st.step()? { let path = st.text(0); if d.holds(path) { out.push(Unsure { path, tail: t3.usage_records.unpack(std.bytes.of_str(st.text(1))), all: t3.usage_records.unpack(std.bytes.of_str(st.text(2))) }) } }
+    out
+}
+/// Whether anything of this place is kept from `cutoff` on.
+pub fn Dir.keeps(d: Dir, db: t3.sqlite.Db, cutoff: f64) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let st = db.prepare("select path from files where provider = ? and mtime >= ? and (bad <> '' or last >= first)")?
+    defer st.finish()
+    st.bind_all([.Text(d.provider.clone()), .Int((cutoff * 1.0e6).to_i64())])?
+    while st.step()? { if d.holds(st.text(0)) { return true } }
+    false
+}
+/// Names what was read of a place: the same folder with other archives is another history.
+priv fn Dir.key(d: Dir) -> str {
+    let out = "${d.provider}\n${d.dir}"
+    if d.roots.len() == 1 && d.roots[0] == d.dir { return out }
+    for r in d.roots { out = "$out\n$r" }
+    out
+}
+/// Whether a finished scan has read this place from `since` on.
+pub fn Dir.covered(d: Dir, db: t3.sqlite.Db, since: f64) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let from = fact(db, "covered:${d.key()}")? ?? return false
+    let x = std.num.parse_f64(from) catch { _ => return false }
+    x <= since
+}
+
+/// The newest finished scan of this place that is at most `stale` milliseconds old and reached back to `since`.
+pub fn Dir.fresh(d: Dir, since: f64, now: i64, stale: f64) -> Option<i64> needs { t3.World } {
+    let best: Option<i64> = .None
+    for (at, from) in recent(d.key()) {
+        if from <= since && (now - at).to_f64() <= stale && at > (best ?? -1) { best = .Some(at) }
+    }
+    best
+}
+priv fn recent(key: str) -> Vec<(i64, f64)> needs { t3.World } {
+    let out: Vec<(i64, f64)> = []
+    let raw = t3.memory.Memory.get("usage.fresh:$key") ?? return out
+    let b = raw.view_of()
+    let at = t3.usage_records.At {}
+    while at.i < b.len { let when = t3.usage_records.read(b, mut at).to_i64(); out.push((when, t3.usage_records.read(b, mut at))) }
+    out
+}
+priv fn remember(key: str, all: Vec<(i64, f64)>) needs { t3.World } {
+    let b = std.bytes.Bytes.new()
+    for (at, from) in all { t3.usage_records.num(mut b, at.to_f64()); t3.usage_records.num(mut b, from) }
+    t3.memory.Memory.put("usage.fresh:$key", b.view_of())
+}
+/// A finished scan: later ones can answer from it, and it replaces those that reached less far back.
+priv fn Dir.finished(d: Dir, db: t3.sqlite.Db, since: f64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let key = d.key()
+    if !d.covered(db, since)? { note(db, "covered:$key", t3.tasks_template.float(since))? }
+    let all: Vec<(i64, f64)> = []
+    for (at, from) in recent(key) { if from < since { all.push((at, from)) } }
+    while all.len() > 31 { let _ = try all.remove(0) }
+    all.push((t3.core.now_ms(), since))
+    remember(key, all)
+}
+
+/// Reads what is new in a place, back to `since`. Returns the files that are there now.
+pub fn Dir.scan(mut d: Dir, db: t3.sqlite.Db, since: f64) -> Set<str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let live = Set.new<str>()
+    let roots: Vec<str> = []
+    for r in d.roots { if there(r) { roots.push(r.clone()) } }
+    if roots.len() == 0 { d.none = true; d.finished(db, since)?; return live }
+    let w = walk(roots, d.only, since)
+    let failed = w.failed
+    let work: Vec<Work> = []
+    let known = d.known(db)?
+    for f in w.files {
+        let _ = live.insert(f.path.clone())
+        let same = if known.lookup(f.path) is .Some(k) { k.0 == f.size.to_i64() && k.1 == f.mtime } else { false }
+        if !same { work.push(Work { seen: f.clone(), provider: d.provider.clone(), kept: .None }) }
+    }
+    let at: u64 = 0
+    let news = false
+    while at < work.len() {
+        // As many as are read between two writes.
+        let some: Vec<Work> = []
+        while at < work.len() && some.len() < 128 { some.push(work[at].clone()); at += 1 }
+        for i in 0..some.len() { if known.contains(some[i].seen.path) { some[i].kept = kept(db, d.provider, some[i].seen.path)? } }
+        let got = std.tasks.par_map_dynamic(some, 1, read)
+        db.script("begin immediate")?
+        let saved: Result<(), t3.sqlite.SqlError> = try {
+            for i in 0..got.len() {
+                if got[i] is .Some(r) { save(db, d.provider, some[i].seen, r)?; news = true } else { failed += 1 }
+            }
+        }
+        if saved is .Err(e) { let _ = try db.script("rollback"); fail e }
+        db.script("commit")?
+    }
+    // A packed copy takes the place of the file it was made from.
+    for f in w.files {
+        if !f.path.ends_with(".jsonl.zst") { continue }
+        let from = f.path[0..t3.cut.at(f.path, t3.cut.less(f.path.len, 4))].clone()
+        if known.contains(from) && !live.contains(from) && kept(db, d.provider, f.path)? is .Some(_) {
+            if db.exec("delete from files where provider = ? and path = ?", [.Text(d.provider.clone()), .Text(from)])? > 0 { news = true }
+        }
+    }
+    if d.arrange(db, w.walked)? { news = true }
+    if news { changed(db)? }
+    if failed > 0 {
+        d.status = "partial"
+        d.message = "$failed transcript path(s) could not be read; usage may be incomplete."
+    } else if !there(d.roots[0]) {
+        d.status = "partial"
+        d.message = "Active transcript directory is missing; usage may be incomplete."
+    } else { d.finished(db, since)? }
+    live
+}
+/// A folder that cannot be looked at is there, so that reading it says what is wrong.
+pub fn there(path: str) -> bool needs { t3.World } { let _ = t3.paths.stat(path) catch { e => return !missing(e) }; true }
+
+priv fn Dir.known(d: Dir, db: t3.sqlite.Db) -> Map<str, (i64, i64, i64)> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out = Map.new<str, (i64, i64, i64)>()
+    let st = db.prepare("select path, size, mtime, seq from files where provider = ? order by seq, rowid")?
+    defer st.finish()
+    st.bind_all([.Text(d.provider.clone())])?
+    while st.step()? { let path = st.text(0); if d.holds(path) { let _ = out.insert(path, (st.i64(1), st.i64(2), st.i64(3))) } }
+    out
+}
+priv fn kept(db: t3.sqlite.Db, provider: str, path: str) -> Option<Kept> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let st = db.prepare("select size, inode, at, guard, state, tail, recs from files where provider = ? and path = ?")?
+    defer st.finish()
+    st.bind_all([.Text(provider.clone()), .Text(path.clone())])?
+    if !st.step()? { return .None }
+    .Some(Kept { size: st.i64(0), inode: st.text(1), at: st.i64(2).to_u64(), guard: st.text(3), state: st.text(4), tail: st.text(5), recs: st.text(6) })
+}
+priv fn save(db: t3.sqlite.Db, provider: str, f: Seen, r: Read) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = db.exec("insert into files(provider, path, size, mtime, seq, inode, at, guard, first, last, keyed, unsure, bad, state, tail, recs) values (?1, ?2, ?3, ?4, (select ifnull(max(seq), 0) + 1 from files), ?5, ?6, ?7, 0, 0, 0, 0, ?8, ?9, '', '') on conflict(provider, path) do update set size = ?3, mtime = ?4, inode = ?5, at = ?6, guard = ?7, bad = ?8, state = ?9", [
+        .Text(provider.clone()), .Text(f.path.clone()), .Int(f.size.to_i64()), .Int(f.mtime), .Text(f.inode.clone()), .Int(r.at.to_i64()), .Text(r.guard.clone()), .Text(numbers(r.bad)), .Text(r.state.clone()),
+    ])?
+    keep(db, provider, f.path, r.all, r.tail)?
+}
+/// Keeps what another server read in a file, unless it is known here; if the file is still there the next look reads it whole.
+pub fn adopt(db: t3.sqlite.Db, provider: str, path: str, mtime: i64, bad: Vec<f64>, all: Vec<t3.usage_records.Rec>, tail: Vec<t3.usage_records.Rec>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if kept(db, provider, path)? is .Some(k) { if k.size >= 0 { return } }
+    save(db, provider, Seen { path: path.clone(), size: 0, mtime, inode: "" }, Read { all: all.clone(), tail: tail.clone(), bad: bad.clone(), state: "", at: 0, guard: "" })?
+    let _ = db.exec("update files set size = -1 where provider = ? and path = ?", [.Text(provider.clone()), .Text(path.clone())])?
+}
+/// Stores a file's records, and between when they are.
+pub fn keep(db: t3.sqlite.Db, provider: str, path: str, all: Vec<t3.usage_records.Rec>, tail: Vec<t3.usage_records.Rec>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let first = 1.0e300
+    let last = -1.0e300
+    let keyed = false
+    let unsure = false
+    for part in [all.clone(), tail.clone()] { for r in part { first = std.num.min(first, r.at); last = std.num.max(last, r.at); if r.key.len > 0 { keyed = true }; if r.turn.len > 0 { unsure = true } } }
+    let _ = db.exec("update files set first = ?3, last = ?4, keyed = ?5, tail = ?6, recs = ?7, unsure = ?8 where provider = ?1 and path = ?2", [
+        .Text(provider.clone()), .Text(path.clone()), .Real(first), .Real(last), .Int(if keyed { 1 } else { 0 }), .Text(t3.usage_records.pack(tail)), .Text(t3.usage_records.pack(all)), .Int(if unsure { 1 } else { 0 }),
+    ])?
+}
+pub fn numbers(all: Vec<f64>) -> str {
+    let b = std.bytes.Bytes.new()
+    for x in all { t3.usage_records.num(mut b, x) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+pub fn of_numbers(s: str) -> Vec<f64> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<f64> = []
+    let at = t3.usage_records.At {}
+    while at.i < b.len() { out.push(t3.usage_records.read(b.view_of(), mut at)) }
+    out
+}
+
+/// Files count in the order they were met, then the deleted ones: a request found twice counts where it was found first.
+priv fn Dir.arrange(d: Dir, db: t3.sqlite.Db, walked: Vec<str>) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let have = d.known(db)?
+    let listed = Set.new<str>()
+    let order: Vec<str> = []
+    for p in walked { let _ = listed.insert(p.clone()); if have.contains(p) { order.push(p.clone()) } }
+    for p in have.keys_view() { if !listed.contains(p) { order.push(p.clone()) } }
+    let last: i64 = -1
+    let sorted = true
+    for p in order { if have.lookup(p) is .Some(k) { if k.2 <= last { sorted = false }; last = k.2 } }
+    if sorted { return false }
+    db.script("begin immediate")?
+    for i in 0..order.len() { let _ = db.exec("update files set seq = ? where provider = ? and path = ?", [.Int(i.to_i64()), .Text(d.provider.clone()), .Text(order[i].clone())])? }
+    db.script("commit")?
+    true
+}
+
+/// What is kept of this place from `since` to `until`: the files in `live`, and deleted ones from `retained` on.
+pub fn Dir.load(mut d: Dir, db: t3.sqlite.Db, since: f64, until: f64, retained: f64, live: Set<str>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if d.provider == "cursor" { return }
+    if !d.lines { return d.load_found(db, since)? }
+    let raw: Vec<(str, str, str, str)> = []
+    {
+        let st = db.prepare("select path, mtime, bad, keyed or (last >= ?2 and first <= ?3), case when keyed or (last >= ?2 and first <= ?3) then tail else '' end, case when keyed or (last >= ?2 and first <= ?3) then recs else '' end from files where provider = ?1 and mtime >= ?4 order by seq, rowid")?
+        defer st.finish()
+        st.bind_all([.Text(d.provider.clone()), .Real(since), .Real(until), .Int((since * 1.0e6).to_i64())])?
+        while st.step()? {
+            let path = st.text(0)
+            if !d.holds(path) || (st.i64(1).to_f64() / 1.0e6 < retained && !live.contains(path)) { continue }
+            let bad = st.text(2)
+            if st.i64(3) == 0 && bad.len == 0 { continue }
+            raw.push((path, bad, st.text(4), st.text(5)))
+        }
+    }
+    d.files = std.tasks.par_map_dynamic(raw, 4) { r =>
+        let all = t3.usage_records.unpack(std.bytes.of_str(r.3))
+        let tail = t3.usage_records.unpack(std.bytes.of_str(r.2))
+        let open = tail.len() > 0
+        for x in tail { all.push(x.clone()) }
+        File { path: r.0.clone(), all, bad: of_numbers(r.1), open }
+    }
+}
+
+/// Forgets files last written before `cutoff`.
+pub fn prune(db: t3.sqlite.Db, cutoff: f64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if db.exec("delete from files where mtime < ?", [.Int((cutoff * 1.0e6).to_i64())])? == 0 { return }
+    let text = t3.tasks_template.float(cutoff)
+    let _ = db.exec("update facts set value = ?1 where name like 'covered:%' and cast(value as real) < cast(?1 as real)", [.Text(text)])?
+    for key in t3.memory.Memory.keys("usage.fresh:") {
+        let name = key[t3.cut.at(key, 12)..key.len].clone()
+        let all: Vec<(i64, f64)> = []
+        for (at, from) in recent(name) { all.push((at, std.num.max(from, cutoff))) }
+        remember(name, all)
+    }
+    changed(db)?
+}
+
+// ---- agents that keep no session files ----
+
+/// A database of an agent, as it was last read. `stamp` changes when it does.
+pub struct Store { stamp: str, since: f64 = 0.0, note: str = "", data: str = "" }
+pub fn store(db: t3.sqlite.Db, provider: str, path: str) -> Option<Store> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let st = db.prepare("select stamp, since, note, data from stores where provider = ? and path = ?")?
+    defer st.finish()
+    st.bind_all([.Text(provider.clone()), .Text(path.clone())])?
+    if !st.step()? { return .None }
+    .Some(Store { stamp: st.text(0), since: st.f64(1), note: st.text(2), data: st.text(3) })
+}
+pub fn put_store(db: t3.sqlite.Db, provider: str, path: str, s: Store) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = db.exec("insert or replace into stores values (?, ?, ?, ?, ?, ?)", [.Text(provider.clone()), .Text(path.clone()), .Text(s.stamp.clone()), .Real(s.since), .Text(s.note.clone()), .Text(s.data.clone())])?
+}
+pub fn drop_store(db: t3.sqlite.Db, provider: str, path: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for sql in ["delete from stores where provider = ?1 and path = ?2", "delete from messages where ?1 = 'opencode' and path = ?2"] { let _ = db.exec(sql, [.Text(provider.clone()), .Text(path.clone())])? }
+}
+pub fn stores(db: t3.sqlite.Db, provider: str) -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } { listed(db, "select path from stores where provider = ? order by rowid", [.Text(provider.clone())])? }
+priv fn listed(db: t3.sqlite.Db, sql: str, args: [t3.sqlite.Val]) -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<str> = []
+    let st = db.prepare(sql)?
+    defer st.finish()
+    st.bind_all(args)?
+    while st.step()? { out.push(st.text(0)) }
+    out
+}
+
+/// How far back the last whole look at this place reached.
+pub fn Dir.reach(d: Dir, db: t3.sqlite.Db) -> Option<f64> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let x: Option<f64> = try std.num.parse_f64(fact(db, "covered:${d.key()}")? ?? "")
+    x
+}
+/// Keeps what a look at the place found, a file's name and packed records each. A look that failed answers only itself.
+pub fn Dir.settle(d: Dir, db: t3.sqlite.Db, files: Vec<(str, str)>, since: f64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let old: Vec<(str, str)> = []
+    {
+        let st = db.prepare("select path, recs from found where provider = ? and dir = ? order by n")?
+        defer st.finish()
+        st.bind_all([.Text(d.provider.clone()), .Text(d.dir.clone())])?
+        while st.step()? { old.push((st.text(0), st.text(1))) }
+    }
+    let same = old.len() == files.len()
+    if same { for i in 0..old.len() { if old[i].0 != files[i].0 || old[i].1 != files[i].1 { same = false } } }
+    if !same {
+        db.script("begin immediate")?
+        let saved: Result<(), t3.sqlite.SqlError> = try {
+            let _ = db.exec("delete from found where provider = ? and dir = ?", [.Text(d.provider.clone()), .Text(d.dir.clone())])?
+            for i in 0..files.len() { let _ = db.exec("insert into found values (?, ?, ?, ?, ?)", [.Text(d.provider.clone()), .Text(d.dir.clone()), .Int(i.to_i64()), .Text(files[i].0.clone()), .Text(files[i].1.clone())])? }
+        }
+        if saved is .Err(e) { let _ = try db.script("rollback"); fail e }
+        db.script("commit")?
+        changed(db)?
+    }
+    note(db, "state:${d.key()}", if d.none { "none" } else if d.status.len > 0 { d.status.clone() } else { "ok" })?
+    if d.status.len > 0 { note(db, "covered:${d.key()}", "")?; remember(d.key(), []) } else { d.again(db, since)? }
+}
+/// The same was found once more.
+pub fn Dir.again(d: Dir, db: t3.sqlite.Db, since: f64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    note(db, "covered:${d.key()}", t3.tasks_template.float(since))?
+    remember(d.key(), [(t3.core.now_ms(), since)])
+}
+/// How the last look ended; false when there was none.
+pub fn Dir.recall(mut d: Dir, db: t3.sqlite.Db, words: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let state = fact(db, "state:${d.key()}")? ?? return false
+    d.none = state == "none"
+    if state == "partial" { d.status = state; d.message = words.clone() }
+    true
+}
+priv fn Dir.load_found(mut d: Dir, db: t3.sqlite.Db, since: f64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    d.files = []
+    let st = db.prepare("select path, recs from found where provider = ? and dir = ? order by n")?
+    defer st.finish()
+    st.bind_all([.Text(d.provider.clone()), .Text(d.dir.clone())])?
+    while st.step()? {
+        let all: Vec<t3.usage_records.Rec> = []
+        for r in t3.usage_records.unpack(std.bytes.of_str(st.text(1))) { if r.at >= since { all.push(r.clone()) } }
+        d.files.push(File { path: st.text(0), all, bad: [] })
+    }
+}

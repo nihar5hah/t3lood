@@ -1,0 +1,569 @@
+/// `delegate_task` to a linked environment (`peer/RemoteDelegation.ts`). The task's child is an ordinary
+/// thread there, launched through the link. The thread here keeps the task like a local one, without a
+/// child, and a follower completes it when the thread there ends, so its agent wakes as for a local child.
+namespace t3.peers_delegate
+
+/// How long one look waits there. The link allows less, so in practice a look ends sooner.
+const LOOK_MS: i64 = 600_000
+/// A queued run is looked at again soon to see it start.
+const QUEUED_MS: i64 = 15_000
+const BACKOFF_MOST: u64 = 300_000
+/// Tasks followed at once: each takes two threads of the pool every agent needs.
+/// ponytail: more than this take turns, a look each; follow them all once waits need no thread of their own.
+const FOLLOWED_MOST: u64 = 96
+const NO_REPLY: str = "(The thread in the linked environment ended without a reply.)"
+
+priv fn no(code: str, message: str) -> t3.peers_client.Refused { t3.peers_client.no(code, message) }
+
+/// Sends a command, and says in the log why one was refused.
+priv fn dispatch(c: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    match t3.commands.dispatch(c)? {
+        .Ok(_) => true
+        .Err(e) => { std.sys.Stdio.eprintln("${c.str("type")} refused: ${t3.commands.said(e)}"); false }
+    }
+}
+
+// Handing work over
+
+priv fn limit(parent: str, asked: str, what: str, wider: bool) -> str fails { t3.peers_client.Refused } {
+    if wider { fail no("${what}_mode_escalation_denied", "Child $what mode $asked is broader than parent mode $parent.") }
+    asked.clone()
+}
+
+/// `options` without the agent's own mode, for work that starts where only full access may pick one.
+priv fn tame(options: t3.V, instance: str) -> t3.V needs { t3.World } {
+    let modes: Vec<str> = ["_t3/session-mode"]
+    for m in t3.dom.items(t3.provider_store.one(instance), "models") {
+        for d in t3.dom.items(t3.dom.get(m, "capabilities"), "optionDescriptors") { if t3.dom.text(d, "role") == "mode" { modes.push(t3.dom.text(d, "id")) } }
+    }
+    let out = t3.js("[]")
+    for i in 0..options.len() { if !modes.contains(options.item(i).str("id")) { out.push(options.item(i)) } }
+    out
+}
+
+/// The instance there of the driver the caller named, preferring the one its thread runs on.
+priv fn instance_there(who: t3.tools.Caller, env: str, driver: str, named: str, own: str) -> str needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    let list = t3.peers_client.forward(who, env, "orchestrator_capabilities", t3.js("{}"))?.get("providers")
+    if named.len > 0 {
+        for i in 0..list.len() { let p = list.item(i); if p.str("providerInstanceId") == named && p.str("driverKind") != driver { fail no("invalid_request", "Provider instance $named there uses driver ${p.str("driverKind")}, not $driver.") } }
+        return named.clone()
+    }
+    let first = ""
+    for i in 0..list.len() {
+        let p = list.item(i)
+        if p.str("driverKind") != driver || !p.bool("canRunChildTask") { continue }
+        if p.str("providerInstanceId") == own { return own.clone() }
+        if first.len == 0 { first = p.str("providerInstanceId") }
+    }
+    if first.len == 0 { fail no("provider_unavailable", "No instance of driver $driver there can run a child task. orchestrator_capabilities with this environmentId lists its providers.") }
+    first
+}
+
+/// The project there with this thread's repository.
+priv fn project_there(who: t3.tools.Caller, env: str, project: str) -> str needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    let root = t3.projects.row(project)?.str("workspaceRoot")
+    let key = if root.len > 0 { t3.handoff_send.repository(root) } else { "" }
+    if key.len == 0 { fail no("target_required", "Pass target.projectId: this thread's project has no repository to match there.") }
+    let (ids, names): (Vec<str>, Vec<str>) = ([], [])
+    let at = t3.js("{\"cursor\":0,\"limit\":100}")
+    loop {
+        let page = t3.peers_client.forward(who, env, "t3_project_list", at)?
+        let list = page.get("projects")
+        for i in 0..list.len() {
+            let p = list.item(i)
+            if p.str("repositoryIdentity.canonicalKey") == key { ids.push(p.str("id")); names.push("${p.str("title")} (${p.str("id")})") }
+        }
+        if !page.has("nextCursor") { break }
+        at.set("cursor", page.get("nextCursor"))
+    }
+    if ids.len() == 1 { return ids[0].clone() }
+    fail no("invalid_request", if ids.len() == 0 { "No project there has this repository ($key). Pass target.projectId; t3_project_list with this environmentId lists them. To bring the repository there, use t3_project_clone and then t3_project_create with this environmentId." } else { "Several projects there have this repository: ${std.text.join(names, ", ")}. Pass target.projectId." })
+}
+
+/// Starts `delegate_task` input `i`, whose `target.environmentId` is another environment, and returns
+/// the id of the task it recorded.
+pub fn delegate(who: t3.tools.Caller, i: t3.V) -> str needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    let t = t3.orch.thread(who.thread)?
+    if t.is_null() { fail no("thread_not_found", "The calling thread was not found.") }
+    let run = t3.js_null()
+    for r in t3.orch.all("runs", who.thread)? { if t3.orch.active(r.str("status")) && (run.is_null() || r.int("ordinal") > run.int("ordinal")) { run = r.clone() } }
+    if !run.has("rootNodeId") || run.str("providerInstanceId") != who.instance { fail no("parent_not_active", "Delegated tasks require an active run owned by this MCP provider session.") }
+    let env = i.str("target.environmentId")
+    let own = t.get("modelSelection")
+    let own_instance = own.str("instanceId")
+    let named = i.str("target.providerInstanceId")
+    let instance = if i.has("target.driverKind") { instance_there(who, env, i.str("target.driverKind"), named, own_instance)? } else if named.len > 0 { named } else { own_instance.clone() }
+    let model = if i.has("target.model") { i.str("target.model") } else if instance == own_instance { own.str("model") } else { "" }
+    if model.len == 0 { fail no("target_required", "Pass target.model from orchestrator_capabilities with this environmentId.") }
+    let pick = t3.js("{\"instanceId\":${t3.q(instance)},\"model\":${t3.q(model)}}")
+    if i.has("target.options") { pick.set("options", i.get("target.options")) } else if own.has("options") && instance == own_instance && model == own.str("model") {
+        // Only full access may pick an agent's own mode there, and the other side cannot see that this thread already runs in one.
+        let access = t3.peers_links.get(env) catch { t3.peers_links.Failed { .. } => t3.js_null() }
+        pick.set("options", if t.str("runtimeMode") == "full-access" && access.str("access") == "full-access" { own.get("options") } else { tame(own.get("options"), instance) })
+    }
+    let args = t3.js("{}")
+    // Modes left out are the other side's to choose: it takes this thread's, capped by the link's access.
+    let (runtime, interaction) = (i.str("runtimeMode"), i.str("interactionMode"))
+    let (has, plans) = (t.str("runtimeMode"), t.str("interactionMode") == "plan")
+    if runtime.len > 0 && runtime != "inherit" { args.sets("runtimeMode", limit(has, runtime, "runtime", t3.peers_client.rank(runtime) > t3.peers_client.rank(has))?) }
+    if interaction.len > 0 && interaction != "inherit" { args.sets("interactionMode", limit(t.str("interactionMode"), interaction, "interaction", plans && interaction != "plan")?) }
+    args.sets("projectId", if i.has("target.projectId") { i.str("target.projectId") } else { project_there(who, env, t.str("projectId"))? })
+    // One key for the launch there and the record here, so a retry finds both.
+    let key = if i.has("clientRequestId") { i.str("clientRequestId") } else { t3.core.uuid() }
+    let role = i.str("role")
+    let task = if role.len == 0 || role == "general" { i.str("task") } else { "Act as the $role sub-agent for this task.\n\n${i.str("task")}" }
+    let title = if i.has("title") { i.str("title") } else { t.str("title") }
+    args.sets("title", title)
+    args.set("modelSelection", pick)
+    if i.str("isolation") == "worktree" { args.set("workspaceStrategy", t3.js(r#"{"type":"worktree","startFromOrigin":true}"#)) }
+    args.sets("message", task)
+    args.sets("clientRequestId", "delegate:${who.thread}:$key")
+    // The thread there shows it is this thread's subagent, with a way back.
+    args.set("delegatedFrom", t3.js("{\"environmentId\":${t3.q(t3.core.Cfg.get().environment_id)},\"threadId\":${t3.q(who.thread)},\"title\":${t3.q(t.str("title"))}}"))
+    let made = t3.peers_client.forward(who, env, "t3_thread_launch", args) catch {
+        t3.peers_client.Refused { code, message } => {
+            if i.str("isolation") == "worktree" && code == "invalid_request" && message.contains("baseRef") { fail no("invalid_request", "This linked environment does not yet support isolation \"worktree\" on delegate_task. Update the peer, omit isolation, or use t3_thread_launch with environmentId and an explicit workspaceStrategy.baseRef.") }
+            fail no(code, message)
+        }
+        _ => ?
+    }
+    let link = t3.peers_links.get(env) catch { t3.peers_links.Failed { .. } => t3.js_null() }
+    let child = t3.js("{}")
+    child.sets("environmentId", env)
+    child.sets("threadId", made.str("threadId"))
+    child.sets("label", if link.is_null() { env } else { link.str("label") })
+    child.sets("title", title)
+    if made.has("runId") { child.sets("runId", made.str("runId")) }
+    let id = "command:mcp:${t3.ids.enc(who.session)}:remote-delegate:${t3.ids.enc(key)}"
+    let c = record(id, who.thread, run, task, child)
+    if i.has("title") { c.sets("title", title) }
+    // The driver runs there; this side only labels the task with it.
+    c.sets("driver", "remote")
+    c.set("modelSelection", made.get("modelSelection"))
+    c.sets("completionWake", if i.str("mode") == "wait" { "settled_only" } else { "always" })
+    if !dispatch(c)? {
+        // Nothing here follows a thread the task was never recorded for, so stop it there.
+        stop_there(following(who.thread, who.instance), child, "stop", "") catch { t3.peers_client.Refused { message, .. } => std.sys.Stdio.eprintln("a thread in ${child.str("label")} may still run: $message"), _ => ? }
+        fail no("orchestration_error", "Unable to record the delegated task.")
+    }
+    started(who.thread, id)
+}
+
+priv fn record(id: str, thread: str, run: t3.V, task: str, child: t3.V) -> t3.V {
+    let c = t3.js(r#"{"type":"delegated_task.remote.request"}"#)
+    c.sets("commandId", id)
+    c.sets("parentThreadId", thread)
+    c.sets("parentRunId", run.str("id"))
+    c.sets("parentNodeId", run.str("rootNodeId"))
+    c.sets("task", task)
+    c.set("remoteChild", child)
+    c
+}
+
+priv fn started(thread: str, command: str) -> str needs { t3.World } {
+    let task = "node:delegated-task:${t3.ids.enc(command)}"
+    t3.jobs.Jobs.start("peers:task", "$thread $task")
+    task
+}
+
+/// What a `t3_thread_send` to `env` answers here. One that started or queued a run on the thread of a
+/// finished task of this thread is a new task, whose id is added; any other is returned as it came.
+pub fn follow_up(who: t3.tools.Caller, env: str, asked: t3.V, sent: t3.V) -> t3.V needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    let how = sent.str("delivery")
+    if who.thread.len == 0 || (how != "started" && how != "queued") { return sent.clone() }
+    let was = t3.orch.row("select payload_json from orchestration_v2_projection_subagents where thread_id = ? and json_type(payload_json,'$.result') <> 'null' and json_extract(payload_json,'$.remoteChild.environmentId') = ? and json_extract(payload_json,'$.remoteChild.threadId') = ? order by started_at, subagent_id limit 1", [.Text(who.thread.clone()), .Text(env.clone()), .Text(sent.str("threadId"))])?
+    let run = t3.delegate.owner(who.thread)?
+    if !was.has("model") || !run.has("rootNodeId") { return sent.clone() }
+    let child = t3.js("{}")
+    child.sets("environmentId", env)
+    child.sets("threadId", sent.str("threadId"))
+    child.sets("label", was.str("remoteChild.label"))
+    child.set("runId", sent.get("runId"))
+    // The message id there is the send's, so a retry that reached the same send records once.
+    let id = "command:remote-followup:${t3.ids.enc(who.thread)}:${t3.ids.enc(env)}:${t3.ids.enc(sent.str("messageId"))}"
+    let c = record(id, who.thread, run, asked.str("message"), child)
+    if was.has("title") { c.sets("title", was.str("title")) }
+    c.sets("driver", was.str("driver"))
+    c.set("modelSelection", t3.js("{\"instanceId\":${t3.q(was.str("providerInstanceId"))},\"model\":${t3.q(was.str("model"))}}"))
+    c.sets("completionWake", "always")
+    if how == "queued" { c.setb("queued", true) }
+    if !dispatch(c)? { fail no("orchestration_error", if asked.has("clientRequestId") { "The message was sent, but its task was not recorded; send it again with the same clientRequestId to record it." } else { "The message was sent, but its task was not recorded; read the thread for its answer instead of sending it again." }) }
+    let out = sent.clone()
+    out.sets("taskId", started(who.thread, id))
+    out
+}
+
+// Reaching the thread there
+
+/// How this environment reaches a task's thread there: as the parent thread, under one namespace per
+/// parent, so a stop sent again after a restart is recorded there once.
+priv fn following(thread: str, instance: str) -> t3.tools.Caller {
+    t3.tools.Caller { thread: thread.clone(), session: "remote-task:$thread", instance: instance.clone(), capabilities: ["orchestration"] }
+}
+
+priv fn interrupt(who: t3.tools.Caller, r: t3.V, key: str, reason: str, run: str) needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    let a = t3.js("{}")
+    a.sets("threadId", r.str("threadId"))
+    if run.len > 0 { a.sets("runId", run) } else { a.setb("stop", true) }
+    if reason.len > 0 { a.sets("reason", reason) }
+    a.sets("clientRequestId", "$key:${r.str("threadId")}")
+    let _ = t3.peers_client.send(who, r.str("environmentId"), "t3_thread_interrupt", a)?
+}
+/// Stops the task's own thread there as its Stop button does.
+priv fn stop_there(who: t3.tools.Caller, r: t3.V, key: str, reason: str) needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } { interrupt(who, r, key, reason, "")? }
+
+priv fn runs_there(who: t3.tools.Caller, r: t3.V) -> t3.V needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    t3.peers_client.send(who, r.str("environmentId"), "t3_thread_read", t3.js("{\"threadId\":${t3.q(r.str("threadId"))},\"limit\":1,\"runLimit\":50}"))?
+}
+priv fn listed(read: t3.V, run: str) -> t3.V {
+    let list = read.get("recentRuns")
+    for i in 0..list.len() { if list.item(i).str("runId") == run { return list.item(i) } }
+    t3.js_null()
+}
+
+/// Stops the task there. A follow-up whose run is still queued shares the thread with other runs, so
+/// only that run is cancelled, as is one too old to be listed that is not the active one.
+priv fn stop_task(who: t3.tools.Caller, r: t3.V, key: str, reason: str) needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    let run = r.str("runId")
+    if run.len == 0 { stop_there(who, r, key, reason)?; return }
+    let read = runs_there(who, r)?
+    let l = listed(read, run)
+    let alone = l.str("status") == "queued" || (l.is_null() && read.str("thread.activeRunId") != run)
+    interrupt(who, r, key, reason, if alone { run } else { "" })?
+}
+
+/// The status of the task's run there, "" when it cannot be read.
+pub fn run_status(who: t3.tools.Caller, task: t3.V) -> str needs { t3.World } {
+    let r = task.get("remoteChild")
+    if !r.has("runId") { return "" }
+    let read = runs_there(following(who.thread, who.instance), r) catch { _ => return "" }
+    listed(read, r.str("runId")).str("status")
+}
+
+priv fn newest(items: t3.V, kind: str, run: str) -> t3.V {
+    let i = items.len()
+    while i > 0 { i -= 1; let x = items.item(i); if x.str("type") == kind && (run.len == 0 || x.str("runId") == run) { return x } }
+    t3.js_null()
+}
+
+/// The last reply `run` gave there, whole however long it is, and the model it says it ran. A failed
+/// run prefers its error over an earlier reply.
+priv fn last_reply(who: t3.tools.Caller, r: t3.V, run: str, bad: bool, probe: bool) -> (Option<str>, str) needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    let (env, thread) = (r.str("environmentId"), r.str("threadId"))
+    let (reply, wrong, shown) = (t3.js_null(), t3.js_null(), t3.js_null())
+    let (after, left, probed) = (0i64, 0i64, false)
+    loop {
+        let a = t3.js("{\"threadId\":${t3.q(thread)},\"limit\":100,\"runLimit\":50,\"afterPosition\":$after}")
+        a.sets("view", if bad { "activity" } else { "messages" })
+        a.seti("maxCharsPerItem", if bad && left > 100 { 1 } else { 20_000 })
+        let read = t3.peers_client.send(who, env, "t3_thread_read", a)?
+        if shown.is_null() { shown = listed(read, run) }
+        let x = newest(read.get("items"), "assistant_message", run)
+        if !x.is_null() { reply = x }
+        if bad { let e = newest(read.get("items"), "error", run); if !e.is_null() { wrong = e } }
+        if !read.bool("hasMore") || !read.has("nextPosition") { break }
+        let count = read.int("thread.itemCount")
+        if !bad && probe && !probed {
+            probed = true
+            let tail_at = (count - 1) / 100 * 100 - 1
+            if tail_at > read.int("nextPosition") {
+                let tail = t3.peers_client.send(who, env, "t3_thread_read", t3.js("{\"threadId\":${t3.q(thread)},\"view\":\"messages\",\"limit\":100,\"maxCharsPerItem\":20000,\"afterPosition\":$tail_at}"))?
+                let y = newest(tail.get("items"), "assistant_message", run)
+                if !tail.bool("hasMore") && !y.is_null() { reply = y; break }
+            }
+        }
+        after = read.int("nextPosition")
+        left = count - after - 1
+    }
+    if !wrong.is_null() { reply = wrong }
+    let ran = shown.str("executedModel")
+    if reply.is_null() { return (.None, ran) }
+    let text = reply.str("text")
+    let part = reply.clone()
+    while part.bool("textTruncated") && part.has("nextTextOffset") {
+        part = t3.peers_client.send(who, env, "t3_thread_read", t3.js("{\"threadId\":${t3.q(thread)},\"itemId\":${t3.q(reply.str("itemId"))},\"textOffset\":${part.int("nextTextOffset")},\"maxCharsPerItem\":20000,\"runLimit\":1}"))?.get("items").item(0)
+        text.push(part.str("text"))
+    }
+    (.Some(t3.delegate.noted(text, shown.str("model"), ran)), ran)
+}
+
+// Following
+
+priv fn task_of(thread: str, task: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let a = t3.orch.one("subagents", "subagent_id", task)?
+    if a.str("threadId") == thread { a } else { t3.js_null() }
+}
+
+priv fn terminal(s: str) -> bool { s == "completed" || s == "failed" || s == "cancelled" || s == "interrupted" || s == "rolled_back" }
+priv fn end_of(s: str) -> str { if s == "completed" || s == "failed" || s == "interrupted" { s.clone() } else { "cancelled" } }
+
+/// Completes the task here with how it ended there. A report refused because the task has its result
+/// already is done. `there` says that nothing is left to stop there. `more` adds to the command.
+priv fn complete(thread: str, task: str, status: str, result: str, there: str, more: t3.V) needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    let c = t3.js(r#"{"type":"delegated_task.remote.complete"}"#)
+    c.sets("commandId", "command:remote-task-complete:$task:${t3.core.uuid()}")
+    c.sets("parentThreadId", thread)
+    c.sets("taskId", task)
+    c.sets("status", status)
+    c.sets("result", result)
+    if there.len > 0 { c.sets("stoppedThere", there) }
+    c.merge(more)
+    if !dispatch(c)? && !task_of(thread, task)?.has("result") { fail no("orchestration_error", "The task was not completed.") }
+}
+priv fn counted(r: t3.V) -> t3.V { let v = t3.js("{}"); if r.has("stopCount") { v.set("stopCount", r.get("stopCount")) }; v }
+
+priv fn settled(thread: str, task: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { task_of(thread, task)?.bool("remoteChild.stoppedThere") }
+
+/// Brings the wakes for questions asked there in line with `pending`, the ones still open.
+priv fn questions(thread: str, task: str, mut known: Vec<str>, pending: t3.V) needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    let mark = "remote-question:${t3.ids.enc(task)}:"
+    let kept: Vec<str> = []
+    for id in known {
+        if pending.holds(id) { kept.push(id.clone()); continue }
+        let run = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? and status = 'queued' and json_extract(payload_json,'$.userMessageId') = ? limit 1", [.Text(thread.clone()), .Text("message:$mark$id")])?
+        if !run.is_null() && !dispatch(t3.js("{\"type\":\"queued-run.cancel\",\"commandId\":${t3.q("cancel:$mark$id")},\"threadId\":${t3.q(thread)},\"runId\":${t3.q(run.str("id"))}}"))? { fail no("orchestration_error", "A question's wake was not withdrawn.") }
+    }
+    known = move kept
+    for i in 0..pending.len() {
+        let id = pending.item(i).text()
+        if known.contains(id) { continue }
+        let (t, a) = (t3.orch.thread(thread)?, task_of(thread, task)?)
+        let r = a.get("remoteChild")
+        if r.is_null() || a.has("result") { return }
+        if !t.has("archivedAt") && !t.has("deletedAt") {
+            let where = "{\"environmentId\":${t3.q(r.str("environmentId"))},\"threadId\":${t3.q(r.str("threadId"))},\"requestId\":${t3.q(id)}}"
+            let text = "Delegated task $task is blocked on a question. Use t3_pending_request with $where for both actions. Read it with action read. If still pending, answer with action respond when the answer follows from the task or the user's instructions. Otherwise ask the user first."
+            let from = if a.has("runId") { "\"sourceRunId\":${t3.q(a.str("runId"))}," } else { "" }
+            let c = t3.js("""
+                {"type":"message.dispatch","commandId":${t3.q("server:$mark$id")},"threadId":${t3.q(thread)},"messageId":${t3.q("message:$mark$id")},"text":${t3.q(text)},"notification":{"source":{"kind":"delegated_task","taskIds":[${t3.q(task)}]},$from"outcome":"updated","summary":"Delegated task has a question"},"attachments":[],"dispatchMode":{"type":"queue_after_active"},"createdBy":"agent","creationSource":"server"}
+                """)
+            if !dispatch(c)? { fail no("orchestration_error", "A question's wake was not sent.") }
+        }
+        known.push(id)
+    }
+}
+
+/// One wait on the thread there, on a task of its own so its follower can notice an end here meanwhile.
+pub fn wait(arg: str) needs { t3.World } {
+    let w = t3.js(arg)
+    let got = t3.peers_client.send(following(w.str("thread"), w.str("instance")), w.str("environmentId"), "t3_thread_wait", w.get("arguments"), w.str("questions")) catch {
+        t3.peers_client.Refused { code, message } => t3.js("{\"refused\":${t3.q(code)},\"message\":${t3.q(message)}}")
+        t3.sqlite.SqlError { message, .. } => t3.js("{\"refused\":\"orchestration_error\",\"message\":${t3.q(message)}}")
+    }
+    got.set("look", w.get("look"))
+    let _ = t3.jobs.Jobs.post(w.str("box"), got.bytes().view_of())
+}
+
+/// One look at the task's thread there; true once the task here is done. A task that ended here first
+/// is stopped there, and done once that stop is recorded here.
+priv fn look(thread: str, task: str, box: str, n: i64, mut known: Vec<str>) -> bool needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    let a = task_of(thread, task)?
+    let r = a.get("remoteChild")
+    if r.is_null() { return true }
+    let who = following(thread, t3.orch.thread(thread)?.str("providerInstanceId"))
+    let (env, there, run) = (r.str("environmentId"), r.str("threadId"), r.str("runId"))
+    if a.has("result") {
+        let owed = r.has("stoppedThere") && !r.bool("stoppedThere")
+        if !owed && (r.bool("stoppedThere") || (a.str("status") != "cancelled" && a.str("status") != "interrupted")) { return true }
+        let count = if r.has("stopCount") { "stop-${r.int("stopCount")}" } else { "stop" }
+        // Named for its run too: a follow-up shares the thread there and counts its own stops.
+        stop_task(who, r, if run.len > 0 { "$count:$run" } else { count }, "") catch {
+            // Its thread there now runs above what this side may touch; no retry changes that.
+            t3.peers_client.Refused { code, message } => if code.ends_with("_mode_escalation_denied") { std.sys.Stdio.eprintln("A linked environment refused to stop a delegated task: $message") } else { fail no(code, message) }
+            _ => ?
+        }
+        complete(thread, task, end_of(a.str("status")), a.str("result"), "stopped", counted(r))?
+        return settled(thread, task)?
+    }
+    let waiting = a.str("status") == "pending"
+    let ids = t3.js("[]")
+    known.sort()
+    for k in known { ids.push(t3.js_str(k)) }
+    let args = t3.js("{\"threadId\":${t3.q(there)},\"timeoutMs\":${if waiting { QUEUED_MS } else { LOOK_MS }},\"untilDelegatedWorkSettled\":true}")
+    if run.len > 0 { args.sets("runId", run) }
+    let w = t3.js("{\"thread\":${t3.q(thread)},\"instance\":${t3.q(who.instance)},\"environmentId\":${t3.q(env)},\"box\":${t3.q(box)},\"look\":$n,\"questions\":${t3.q(t3.shape.digest(ids.raw))}}")
+    w.set("arguments", args)
+    t3.jobs.Jobs.start("peers:wait", w.json())
+    let got = t3.js_null()
+    while got.is_null() {
+        // ponytail: an end here is noticed by asking twice a second; an event subscription if tasks run by the hundred.
+        if t3.jobs.Jobs.take_for(box, 500) is .Some(b) { let v = t3.js_bytes(b.view_of()); if v.int("look") == n && v.has("look") { got = v } }
+        if t3.jobs.Jobs.stopped() { return true }
+        // The next look reads the result and stops it there.
+        if got.is_null() && task_of(thread, task)?.has("result") { return false }
+    }
+    if got.has("refused") { fail no(got.str("refused"), got.str("message")) }
+    let asks = got.has("pendingQuestionRequestIds")
+    if asks { questions(thread, task, mut known, got.get("pendingQuestionRequestIds"))? }
+    if asks || got.bool("timedOut") {
+        if waiting && got.str("status") != "queued" && !dispatch(t3.js("{\"type\":\"delegated_task.remote.start\",\"commandId\":${t3.q("command:remote-task-start:$task")},\"parentThreadId\":${t3.q(thread)},\"taskId\":${t3.q(task)}}"))? && task_of(thread, task)?.str("status") == "pending" { fail no("orchestration_error", "The task was not started.") }
+        return false
+    }
+    // A thread there without a run has nothing left to wait for.
+    if !got.has("runId") {
+        let (reply, _) = last_reply(who, r, "", false, true)?
+        complete(thread, task, if reply is .Some(_) { "completed" } else { "failed" }, reply ?? "The thread in the linked environment has no run to follow.", "ran-out", t3.js("{}"))?
+        return settled(thread, task)?
+    }
+    if !terminal(got.str("status")) { return false }
+    let (from, status) = (got.str("runId"), got.str("status"))
+    if got.has("resultRun") && !(got.str("resultRun.runId") != from && shared(a, r)? && !scoped(env)?) { from = got.str("resultRun.runId"); status = got.str("resultRun.status") }
+    // Promoting queued sends can give several tasks one answer: only the first reads it there.
+    let held = t3.orch.hold(["remote-result:$thread $env $there $from"])
+    defer t3.orch.release(held)
+    let had = t3.orch.row("select payload_json from orchestration_v2_projection_subagents where thread_id = ? and json_extract(payload_json,'$.remoteResultRunId') = ? and json_extract(payload_json,'$.remoteChild.environmentId') = ? and json_extract(payload_json,'$.remoteChild.threadId') = ? and json_extract(payload_json,'$.completionDelivery.sharedRemoteResult') is null and completion_delivery_state is not 'disposed' limit 1", [.Text(thread.clone()), .Text(from.clone()), .Text(env.clone()), .Text(there.clone())])?
+    let (reply, ran) = if had.has("result") { (Option.Some(had.str("result")), had.str("executedModel")) } else { last_reply(who, r, from, status == "failed", status == "completed")? }
+    let more = t3.js("{}")
+    more.sets("remoteResultRunId", from)
+    if ran.len > 0 { more.sets("executedModel", ran) }
+    complete(thread, task, end_of(status), reply ?? NO_REPLY, "ran-out", more)?
+    settled(thread, task)?
+}
+
+/// Whether another task that had not settled when `a` was recorded runs on the same thread there.
+priv fn shared(a: t3.V, r: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    for o in t3.orch.all("subagents", a.str("threadId"))? {
+        if o.str("id") == a.str("id") || o.str("remoteChild.environmentId") != r.str("environmentId") || o.str("remoteChild.threadId") != r.str("threadId") { continue }
+        if !a.has("startedAt") || !o.has("completedAt") || o.str("completedAt") > a.str("startedAt") { return true }
+    }
+    false
+}
+/// Whether that server's waits answer for the run they were asked about.
+priv fn scoped(env: str) -> bool needs { t3.World } fails { t3.peers_client.Refused } {
+    let l = t3.peers_links.resolve(env) catch { t3.peers_links.Failed { message, .. } => fail no("orchestration_error", message) }
+    l.capabilities.bool("runScopedThreadWait")
+}
+
+/// Why following can never succeed, "" when trying again may help: the link was revoked, ran out or was
+/// forgotten, or the thread or run there is gone.
+priv fn hopeless(thread: str, task: str, code: str, message: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    if code == "capability_denied" || code == "thread_not_found" || code == "run_not_found" { return message.clone() }
+    if code != "invalid_request" { return "" }
+    let env = task_of(thread, task)?.str("remoteChild.environmentId")
+    let link = t3.peers_links.get(env) catch { t3.peers_links.Failed { .. } => return "" }
+    if link.is_null() { message.clone() } else { "" }
+}
+
+/// Waits `ms`, or until the server stops. What arrives meanwhile answers a look nobody waits for.
+priv fn pause(box: str, ms: u64) needs { t3.World } {
+    let until = t3.core.now_ms() + ms.to_i64()
+    while !t3.jobs.Jobs.stopped() && t3.core.now_ms() < until { let _ = t3.jobs.Jobs.take_for(box, std.num.max(1i64, until - t3.core.now_ms()).to_u64()) }
+}
+
+/// Follows the task `arg` names ("<thread> <task>") until it ends. The other machine asleep or a dropped
+/// route is tried again, less and less often. Does nothing while another job follows the same task.
+pub fn follow(arg: str) needs { t3.World } {
+    let cut = arg.find(" ") ?? return
+    let (thread, task) = (arg[0..t3.cut.at(arg, cut)].clone(), arg[t3.cut.at(arg, cut + 1)..arg.len].clone())
+    let box = "peers:follow:$task"
+    if crowded() || !t3.jobs.Jobs.open(box) { return }
+    defer t3.jobs.Jobs.close(box)
+    let (known, read): (Vec<str>, bool) = ([], false)
+    let (n, delay) = (0i64, 2_000u64)
+    while !t3.jobs.Jobs.stopped() {
+        n += 1
+        // Wakes still queued from before a restart are for questions this side already knows.
+        if !read { read = true; known = queued(thread, task) catch { t3.sqlite.SqlError { .. } => { read = false; [] } } }
+        match attempt(thread, task, box, n, mut known) {
+            .Ok(done) => if done { return }
+            .Err(e) => { std.sys.Stdio.eprintln("following ${task}: ${e.message}"); pause(box, delay); delay = std.num.min(delay * 2, BACKOFF_MOST) }
+        }
+        // Another task may be waiting for its turn; the sweep comes back to this one.
+        if crowded() { return }
+    }
+}
+
+priv fn crowded() -> bool needs { t3.World } { t3.jobs.Jobs.names("peers:follow:").len() >= FOLLOWED_MOST }
+
+priv fn queued(thread: str, task: str) -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let mark = "message:remote-question:${t3.ids.enc(task)}:"
+    let out: Vec<str> = []
+    for r in t3.orch.rows("select payload_json from orchestration_v2_projection_runs where thread_id = ? and status = 'queued'", [.Text(thread.clone())])? {
+        let m = r.str("userMessageId")
+        if m.starts_with(mark) && m[t3.cut.at(m, mark.len)..m.len].trim().len > 0 { out.push(m[t3.cut.at(m, mark.len)..m.len].clone()) }
+    }
+    out
+}
+
+/// A look, with what can never work failing the task.
+priv fn attempt(thread: str, task: str, box: str, n: i64, mut known: Vec<str>) -> Result<bool, t3.peers_client.Refused> needs { t3.World } {
+    try {
+        let done = look(thread, task, box, n, mut known) catch {
+            t3.peers_client.Refused { code, message } => {
+                let why = hopeless(thread, task, code, message) catch { t3.sqlite.SqlError { .. } => "" }
+                if why.len == 0 { fail no(code, message) }
+                // Gone there, or no link to reach it by: nothing left to stop there.
+                let r = task_of(thread, task) catch { t3.sqlite.SqlError { message, .. } => fail no("orchestration_error", message) }
+                complete(thread, task, "failed", why, "stopped", counted(r.get("remoteChild"))) catch { t3.sqlite.SqlError { message, .. } => fail no("orchestration_error", message), _ => ? }
+                true
+            }
+            t3.sqlite.SqlError { message, .. } => fail no("orchestration_error", message)
+        }
+        if done && !t3.jobs.Jobs.stopped() { questions(thread, task, mut known, t3.js("[]")) catch { t3.sqlite.SqlError { message, .. } => fail no("orchestration_error", message), _ => ? } }
+        done
+    }
+}
+
+/// Starts a follower for every task that still runs there or still has to be stopped there and has none:
+/// after a restart, and when a Stop here owes a finished task's thread a stop.
+pub fn sweep() needs { t3.World } {
+    let open = t3.orch.rows("""
+        select json_array(thread_id, subagent_id) from orchestration_v2_projection_subagents indexed by orchestration_v2_projection_subagents_remote_idx
+        where origin = 'app_owned' AND child_thread_id IS NULL
+          AND json_valid(payload_json) AND json_type(payload_json, '$.remoteChild') = 'object' and (
+          json_type(payload_json, '$.result') = 'null'
+          OR (
+            json_extract(payload_json, '$.status') IN ('cancelled', 'interrupted')
+            AND json_type(payload_json, '$.remoteChild.stoppedThere') IS NOT 'true'
+          )
+          OR json_type(payload_json, '$.remoteChild.stoppedThere') = 'false'
+        ) = 1
+        order by json_type(payload_json, '$.result') = 'null', random()
+        """, []) catch { t3.sqlite.SqlError { message, .. } => { std.sys.Stdio.eprintln("open remote tasks: $message"); return } }
+    if open.len() == 0 { return }
+    let busy = t3.jobs.Jobs.names("peers:follow:")
+    let room = FOLLOWED_MOST - std.num.min(FOLLOWED_MOST, busy.len())
+    for o in open {
+        if room == 0 { return }
+        if !busy.contains("peers:follow:${o.item(1).text()}") { room -= 1; t3.jobs.Jobs.start("peers:task", "${o.item(0).text()} ${o.item(1).text()}") }
+    }
+}
+
+// Cancelling
+
+/// `task_cancel` for a task of `who`'s thread that runs in a linked environment. One that has its result
+/// keeps it; its thread there is still stopped.
+pub fn cancel(who: t3.tools.Caller, task: t3.V, reason: str, request: str) -> t3.V needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    let (id, r) = (task.str("id"), task.get("remoteChild"))
+    if r.is_null() { fail no("task_not_found", "Delegated task $id is not remote.") }
+    let there = following(who.thread, who.instance)
+    // A later cancel stops what started there since; a retry of this one, nothing new.
+    let key = "cancel:${t3.ids.enc(who.session)}:${if request.len > 0 { request.clone() } else { t3.core.uuid() }}"
+    let out = t3.js("{}")
+    out.sets("taskId", id)
+    if task.has("result") {
+        // Best effort: the result stands whether or not the stop gets there.
+        let _: Result<(), t3.peers_client.Refused> = try {
+            stop_there(there, r, key, reason) catch { t3.sqlite.SqlError { message, .. } => fail no("", message), _ => ? }
+            complete(task.str("threadId"), id, end_of(task.str("status")), task.str("result"), "stopped", counted(r)) catch { t3.sqlite.SqlError { message, .. } => fail no("", message), _ => ? }
+        }
+        out.sets("status", end_of(task.str("status")))
+        return out
+    }
+    // A machine that is down still cancels the task here; its follower keeps trying to stop it there.
+    let left = ""
+    stop_task(there, r, key, reason) catch { t3.peers_client.Refused { message, .. } => { left = message }, _ => ? }
+    let said = if reason.len > 0 { "Cancelled: $reason" } else { "Cancelled." }
+    if left.len > 0 { said = "$said It could not be stopped in ${r.str("label")} and may still run there: $left" }
+    complete(task.str("threadId"), id, "cancelled", said, if left.len > 0 { "" } else { "stopped" }, counted(r)) catch { t3.peers_client.Refused { .. } => fail no("orchestration_error", "Unable to record the cancellation."), _ => ? }
+    out.sets("status", "cancel_requested")
+    out
+}
+
+test "delegation: whose reply it is, and which modes are too broad" {
+    let items = t3.js(r#"[{"type":"assistant_message","runId":"a","text":"1"},{"type":"assistant_message","runId":"b","text":"2"},{"type":"error","runId":"a","text":"3"}]"#)
+    assert newest(items, "assistant_message", "a").str("text") == "1" && newest(items, "assistant_message", "").str("text") == "2" && newest(items, "error", "b").is_null()
+    assert (try limit("auto", "full-access", "runtime", true)) is .Err(_)
+    assert end_of("rolled_back") == "cancelled" && end_of("failed") == "failed"
+    assert t3.delegate.noted("x", "m", "m-high") == "x" && t3.delegate.noted("x", "m", "n").starts_with("Requested model m;")
+}

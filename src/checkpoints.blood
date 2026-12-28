@@ -1,0 +1,748 @@
+/// Snapshots of a working folder, kept as commits on hidden refs: taking one, comparing two and
+/// putting one back. The refs, commit messages and parents are the original's, so either server
+/// can read what the other wrote.
+namespace t3.checkpoints
+
+pub const PREFIX: str = "refs/t3/orchestration-v2/checkpoints"
+pub const DIFF_MAX: u64 = 10_000_000
+priv const MOVES: u64 = 512
+priv const TRAILER: str = "T3-Head-Moved-At"
+priv const OP: str = "GitVcsDriver.checkpoints.captureCheckpoint"
+
+// ---- Names
+
+priv fn part(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, std.enc.PercentSet.Component)
+    out.replace("%21", "!").replace("%27", "'").replace("%28", "(").replace("%29", ")").replace("%2A", "*")
+}
+
+/// The id of a thread's checkpoint scope; `name` is "root" for the thread's own folder.
+pub fn scope_id(thread: str, name: str) -> str { "checkpoint-scope:thread:${part(thread)}:name:${part(name)}" }
+
+pub fn checkpoint_id(scope: str, ordinal: i64) -> str { "checkpoint:scope:${part(scope)}:name:$ordinal" }
+
+priv fn named(scope: str, name: str) -> str {
+    let key = t3.git.sha(std.bytes.of_str(scope).view_of())[0..32].clone()
+    "$PREFIX/${std.enc.base64_str(std.bytes.of_str(key).view_of(), .UrlNoPad)}/$name"
+}
+
+/// The ref of the snapshot taken after run `ordinal` of a scope; 0 is the state before the first.
+pub fn ref(scope: str, ordinal: i64) -> str { named(scope, "ordinal/$ordinal") }
+
+/// The ref of the folder as the run behind `ref` found it, when other threads share the folder.
+pub fn start_ref(ref: str) -> str { "$ref-start" }
+
+/// A step of taking a snapshot. Another Git command's lock, or a file that went away in the middle, is
+/// tried twice more; a volume that refuses macOS's full flush gets the plain one.
+priv fn steady(cwd: str, args: Vec<str>, o: t3.git.Options) -> t3.git.Out needs { t3.World } fails { t3.git.Failed } {
+    let own = t3.git.Options { any_exit: true, timeout_ms: o.timeout_ms, max: o.max, cut: o.cut, env: o.env.clone(), stdin: o.stdin.clone() }
+    let tries: u64 = 0
+    loop {
+        let r = t3.git.run(OP, cwd, args, own)?
+        if r.code != 0 && args.any({ a => full_flush(a) }) && no_flush(std.text.from_utf8_lossy(r.err.view_of())) {
+            let plain: Vec<str> = []
+            for a in args { plain.push(if full_flush(a) { "core.fsyncMethod=writeout-only" } else { a.clone() }) }
+            r = t3.git.run(OP, cwd, plain, own)?
+        }
+        if r.code == 0 { return r }
+        if tries == 2 || !passing(std.text.from_utf8_lossy(r.err.view_of())) {
+            if o.any_exit { return r }
+            fail t3.git.bad(OP, cwd, args.len(), r, o.fallback)
+        }
+        tries += 1
+        std.sys.Clock.sleep(std.time.millis(75))
+    }
+}
+priv fn full_flush(a: str) -> bool { a == "core.fsyncMethod=fsync" || a == "core.fsyncMethod=batch" }
+/// Git's own words for a full flush the volume does not have. A ref's lock file is named without the reason.
+priv fn no_flush(err: str) -> bool {
+    let e = std.text.ascii_lower_str(err).replace("\r\n", "\n")
+    std.text.split(e, "\n").any({ l => l.contains("fsync error on ") && l.ends_with(": operation not supported") || l.contains("cannot update ref ") && l.contains(": couldn't write '") && l.ends_with(".lock'") })
+}
+/// A failure that is over a moment later.
+priv fn passing(err: str) -> bool {
+    std.text.split(std.text.ascii_lower_str(err), "\n").any({ l =>
+        l.contains("unable to create ") && (l.contains(".lock': file exists") || l.contains(".lock\": file exists") || l.contains(".lock: file exists"))
+            || (l.contains("unable to stat") || l.contains("lstat(") || l.contains("error: open(")) && l.contains(": no such file or directory")
+    })
+}
+
+test "only a refused full flush and passing failures are tried again" {
+    assert no_flush("error: fsync error on 'x': Operation not supported\n") && no_flush("fatal: cannot update ref 'refs/t3/a': couldn't write '/r/.git/refs/t3/a.lock'\n")
+    assert !no_flush("error: fsync error on 'x': Input/output error\n") && !no_flush("")
+    assert passing("fatal: Unable to create '/r/.git/index.lock': File exists.\n\nAnother git process") && passing("fatal: unable to stat 'a.txt': No such file or directory")
+    assert !passing("error: open(\"a\"): Permission denied\nfatal: adding files failed")
+}
+
+// ---- Reading refs
+
+priv fn quiet(args: Vec<str>) -> Vec<str> {
+    let v: Vec<str> = ["-c", "log.showSignature=false"]
+    for a in args { v.push(a.clone()) }
+    v
+}
+
+// Settings that make sure a snapshot is on disk before its ref is.
+priv fn safe(args: Vec<str>) -> Vec<str> {
+    let v: Vec<str> = ["-c", "core.fsync=objects,reference", "-c", "core.fsyncMethod=fsync", "-c", "core.fsyncMethod=batch"]
+    for a in args { v.push(a.clone()) }
+    v
+}
+
+// Settings that keep the private index whole and free of a user's index habits.
+priv fn flat(args: Vec<str>) -> Vec<str> {
+    let v: Vec<str> = [
+        "-c", "core.fsmonitor=false", "-c", "sparse.expectFilesOutsideOfPatterns=false", "-c", "core.splitIndex=false",
+        "-c", "splitIndex.sharedIndexExpire=never", "-c", "core.ignorestat=false",
+    ]
+    for a in args { v.push(a.clone()) }
+    v
+}
+
+/// The commit behind a ref; "" when there is none.
+pub fn commit_of(cwd: str, ref: str) -> str needs { t3.World } fails { t3.git.Failed } {
+    let args: Vec<str> = ["rev-parse", "--verify", "--quiet", "$ref^{commit}"]
+    let op = "GitVcsDriver.checkpoints.resolveCheckpointCommit"
+    let r = t3.git.run(op, cwd, args, t3.git.Options { any_exit: true })?
+    if r.code == 0 { return t3.git.text(r).trim() }
+    let err = std.text.from_utf8_lossy(r.err.view_of())
+    // An absent ref says nothing; an unreadable one says why.
+    if r.code == 1 && !err.contains("error:") && !err.contains("fatal:") { return "" }
+    fail t3.git.bad(op, cwd, args.len(), r, err.trim())
+}
+
+pub fn has(cwd: str, ref: str) -> bool needs { t3.World } fails { t3.git.Failed } { commit_of(cwd, ref)?.len > 0 }
+
+/// Whether `cwd` is inside a repository that has files.
+pub fn is_repository(cwd: str) -> bool needs { t3.World } fails { t3.git.Failed } { t3.refs.repo(cwd)? is .Some(_) }
+
+priv struct Move { to: str, at: str, reason: str }
+
+// Newest first: the commit each move of HEAD landed on, when, and Git's reason for it.
+priv fn moves(cwd: str) -> Vec<Move> needs { t3.World } {
+    let out: Vec<Move> = []
+    let r: Option<t3.git.Out> = try steady(cwd, quiet(["log", "--walk-reflogs", "-n", "$MOVES", "--date=unix", "--format=%H %gd %gs", "HEAD", "--"]), t3.git.Options {})
+    let .Some(o) = r else { return out }
+    for l in std.text.split(t3.git.text(o), "\n") {
+        let a = l.find(" HEAD@{") ?? continue
+        let z = l.find("} ") ?? continue
+        if z < a + 7 { continue }
+        out.push(Move { to: l[0..t3.cut.at(l, a)].clone(), at: l[t3.cut.from(l, a + 7, z)..t3.cut.at(l, z)].clone(), reason: l[t3.cut.at(l, z + 2)..l.len].clone() })
+    }
+    out
+}
+
+// Where HEAD's log stood, for telling later branch switches from resets: "<time> <count>".
+priv fn mark(list: Vec<Move>, head: str) -> str {
+    if list.len() == 0 || list[0].to != head { return "" }
+    let n: u64 = 0
+    for m in list { if m.at == list[0].at { n += 1 } }
+    "${list[0].at} $n"
+}
+
+priv fn message(ref: str, at: str) -> str { if at.len == 0 { "t3 checkpoint ref=$ref" } else { "t3 checkpoint ref=$ref\n\n$TRAILER: $at" } }
+
+priv fn identity() -> Vec<(str, str)> {
+    [
+        ("GIT_AUTHOR_NAME", "T3 Code"), ("GIT_AUTHOR_EMAIL", "t3code@users.noreply.github.com"),
+        ("GIT_COMMITTER_NAME", "T3 Code"), ("GIT_COMMITTER_EMAIL", "t3code@users.noreply.github.com"),
+    ]
+}
+
+priv fn without(paths: Vec<str>) -> Vec<str> {
+    let v: Vec<str> = []
+    for p in paths { v.push(":(exclude,literal)$p") }
+    v
+}
+
+priv fn also(mut a: Vec<str>, more: Vec<str>) { for x in more { a.push(x.clone()) } }
+
+/// The folders of the populated submodules below `cwd`.
+priv fn submodules(cwd: str) -> Vec<str> needs { t3.World } {
+    let out: Vec<str> = []
+    if !(std.sys.Fs.exists(std.path.join(cwd, ".gitmodules")) ?? false) {
+        // The index can still know submodules whose file is gone.
+        let r: Option<t3.git.Out> = try steady(cwd, ["ls-files", "--format=%(objectmode)", "-z"], t3.git.Options { max: 64_000_000 })
+        if r is .Some(o) { if !t3.git.text(o).contains("160000") { return out } }
+    }
+    let r: Option<t3.git.Out> = try steady(cwd, ["submodule", "foreach", "--quiet", "printf \"%s\\0\" \"$$displaypath\""], t3.git.Options {})
+    let .Some(o) = r else { return out }
+    for p in t3.git.split0(o.out.view_of()) { if p.len > 0 && !p.starts_with("../") { out.push(std.path.join(cwd, p)) } }
+    out
+}
+
+// ---- Taking a snapshot
+
+pub struct Shot {
+    cwd: str,
+    ref: str,
+    /// The snapshot before this one, to compare with; "" for none.
+    previous: str = "",
+    /// How the run found the folder, when that was recorded; it goes before `previous`.
+    start: str = "",
+    /// Folders below `cwd` with snapshots of their own.
+    exclude: Vec<str> = [],
+    timeout_ms: i64 = 30_000,
+}
+
+/// What a snapshot is compared with, as read when it was taken.
+pub struct Range {
+    from: str,
+    to: str,
+    /// When `from` was taken, in epoch seconds.
+    at: str,
+    start_head: str,
+    end_head: str,
+    unchanged: bool = false,
+}
+
+/// Records every file of `s.cwd` that Git does not ignore, without touching the folder's own index.
+/// `.None` when there is nothing earlier to compare with. Fails with `VcsUnsupportedOperationError`
+/// in a folder its repository ignores.
+pub fn capture(s: Shot) -> Option<Range> needs { t3.World } fails { t3.git.Failed } {
+    let args: Vec<str> = ["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-path", "index", "--show-toplevel", "--show-prefix", "--verify", "--quiet", "HEAD"]
+    let r = steady(s.cwd, args, t3.git.Options { any_exit: true })?
+    let f = std.text.split(t3.git.text(r), "\n")
+    if r.code > 1 || f.len() < 5 { fail t3.git.bad(OP, s.cwd, args.len(), r, "") }
+    let index = "${f[0]}/t3-checkpoint-index-${t3.core.uuid()}"
+    let marks = Marks {}
+    let done: Result<Option<Range>, t3.git.Failed> = try take(s, f[1], f[3], if r.code == 0 { f[4] } else { "" }, index, mut marks)
+    for x in [index.clone(), "$index.lock"] { let _ = try std.sys.Fs.remove(x) }
+    let .Ok(range) = done else { if done is .Err(e) { fail e }; return .None }
+    // A tree only names a submodule's commit, so each keeps the same ref for its own files.
+    if !marks.modules && !(std.sys.Fs.exists(std.path.join(s.cwd, ".gitmodules")) ?? true) { return range.clone() }
+    for sub in submodules(s.cwd) {
+        let one: Result<Option<Range>, t3.git.Failed> = try capture(Shot { cwd: sub.clone(), ref: s.ref.clone() })
+        if one is .Err(_) { drop(sub, [s.ref.clone()]) }
+    }
+    range.clone()
+}
+
+priv fn take(s: Shot, own: str, prefix: str, head: str, index: str, mut marks: Marks) -> Option<Range> needs { t3.World } fails { t3.git.Failed } {
+    let env = identity()
+    env.push(("GIT_INDEX_FILE", index.clone()))
+    let opt = t3.git.Options { env: env.clone() }
+    let ignored = prefix.len > 0 && t3.git.holds(s.cwd, ["check-ignore", "--no-index", "-q", "--", "../${std.path.file_name(prefix[0..t3.cut.at(prefix, t3.cut.less(prefix.len, 1))].clone()) ?? ""}"])
+    let left: Vec<str> = []
+    // `git add` refuses a path that is ignored, and skips it anyway.
+    for p in s.exclude { if !t3.git.holds(s.cwd, ["check-ignore", "--no-index", "-q", "--", p.clone()]) { left.push(p.clone()) } }
+    let out = without(left)
+    // Starting from the folder's own index saves reading every tracked file again.
+    let own_there = std.sys.Fs.exists(own) ?? false
+    let log: Vec<Move> = []
+    let sparse = false
+    let copied = false
+    let clean = false
+    let forced: Result<Vec<str>, t3.git.Failed> = .Ok([])
+    let was = Before {}
+    // None of these depends on another, and a process costs more than what it reads.
+    scope {
+        let a = fork { if head.len > 0 { moves(s.cwd) } else { [] } }
+        let b = fork { t3.git.ask(s.cwd, ["config", "--type=bool", "--get", "core.sparseCheckout"]) == "true" }
+        let c = fork { if own_there { marked(s.cwd) } else { Marks {} } }
+        let d = fork { head.len > 0 && own_there && copy_file(own, index, s.cwd) }
+        let e = fork { head.len > 0 && own_there && t3.git.holds(s.cwd, ["diff-index", "--cached", "--quiet", "--ignore-submodules=none", "HEAD", "--"]) }
+        let f = fork { forced_in(s, own_there && !ignored) }
+        let g = fork { earlier(s) }
+        log = std.tasks.Task.join_ok(move a)
+        sparse = std.tasks.Task.join_ok(move b)
+        marks = std.tasks.Task.join_ok(move c)
+        copied = std.tasks.Task.join_ok(move d)
+        clean = std.tasks.Task.join_ok(move e)
+        forced = std.tasks.Task.join_ok(move f)
+        was = std.tasks.Task.join_ok(move g)
+    }
+    if head.len > 0 {
+        // An index that is HEAD needs no resetting.
+        if !copied || !clean { let _ = steady(s.cwd, flat(["read-tree", "--reset", "HEAD"]), opt)? }
+        if copied && (marks.low || (marks.skip && !sparse)) { reveal(s.cwd, sparse, opt)? }
+    }
+    if own_there { keep_staged(s, ignored, forced?, opt)? }
+    if ignored {
+        let t = steady(s.cwd, flat(["ls-files", "--cached", "-z", "--", "."]), t3.git.Options { env: env.clone(), max: 1, cut: true })?
+        if t.out.len() == 0 { fail t3.git.Failed { tag: "VcsUnsupportedOperationError", op: OP, kind: "git", detail: "The workspace directory is ignored by its Git repository." } }
+    }
+    stage(s, ignored, sparse, out, opt)?
+    let tree = t3.git.text(steady(s.cwd, flat(safe(["write-tree"])), opt)?).trim()
+
+    let at = mark(log, head)
+    let turn = Before {}
+    if at.len > 0 && was.commit.len > 0 {
+        let t: Option<Option<Before>> = try switched(s, log, was, env)
+        if t is .Some(.Some(b)) { turn = Before { commit: b.commit.clone(), tree: b.tree.clone(), head: b.head.clone() } }
+    }
+    let a = safe(["commit-tree", tree.clone()])
+    // HEAD is the first parent, so that later reads see how it moved between snapshots.
+    if head.len > 0 { also(mut a, ["-p", head.clone()]) }
+    if turn.commit.len > 0 { also(mut a, ["-p", turn.commit.clone()]) }
+    also(mut a, ["-m", message(s.ref, at)])
+    let commit = t3.git.text(steady(s.cwd, a, opt)?).trim()
+    let _ = steady(s.cwd, safe(["update-ref", s.ref.clone(), commit.clone()]), t3.git.Options {})?
+    if was.commit.len == 0 { return .None }
+    let own_start = turn.commit.len > 0
+    .Some(Range {
+        from: if own_start { turn.commit.clone() } else { was.commit.clone() },
+        to: commit,
+        at: was.at.clone(),
+        start_head: if own_start { turn.head.clone() } else { was.head.clone() },
+        end_head: head.clone(),
+        unchanged: tree == (if own_start { turn.tree.clone() } else { was.tree.clone() }),
+    })
+}
+
+// What the folder's own index holds that asks for more than copying it.
+priv struct Marks {
+    /// Files marked assume-unchanged by hand.
+    low: bool = false,
+    skip: bool = false,
+    modules: bool = false,
+}
+priv fn marked(cwd: str) -> Marks needs { t3.World } {
+    let m = Marks {}
+    let r: Option<t3.git.Out> = try steady(cwd, flat(["ls-files", "--sparse", "--stage", "-v", "-z"]), t3.git.Options { max: 256_000_000 })
+    // Unread, it may hold any of them.
+    let .Some(o) = r else { return Marks { low: true, skip: true, modules: true } }
+    let b = o.out.view_of()
+    let start = true
+    for i in 0..b.len {
+        if start && i + 8 < b.len {
+            if b[i] >= 97 && b[i] <= 122 { m.low = true }
+            if b[i] == 83 { m.skip = true }
+            if b[i + 2] == 49 && b[i + 3] == 54 { m.modules = true }
+        }
+        start = b[i] == 0
+    }
+    m
+}
+
+priv fn copy_file(own: str, index: str, cwd: str) -> bool needs { t3.World } {
+    let r: Option<t3.git.Out> = try t3.git.exec(["/bin/cp", "-p", own.clone(), index.clone()], cwd, t3.git.Options {}, { _, _ => () })
+    if r is .Some(o) { o.code == 0 } else { false }
+}
+
+/// The snapshot this one is compared with.
+priv fn earlier(s: Shot) -> Before needs { t3.World } {
+    if s.previous.len == 0 { return Before {} }
+    let a = quiet(["log", "--no-walk=unsorted", "--ignore-missing", "--format=%H %T %ct %P%n%B%x00"])
+    if s.start.len > 0 { a.push("${s.start}^{commit}") }
+    a.push("${s.previous}^{commit}")
+    a.push("--")
+    let p: Option<t3.git.Out> = try steady(s.cwd, a, t3.git.Options {})
+    let .Some(o) = p else { return Before {} }
+    let text = t3.git.text(o)
+    let end = text.find("\0") ?? text.len
+    let line = text.find("\n") ?? end
+    let w = std.text.split(text[0..t3.cut.at(text, line)].clone(), " ")
+    if w.len() < 3 { return Before {} }
+    Before { commit: w[0].clone(), tree: w[1].clone(), at: w[2].clone(), head: if w.len() > 3 { w[3].clone() } else { "" }, text: text[0..t3.cut.at(text, end)].clone() }
+}
+
+// Files marked assume-unchanged or skip-worktree by hand hide their edits; the private index forgets the marks.
+priv fn reveal(cwd: str, sparse: bool, o: t3.git.Options) needs { t3.World } fails { t3.git.Failed } {
+    let r = steady(cwd, flat(["ls-files", "--full-name", "--sparse", "--stage", "-v", "-z"]), t3.git.Options { env: o.env.clone(), max: 256_000_000 })?
+    let b = r.out.view_of()
+    let list = ""
+    let at: u64 = 0
+    for i in 0..b.len {
+        if b[i] != 0 { continue }
+        // ponytail: in a sparse checkout, marks set by hand on files inside the cone stay hidden; ask `sparse-checkout check-rules` when somebody does that.
+        if i > at + 2 && ((b[at] >= 97 && b[at] <= 122) || (b[at] == 83 && !sparse)) { list.push(std.text.from_utf8_lossy(b[at + 2..i])); list.push("\0") }
+        at = i + 1
+    }
+    if list.len == 0 { return }
+    let _ = steady(cwd, flat(["update-index", "-z", "--index-info"]), t3.git.Options { env: o.env.clone(), stdin: list })?
+}
+
+// `git add` skips ignored files, also those someone staged by force; they are carried over.
+priv fn forced_in(s: Shot, look: bool) -> Result<Vec<str>, t3.git.Failed> needs { t3.World } {
+    if !look { return .Ok([]) }
+    let a: Vec<str> = ["-c", "core.quotePath=true", "ls-files", "--cached", "--ignored", "--exclude-standard", "--full-name", "--", "."]
+    also(mut a, without(s.exclude))
+    let r = steady(s.cwd, a, t3.git.Options { max: 16_777_216 }) catch { e => return .Err(e) }
+    let v = std.text.split(t3.git.text(r), "\n")
+    v.retain { l => l.len > 0 }
+    .Ok(v)
+}
+priv fn keep_staged(s: Shot, all: bool, forced: Vec<str>, o: t3.git.Options) needs { t3.World } fails { t3.git.Failed } {
+    if !all && forced.len() == 0 { return }
+    let only: Set<str> = Set.new<str>()
+    for l in forced { let _ = only.insert(l.clone()) }
+    let a: Vec<str> = ["-c", "core.quotePath=true", "-c", "diff.relative=false", "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none", "--no-color", "--no-ext-diff", "--no-textconv", "--ita-visible-in-index", "--diff-filter=A", "--", "."]
+    also(mut a, without(s.exclude))
+    let r = steady(s.cwd, a, t3.git.Options { max: 16_777_216 })?
+    let list = ""
+    for l in std.text.split(t3.git.text(r), "\n") {
+        let tab = l.find("\t") ?? continue
+        let w = std.text.split(l[0..t3.cut.at(l, tab)].clone(), " ")
+        if w.len() < 5 || (!all && !only.contains(l[t3.cut.at(l, tab + 1)..l.len].clone())) { continue }
+        list.push("${w[1]} ${w[3]}\t${l[t3.cut.at(l, tab + 1)..l.len]}\n")
+    }
+    if list.len == 0 { return }
+    let _ = steady(s.cwd, flat(["-c", "index.sparse=false", "update-index", "--index-info"]), t3.git.Options { env: o.env.clone(), stdin: list })?
+}
+
+priv fn stage(s: Shot, ignored: bool, sparse: bool, out: Vec<str>, o: t3.git.Options) needs { t3.World } fails { t3.git.Failed } {
+    let a = flat(safe(["-c", "core.safecrlf=false", "add"]))
+    let soft = a.clone()
+    soft.push("--ignore-errors")
+    let rest: Vec<str> = []
+    if sparse { rest.push("--sparse") }
+    also(mut rest, [if ignored { "-u" } else { "-A" }, "--", "."])
+    also(mut rest, out)
+    also(mut a, rest)
+    let r = steady(s.cwd, a, t3.git.Options { env: o.env.clone(), timeout_ms: s.timeout_ms, any_exit: true, cut: true })?
+    if r.code == 0 { return }
+    let why = t3.git.bad(OP, s.cwd, a.len(), r, "")
+    // Git cannot stage a nested repository without commits; leave those out and take what is readable.
+    let u = steady(s.cwd, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."], t3.git.Options { env: o.env.clone(), max: 16_777_216 })?
+    let nested: u64 = 0
+    for p in t3.git.split0(u.out.view_of()) {
+        if !p.ends_with("/") { continue }
+        nested += 1
+        if nested > 64 { fail why }
+        let dir = std.path.join(s.cwd, p)
+        if (std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false) && !t3.git.holds(dir, ["rev-parse", "--verify", "HEAD"]) { rest.push(":(exclude,literal)$p") }
+    }
+    also(mut soft, rest)
+    let again = steady(s.cwd, soft, t3.git.Options { env: o.env.clone(), timeout_ms: 5000, any_exit: true, cut: true })?
+    if again.code > 1 { fail why }
+}
+
+priv struct Before { commit: str = "", tree: str = "", at: str = "", head: str = "", text: str = "" }
+
+// Switching branches rewrites files the run never wrote. When HEAD's log shows switches since the
+// last snapshot, the run gets a start of its own: that snapshot with the switches applied.
+priv fn switched(s: Shot, log: Vec<Move>, was: Before, env: Vec<(str, str)>) -> Option<Before> needs { t3.World } fails { t3.git.Failed } {
+    let at = was.text.find("\n$TRAILER: ") ?? return .None
+    let w = std.text.split(was.text[t3.cut.at(was.text, at + TRAILER.len + 3)..was.text.len].clone().trim(), " ")
+    if w.len() != 2 { return .None }
+    let seen = std.text.parse_i64(w[1]) ?? return .None
+    let last: i64 = -1
+    for i in 0..log.len() { if log[i].at == w[0] { last = i.to_i64() } }
+    // The log is only read so far back; inside a cut second the count means nothing.
+    if last == MOVES.to_i64() - 1 { return .None }
+    let since = last - seen + 1
+    if since < 0 || since >= log.len().to_i64() || log[since.to_u64()].to != was.head { return .None }
+    let steps: Vec<(str, str)> = []
+    let i = since - 1
+    while i >= 0 {
+        let m = log[i.to_u64()]
+        let from = log[i.to_u64() + 1].to.clone()
+        if m.reason.starts_with("checkout: moving from ") && from != m.to { steps.push((from, m.to.clone())) }
+        i -= 1
+    }
+    if steps.len() == 0 { return .None }
+    let landed = steps[steps.len() - 1].1.clone()
+    let opt = t3.git.Options { env: env.clone() }
+    let _ = steady(s.cwd, flat(["-c", "index.sparse=false", "read-tree", was.tree.clone()]), opt)?
+    for (from, to) in steps {
+        let d = steady(s.cwd, ["-c", "core.quotePath=true", "diff-tree", "-r", "--no-renames", from.clone(), to.clone()], t3.git.Options { max: DIFF_MAX })?
+        let list = ""
+        for l in std.text.split(t3.git.text(d), "\n") {
+            let tab = l.find("\t") ?? continue
+            let c = std.text.split(l[0..t3.cut.at(l, tab)].clone(), " ")
+            // A switch leaves a submodule's own checkout where it was.
+            if c.len() < 5 || c[0] == ":160000" || c[1] == "160000" { continue }
+            list.push("${c[1]} ${c[3]}\t${l[t3.cut.at(l, tab + 1)..l.len]}\n")
+        }
+        if list.len > 0 { let _ = steady(s.cwd, flat(["-c", "index.sparse=false", "update-index", "--index-info"]), t3.git.Options { env: env.clone(), stdin: list })? }
+    }
+    let tree = t3.git.text(steady(s.cwd, flat(safe(["write-tree"])), opt)?).trim()
+    if tree.len == 0 || tree == was.tree { return .None }
+    // Commits newer than the start count as the run's own, so it keeps the earlier snapshot's time.
+    let dated = env.clone()
+    dated.push(("GIT_COMMITTER_DATE", "${was.at} +0000"))
+    let c = steady(s.cwd, safe(["commit-tree", tree.clone(), "-p", landed.clone(), "-p", was.commit.clone(), "-m", "t3 checkpoint turn start ref=${s.ref}"]), t3.git.Options { env: dated })?
+    .Some(Before { commit: t3.git.text(c).trim(), tree, head: landed })
+}
+
+/// The commit a folder is exactly: "" when anything in it is uncommitted, or hidden from Git's status.
+pub fn clean_head(cwd: str) -> str needs { t3.World } fails { t3.git.Failed } {
+    // One status reads both, so a moving HEAD cannot pair one commit with another's cleanliness.
+    let o = t3.git.run("GitVcsDriver.checkpoints.resolveCleanHead", cwd, ["-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none"], t3.git.Options { max: 4096, cut: true, env: [("GIT_OPTIONAL_LOCKS", "0")] })?
+    let head = ""
+    for l in std.text.split(t3.git.text(o), "\n") {
+        if l.len == 0 { continue }
+        if !l.starts_with("# ") { return "" }
+        if l.starts_with("# branch.oid ") { head = l[t3.cut.at(l, 13)..l.len].clone() }
+    }
+    if head.len < 40 { return "" }
+    let m = marked(cwd)
+    if m.low || m.skip { "" } else { head }
+}
+
+/// The snapshot of a folder that was exactly the commit `head` at `seen`, in epoch seconds.
+pub fn capture_head(cwd: str, ref: str, head: str, seen: i64) needs { t3.World } fails { t3.git.Failed } {
+    let log: Vec<Move> = []
+    for m in moves(cwd) { if (std.text.parse_u64(m.at) ?? 0).to_i64() <= seen { log.push(Move { to: m.to.clone(), at: m.at.clone(), reason: m.reason.clone() }) } }
+    let env = identity()
+    env.push(("GIT_COMMITTER_DATE", "@$seen +0000"))
+    let c = steady(cwd, safe(["commit-tree", "$head^{tree}", "-p", head.clone(), "-m", message(ref, mark(log, head))]), t3.git.Options { env })?
+    let _ = steady(cwd, safe(["update-ref", ref.clone(), t3.git.text(c).trim()]), t3.git.Options {})?
+}
+
+/// Makes `to` the same snapshot as `from`, unless it exists. `false` when `from` is missing or the
+/// folder has submodules, which keep refs of their own.
+pub fn copy(cwd: str, from: str, to: str) -> bool needs { t3.World } fails { t3.git.Failed } {
+    let commit = commit_of(cwd, from)?
+    if commit.len == 0 || submodules(cwd).len() > 0 { return false }
+    let r: Result<t3.git.Out, t3.git.Failed> = try steady(cwd, safe(["update-ref", to.clone(), commit, ""]), t3.git.Options {})
+    if r is .Err(e) { if !has(cwd, to)? { fail e } }
+    true
+}
+
+/// Deletes snapshots, also those of the submodules.
+pub fn drop(cwd: str, refs: Vec<str>) needs { t3.World } {
+    if refs.len() == 0 { return }
+    let list = ""
+    for r in refs { list.push("delete $r\0\0") }
+    let op = "GitVcsDriver.checkpoints.deleteCheckpointRefs"
+    let r: Option<t3.git.Out> = try t3.git.run(op, cwd, ["update-ref", "--stdin", "-z"], t3.git.Options { stdin: list })
+    // One locked ref must not keep the others.
+    if r is .None { for x in refs { let _ = t3.git.holds(cwd, ["update-ref", "-d", x.clone()]) } }
+    for sub in submodules(cwd) { drop(sub, refs) }
+}
+
+// ---- Putting a snapshot back
+
+/// Makes the files of `cwd` what they were in the snapshot, removing newer ones, and unstages
+/// everything. `false` when the snapshot is gone. `exclude` is left alone.
+pub fn restore(cwd: str, ref: str, exclude: Vec<str>) -> bool needs { t3.World } fails { t3.git.Failed } {
+    let op = "GitVcsDriver.checkpoints.restoreCheckpoint"
+    let commit = commit_of(cwd, ref)?
+    if commit.len == 0 { return false }
+    let scope: Vec<str> = ["--", "."]
+    also(mut scope, without(exclude))
+    let slow = t3.git.Options { timeout_ms: 120_000, max: 64_000_000 }
+    let known: Vec<str> = ["ls-files", "--cached", "--with-tree=$commit", "-z"]
+    also(mut known, scope)
+    let some = t3.git.run(op, cwd, known, t3.git.Options { max: 1, cut: true })?
+    if some.out.len() > 0 {
+        let sparse = t3.git.ask(cwd, ["config", "--type=bool", "--get", "core.sparseCheckout"]) == "true"
+        let a: Vec<str> = ["restore", "--source", commit.clone(), "--worktree", "--staged"]
+        // Outside a sparse checkout every skip-worktree mark was set by hand, and the snapshot has the file.
+        if !sparse { a.push("--ignore-skip-worktree-bits") }
+        also(mut a, scope)
+        let _ = t3.git.run(op, cwd, a, slow)?
+        let _ = try std.sys.Fs.make_dir_all(cwd)
+        // Where case does not count, removing an old spelling can take the new file with it.
+        let lost: Vec<str> = ["ls-files", "--deleted", "-z"]
+        also(mut lost, scope)
+        if t3.git.run(op, cwd, lost, t3.git.Options { max: 1, cut: true })?.out.len() > 0 { let _ = t3.git.run(op, cwd, a, slow)? }
+    }
+    let sweep: Vec<str> = ["clean", "-fd"]
+    also(mut sweep, scope)
+    let reset: Vec<str> = ["reset", "--quiet"]
+    also(mut reset, scope)
+    let why = ""
+    let more = true
+    // Removing a new .gitignore shows the files it hid, so clean until nothing is left.
+    for _ in 0..4 {
+        if !more { break }
+        let r = t3.git.run(op, cwd, sweep, t3.git.Options { any_exit: true, cut: true, timeout_ms: 120_000 })?
+        let _ = try std.sys.Fs.make_dir_all(cwd)
+        more = r.code == 0 && r.out.len() > 0
+        if r.code != 0 {
+            let err = std.text.from_utf8_lossy(r.err.view_of()).trim()
+            let left: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(cwd)
+            let empty = if left is .Some(l) { l.len() == 0 } else { false }
+            // Git removes every child, then cannot remove the folder it stands in.
+            let emptied = err.starts_with("warning: failed to remove ./: ") && !err.contains("\n") && empty
+            if !emptied { why = if err.len > 0 { err } else { "Could not clean the checkpoint workspace." } }
+        }
+    }
+    if more {
+        let check: Vec<str> = ["clean", "-dn"]
+        also(mut check, scope)
+        if t3.git.run(op, cwd, check, t3.git.Options { cut: true })?.out.len() > 0 { why = "Could not clean the checkpoint workspace: untracked files remain." }
+    }
+    let _ = t3.git.run(op, cwd, reset, t3.git.Options { timeout_ms: 120_000 })?
+    if why.len > 0 { fail t3.git.Failed { tag: "VcsProcessExitError", op, command: "git clean", cwd: cwd.clone(), detail: why } }
+    // A submodule without the ref was never recorded; it keeps its files.
+    for sub in submodules(cwd) { let _: Option<bool> = try restore(sub, ref, []) }
+    true
+}
+
+// ---- Comparing two snapshots
+
+pub struct Pair {
+    cwd: str,
+    from: str,
+    to: str,
+    exclude: Vec<str> = [],
+    quiet_space: bool = false,
+    /// As `capture` returned it; `from` and `to` are then not read again.
+    range: Option<Range> = .None,
+}
+
+// Where the run behind `to` started: after a branch switch that is the snapshot's second parent.
+priv fn started(p: Pair) -> str needs { t3.World } {
+    let r: Option<t3.git.Out> = try t3.git.run("GitVcsDriver.checkpoints.resolveTurnStart", p.cwd, quiet(["log", "--no-walk=unsorted", "--format=%H %P", "${p.from}^{commit}", "${p.to}^2"]), t3.git.Options {})
+    let .Some(o) = r else { return p.from.clone() }
+    let l = std.text.split(t3.git.text(o), "\n")
+    if l.len() < 2 { return p.from.clone() }
+    let a = std.text.split(l[0], " ")
+    let b = std.text.split(l[1], " ")
+    if b.len() > 2 && b[2] == a[0] { b[0].clone() } else { p.from.clone() }
+}
+
+/// The patch between two snapshots, or `--numstat -z` output with `counts`. `files` limits it to
+/// these paths from the top of the repository. A patch over `max` bytes is cut at exactly `max`.
+pub fn compare(p: Pair, counts: bool, files: Option<Vec<str>>, max: u64) -> t3.git.Out needs { t3.World } fails { t3.git.Failed } {
+    let op = "GitVcsDriver.checkpoints.diffCheckpoints"
+    let from = if p.range is .Some(r) { r.from.clone() } else { started(p) }
+    let to = if p.range is .Some(r) { r.to.clone() } else { p.to.clone() }
+    let a: Vec<str> = ["-c", "diff.relative=false", "-c", "diff.suppressBlankEmpty=false", "diff"]
+    if counts { also(mut a, ["--numstat", "-z"]) } else { a.push("--patch") }
+    also(mut a, ["--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"])
+    if p.quiet_space { a.push("--ignore-all-space") }
+    also(mut a, ["$from^{commit}", "$to^{commit}"])
+    if files is .Some(list) {
+        a.push("--")
+        for f in list { a.push(":(top,literal)$f") }
+        also(mut a, without(p.exclude))
+    } else if p.exclude.len() > 0 {
+        also(mut a, ["--", ":(top)"])
+        also(mut a, without(p.exclude))
+    }
+    let r = t3.git.run(op, p.cwd, a, t3.git.Options { max, cut: !counts, any_exit: true })?
+    if r.code != 0 {
+        let err = std.text.from_utf8_lossy(r.err.view_of()).trim()
+        fail t3.git.Failed { tag: "VcsProcessExitError", op, command: "git diff", cwd: p.cwd.clone(), code: r.code, detail: if err.len > 0 { err } else { "Checkpoint ref is unavailable for diff operation." } }
+    }
+    r
+}
+
+priv fn lines(cwd: str, args: Vec<str>, stdin: str) -> Vec<str> needs { t3.World } fails { t3.git.Failed } {
+    let r = t3.git.run("GitVcsDriver.checkpoints.listAuthoredPaths", cwd, quiet(args), t3.git.Options { max: DIFF_MAX, stdin: stdin.clone() })?
+    let out = std.text.split(t3.git.text(r), "\n")
+    out.retain { l => l.len > 0 }
+    out
+}
+
+priv fn paths(cwd: str, args: Vec<str>, stdin: str, mut into: Set<str>) needs { t3.World } fails { t3.git.Failed } {
+    let a = quiet(["-c", "diff.relative=false"])
+    also(mut a, args)
+    also(mut a, ["--name-only", "-z", "--no-renames", "--no-ext-diff"])
+    let r = t3.git.run("GitVcsDriver.checkpoints.listAuthoredPaths", cwd, a, t3.git.Options { max: DIFF_MAX, stdin: stdin.clone() })?
+    for p in t3.git.split0(r.out.view_of()) { if p.trim().len > 0 { let _ = into.insert(p.clone()) } }
+}
+
+/// The paths the run itself changed, when HEAD moved in between: what a pull or a rebase brought in
+/// is not its work. `.None` when every changed file counts.
+pub fn authored(p: Pair) -> Option<Set<str>> needs { t3.World } fails { t3.git.Failed } {
+    let r = Range { from: "", to: p.to.clone(), at: "", start_head: "", end_head: "" }
+    if p.range is .Some(x) { r = Range { from: x.from.clone(), to: x.to.clone(), at: x.at.clone(), start_head: x.start_head.clone(), end_head: x.end_head.clone() } } else {
+        r.from = started(p)
+        let l = lines(p.cwd, ["log", "--no-walk=unsorted", "--format=%ct %P", "${r.from}^{commit}", "${p.to}^{commit}"], "")?
+        if l.len() < 2 { return .None }
+        let a = std.text.split(l[0], " ")
+        let b = std.text.split(l[1], " ")
+        r.at = a[0].clone()
+        if a.len() > 1 { r.start_head = a[1].clone() }
+        if b.len() > 1 { r.end_head = b[1].clone() }
+    }
+    if r.start_head.len == 0 || r.end_head.len == 0 || r.start_head == r.end_head { return .None }
+    let own: Set<str> = Set.new<str>()
+    paths(p.cwd, ["diff", r.start_head.clone(), "${r.from}^{commit}"], "", mut own)?
+    paths(p.cwd, ["diff", r.end_head.clone(), "${r.to}^{commit}"], "", mut own)?
+    // ponytail: needs Git 2.35 for remerge diffs; the original also handles older ones.
+    paths(p.cwd, ["log", "${r.end_head}..${r.start_head}", "--format=", "--diff-merges=remerge"], "", mut own)?
+    let recent = lines(p.cwd, ["rev-list", "--max-age=${r.at}", "${r.start_head}..${r.end_head}"], "")?
+    if recent.len() == 0 { return .Some(own) }
+    let brought: Option<Set<str>> = try imported(p.cwd, recent, r)
+    let mine = ""
+    for c in recent {
+        let foreign = if brought is .Some(b) { b.contains(c) } else { false }
+        if !foreign { mine.push("$c\n") }
+    }
+    if mine.len > 0 { paths(p.cwd, ["log", "--no-walk=unsorted", "--stdin", "--format=", "--diff-merges=remerge"], mine, mut own)? }
+    .Some(own)
+}
+
+// Refs under `space` that hold any of `commits`.
+priv fn holding(cwd: str, commits: Vec<str>, space: str) -> str needs { t3.World } fails { t3.git.Failed } {
+    let all: Set<str> = Set.new<str>()
+    let list = ""
+    for c in commits { let _ = all.insert(c.clone()); list.push("$c\n") }
+    let roots: Vec<str> = []
+    for l in lines(cwd, ["rev-list", "--no-walk=unsorted", "--parents", "--stdin"], list)? {
+        let w = std.text.split(l, " ")
+        let inner = false
+        for i in 1..w.len() { if all.contains(w[i]) { inner = true } }
+        if !inner { roots.push(w[0].clone()) }
+    }
+    let refs: Set<str> = Set.new<str>()
+    let out = ""
+    let at: u64 = 0
+    while at < roots.len() {
+        let end = if at + 256 < roots.len() { at + 256 } else { roots.len() }
+        let a: Vec<str> = ["for-each-ref", "--format=%(refname)"]
+        for i in at..end { also(mut a, ["--contains", roots[i].clone()]) }
+        a.push(space.clone())
+        for r in lines(cwd, a, "")? { if refs.insert(r.clone()) { out.push("$r\n") } }
+        at = end
+    }
+    out
+}
+
+// What only moves a ref to a commit that exists already; anything else made the commit here.
+priv fn only_moves(subject: str) -> bool {
+    let s = std.text.ascii_lower_str(subject)
+    if s.len == 0 { return true }
+    let word = s.clone()
+    for i in 0..s.len { let c = s.byte(i); if !(c == 45 || c == 95 || (c >= 48 && c <= 57) || (c >= 97 && c <= 122)) { word = s[0..t3.cut.at(s, i)].clone(); break } }
+    let first = std.text.split(word, "-")[0].clone()
+    let known: Vec<str> = ["checkout", "reset", "branch", "clone", "fetch"]
+    if known.contains(first) { return true }
+    let colon = s.find(": ") ?? s.len
+    for step in ["(start)", "(finish)", "(abort)", "(reset)"] { if colon >= step.len && s[0..t3.cut.at(s, colon)].ends_with(step) && !s[0..t3.cut.at(s, colon)].contains(":") { return true } }
+    let kin: Vec<str> = ["merge", "pull", "rebase", "cherry-pick"]
+    (kin.contains(first) || word.starts_with("cherry-pick")) && s.ends_with(": fast-forward") && !s.contains("(")
+}
+
+// The commits among `recent` that a fetch delivered and no log shows being made in this repository.
+priv fn imported(cwd: str, recent: Vec<str>, r: Range) -> Set<str> needs { t3.World } fails { t3.git.Failed } {
+    let unproven: Vec<str> = recent.clone()
+    if recent.len() <= MOVES {
+        let l: Option<Vec<str>> = try lines(cwd, ["log", "--walk-reflogs", "--max-count=$MOVES", "HEAD", "--since=@${r.at}", "--format=%H %gD %gs"], "")
+        for e in l ?? [] { if made_here(e) { let c = std.text.split(e, " ")[0].clone(); unproven.retain { x => x != c } } }
+    }
+    let none: Set<str> = Set.new<str>()
+    if unproven.len() == 0 { return none }
+    let far = holding(cwd, unproven, "refs/remotes")?
+    if far.len == 0 { return none }
+    let tips = ""
+    for e in lines(cwd, ["log", "--walk-reflogs", "--max-age=${r.at}", "--format=%H %gD %gs", "--ignore-missing", "--stdin"], far)? {
+        let w = std.text.split(e, " ")
+        // A push records commits this repository already had.
+        if w.len() > 1 && w[1].starts_with("refs/remotes/") && !e.ends_with(" update by push") { tips.push("${w[0]}\n") }
+    }
+    if tips.len == 0 { return none }
+    let fetched: Vec<str> = []
+    for c in lines(cwd, ["rev-list", "--max-age=${r.at}", "--stdin"], "$tips^${r.start_head}\n")? { if unproven.contains(c) { fetched.push(c.clone()) } }
+    if fetched.len() == 0 { return none }
+    let near = holding(cwd, fetched, "refs/heads")?
+    let out: Set<str> = Set.new<str>()
+    for c in fetched { let _ = out.insert(c.clone()) }
+    // Every worktree's HEAD counts: `--all` without any ref leaves exactly those.
+    for e in lines(cwd, ["log", "--walk-reflogs", "--exclude=refs/*", "--all", "--max-age=${r.at}", "--format=%H %gD %gs", "--ignore-missing", "--stdin"], near)? { if made_here(e) { let _ = out.remove(std.text.split(e, " ")[0]) } }
+    out
+}
+
+priv fn made_here(entry: str) -> bool {
+    let w = std.text.split(entry, " ")
+    if w.len() < 2 || w[1].starts_with("refs/remotes/") { return false }
+    !only_moves(if entry.len > w[0].len + w[1].len + 2 { entry[t3.cut.at(entry, w[0].len + w[1].len + 2)..entry.len].clone() } else { "" })
+}
+
+/// The files a run changed between two snapshots, without what a pull or rebase brought in.
+pub fn changed(p: Pair) -> Vec<t3.review.FileStat> needs { t3.World } fails { t3.git.Failed } {
+    let r = compare(p, true, .None, DIFF_MAX)?
+    let files = t3.review.numstat(r.out.view_of())
+    let own: Option<Option<Set<str>>> = try authored(p)
+    if own is .Some(.Some(set)) { files.retain { f => set.contains(f.path) || (f.was.len > 0 && set.contains(f.was)) } }
+    files.sort_by({ a, b => t3.git.locale_cmp(a.path, b.path) })
+    files
+}

@@ -1,0 +1,429 @@
+/// Text read aloud while it is still being spoken. One job owns each reading: it puts the pieces of
+/// sound in order, times the words, and serves every player and every question about it by mailbox.
+namespace t3.voice_streams
+
+/// How long a reading nobody opened, one its player left, and a finished one are kept.
+priv const UNREAD: i64 = 30_000
+priv const RECONNECT: i64 = 5_000
+priv const FINISHED: i64 = 120_000
+/// A question about timings is answered by then even when nothing changed.
+priv const WAIT: i64 = 10_000
+
+/// Starts reading. The token once there is sound, or the reason there will be none.
+pub fn start(provider: str, asked: std.json.Value, client: t3.voice_worker.Client) -> Result<str, str> needs { t3.World } {
+    let token = t3.core.uuid()
+    let me = "voice:begun:$token"
+    if !t3.jobs.Jobs.open(me) { return .Err("unavailable") }
+    defer t3.jobs.Jobs.close(me)
+    t3.jobs.Jobs.start("voice.speak", "{\"token\":\"$token\",\"provider\":\"$provider\",\"request\":${asked.encode()}}")
+    let said = loop {
+        if t3.jobs.Jobs.take_for(me, 500) is .Some(b) { break b }
+        // Speech nobody waits for any more may cost money: an empty message ends its job.
+        if client.left() && t3.jobs.Jobs.post("voice:speak:$token", []) { break std.bytes.Bytes.new() }
+    }
+    let why = std.text.from_utf8_lossy(said.view_of())
+    if why == "ok" { .Ok(token) } else { .Err(if why.len > 0 { why } else { "unavailable" }) }
+}
+
+/// The sound from its start, or from the frame that plays at `at` seconds, then as it is made.
+/// `None` when it is gone or has not come that far. The answer is a `marked` stream.
+pub fn listen(token: str, at: Option<f64>) -> Option<str> needs { t3.World } {
+    let me = "voice:hear:${t3.core.uuid()}"
+    if !t3.jobs.Jobs.open(me) { return .None }
+    let from = if at is .Some(s) { t3.dom.of_num(s).encode() } else { "null" }
+    if t3.jobs.Jobs.post("voice:speak:$token", std.bytes.of_str("R{\"box\":\"$me\",\"at\":$from}")) {
+        if t3.jobs.Jobs.take_for(me, 10_000) is .Some(b) { if b.len() > 0 && b.view_of()[0] == '1' { return .Some(me) } }
+    }
+    t3.jobs.Jobs.close(me)
+    .None
+}
+
+/// Words after the first `after` once there are any, and levels too when `levels` says after how many.
+pub fn timings(token: str, after: u64, levels: Option<u64>) -> str needs { t3.World } {
+    let gone = "{\"words\":[],\"done\":true}"
+    let me = "voice:when:${t3.core.uuid()}"
+    if !t3.jobs.Jobs.open(me) { return gone }
+    defer t3.jobs.Jobs.close(me)
+    let l = if levels is .Some(n) { "$n" } else { "null" }
+    if !t3.jobs.Jobs.post("voice:speak:$token", std.bytes.of_str("T{\"box\":\"$me\",\"after\":$after,\"levels\":$l}")) { return gone }
+    let b = t3.jobs.Jobs.take_for(me, WAIT.to_u64() + 5_000) ?? return gone
+    if b.len() == 0 { gone } else { std.text.from_utf8_lossy(b.view_of()) }
+}
+
+priv struct Reader { box: str, sent: u64 }
+priv struct Waiter { box: str, after: u64, levels: Option<u64>, until: i64 }
+
+priv struct Reading {
+    token: str,
+    sound: std.bytes.Bytes,
+    words: Vec<t3.voice_audio.Word> = [],
+    levels: Vec<(f64, f64)> = [],
+    playing: t3.voice_audio.Playing,
+    begun: bool = false,
+    failed: bool = false,
+    done: bool = false,
+    /// Every word is timed; can trail `done` while the last sound is aligned.
+    timed: bool = false,
+    /// Where in the text to start, when not at its beginning. The sound is made from its sentence's start
+    /// for context and held until the word there is timed, then let go from the frame it starts in.
+    from: u64 = 0,
+    /// The seconds left out before that frame; negative while the sound is held.
+    cut: f64 = 0.0,
+    held: std.bytes.Bytes,
+    held_words: Vec<t3.voice_audio.Word> = [],
+    held_levels: Vec<(f64, f64)> = [],
+    readers: Vec<Reader> = [],
+    waiters: Vec<Waiter> = [],
+    /// When it is dropped, unless somebody listens.
+    until: i64 = 0,
+}
+
+priv fn Reading.add_sound(mut r: Reading, b: [u8]) needs { t3.World } {
+    if r.cut < 0.0 { r.held.push_bytes(b); r.let_go(false); return }
+    r.publish(b)
+}
+
+priv fn Reading.publish(mut r: Reading, b: [u8]) needs { t3.World } {
+    if b.len == 0 { return }
+    r.sound.push_bytes(b)
+    r.playing.push(b)
+    if !r.begun && !r.failed {
+        r.begun = true
+        r.until = t3.core.now_ms() + UNREAD
+        let _ = t3.jobs.Jobs.post("voice:begun:${r.token}", std.bytes.of_str("ok"))
+    }
+}
+
+priv fn Reading.add_words(mut r: Reading, words: Vec<t3.voice_audio.Word>) needs { t3.World } {
+    if r.cut < 0.0 {
+        for w in words { r.held_words.push(w.clone()) }
+        r.let_go(false)
+        return
+    }
+    for w in words { if r.from == 0 { r.words.push(w.clone()) } else if w.end > r.from { r.words.push(shifted(w, r.cut)) } }
+}
+
+priv fn shifted(w: t3.voice_audio.Word, cut: f64) -> t3.voice_audio.Word {
+    t3.voice_audio.Word { start: w.start, end: w.end, from: t3.voice_audio.milli(std.f64.max(0.0, w.from - cut)), to: t3.voice_audio.milli(std.f64.max(0.0, w.to - cut)) }
+}
+
+priv fn Reading.add_levels(mut r: Reading, levels: Vec<(f64, f64)>) {
+    for (at, level) in levels {
+        if r.from == 0 { r.levels.push((at, level)) } else if r.cut < 0.0 { r.held_levels.push((at, level)) } else if at >= r.cut { r.levels.push((t3.voice_audio.milli(at - r.cut), level)) }
+    }
+}
+
+/// Lets go of what is held once the first word is timed; with `now` in any case, from the start if need be.
+priv fn Reading.let_go(mut r: Reading, now: bool) needs { t3.World } {
+    if r.cut >= 0.0 || r.failed { return }
+    let target: Option<f64> = .None
+    for w in r.held_words { if w.end > r.from { target = .Some(w.from); break } }
+    let frame: Option<(u64, f64)> = if target is .Some(t) { t3.voice_audio.frame_at(r.held.view_of(), t) } else { .None }
+    if frame is .None { if now { frame = .Some((0, 0.0)) } else { return } }
+    let (at, seconds) = frame ?? return
+    r.cut = seconds
+    let (words, levels) = (r.held_words.clone(), r.held_levels.clone())
+    let sound = r.held.clone()
+    r.held.clear()
+    r.held_words = []
+    r.held_levels = []
+    r.publish(sound.view_of()[at..sound.len()])
+    r.add_words(words)
+    r.add_levels(levels)
+}
+
+/// Sends every player what it lacks, and answers the questions that can be.
+priv fn Reading.serve(mut r: Reading) needs { t3.World } {
+    let left: Vec<Reader> = []
+    for p in r.readers {
+        let sent = p.sent
+        if sent < r.sound.len() {
+            let _ = t3.jobs.Jobs.post(p.box, marked(1, r.sound.view_of()[sent..r.sound.len()]).view_of())
+            sent = r.sound.len()
+        }
+        if r.done && p.sent != u64.MAX {
+            let last = if r.failed { marked(0, []) } else { std.bytes.Bytes.new() }
+            let _ = t3.jobs.Jobs.post(p.box, last.view_of())
+            sent = u64.MAX
+        }
+        // The server closes the mailbox once the player has it all, or left.
+        if t3.jobs.Jobs.names(p.box).len() > 0 { left.push(Reader { box: p.box.clone(), sent }) }
+    }
+    if left.len() == 0 && r.readers.len() > 0 { r.until = t3.core.now_ms() + (if r.done { FINISHED } else { RECONNECT }) }
+    r.readers = left
+    let waiting: Vec<Waiter> = []
+    let now = t3.core.now_ms()
+    for w in r.waiters {
+        let more = if w.levels is .Some(n) { r.levels.len() > n } else { false }
+        if r.timed || r.words.len() > w.after || more || now >= w.until { let _ = t3.jobs.Jobs.post(w.box, std.bytes.of_str(r.times(w))) } else { waiting.push(w.clone()) }
+    }
+    r.waiters = waiting
+}
+
+priv fn marked(first: u8, b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len + 1)
+    out.push_byte(first)
+    out.push_bytes(b)
+    out
+}
+
+priv fn number(x: f64) -> str { t3.dom.of_num(x).encode() }
+
+priv fn Reading.times(r: Reading, w: Waiter) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"words\":[")
+    for i in std.num.min(w.after, r.words.len())..r.words.len() {
+        let x = r.words[i]
+        out.push_str("${if i > w.after { "," } else { "" }}{\"start\":${x.start},\"end\":${x.end},\"startSeconds\":${number(x.from)},\"endSeconds\":${number(x.to)}}")
+    }
+    out.push_str("]")
+    if w.levels is .Some(after) {
+        out.push_str(",\"levels\":[")
+        for i in std.num.min(after, r.levels.len())..r.levels.len() { out.push_str("${if i > after { "," } else { "" }}{\"seconds\":${number(r.levels[i].0)},\"level\":${number(r.levels[i].1)}}") }
+        out.push_str("]")
+    }
+    out.push_str(",\"done\":${r.timed}")
+    if r.timed && !r.failed { out.push_str(",\"durationSeconds\":${number(r.playing.seconds)}") }
+    out.push_str("}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Messages from the jobs that make the sound: a letter, the piece's number, then what it is.
+/// `A` MP3 · `P` the samples it was made from · `W` timed words · `E` the end, with a reason when it failed.
+priv fn note(kind: u8, piece: u64, data: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(data.len + 5)
+    b.push_byte(kind)
+    b.push_u32_le(piece.to_u32())
+    b.push_bytes(data)
+    b
+}
+
+pub fn say(token: str, kind: u8, piece: u64, data: [u8]) -> bool needs { t3.World } { t3.jobs.Jobs.post("voice:speak:$token", note(kind, piece, data).view_of()) }
+
+/// Mono samples at `rate` that speak the units `from..to` of the piece's text.
+pub fn say_samples(token: str, piece: u64, pcm: [u8], rate: f64, from: u64, to: u64) -> bool needs { t3.World } {
+    let b = std.bytes.Bytes.with_capacity(pcm.len + 16)
+    b.push_u64_le(std.f64.to_bits(rate))
+    b.push_u32_le(from.to_u32())
+    b.push_u32_le(to.to_u32())
+    b.push_bytes(pcm)
+    say(token, 'P', piece, b.view_of())
+}
+
+pub fn say_words(token: str, kind: u8, piece: u64, words: Vec<t3.voice_audio.Word>) -> bool needs { t3.World } {
+    if words.len() == 0 { return true }
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u32_le(w.start.to_u32()); b.push_u32_le(w.end.to_u32()); b.push_u64_le(std.f64.to_bits(w.from)); b.push_u64_le(std.f64.to_bits(w.to)) }
+    say(token, kind, piece, b.view_of())
+}
+
+priv fn read_words(b: [u8], text: u64, at: f64) -> Vec<t3.voice_audio.Word> {
+    let out: Vec<t3.voice_audio.Word> = []
+    for i in 0..b.len / 24 {
+        let k = 24 * i
+        out.push(t3.voice_audio.Word { start: std.bytes.load_u32_le(b, k).to_u64() + text, end: std.bytes.load_u32_le(b, k + 4).to_u64() + text, from: std.f64.from_bits(std.bytes.load_u64_le(b, k + 8)) + at, to: std.f64.from_bits(std.bytes.load_u64_le(b, k + 16)) + at })
+    }
+    out
+}
+
+/// The job behind one reading.
+pub fn speak(arg: str) needs { t3.World } {
+    let v = t3.dom.parse(arg)
+    let (token, provider, asked) = (t3.dom.text(v, "token"), t3.dom.text(v, "provider"), t3.dom.get(v, "request"))
+    let text = t3.dom.text(asked, "text")
+    let me = "voice:speak:$token"
+    if !t3.jobs.Jobs.open(me) { let _ = t3.jobs.Jobs.post("voice:begun:$token", std.bytes.of_str("unavailable")); return }
+    defer t3.jobs.Jobs.close(me)
+    let r = Reading { token: token.clone(), sound: std.bytes.Bytes.new(), playing: t3.voice_audio.playing(), held: std.bytes.Bytes.new() }
+    let from = t3.dom.get(asked, "from").as_i64() ?? 0
+    if from > 0 && from.to_u64() < t3.shape.units(text) { r.from = from.to_u64(); r.cut = -1.0 }
+    let local = provider == "local"
+    // Services take a piece at a time, and the next is asked for while this one comes in.
+    let pieces: Vec<(u64, str)> = if local { [(0, text.clone())] } else { t3.voice_audio.pieces(text, t3.voice_cloud.PIECE) }
+    for i in 0..std.num.min(2u64, pieces.len()) { order(token, provider, asked, pieces, i) }
+    let early: Vec<std.bytes.Bytes> = []
+    let current: u64 = 0
+    // Where the current piece's sound starts, and how much of it came.
+    let elapsed: f64 = 0.0
+    let so_far = t3.voice_audio.playing()
+    // The seconds of samples in this piece, and whether their words are being timed.
+    let sampled: f64 = 0.0
+    let timing: Option<bool> = .None
+    let over = pieces.len() == 0
+    let why = ""
+    loop {
+        if over && !r.done {
+            r.failed = why.len > 0
+            if timing == .Some(true) && (r.from == 0 || r.timed) || timing != .Some(true) {
+                r.let_go(true)
+                r.done = true
+                if timing != .Some(true) { r.timed = true }
+                if !r.begun { let _ = t3.jobs.Jobs.post("voice:begun:$token", std.bytes.of_str(if why.len > 0 { why } else { "unavailable" })); return }
+            }
+        }
+        r.serve()
+        let now = t3.core.now_ms()
+        if r.begun && r.readers.len() == 0 && now >= r.until { break }
+        let wait: i64 = if r.readers.len() > 0 { 1000 } else if r.begun { r.until - now } else { 600_000 }
+        for w in r.waiters { wait = std.num.min(wait, w.until - now) }
+        let m: std.bytes.Bytes = if early.len() > 0 && !over && number_of(early[0].view_of()) == current { early.remove(0) ?? continue } else { t3.jobs.Jobs.take_for(me, std.num.max(wait, 1).to_u64()) ?? continue }
+        if m.len() == 0 { break }
+        let b = m.view_of()
+        match b[0] {
+            'R' => { r.join(t3.dom.parse(std.text.from_utf8_lossy(b[1..b.len]))); continue }
+            'T' => {
+                let q = t3.dom.parse(std.text.from_utf8_lossy(b[1..b.len]))
+                let levels: Option<u64> = if t3.dom.get(q, "levels").as_i64() is .Some(n) { .Some(n.to_u64()) } else { .None }
+                r.waiters.push(Waiter { box: t3.dom.text(q, "box"), after: (t3.dom.get(q, "after").as_i64() ?? 0).to_u64(), levels, until: now + WAIT })
+                continue
+            }
+            // Words timed from the samples: already on this reading's clock.
+            'L' => { r.add_words(read_words(b[5..b.len], 0, 0.0)); continue }
+            'D' => { r.let_go(true); r.timed = true; continue }
+            _ => {}
+        }
+        if over { continue }
+        if number_of(b) != current { early.push(m.clone()); continue }
+        let data = b[5..b.len]
+        match b[0] {
+            'A' => { so_far.push(data); r.add_sound(data) }
+            'W' => r.add_words(read_words(data, pieces[current].0, elapsed))
+            'P' => {
+                let rate = std.f64.from_bits(std.bytes.load_u64_le(data, 0))
+                let pcm = data[16..data.len]
+                let begins = elapsed + sampled
+                r.add_levels(t3.voice_audio.levels(pcm, rate, begins + t3.voice_audio.DELAY / rate))
+                sampled += (pcm.len / 2).to_f64() / rate
+                if timing is .None {
+                    let ready = t3.voice_local.times()
+                    timing = .Some(ready)
+                    if ready { t3.jobs.Jobs.start("voice.align", "{\"token\":\"$token\",\"text\":${std.json.encode(text)},\"language\":${t3.dom.get(asked, "language").encode()}}") } else { r.let_go(true) }
+                }
+                if timing == .Some(true) {
+                    let to = std.bytes.Bytes.with_capacity(data.len + 8)
+                    to.push_u64_le(std.f64.to_bits(rate))
+                    to.push_u64_le(std.f64.to_bits(begins))
+                    to.push_u32_le(std.bytes.load_u32_le(data, 8) + pieces[current].0.to_u32())
+                    to.push_u32_le(std.bytes.load_u32_le(data, 12) + pieces[current].0.to_u32())
+                    to.push_bytes(pcm)
+                    aligner(token, to.view_of())
+                }
+            }
+            _ => {
+                why = std.text.from_utf8_lossy(data)
+                elapsed += so_far.seconds
+                so_far = t3.voice_audio.playing()
+                sampled = 0.0
+                current += 1
+                if why.len > 0 || current >= pieces.len() {
+                    over = true
+                    if timing == .Some(true) { aligner(token, std.bytes.of_str(if why.len > 0 { "x" } else { "e" })) }
+                } else { order(token, provider, asked, pieces, current + 1) }
+            }
+        }
+    }
+}
+
+priv fn order(token: str, provider: str, asked: std.json.Value, pieces: Vec<(u64, str)>, i: u64) needs { t3.World } {
+    if i >= pieces.len() { return }
+    t3.jobs.Jobs.start(if provider == "local" { "voice.local" } else { "voice.piece" }, "{\"token\":\"$token\",\"provider\":\"$provider\",\"piece\":$i,\"text\":${std.json.encode(pieces[i].1)},\"request\":${asked.encode()}}")
+}
+
+priv fn number_of(b: [u8]) -> u64 { std.bytes.load_u32_le(b, 1).to_u64() }
+
+/// The aligner opens its mailbox as soon as it runs.
+priv fn aligner(token: str, b: [u8]) needs { t3.World } {
+    for _ in 0..500 { if t3.jobs.Jobs.post("voice:align:$token", b) { return }; std.sys.Clock.sleep(std.time.millis(10)) }
+}
+
+priv fn Reading.join(mut r: Reading, q: std.json.Value) needs { t3.World } {
+    let box = t3.dom.text(q, "box")
+    let sent: u64 = 0
+    if t3.dom.num(q, "at") is .Some(at) {
+        let (offset, _) = t3.voice_audio.frame_at(r.sound.view_of(), at) ?? { let _ = t3.jobs.Jobs.post(box, std.bytes.of_str("0")); return }
+        sent = offset
+    }
+    let _ = t3.jobs.Jobs.post(box, std.bytes.of_str("1"))
+    r.readers.push(Reader { box, sent })
+}
+
+/// The job that has a service speak one piece of the text.
+pub fn piece(arg: str) needs { t3.World } {
+    let v = t3.dom.parse(arg)
+    let (token, provider) = (t3.dom.text(v, "token"), t3.dom.text(v, "provider"))
+    let n = (t3.dom.get(v, "piece").as_i64() ?? 0).to_u64()
+    let why = spoken(token, provider, n, t3.dom.text(v, "text"), t3.dom.get(v, "request"))
+    let _ = say(token, 'E', n, std.bytes.of_str(why))
+}
+
+/// "" once the whole piece is said, else the reason it is not.
+priv fn spoken(token: str, provider: str, n: u64, text: str, asked: std.json.Value) -> str needs { t3.World } {
+    let q = t3.voice_cloud.speech(provider, text, asked) catch { t3.voice_cloud.Failed { reason } => return reason }
+    provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let opened = http.Client.open(q) catch { _ => return "unavailable" }
+        let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+        defer http.Client.close_body_quiet(move body)
+        if status < 200 || status >= 300 { return t3.voice_cloud.refusal(status) }
+        let size: u64 = 0
+        if t3.voice_cloud.raw_format(provider, headers.get("content-type") ?? "") is .Some((rate, channels)) {
+            if !t3.voice_audio.encodable(rate, channels) { return "unavailable" }
+            let encoder = t3.voice_worker.encoder(rate) ?? return "unavailable"
+            defer encoder.stop()
+            let frame = 2 * channels.to_u64()
+            let rest = std.bytes.Bytes.new()
+            loop {
+                let c = http.Client.read_body(mut body, 65536) catch { _ => return "unavailable" }
+                size += c.data.len()
+                if size > t3.voice_cloud.MOST_SOUND { return "unavailable" }
+                rest.push_bytes(c.data)
+                let whole = rest.len() - rest.len() % frame
+                if whole > 0 {
+                    let pcm = t3.voice_audio.mono(rest.view_of()[0..whole], channels.to_u64())
+                    rest.consume(whole)
+                    if !say_samples(token, n, pcm, rate, 0, t3.shape.units(text)) { return "" }
+                    let (_, mp3) = encoder.ask("{\"op\":\"pcm\"}", pcm) ?? return "unavailable"
+                    if mp3.len() > 0 && !say(token, 'A', n, mp3) { return "" }
+                }
+                if c.done { break }
+            }
+            let (_, mp3) = encoder.ask("{\"op\":\"end\"}", []) ?? return "unavailable"
+            if mp3.len() > 0 { let _ = say(token, 'A', n, mp3) }
+            return ""
+        }
+        let lines = std.bytes.Bytes.new()
+        let words = t3.voice_audio.aligned(text)
+        loop {
+            let c = http.Client.read_body(mut body, 65536) catch { _ => return "unavailable" }
+            if provider != "elevenlabs" {
+                size += c.data.len()
+                if size > t3.voice_cloud.MOST_SOUND { return "unavailable" }
+                if c.data.len() > 0 && !say(token, 'A', n, c.data) { return "" }
+                if c.done { return "" }
+                continue
+            }
+            // One JSON object a line; the timing of a chunk comes with or before its sound.
+            lines.push_bytes(c.data)
+            if lines.len() > 2 * t3.voice_cloud.MOST_SOUND { return "unavailable" }
+            if c.done { lines.push_byte('\n') }
+            loop {
+                let all = lines.view_of()
+                let end: u64 = 0
+                while end < all.len && all[end] != '\n' { end += 1 }
+                if end == all.len { break }
+                let line = t3.voice_text.trim(std.text.from_utf8_lossy(all[0..end]))
+                lines.consume(end + 1)
+                if line.len == 0 { continue }
+                let got: Option<std.json.Value> = try t3.shape.decode("(audio_base64:null|s,alignment?:null|(characters:[s],character_start_times_seconds:[num],character_end_times_seconds:[num]))", t3.dom.parse(line))
+                let x = got ?? return "unavailable"
+                if t3.dom.has(x, "alignment") { if !say_words(token, 'W', n, words.push(t3.dom.get(x, "alignment"))) { return "" } }
+                let sound = std.enc.base64_decode_vec(std.bytes.of_str(t3.dom.text(x, "audio_base64")), .Standard) catch { std.Malformed { .. } => [] }
+                size += sound.len()
+                if size > t3.voice_cloud.MOST_SOUND { return "unavailable" }
+                if sound.len() > 0 && !say(token, 'A', n, sound) { return "" }
+            }
+            if c.done { break }
+        }
+        let _ = say_words(token, 'W', n, words.end())
+        ""
+    }
+}

@@ -1,0 +1,675 @@
+/// Reading pull requests from GitHub: the reading half of the original's `GitHubPullRequestApi` and `GitHubPullRequestProvider`.
+/// Every function takes whose account asks (`t3.forge.Via`) and answers in the client's words, or fails with GitHub's.
+namespace t3.github
+
+priv fn limited(e: t3.forge.Failed) -> bool { e.tag == "GitHubApiRateLimitError" || e.tag == "SourceControlRateLimitPausedError" }
+
+/// GitHub's own picture address for an account that came without one.
+priv fn portrait(login: str, host: str) -> str {
+    if login.len == 0 || login.len > 39 || login.starts_with("-") || !t3.schemas.all(login, { c => std.text.is_ascii_alnum(c) || c == '-' }) { "" } else { "https://$host/$login.png?size=80" }
+}
+
+/// Completes an actor with what the rest of the page tells of them.
+priv fn with_picture(a: t3.V, host: str, avatars: Map<str, str>, bots: Vec<str>) -> t3.V {
+    if a.is_null() { return a.clone() }
+    let o = a.clone()
+    let login = a.str("login")
+    if bots.contains(login) { o.setb("isBot", true) }
+    if !a.has("avatarUrl") {
+        let url = (avatars.get(login) ?? "").clone()
+        if url.len == 0 { url = portrait(login, host) }
+        if url.len > 0 { o.sets("avatarUrl", url) }
+    }
+    o
+}
+
+priv fn pictured(mut o: t3.V, host: str) { o.set("author", with_picture(o.get("author"), host, Map.new(), [])) }
+
+// Who is asking.
+
+/// `{accountId,viewer}` of the credential, remembered 10 minutes. `v` must be settled.
+pub fn identity(v: t3.forge.Via) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let held = t3.forge.choose(v)?
+    let via = t3.forge.Via { host: v.host.clone(), repository: v.repository.clone(), interactive: true, held: .Some(held.clone()), pinned: true }
+    let key = "github:who\t${held.fingerprint}"
+    hold(key)
+    let r = try who(via, key)
+    let_go(key)
+    r?
+}
+
+priv fn who(via: t3.forge.Via, key: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    if recall(key) is .Some(k) { return k }
+    let none = t3.forge.Failed { tag: "GitHubViewerLoginUnavailableError", detail: "GitHub returned no login for the authenticated account." }
+    let r = try t3.forge.rest(t3.forge.Ask { host: via.host.clone(), path: "/user", via: .Some(via.clone()) })
+    let (id, login): (i64, str) = (0, "")
+    match r {
+        .Ok(a) => { let j = t3.js_bytes(a.body.view_of()); id = j.int("id"); login = trimmed(j, "login") }
+        .Err(e) => {
+            if e.status != 403 || e.tag != "GitHubApiResponseError" { fail e }
+            let d = data(via, "getRoutingIdentity", "RoutingIdentityViewer", t3.js("{}"))?
+            id = d.int("viewer.databaseId")
+            login = trimmed(d, "viewer.login")
+        }
+    }
+    if id <= 0 || login.len == 0 { fail none }
+    let v = t3.js("{\"accountId\":\"$id\",\"viewer\":${t3.q(login)}}")
+    note(key, 600_000, v, 128)
+    v
+}
+
+// Lists.
+
+priv fn quoted_value(s: str) -> str { "\"${s.replace("\"", "").trim()}\"" }
+
+/// `@me` stands for the signed-in account.
+priv fn author_name(author: str, viewer: str) -> str { let a = std.text.lower(author.trim()); if (a == "me" || a == "@me") && viewer.trim().len > 0 { viewer.clone() } else { author.trim().clone() } }
+
+/// GitHub's search for a list, "" for a repository its search cannot name.
+priv fn search_text(repositories: Vec<str>, i: t3.V) -> str {
+    let out: Vec<str> = ["is:pr"]
+    let viewer = i.str("viewer")
+    match i.str("state") { "open" => out.push("is:open"), "closed" => { out.push("is:closed"); out.push("is:unmerged") }, "merged" => out.push("is:merged"), _ => {} }
+    match i.str("involvement") { "authored" => out.push("author:$viewer"), "reviewing" => out.push("review-requested:$viewer"), _ => {} }
+    if trimmed(i, "query").len > 0 { out.push(phrase(trimmed(i, "query"))) }
+    if i.has("cursor") { out.push("updated:<=${i.str("cursor.updatedBefore")}") }
+    let f = i.get("filters")
+    for g in items_of(f.get("labels")) {
+        let any: Vec<str> = []
+        for l in items_of(g) { any.push(quoted_value(l.text())) }
+        if any.len() > 0 { out.push("label:${std.text.join(any, ",")}") }
+    }
+    for l in items_of(f.get("excludedLabels")) { out.push("-label:${quoted_value(l.text())}") }
+    if f.has("author") { out.push("author:${quoted_value(author_name(f.str("author"), viewer))}") }
+    if f.has("draft") { out.push("draft:${f.str("draft") == "only"}") }
+    if f.has("review") { out.push("review:${match f.str("review") { "approved" => "approved", "changes-requested" => "changes_requested", "review-required" => "required", _ => "none" }}") }
+    if f.has("checks") { out.push("status:${if f.str("checks") == "passing" { "success" } else { "failure" }}") }
+    out.push("sort:updated-desc")
+    for r in repositories {
+        if !searchable(r.trim()) { return "" }
+        out.push("repo:${r.trim()}")
+    }
+    std.text.join(out, " ")
+}
+
+priv fn searchable(r: str) -> bool {
+    let p = std.text.split(r, "/")
+    p.len() == 2 && p.all({ x => x.len > 0 && t3.schemas.all(x, { c => std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-' }) })
+}
+
+/// Whether a row of a plain listing belongs to what was asked, as the search would have decided.
+priv fn belongs(n: t3.V, i: t3.V) -> bool {
+    let viewer = std.text.lower(i.str("viewer"))
+    if i.str("state") != "all" && n.str("state") != i.str("state") { return false }
+    let author = std.text.lower(n.str("author.login"))
+    if i.str("involvement") == "authored" && author != viewer { return false }
+    if i.str("involvement") == "reviewing" && !n.bool("team") && !items_of(n.get("asked")).any({ a => std.text.lower(a.text()) == viewer }) { return false }
+    let f = i.get("filters")
+    if f.is_null() { return true }
+    let has: Vec<str> = []
+    for l in items_of(n.get("labels")) { has.push(std.text.lower(l.str("name").trim())) }
+    if f.has("draft") && n.bool("isDraft") != (f.str("draft") == "only") { return false }
+    if f.has("review") && (if f.str("review") == "none" { n.has("reviewDecision") } else { n.str("reviewDecision") != f.str("review") }) { return false }
+    if f.has("checks") && n.str("checksState") != f.str("checks") { return false }
+    for g in items_of(f.get("labels")) { if !items_of(g).any({ l => has.contains(std.text.lower(l.text().trim())) }) { return false } }
+    if items_of(f.get("excludedLabels")).any({ l => has.contains(std.text.lower(l.text().trim())) }) { return false }
+    !f.has("author") || author == std.text.lower(author_name(f.str("author"), i.str("viewer")))
+}
+
+priv struct Pages { items: Vec<t3.V>, raw: i64, cut: bool }
+
+/// Pages of rows until `rows` are there, or `enough` of them belong.
+priv fn collected(v: t3.forge.Via, op: str, name: str, vars: t3.V, rows: i64, first: i64, i: t3.V, enough: i64, short_ends: bool) -> Pages needs { t3.World } fails { t3.forge.Failed } {
+    let out = Pages { items: [], raw: 0, cut: false }
+    let seen: Vec<str> = []
+    let after = ""
+    while true {
+        let want = std.num.min(std.num.max(if after.len == 0 { std.num.min(rows, first) } else { rows - out.raw }, 1), 100)
+        let q = vars.clone()
+        q.seti("first", want)
+        q.setq("after", after)
+        let d = data(v, op, name, q)?
+        let c = if name == "PullRequestList" { d.get("repository.pullRequests") } else { d.get("search") }
+        let n = c.get("nodes").len().to_i64()
+        out.raw += n
+        for x in items_of(c.get("nodes")) { let r = row(x); if !r.is_null() { out.items.push(r) } }
+        let next = next_of(c)
+        // GitHub ends a search it could not finish with a short page that still names a next one.
+        if next.len > 0 && short_ends && n < want { out.cut = true; return out }
+        if next.len == 0 { return out }
+        let fits: i64 = 0
+        if enough > 0 { for x in out.items { if belongs(x, i) { fits += 1 } } }
+        if seen.contains(next) || out.raw >= rows || (enough > 0 && fits >= enough) { out.cut = true; return out }
+        seen.push(next.clone())
+        after = next
+    }
+    out
+}
+
+/// Marks the viewer as asked for review where GitHub's search says so and the row does not.
+priv fn with_viewer(mut n: t3.V, i: t3.V) {
+    if i.str("involvement") != "reviewing" { return }
+    let viewer = std.text.lower(i.str("viewer"))
+    let asked = n.get("asked")
+    if items_of(asked).any({ a => std.text.lower(a.text()) == viewer }) { return }
+    asked.push(t3.js_str(i.str("viewer")))
+    n.set("asked", asked)
+}
+
+/// GitHub works out mergeability on being asked: one more look at the open ones it did not know yet.
+priv fn known_mergeability(v: t3.forge.Via, items: Vec<t3.V>) -> Vec<t3.V> needs { t3.World } {
+    let ids: Vec<t3.V> = []
+    for n in items { if n.str("state") == "open" && n.str("mergeability") == "unknown" { ids.push(t3.js_str(n.str("nodeId"))) } }
+    let out: Vec<t3.V> = []
+    for n in items { out.push(n.clone()) }
+    if ids.len() == 0 { return out }
+    std.sys.Clock.sleep(std.time.millis(350))
+    let from: u64 = 0
+    while from < ids.len() {
+        let some: Vec<t3.V> = []
+        for j in from..std.num.min(from + 100, ids.len()) { some.push(ids[j].clone()) }
+        from += 100
+        let vars = t3.js("{}")
+        vars.set("ids", list_of(some))
+        let r = try t3.forge.asked(v, query("PullRequestMergeability"), vars.json(), 8388608)
+        if r is .Ok(said) {
+            for pr in items_of(said.data.get("nodes")) {
+                for j in 0..out.len() {
+                    let n = out[j].clone()
+                    if n.str("nodeId") != pr.str("id") || n.str("mergeability") != "unknown" || pr.str("state") != "OPEN" || pr.str("headRefName") != n.str("headBranch") || pr.str("baseRefName") != n.str("baseBranch") || pr.str("updatedAt") != n.str("updatedAt") { continue }
+                    n.sets("mergeability", mergeability(pr.str("mergeable")))
+                    out[j] = n
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn page_of(items: Vec<t3.V>, truncated: bool) -> t3.V { let o = t3.js("{}"); o.set("items", list_of(items)); o.setb("truncated", truncated); o }
+
+/// `listChangeRequests {repository,state,involvement,viewer,limit,query?,cursor?{updatedBefore,seenAt:[number]},filters?}` → `{items,truncated,continues}`.
+pub fn list_one(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let q = search_text([i.str("repository")], i)
+    if q.len == 0 { fail t3.forge.Failed { tag: "GitHubRepositorySelectorError", detail: "A repository was named that GitHub cannot address." } }
+    let via = v.clone()
+    let held = t3.forge.choose(v)?
+    if held.source != "app" { via.held = .Some(held) }
+    let limit = i.int("limit")
+    let seen = i.get("cursor.seenAt")
+    let rows = limit + 1 + seen.len().to_i64()
+    let serves = !i.has("cursor") && trimmed(i, "query").len == 0
+    let continues = true
+    let vars = t3.js("{\"q\":${t3.q(q)},\"stats\":true}")
+    let r = try collected(via, "listPullRequests", "PullRequestSearch", vars, rows, rows, i, 0, false)
+    let kept: Vec<t3.V> = []
+    let cut = false
+    match r {
+        .Ok(p) => {
+            for n in p.items { if !(n.str("updatedAt") == i.str("cursor.updatedBefore") && items_of(seen).any({ s => s.raw.as_i64() == n.get("number").raw.as_i64() })) { kept.push(n.clone()) } }
+            cut = p.cut || p.raw - (p.items.len() - kept.len()).to_i64() > limit
+            if kept.len() == 0 && serves { continues = false }
+        }
+        .Err(e) => { if serves && e.tag == "GitHubApiResponseError" && e.status >= 500 { continues = false } else { fail e } }
+    }
+    if !continues {
+        // GitHub does not index every repository for its search; the plain listing serves the first page of those.
+        let all = named(i.str("repository"))
+        all.setb("stats", true)
+        all.set("states", t3.js(match i.str("state") { "open" => "[\"OPEN\"]", "closed" => "[\"CLOSED\",\"MERGED\"]", "merged" => "[\"MERGED\"]", _ => "[\"OPEN\",\"CLOSED\",\"MERGED\"]" }))
+        let p = collected(via, "listPullRequests", "PullRequestList", all, std.num.max(limit + 1, 1000), limit + 1, i, limit, false)?
+        kept = []
+        for n in p.items { if belongs(n, i) { kept.push(n.clone()) } }
+        cut = p.cut || kept.len().to_i64() > limit
+    }
+    while kept.len().to_i64() > limit { let _ = try kept.pop() }
+    if v.host == "github.com" && kept.len() > 0 {
+        let asks: Vec<t3.V> = []
+        for n in kept { asks.push(numbered(i.str("repository"), n.int("number"))) }
+        let got = many(via, "PullRequestStackMembership", asks)
+        for j in 0..kept.len() {
+            let d = try sound(via, got[j])
+            if d is .Ok(x) { let s = membership(x.get("repository.pullRequest")); if !s.is_null() { let n = kept[j].clone(); n.set("stack", s); kept[j] = n } }
+        }
+    }
+    kept = known_mergeability(via, kept)
+    for j in 0..kept.len() { let n = kept[j].clone(); if continues { with_viewer(mut n, i) }; pictured(mut n, v.host); kept[j] = n }
+    let o = page_of(kept, cut)
+    o.setb("continues", continues)
+    o
+}
+
+/// `listChangeRequestsAcross {repositories,…,cursor?{updatedBefore,seenAt:[{repository,number}]}}` → `{items,truncated,unresolved}`:
+/// the repositories GitHub's search does not know are in `unresolved` and need a list of their own.
+pub fn list_across(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let repositories: Vec<str> = []
+    for r in items_of(i.get("repositories")) { repositories.push(r.text()) }
+    let p = searched(v, repositories, i)?
+    let answered: Vec<str> = []
+    for n in items_of(p.get("items")) { let r = std.text.lower(n.str("repository").trim()); if !answered.contains(r) { answered.push(r.clone()); note("github:covered\t${v.host}\t$r", 3_600_000, t3.js("true"), 4096) } }
+    let silent: Vec<str> = []
+    for r in repositories { if !answered.contains(std.text.lower(r.trim())) { silent.push(r.clone()) } }
+    let unresolved: Vec<t3.V> = []
+    // ponytail: one repository after the other, where the original asks for four at a time; each is asked once an hour.
+    for r in silent {
+        let known = !i.has("cursor") && p.bool("truncated")
+        if !known {
+            let key = "github:covered\t${v.host}\t${std.text.lower(r.trim())}"
+            if recall(key) is .Some(c) { if c.json() == "true" { continue } } else {
+                let one = t3.js("{\"state\":\"all\",\"involvement\":\"all\",\"limit\":1}")
+                one.sets("viewer", i.str("viewer"))
+                let t = try searched(v, [r.clone()], one)
+                if t is .Ok(x) { let has = x.get("items").len() > 0; note(key, 3_600_000, t3.js_bool(has), 4096); if has { continue } }
+            }
+        }
+        unresolved.push(t3.js_str(r))
+    }
+    let items = known_mergeability(v, items_of(p.get("items")))
+    for j in 0..items.len() { let n = items[j].clone(); with_viewer(mut n, i); pictured(mut n, v.host); items[j] = n }
+    let o = page_of(items, p.bool("truncated"))
+    o.set("unresolved", list_of(unresolved))
+    o
+}
+
+priv fn searched(v: t3.forge.Via, repositories: Vec<str>, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let q = search_text(repositories, i)
+    if q.len == 0 || repositories.len() == 0 { fail t3.forge.Failed { tag: "GitHubRepositorySelectorError", detail: "A repository was named that GitHub cannot address." } }
+    let limit = i.int("limit")
+    let seen: Vec<str> = []
+    for s in items_of(i.get("cursor.seenAt")) { seen.push("${std.text.lower(s.str("repository").trim())}#${s.int("number")}") }
+    let rows = std.num.min(limit + 1, 100) + seen.len().to_i64()
+    let vars = t3.js("{\"q\":${t3.q(q)},\"stats\":false}")
+    let p = collected(v, "searchPullRequests", if v.host == "github.com" { "PullRequestSearchWithStacks" } else { "PullRequestSearch" }, vars, rows, rows, i, 0, true)?
+    let kept: Vec<t3.V> = []
+    let named: i64 = 0
+    for n in p.items {
+        if !n.has("repository") { continue }
+        named += 1
+        if n.str("updatedAt") == i.str("cursor.updatedBefore") && seen.contains("${std.text.lower(n.str("repository").trim())}#${n.int("number")}") { continue }
+        kept.push(n.clone())
+    }
+    let cut = p.cut || p.raw - (named - kept.len().to_i64()) > limit
+    while kept.len().to_i64() > limit { let _ = try kept.pop() }
+    page_of(kept, cut)
+}
+
+/// `listChangeRequestStats {changeRequests:[{repository,number}]}` → `[{repository,number,additions,deletions}]`; missing ones are left out.
+pub fn stats(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let wanted = items_of(i.get("changeRequests"))
+    let asks: Vec<t3.V> = []
+    for w in wanted {
+        if !searchable(trimmed(w, "repository")) { fail t3.forge.Failed { tag: "GitHubRepositorySelectorError", detail: "A repository was named that GitHub cannot address." } }
+        asks.push(numbered(w.str("repository"), w.int("number")))
+    }
+    let out: Vec<t3.V> = []
+    let got = many(v, "PullRequestStats", asks)
+    for j in 0..got.len() {
+        let r = try sound(v, got[j])
+        match r {
+            .Ok(d) => { let pr = d.get("repository.pullRequest"); if !pr.is_null() { let o = wanted[j].clone(); o.merge(pr); out.push(o) } }
+            .Err(e) => if e.kind != "not-found" { fail e }
+        }
+    }
+    list_of(out)
+}
+
+// One pull request.
+
+pub fn summary(v: t3.forge.Via, repository: str, number: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    if !searchable(repository.trim()) || number <= 0 || number > 2_147_483_647 { fail t3.forge.Failed { tag: "GitHubRepositorySelectorError", detail: "A repository was named that GitHub cannot address." } }
+    let d = joined(v, if v.host == "github.com" { "PullRequestSummaryWithStacks" } else { "PullRequestSummary" }, numbered(repository, number))?
+    let pr = d.get("repository.pullRequest")
+    if pr.is_null() { fail missing(v) }
+    let o = summary_of(pr)
+    pictured(mut o, v.host)
+    o
+}
+
+/// What a watch compares, `null` for a missing pull request.
+pub fn fingerprint(v: t3.forge.Via, repository: str, number: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    if !searchable(repository.trim()) || number <= 0 { return t3.js_null() }
+    let vars = numbered(repository, number)
+    vars.setb("mergeQueue", queues(v.host))
+    let r = try joined(v, "PullRequestWatchFingerprint", vars)
+    match r {
+        .Ok(d) => { let pr = d.get("repository.pullRequest"); if pr.is_null() { pr } else { fingerprint_of(pr) } }
+        .Err(e) => if e.kind == "not-found" { t3.js_null() } else { fail e }
+    }
+}
+
+pub fn preview(v: t3.forge.Via, repository: str, number: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } { preview_of(found(v, "getPullRequestPreview", "PullRequestPreview", numbered(repository, number), "repository.pullRequest")?) }
+
+priv fn queues(host: str) -> bool { host == "github.com" || host.ends_with(".ghe.com") }
+
+priv fn path_text(e: t3.V) -> str { let out: Vec<str> = []; for s in items_of(e.get("path")) { out.push(if s.text().len > 0 { s.text() } else { "#" }) }; std.text.join(out, ".") }
+
+/// The three refusals a detail page can live with: a lost ref, a hidden reviewer and hidden checks.
+priv fn lost_ref(e: t3.V) -> bool { e.str("type") == "NOT_FOUND" && path_text(e) == "repository.pullRequest.baseRef.compare" }
+priv fn hidden_reviewer(e: t3.V) -> bool { e.str("type") == "FORBIDDEN" && path_text(e) == "repository.pullRequest.reviewRequests.nodes.#.requestedReviewer" }
+priv fn hidden_checks(e: t3.V) -> bool {
+    let p = path_text(e)
+    let at = "repository.pullRequest.commits.nodes.#.commit.statusCheckRollup.contexts"
+    e.str("type") == "FORBIDDEN" && (e.str("message") == "Resource not accessible by personal access token" || e.str("message") == "Resource not accessible by integration") && (p == at || p == "$at.nodes.#")
+}
+
+/// `ask` with `n` reviewers, or with none when this credential was refused one here within 10 minutes.
+priv fn with_reviewers(v: t3.forge.Via, name: str, vars: t3.V, n: i64, key: str) -> (t3.V, Vec<t3.V>) needs { t3.World } fails { t3.forge.Failed } {
+    let none = if recall(key) is .Some(_) { true } else { false }
+    fits("getPullRequestDetail", name, vars)?
+    let q = vars.clone()
+    q.seti("requestedReviewers", if none { 0 } else { n })
+    let r = t3.forge.asked(v, query(name), q.json(), 8388608)?
+    if !none && r.errors.len() > 0 && !r.errors.all({ e => lost_ref(e) }) && r.errors.all({ e => lost_ref(e) || hidden_reviewer(e) }) {
+        note(key, 600_000, t3.js("true"), 512)
+        q.seti("requestedReviewers", 0)
+        r = t3.forge.asked(v, query(name), q.json(), 8388608)?
+    }
+    let errors: Vec<t3.V> = []
+    for e in r.errors { errors.push(e.clone()) }
+    (r.data.clone(), errors)
+}
+
+/// The pull request with its checks and merge rules, still with what only the server uses (`viewerAccess`, `comparison`…).
+pub fn core(v: t3.forge.Via, repository: str, number: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let op = "getPullRequestDetail"
+    let held = t3.forge.choose(v)?
+    let via = v.clone()
+    if held.source != "app" { via.held = .Some(held.clone()) }
+    let key = "${held.fingerprint}\t${v.host}\t${std.text.lower(repository)}"
+    let reviewers = "github:no-reviewers\t$key\t$number"
+    let com = v.host == "github.com"
+    let vars = numbered(repository, number)
+    vars.sets("headRef", "refs/pull/$number/head")
+    vars.setb("required", com)
+    vars.setb("mergeQueue", queues(v.host))
+    if com { vars.setb("branchRules", true) }
+    let detailed = if recall("github:no-checks\t$key") is .Some(_) { false } else { true }
+    vars.setb("detailedChecks", detailed)
+    let name = if com { "PullRequestCore" } else { "PullRequestCoreEnterprise" }
+    let (d, errors) = with_reviewers(via, name, vars, 100, reviewers)?
+    if detailed && errors.any({ e => hidden_checks(e) }) && errors.all({ e => hidden_checks(e) || hidden_reviewer(e) || lost_ref(e) }) {
+        note("github:no-checks\t$key", 600_000, t3.js("true"), 512)
+        if errors.any({ e => hidden_reviewer(e) }) { note(reviewers, 600_000, t3.js("true"), 512) }
+        vars.setb("detailedChecks", false)
+        let (again, wrong) = with_reviewers(via, name, vars, 100, reviewers)?
+        d = again
+        errors = wrong
+    }
+    if !errors.all({ e => lost_ref(e) }) { fail t3.forge.refused(v.host, errors, held) }
+    if d.is_null() { fail unreadable(op, "") }
+    let o = core_of(d)
+    if o.is_null() { fail missing(v) }
+    let pr = d.get("repository.pullRequest")
+    if o.bool("checksTruncated") {
+        let contexts = nodes(pr.get("commits.nodes").item(0).get("commit.statusCheckRollup.contexts"))
+        let cut = more_checks(via, op, repository, number, pr, mut contexts)?
+        set_checks(mut o, contexts)
+        o.setb("checksTruncated", cut)
+    }
+    if com {
+        let base = pr.str("baseRefName")
+        let branch = if pr.has("stack") { pr.str("stack.baseRefName") } else { base.clone() }
+        let access = o.get("viewerAccess")
+        access.set("mergeCapabilities", capabilities(via, op, repository, branch, if branch == base { d.get("repository") } else { t3.js_null() }, pr.get("baseRef"))?)
+        o.set("viewerAccess", access)
+    }
+    o
+}
+
+/// The checks after the first hundred; whether there are more than ten pages.
+priv fn more_checks(v: t3.forge.Via, op: str, repository: str, number: i64, first: t3.V, mut contexts: Vec<t3.V>) -> bool needs { t3.World } fails { t3.forge.Failed } {
+    let after = next_of(first.get("commits.nodes").item(0).get("commit.statusCheckRollup.contexts"))
+    if after.len == 0 { return true }
+    for _ in 1..10 {
+        let vars = numbered(repository, number)
+        vars.setb("required", v.host == "github.com")
+        vars.sets("after", after)
+        let pr = found(v, op, "PullRequestCheckContexts", vars, "repository.pullRequest")?.get("repository.pullRequest")
+        if pr.str("headRefOid") != first.str("headRefOid") { fail unreadable(op, "Pull request head changed while reading checks.") }
+        let c = pr.get("commits.nodes").item(0).get("commit.statusCheckRollup.contexts")
+        if next_of(c) == after { return true }
+        for n in nodes(c) { contexts.push(n.clone()) }
+        after = next_of(c)
+        if after.len == 0 { return false }
+    }
+    true
+}
+
+/// How a branch may be merged into: the repository's settings less what the branch's rules forbid. `repository` and `ref` are read when `null`.
+pub fn capabilities(v: t3.forge.Via, op: str, repository_name: str, branch: str, repository: t3.V, ref: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let vars = named(repository_name)
+    vars.sets("ref", "refs/heads/$branch")
+    let r = repository.clone()
+    let at = ref.clone()
+    if r.is_null() {
+        vars.setn("after")
+        r = found(v, op, "PullRequestBaseMergeRules", vars, "repository")?.get("repository")
+        at = r.get("ref")
+    }
+    let m = merge_methods(r)
+    if at.bool("refUpdateRule.requiresLinearHistory") { m.setb("merge", false) }
+    let rules = at.get("rules")
+    let seen: Vec<str> = []
+    while !rules.is_null() {
+        apply_rules(mut m, rules)
+        if !rules.bool("pageInfo.hasNextPage") { break }
+        let after = rules.str("pageInfo.endCursor")
+        if after.len == 0 || seen.contains(after) { fail unreadable(op, "Invalid rules cursor.") }
+        seen.push(after.clone())
+        vars.sets("after", after)
+        rules = found(v, op, "PullRequestBaseMergeRules", vars, "repository.ref.rules")?.get("repository.ref.rules")
+    }
+    m
+}
+
+priv fn segment(s: str) -> str { t3.media.component(s) }
+
+/// What an answer about workflow runs says that is used here, `null` when it lists none: GitHub sends some 10 KB for each.
+pub fn run_rows(j: t3.V) -> t3.V {
+    if !j.get("workflow_runs").raw.is_array() { return t3.js_null() }
+    let out: Vec<t3.V> = []
+    for r in items_of(j.get("workflow_runs")) {
+        let o = t3.js("{}")
+        for k in ["id", "name", "html_url", "status", "conclusion", "head_branch"] { o.set(k, r.get_key(k)) }
+        let of: Vec<t3.V> = []
+        for p in items_of(r.get("pull_requests")) { of.push(t3.js("{\"number\":${p.int("number")}}")) }
+        o.set("pull_requests", list_of(of))
+        out.push(o)
+    }
+    list_of(out)
+}
+
+priv fn workflow_run(r: t3.V) -> t3.V {
+    let of: Vec<t3.V> = []
+    for p in items_of(r.get("pull_requests")) { of.push(t3.js_int(p.int("number"))) }
+    let o = t3.js("{}")
+    o.set("numbers", list_of(of))
+    o.seti("id", r.int("id"))
+    o.sets("name", if trimmed(r, "name").len > 0 { trimmed(r, "name") } else { "Workflow run ${r.int("id")}" })
+    o.setq("url", trimmed(r, "html_url"))
+    o
+}
+
+priv fn refused_approval(reason: str) -> t3.forge.Failed { t3.forge.Failed { tag: "GitHubWorkflowApprovalRefusedError", detail: reason.clone() } }
+
+/// Workflow runs of the head that wait for a maintainer's approval. `known` are the head's runs when they were just read.
+pub fn waiting_runs(v: t3.forge.Via, repository: str, number: i64, pr: t3.V, known: t3.V) -> Vec<t3.V> needs { t3.World } fails { t3.forge.Failed } {
+    let op = "listWorkflowRunsRequiringApproval"
+    let (owner, name) = halves(repository)
+    if !pr.has("headRepositoryOwner") { fail unreadable(op, "") }
+    let runs: Vec<t3.V> = []
+    if known.has("runs") && known.str("headSha") == pr.str("headSha") {
+        for r in items_of(known.get("runs")) { if (r.str("conclusion") == "action_required" || r.str("status") == "action_required") && r.str("head_branch") == pr.str("headBranch") { runs.push(workflow_run(r)) } }
+    } else {
+        let page: i64 = 1
+        while runs.len() <= 1000 {
+            let r = try rest(v, op, "/repos/$owner/$name/actions/runs?head_sha=${segment(pr.str("headSha"))}&branch=${segment(pr.str("headBranch"))}&event=pull_request&status=action_required&per_page=100&page=$page")
+            let some = match r { .Ok(j) => items_of(j.get("workflow_runs")), .Err(e) => { fail t3.forge.Failed { tag: "GitHubPullRequestReadError", detail: "GitHub returned an unreadable $op response.", cause: "{\"name\":${t3.q(e.tag)},\"message\":${t3.q(e.detail)}}" } } }
+            for x in some { runs.push(workflow_run(x)) }
+            if some.len() < 100 { break }
+            page += 1
+        }
+    }
+    if runs.len() > 1000 { fail refused_approval("GitHub returned more than 1000 workflow runs awaiting approval.") }
+    let cross = pr.bool("isCrossRepository")
+    let mine: Vec<t3.V> = []
+    for r in runs {
+        let of = r.get("numbers")
+        if of.len() == 0 && !cross { fail unreadable(op, "GitHub omitted workflow run pull-request associations.") }
+        if of.len() == 0 || items_of(of).any({ n => n.raw.as_i64() == .Some(number) }) { mine.push(r.clone()) }
+    }
+    if mine.len() == 0 { return mine }
+    // A run from a fork names no pull request: it is this one's only when no other has the same head.
+    let vars = named(repository)
+    vars.sets("head", pr.str("headBranch"))
+    let heads: Vec<t3.V> = []
+    let seen: Vec<str> = []
+    while true {
+        let c = data(v, op, "PullRequestHeads", vars)?.get("repository.pullRequests")
+        for h in nodes(c) { heads.push(h.clone()) }
+        let next = next_of(c)
+        if heads.len() > 1000 || (next.len > 0 && seen.contains(next)) { fail refused_approval("GitHub returned more than 1000 pull requests for this head branch.") }
+        if next.len == 0 { break }
+        seen.push(next.clone())
+        vars.sets("after", next)
+    }
+    let same: Vec<i64> = []
+    for h in heads { if h.str("headRefOid") == pr.str("headSha") && h.bool("isCrossRepository") == cross && std.text.lower(trimmed(h, "headRepositoryOwner.login")) == std.text.lower(pr.str("headRepositoryOwner")) { same.push(h.int("number")) } }
+    if same.len() != 1 || same[0] != number { fail refused_approval("The head revision matched ${same.len()} pull requests instead of uniquely matching #$number.") }
+    mine
+}
+
+priv fn unfinished_runs(v: t3.forge.Via, repository: str, sha: str) -> Vec<t3.V> needs { t3.World } fails { t3.forge.Failed } {
+    let (owner, name) = halves(repository)
+    let out: Vec<t3.V> = []
+    for r in items_of(revalidated(v, "listUnfinishedWorkflowRuns", "/repos/$owner/$name/actions/runs?head_sha=${segment(sha)}&per_page=100", { j => run_rows(j) })?) {
+        if t3.js("[\"requested\",\"queued\",\"pending\",\"waiting\",\"in_progress\"]").holds(r.str("status")) { out.push(workflow_run(r)) }
+    }
+    out
+}
+
+/// The workflow run a check's address names, "" for none.
+priv fn run_of(url: str) -> str {
+    let at = (url.find("/actions/runs/") ?? return "") + 14
+    let end = at
+    while end < url.len && std.text.is_ascii_digit(url.byte(end)) { end += 1 }
+    if end == at || (end < url.len && url.byte(end) != '/') { "" } else { url[t3.cut.from(url, at, end)..t3.cut.at(url, end)].clone() }
+}
+
+/// `core` with the workflow runs that show in no check yet, and `workflowApprovalsRequired`.
+pub fn checked(v: t3.forge.Via, repository: str, number: i64, known: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let pr = core(v, repository, number)?
+    let open = pr.str("state") == "open"
+    let sha = pr.str("headSha")
+    let waiting: Vec<t3.V> = []
+    let unknown = false
+    let running: Vec<t3.V> = []
+    if open && sha.len > 0 {
+        let first: Result<Vec<t3.V>, t3.forge.Failed> = .Ok([])
+        let second: Result<Vec<t3.V>, t3.forge.Failed> = .Ok([])
+        scope {
+            let t = fork { try waiting_runs(v, repository, number, pr, known) }
+            second = try unfinished_runs(v, repository, sha)
+            first = std.tasks.Task.join_ok(move t)
+        }
+        match first { .Ok(r) => waiting = r, .Err(e) => { if limited(e) { fail e }; unknown = true } }
+        match second { .Ok(r) => running = r, .Err(e) => if limited(e) { fail e } }
+    } else if open { unknown = true }
+    let checks = items_of(pr.get("checks"))
+    let shown: Vec<str> = []
+    let asked: Vec<str> = []
+    for c in checks {
+        let id = run_of(c.str("url"))
+        if c.str("status") == "pending" || c.str("status") == "action-required" { shown.push(id.clone()) }
+        if c.str("status") == "action-required" { asked.push(id) }
+    }
+    for r in running { if !shown.contains("${r.int("id")}") { checks.push(t3.js("{\"name\":${t3.q(r.str("name"))},\"status\":\"pending\",\"description\":\"This workflow run has not finished.\",\"url\":${t3.qn(r.str("url"))}}")) } }
+    for r in waiting { if !asked.contains("${r.int("id")}") { checks.push(t3.js("{\"name\":${t3.q(r.str("name"))},\"status\":\"action-required\",\"description\":\"A maintainer must approve this workflow before it can run.\",\"url\":${t3.qn(r.str("url"))}}")) } }
+    if unknown { checks.push(t3.js("{\"name\":\"Workflow approval status\",\"status\":\"action-required\",\"description\":\"GitHub could not determine whether workflows are awaiting approval.\",\"url\":null,\"placeholder\":true}")) }
+    pr.set("checks", list_of(checks))
+    if !unknown { pr.seti("workflowApprovalsRequired", waiting.len().to_i64()) }
+    pictured(mut pr, v.host)
+    pr
+}
+
+/// `getChangeRequest`: the detail page less what the service adds to it.
+pub fn detail(v: t3.forge.Via, repository: str, number: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let o = checked(v, repository, number, t3.js_null())?
+    let access = o.get("viewerAccess")
+    let compared = o.get("comparison")
+    access.setb("canUpdateBranch", compared.bool("viewerCanUpdate"))
+    let may = permissions_of(access)
+    may.setb("maintainerEdits", o.bool("canEditMaintainerEdits"))
+    o.set("viewerPermissions", may)
+    o.set("mergeCapabilities", access.get("mergeCapabilities"))
+    o.sets("baseComparison", if !compared.has("behindBy") { "unknown" } else if compared.int("behindBy") > 0 { "behind" } else { "up-to-date" })
+    if compared.has("behindBy") { o.seti("behindBy", compared.int("behindBy")) }
+    o
+}
+
+/// `getViewerPermissions`: `light` leaves out whether the branch can be updated.
+pub fn permissions(v: t3.forge.Via, repository: str, number: i64, light: bool) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let via = eager(v)
+    if !light {
+        let r = try core(via, repository, number)
+        match r {
+            .Ok(pr) => { let a = pr.get("viewerAccess"); a.setb("canUpdateBranch", pr.str("state") == "open" && pr.bool("comparison.viewerCanUpdate")); return permissions_of(a) }
+            .Err(e) => if limited(e) { fail e }
+        }
+    }
+    permissions_of(access_of(found(via, "getViewerAccess", "ViewerPermissions", numbered(repository, number), "repository")?.get("repository")))
+}
+
+/// `getChangeRequestStack`, `null` outside a stack.
+pub fn stack(v: t3.forge.Via, repository: str, number: i64, detailed: bool) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let (owner, name) = halves(repository)
+    let r = try stacked(v, "/repos/$owner/$name/stacks", number, detailed)
+    match r { .Ok(s) => s, .Err(e) => if e.kind == "not-found" { t3.js_null() } else { fail e } }
+}
+
+priv fn stacked(v: t3.forge.Via, root: str, number: i64, detailed: bool) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let s = stack_of(revalidated(v, "getPullRequestStack", "$root?pull_request=$number", { j => j.item(0) })?)
+    if s.is_null() || !detailed { return s }
+    stack_of(rest(v, "getPullRequestStack", "$root/${s.int("number")}")?)
+}
+
+/// `getChangeRequestArtifacts {number,page,headSha?}` → `{items:[…,html?],hasNextPage}`.
+pub fn artifacts(v: t3.forge.Via, repository: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let (owner, name) = halves(repository)
+    let commit = if i.str("headSha").len > 0 { "&commit_oid=${segment(i.str("headSha"))}" } else { "" }
+    let a = t3.forge.rest(t3.forge.Ask { host: v.host.clone(), path: "/repos/$owner/$name/pulls/${i.int("number")}/artifacts?per_page=5&page=${i.int("page")}$commit", max: 67108864, via: .Some(v.clone()) })?
+    let rows = t3.js_bytes(a.body.view_of())
+    if !rows.raw.is_array() { fail unreadable("getPullRequestArtifacts", "") }
+    let out: Vec<t3.V> = []
+    for r in items_of(rows) {
+        let body = r.str("body")
+        let units = t3.shape.units(body)
+        let o = t3.js("{}")
+        o.seti("number", r.int("number"))
+        o.sets("name", r.str("name"))
+        o.set("author", r.get("updated_by_actor.login"))
+        o.set("commitSha", r.get("commit_oid"))
+        o.sets("type", r.str("type"))
+        o.sets("updatedAt", r.str("updated_at"))
+        o.sets("body", if units > 32_000 { first_units(body, 32_000) } else { body.clone() })
+        o.setb("truncated", units > 32_000)
+        o.set("markdown", if r.str("type") == "generic" && units <= 65_536 { t3.js_str(body) } else { t3.js_null() })
+        if r.str("type") == "embedded_html" && body.len <= 2_097_152 { o.sets("html", body) }
+        out.push(o)
+    }
+    let o = t3.js("{}")
+    o.set("items", list_of(out))
+    o.setb("hasNextPage", (a.headers.get("link") ?? "").contains("rel=\"next\""))
+    o
+}
+
+priv fn first_units(s: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        n += if c > 0xFFFF { 2 } else { 1 }
+        if n > max { if n == max + 1 && c > 0xFFFF { out.push("\u{fffd}") }; break }
+        std.text.push_char(mut out, c)
+    }
+    out
+}

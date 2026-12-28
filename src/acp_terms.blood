@@ -1,0 +1,195 @@
+/// Terminals an agent runs its commands in, when it leaves that to T3 Code (Devin).
+namespace t3.acp
+
+priv struct Term { id: str, session: str, command: str, pid: i32, limit: u64, out: str = "", cut: bool = false, ended: str = "", released: bool = false, waiting: Vec<str> = [], letting: Vec<str> = [] }
+
+priv const TERM_BYTES: u64 = 4_194_304
+
+/// Whether the thread's policy lets the agent run commands now; "" when it does, else why not.
+priv fn may_execute(s: Session) -> str needs { t3.World } {
+    let policy = if s.on { s.t.input.policy_json.clone() } else { peek_raw(s.opened, "runtimePolicy") }
+    match disposition(policy, "execute", [], false) {
+        "allow" => ""
+        "ask" => if s.granted == "session" || (s.on && s.granted == s.t.id) { "" } else { "The active T3 runtime policy requires approval for terminal/create. Request permission with session/request_permission before retrying." }
+        _ => "The active T3 runtime policy does not allow terminal/create."
+    }
+}
+
+priv fn term_at(s: Session, params: str) -> Option<u64> {
+    for i in 0..s.terms.len() { if s.terms[i].id == peek(params, "terminalId") && s.terms[i].session == peek(params, "sessionId") { return .Some(i) } }
+    .None
+}
+
+/// A `terminal/…` request.
+priv fn terminal(mut s: Session, rpc: str, method: str, params: str) needs { t3.World } {
+    if method == "terminal/create" {
+        let why = may_execute(s)
+        if why.len > 0 { refuse(mut s, rpc, -32603, why); return }
+        let r: Result<str, Refused> = try term_open(mut s, params)
+        match r { .Ok(id) => reply(mut s, rpc, t3.wire.ob([("terminalId", t3.wire.q(id))])), .Err(e) => refuse(mut s, rpc, -32603, e.cause) }
+        return
+    }
+    let found = term_at(s, params)
+    let i = found ?? 0
+    if found is .None || s.terms[i].released { refuse(mut s, rpc, -32603, "ACP $method received an unknown terminal ID '${peek(params, "terminalId")}'."); return }
+    let t = s.terms[i].clone()
+    match method {
+        "terminal/output" => reply(mut s, rpc, t3.wire.ob([("output", t3.wire.q(t.out)), ("truncated", "${t.cut}"), ("exitStatus", t.ended.clone())]))
+        "terminal/wait_for_exit" => if t.ended.len > 0 { reply(mut s, rpc, t.ended) } else { s.terms[i].waiting.push(rpc.clone()) }
+        "terminal/kill" => { if t.ended.len == 0 { term_kill(mut s, t) }; reply(mut s, rpc, "{}") }
+        _ => {
+            s.terms[i].released = true
+            if t.ended.len > 0 { reply(mut s, rpc, "{}") } else { term_kill(mut s, t); s.terms[i].letting.push(rpc.clone()) }
+        }
+    }
+}
+
+priv fn term_kill(mut s: Session, t: Term) needs { t3.World } {
+    t3.child.signal(t.pid, 15)
+    after_ms(mut s, 5_000, "termkill", t.id, 0)
+}
+
+priv fn term_open(mut s: Session, params: str) -> str needs { t3.World } fails { Refused } {
+    let live: u64 = 0
+    let kept: u64 = 0
+    for t in s.terms { if !t.released { kept += 1; if t.ended.len == 0 { live += 1 } } }
+    if kept >= 64 { fail Refused { cause: "ACP terminal/create exceeded the limit of 64 unreleased terminals." } }
+    if live >= 16 { fail Refused { cause: "ACP terminal/create exceeded the limit of 16 concurrent terminals." } }
+    let command = peek(params, "command")
+    let args = list_of_text(params, "args")
+    let env = s.env.clone()
+    env.retain(|e| !e.starts_with("T3_ACP_MCP_") && !e.starts_with("T3CODE_THREAD_ID="))
+    for (k, v) in bridge_env(s.thread) { t3.program.set(mut env, k, v) }
+    for e in list_of(params, "env") { t3.program.set(mut env, peek(e, "name"), peek(e, "value")) }
+    // One pipe for both streams keeps their lines in order.
+    let argv: Vec<str> = ["/bin/sh", "-c"]
+    if args.len() == 0 { argv.push("exec 2>&1\n$command") } else { argv.push("exec \"$$0\" \"$$@\" 2>&1"); argv.push(command.clone()); for a in args { argv.push(a.clone()) } }
+    let cwd = peek(params, "cwd")
+    let started: Result<t3.child.Child, std.os.Errno> = try t3.child.spawn(argv, if cwd.len > 0 { cwd } else { s.cwd.clone() }, env)
+    let child = match move started { .Ok(c) => c, .Err(_) => fail Refused { cause: "Could not start terminal command '$command'." } }
+    t3.child.close(child.stdin)
+    s.term_count += 1
+    let id = "t3-term-${s.term_count}"
+    let most = std.num.min(std.num.max(int_of(params, "outputByteLimit") ?? TERM_BYTES.to_i64(), 0), 8_388_608).to_u64()
+    s.terms.push(Term { id: id.clone(), session: peek(params, "sessionId"), command: if args.len() == 0 { command } else { "$command ${std.text.join(args, " ")}" }, pid: child.pid, limit: most })
+    t3.jobs.Jobs.start("acp.terminal", t3.wire.ob([("box", t3.wire.q("session:${s.id}")), ("id", t3.wire.q(id)), ("pid", "${child.pid}"), ("out", "${child.stdout}"), ("err", "${child.stderr}"), ("limit", "$most")]))
+    id
+}
+
+/// The job that reads one terminal: `T<id>\n<text>` for what it prints and `E<id>\n<code>` when it ends.
+/// A flood is told 20 times a second, and only as much of its end as the session keeps.
+priv fn term_read(arg: str) needs { t3.World } {
+    let box = peek(arg, "box")
+    let id = peek(arg, "id")
+    let out = (int_of(arg, "out") ?? -1).to_i32()
+    let pid = (int_of(arg, "pid") ?? 0).to_i32()
+    let most = (int_of(arg, "limit") ?? 0).to_u64() + 64
+    let rest = std.bytes.Bytes.new()
+    let code: Option<i32> = .None
+    let (told, look) = (0i64, t3.core.now_ms() + 500)
+    let open_ = true
+    while open_ {
+        let p = std.os.poll_batch(out, std.os.POLLIN)
+        let quiet = t3.child.ready(mut p, 1, if rest.len() > 3 { 50 } else { 500 }) == 0
+        if !quiet { open_ = t3.child.read(out, mut rest) > 0 }
+        let now = t3.core.now_ms()
+        if now >= look {
+            // What the command left running may hold the pipe open for good.
+            if quiet && code is .Some(_) { break }
+            if code is .None { code = t3.child.ended(pid) }
+            look = now + 500
+        }
+        let v = rest.view_of()
+        if v.len == 0 || (now - told < 50 && !quiet && open_) { if rest.len() > most * 2 { rest = last_of(rest.view_of(), most) }; continue }
+        // A character may arrive in two pieces.
+        let end = if open_ { whole_chars(v) } else { v.len }
+        if end == 0 { continue }
+        told = now
+        let from = if end > most { end - most } else { 0 }
+        let b = std.bytes.of_str("T$id\n${std.text.from_utf8_lossy(v[from..end])}")
+        rest = last_of(v, v.len - end)
+        let _ = t3.jobs.Jobs.post(box, b)
+    }
+    let ended = code ?? t3.child.wait(pid)
+    for k in ["out", "err"] { t3.child.close((int_of(arg, k) ?? -1).to_i32()) }
+    let _ = t3.jobs.Jobs.post(box, std.bytes.of_str("E$id\n$ended"))
+}
+
+priv fn last_of(v: [u8], n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(v[v.len - std.num.min(n, v.len)..v.len])
+    b
+}
+
+/// How much of `v` ends with a whole character.
+priv fn whole_chars(v: [u8]) -> u64 {
+    for back in 1..4u64 {
+        if back > v.len { break }
+        let c = v[v.len - back]
+        if c >= 0xC0 { let want: u64 = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 }; return if want > back { v.len - back } else { v.len } }
+        if c < 0x80 { break }
+    }
+    v.len
+}
+
+test "a character cut in two waits for its other half" {
+    let v = std.bytes.of_str("a\u{20AC}")
+    assert whole_chars(v) == 4 && whole_chars(v[0..3]) == 1 && whole_chars(v[0..2]) == 1 && whole_chars(v[0..1]) == 1
+}
+
+/// A message of `term_read`.
+priv fn term_heard(mut s: Session, text: str, over_: bool) needs { t3.World } {
+    let at = text.find("\n") ?? return
+    let id = text[0..t3.cut.at(text, at)].clone()
+    let body = text[t3.cut.at(text, at + 1)..text.len].clone()
+    for i in 0..s.terms.len() {
+        if s.terms[i].id != id { continue }
+        if !over_ {
+            let all = "${s.terms[i].out}$body"
+            if all.len > s.terms[i].limit {
+                let from = all.len - s.terms[i].limit
+                while from < all.len && (all.byte(from) & 0xC0) == 0x80 { from += 1 }
+                all = all[t3.cut.at(all, from)..all.len].clone()
+                s.terms[i].cut = true
+            }
+            s.terms[i].out = all
+            return
+        }
+        let code = std.text.parse_i64(body) catch { _ => 0 }
+        // `wait` reports a signal as 128 and its number.
+        let signal = match code { 129 => "SIGHUP", 130 => "SIGINT", 134 => "SIGABRT", 137 => "SIGKILL", 139 => "SIGSEGV", 143 => "SIGTERM", _ => "" }
+        s.terms[i].ended = t3.wire.ob([("exitCode", if signal.len > 0 { "null" } else { "$code" }), ("signal", if signal.len > 0 { t3.wire.q(signal) } else { "null" })])
+        let t = s.terms[i].clone()
+        for rpc in t.waiting { reply(mut s, rpc, t.ended) }
+        for rpc in t.letting { reply(mut s, rpc, "{}") }
+        s.terms[i].waiting = []
+        s.terms[i].letting = []
+        let kept: u64 = 0
+        for x in s.terms { if x.released && x.ended.len > 0 { kept += 1 } }
+        for k in 0..s.terms.len() { if kept > 32 && s.terms[k].released && s.terms[k].ended.len > 0 { let _ = try s.terms.remove(k); break } }
+        return
+    }
+}
+
+/// Ends every command: its session is over.
+priv fn terms_end(mut s: Session) needs { t3.World } {
+    for t in s.terms { if t.ended.len == 0 { t3.child.signal(t.pid, 9) } }
+    s.terms = []
+}
+
+/// A tool's update with the output of the terminals it shows in place of them.
+priv fn with_terms(s: Session, native: str, u: str) -> str {
+    let kind = peek(u, "sessionUpdate")
+    if s.flavor != "devin" || (kind != "tool_call" && kind != "tool_call_update") { return u.clone() }
+    let out: Vec<str> = []
+    let any = false
+    for e in list_of(u, "content") {
+        if peek(e, "type") != "terminal" { out.push(e.clone()); continue }
+        any = true
+        let id = peek(e, "terminalId")
+        let text = "[terminal $id]"
+        for t in s.terms { if t.id == id && t.session == native { text = t.out.clone() } }
+        out.push(text_entry(text))
+    }
+    if any { t3.wire.with(u, [("content", t3.wire.list(out))]) } else { u.clone() }
+}

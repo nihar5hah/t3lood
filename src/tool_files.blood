@@ -1,0 +1,123 @@
+/// `t3_attachment_prepare_upload`, `t3_attachment_discard` and `t3_thread_send_attachments` (`toolkits/attachment`), and claiming uploads for a thread (`AttachmentClaims.ts`).
+namespace t3.tool_files
+
+priv fn no(code: str, message: str) -> t3.tools.Answer { t3.tools.failed(code, message) }
+/// Whose uploads those of `who` are.
+priv fn owner(who: t3.tools.Caller) -> str { if who.thread.len > 0 { who.thread.clone() } else { "client:${who.client}" } }
+/// Whether `who` prepared the upload `id`. Kept in memory, as long as the file can be there.
+pub fn owns(who: t3.tools.Caller, id: str) -> bool needs { t3.World } { if t3.memory.Memory.get("mcp-upload:$id") is .Some(v) { t3.js_bytes(v.view_of()).str("owner") == owner(who) } else { false } }
+
+/// Whether an attachment is an upload no thread has taken yet.
+pub fn pending(id: str) -> bool { if t3.attachments.parse(id) is .Some(i) { i.thread == "pending" } else { false } }
+
+pub fn prepare(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } {
+    let u = i.get("upload")
+    let r = t3.attachments.offer(if u.has("type") { u.str("type") } else { "image" }, u.str("name"), u.str("mimeType"), u.int("sizeBytes").to_u64())
+    let .Ok(b) = r else { return t3.tool_shared.unavailable() }
+    let o = t3.js_bytes(b.view_of())
+    // The daily sweep starts when an upload ends, which is within ten minutes of this.
+    let now = t3.core.now_ms()
+    for k in t3.memory.Memory.keys("mcp-upload:") { if t3.memory.Memory.get(k) is .Some(v) { if t3.js_bytes(v.view_of()).int("at") < now - 87_000_000 { let _ = t3.memory.Memory.remove(k) } } }
+    t3.memory.Memory.put("mcp-upload:${o.str("attachmentId")}", std.bytes.of_str("{\"owner\":${t3.q(owner(who))},\"at\":$now}"))
+    if who.origin.len > 0 { o.sets("uploadUrl", "${who.origin}${o.str("relativeUrl")}") }
+    .Ok(o.bytes())
+}
+
+pub fn discard(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } {
+    let id = i.str("attachmentId")
+    if !owns(who, id) { return no("invalid_request", "Only the caller that prepared a pending upload can discard it.") }
+    erase(id)
+    .Ok(t3.json.bytes("{}"))
+}
+/// Deletes a pending upload and forgets who prepared it.
+pub fn erase(id: str) needs { t3.World } {
+    if pending(id) { if t3.attachments.find(id) is .Some(path) { t3.attachments.erase(path) } }
+    let _ = t3.memory.Memory.remove("mcp-upload:$id")
+}
+
+pub fn send(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = match t3.tool_edit.thread_of(who, i.str("threadId"))? { .Ok(t) => t, .Err(a) => return a }
+    let id = t.str("id")
+    if t3.tool_talk.sendable(who, t) is .Some(a) { return a }
+    if t.has("archivedAt") { return no("invalid_request", "Unarchive the target thread before sending attachments.") }
+    let asked = i.get("attachments")
+    let files = t3.js("[]")
+    for n in 0..asked.len() {
+        let a = asked.item(n)
+        if !pending(a.str("id")) {
+            a = t3.orch.row("select a.value from orchestration_v2_projection_messages m, json_each(m.payload_json,'$.attachments') a where m.thread_id = ? and json_extract(a.value,'$.id') = ? limit 1", [.Text(id.clone()), .Text(a.str("id"))])?
+            if a.is_null() { return no("invalid_request", "Attachments must be pending uploads or already belong to the target thread.") }
+        }
+        files.push(a)
+    }
+    let key = i.str("clientRequestId")
+    let command = if key.len > 0 { t3.tool_shared.command(who, "thread-send-attachments", key) } else { "mcp:${t3.core.uuid()}" }
+    let message = command.clone()
+    if key.len > 0 {
+        let whole = ""
+        t3.shape.canonical(t3.js("[${t3.q(command)},${t3.q(id)},${t3.q(i.str("message"))},${asked.json()}]").raw, mut whole)
+        message = "message:mcp:attachments:${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(whole)))}"
+        if t3.tool_shared.known(command)? {
+            let r = t3.orch.one("runs", "run_id", t3.orch.one("messages", "message_id", message)?.str("runId"))?
+            return if r.is_null() { no("invalid_request", "This clientRequestId was already used for another send. Use a new key for a new message.") } else { sent(id, message, r.str("id"), r.str("status")) }
+        }
+    }
+    let x = match claim(id, files) { .Ok(x) => x, .Err(why) => return no("orchestration_error", why) }
+    match t3.tool_talk.send(who, t, t3.tool_talk.Send { text: i.str("message"), attachments: x.files, mode: "auto", schema: t3.js_null(), command: command.clone(), message: message.clone() })? {
+        .Ok(o) => sent(id, message, o.str("runId"), o.str("status"))
+        .Err(a) => { if !t3.tool_shared.known(command)? { release(x.paths) }; a.clone() }
+    }
+}
+priv fn sent(thread: str, message: str, run: str, status: str) -> t3.tools.Answer {
+    .Ok(t3.json.bytes("{\"threadId\":${t3.q(thread)},\"messageId\":${t3.q(message)},\"runId\":${t3.q(run)},\"status\":${t3.q(status)}}"))
+}
+
+// Claiming
+
+/// Attachments a thread owns now, and the files made for that.
+pub struct Claimed { files: t3.V, paths: Vec<str> }
+
+priv const IMAGES: str = " image/gif image/jpeg image/png image/webp "
+
+/// Copies pending uploads into a thread, so that a failed send can be tried again; or why it cannot.
+pub fn claim(thread: str, files: t3.V) -> Result<Claimed, str> needs { t3.World } {
+    let pictures: i64 = 0
+    let seen: Vec<str> = []
+    if files.len() > 8 { return .Err("You can attach up to 8 files per message or question response.") }
+    let twice = false
+    for i in 0..files.len() {
+        let f = files.item(i)
+        if f.str("type") == "image" || IMAGES.contains(" ${std.text.ascii_lower_str(f.str("mimeType"))} ") { pictures += f.int("sizeBytes") }
+        if seen.any({ s => s == f.str("id") }) { twice = true }
+        seen.push(f.str("id"))
+    }
+    if pictures > 83_886_080 { return .Err("Images can total up to 80 MiB per message or question response. Use smaller images or send fewer at once.") }
+    if twice { return .Err("Duplicate attachment ids are not allowed.") }
+    let out = Claimed { files: t3.js("[]"), paths: [] }
+    for i in 0..files.len() {
+        match take(thread, files.item(i)) {
+            .Ok((f, path)) => { out.files.push(f); if path.len > 0 { out.paths.push(path) } }
+            .Err(why) => { release(out.paths); return .Err(why) }
+        }
+    }
+    .Ok(out)
+}
+priv fn take(thread: str, f: t3.V) -> Result<(t3.V, str), str> needs { t3.World } {
+    let id = f.str("id")
+    if !pending(id) { return .Ok((f.clone(), "")) }
+    let name = f.str("name")
+    let from = t3.attachments.find(id) ?? return .Err("Attachment '$name' cannot be sent: attachment not found (removed or expired).")
+    let s = (try std.sys.Fs.stat(from)).ok() ?? return .Err("Attachment '$name' cannot be sent: attachment not found.")
+    if s.len.to_i64() != f.int("sizeBytes") { return .Err("Attachment '$name' cannot be sent: stored size does not match.") }
+    let n = f.clone()
+    n.sets("id", t3.attachments.claimed_id(thread, if t3.attachments.parse(id) is .Some(i) { i.ext } else { "" }))
+    if f.str("type") == "file" && t3.attachments.svg(name, f.str("mimeType")) && !std.text.ascii_lower_str(name).ends_with(".svg") { n.sets("name", "$name.svg") }
+    n.sets("mimeType", std.text.ascii_lower_str(f.str("mimeType")))
+    let to = t3.attachments.path_of(n.str("type"), n.str("id"), n.str("name"), n.str("mimeType"))
+    if ends(to) != ends(from) { return .Err("Attachment '$name' cannot be sent: attachment type does not match the upload.") }
+    if (try std.sys.Fs.copy_file(from, to)) is .Err(_) { return .Err("Failed to claim attachment '$name' for this thread.") }
+    .Ok((n, to))
+}
+priv fn ends(p: str) -> str { let b = t3.paths.base(p); let d = b.rfind(".") ?? b.len; b[t3.cut.at(b, d)..b.len].clone() }
+/// Takes back the copies of a send that was not accepted.
+pub fn release(paths: Vec<str>) needs { t3.World } { for p in paths { t3.attachments.erase(p) } }

@@ -1,0 +1,830 @@
+/// Instances that run an ACP agent: what a trial session shows about them, their saved sessions,
+/// their own model providers and signing out.
+namespace t3.acp_agent
+
+const FRESH: i64 = 900_000
+
+priv fn kept(key: str) -> std.json.Value needs { t3.World } { if t3.memory.Memory.get(key) is .Some(b) { t3.dom.parse(std.text.from_utf8_lossy(b.view_of())) } else { .Null } }
+priv fn keep(key: str, v: std.json.Value) needs { t3.World } { t3.memory.Memory.put(key, t3.dom.bytes(v).view_of()) }
+
+/// Drops what is known about an instance, so the next check asks its agent again.
+pub fn forget(id: str) needs { t3.World } { let _ = t3.memory.Memory.remove("$ASKED$id"); drop_known(id) }
+
+/// `forget` for another account of the same agent: how it signs in stays known.
+pub fn try_again(id: str) needs { t3.World } { unlearn(id); drop_known(id) }
+
+priv fn drop_known(id: str) needs { t3.World } { for k in ["providers:acp:$id", "providers:acp-live:$id", "providers:acp-learned:$id", "acp:skills:$id", "acp:efforts:$id"] { let _ = t3.memory.Memory.remove(k) } }
+
+priv fn hashed(v: std.json.Value) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(v.encode()))) }
+
+// The settings that an agent has for one model only, kept for the next start
+
+priv fn learned_file(id: str) -> str needs { t3.World } { "${t3.core.Cfg.get().base}/caches/acp-model-options-${hashed(t3.dom.of_str(id))}.json" }
+
+/// Another command may be another agent.
+priv fn command_of(i: t3.instances.Instance) -> str {
+    let w = t3.acp_registry.wish(i)
+    hashed(t3.dom.of([("source", .Some(t3.dom.of_str(if w.local { "local" } else { "registry" }))), ("agentId", .Some(t3.dom.of_str(w.agent))), ("commandPath", .Some(t3.dom.of_str(w.command))), ("commandArgs", .Some(t3.agent_launch.strings(w.args))), ("distribution", .Some(t3.dom.of_str(w.build)))]))
+}
+
+priv fn learned_by(i: t3.instances.Instance) -> std.json.Value needs { t3.World } {
+    let v = kept("providers:acp-learned:${i.id}")
+    if v.is_object() { return v }
+    let saved = t3.dom.parse((try std.sys.Fs.read_text(learned_file(i.id))).ok() ?? "")
+    if t3.dom.text(saved, "binding") == command_of(i) { saved } else { .Null }
+}
+
+/// `v` is `{version, models}`.
+priv fn learnt(i: t3.instances.Instance, v: std.json.Value) needs { t3.World } {
+    if learned_by(i).encode() == v.encode() { return }
+    keep("providers:acp-learned:${i.id}", v)
+    let out = t3.dom.of([("binding", .Some(t3.dom.of_str(command_of(i)))), ("version", .Some(t3.dom.get(v, "version"))), ("models", .Some(if t3.dom.get(v, "models").is_object() { t3.dom.get(v, "models") } else { t3.dom.parse("{}") }))])
+    try { std.sys.Fs.make_dir_all("${t3.core.Cfg.get().base}/caches")?; t3.settings.replace_file(learned_file(i.id), out.encode(), 0o600)? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Another account can offer other settings.
+pub fn unlearn(id: str) needs { t3.World } { let _ = t3.memory.Memory.remove("providers:acp-learned:$id"); let _ = try std.sys.Fs.remove(learned_file(id)) }
+
+// Whether a sign-in worked, which agents do not tell
+
+priv fn account_file(i: t3.instances.Instance) -> str needs { t3.World } { "${t3.core.Cfg.get().base}/caches/acp-auth-${hashed(t3.dom.of_str(i.id))}.json" }
+
+/// Changes with everything that can make another account answer.
+priv fn binding(i: t3.instances.Instance) -> str needs { t3.World } {
+    let v = t3.dom.of([("config", .Some(i.config.clone()))])
+    for k in ["enabled", "customModels"] { let c = t3.dom.get(v, "config"); t3.dom.remove(mut c, k); t3.dom.set(mut v, "config", c) }
+    t3.dom.set(mut v, "environment", t3.dom.path(t3.instances.settings(), "providerInstances.${i.id}.environment"))
+    for k in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] { t3.dom.set(mut v, k, t3.dom.of_str(t3.instances.get(i.env, k) ?? "")) }
+    hashed(v)
+}
+
+priv fn confirmed(i: t3.instances.Instance) -> bool needs { t3.World } {
+    let v = t3.dom.parse((try std.sys.Fs.read_text(account_file(i))).ok() ?? "")
+    if !t3.dom.flag(v, "authenticated") { return false }
+    let same = t3.dom.text(v, "binding") == binding(i)
+    // Settings that changed and came back do not bring the old proof back.
+    if !same { confirm(i, false) }
+    same
+}
+
+/// Remembers whether this instance is signed in, and asks its agent again.
+pub fn confirm(i: t3.instances.Instance, yes: bool) needs { t3.World } {
+    let v = t3.dom.of([("binding", .Some(t3.dom.of_str(binding(i)))), ("authenticated", .Some(t3.dom.of_bool(yes)))])
+    try { std.sys.Fs.make_dir_all("${t3.core.Cfg.get().base}/caches")?; t3.settings.replace_file(account_file(i), v.encode(), 0o600)? } catch { std.sys.IoError { .. } => {} }
+}
+
+// A page the agent wants opened
+
+/// Shows the page on the instance and waits until the person accepts it, ten minutes at most.
+pub fn asked(id: str, page: std.json.Value, until: i64) -> bool needs { t3.World } {
+    let now = t3.core.now_ms()
+    let end = std.num.min(until, now + 600_000)
+    let action = t3.dom.merge(page, t3.dom.of([("createdAt", .Some(t3.dom.of_str(t3.core.iso(now)))), ("expiresAt", .Some(t3.dom.of_str(t3.core.iso(now + 600_000))))]))
+    let (key, yes) = ("providers:acp-page:$id", "providers:acp-yes:$id")
+    let _ = t3.memory.Memory.remove(yes)
+    keep(key, action)
+    show_page(id, action)
+    let agreed = false
+    while !agreed && !t3.jobs.Jobs.stopped() && t3.core.now_ms() < end && t3.dom.text(kept(key), "createdAt") == t3.dom.text(action, "createdAt") {
+        agreed = t3.memory.Memory.get(yes) is .Some(_)
+        if !agreed { std.sys.Clock.sleep(std.time.millis(50)) }
+    }
+    // A newer question of the same instance took this one's place.
+    if t3.dom.text(kept(key), "createdAt") == t3.dom.text(action, "createdAt") {
+        for k in [key, yes] { let _ = t3.memory.Memory.remove(k) }
+        show_page(id, .Null)
+    }
+    agreed
+}
+
+priv fn show_page(id: str, action: std.json.Value) needs { t3.World } {
+    t3.provider_store.change(id, |mut p| {
+        let a = t3.dom.get(p, "auth")
+        if action.is_object() { t3.dom.set(mut a, "action", action) } else { t3.dom.remove(mut a, "action") }
+        t3.dom.set(mut p, "auth", a)
+    })
+}
+
+/// The person's yes to the page that is shown.
+pub fn accept(id: str, page: str) -> t3.rpc.Reply needs { t3.World } {
+    let good = page.len > 0 && t3.dom.text(kept("providers:acp-page:$id"), "elicitationId") == page && t3.memory.Memory.claim("providers:acp-yes:$id", [])
+    said("accepted", good)
+}
+
+priv fn said(key: str, yes: bool) -> t3.rpc.Reply { .Ok(t3.dom.bytes(t3.dom.of([(key.clone(), .Some(t3.dom.of_bool(yes)))]))) }
+
+// Its state
+
+/// Changes when the next trial session could show something else.
+priv fn mark(i: t3.instances.Instance, l: t3.acp_registry.Look) -> str needs { t3.World } {
+    let env = std.bytes.Bytes.new()
+    for e in i.env { env.push_str(e); env.push_byte(10) }
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("${i.config.encode()}\n${l.mark}\n${std.enc.hex_str(std.crypto.sha256(env.view_of()))}")))
+}
+
+/// The state of an instance from what is known now. When its agent has to be asked, a job does that and checks again.
+pub fn check(i: t3.instances.Instance, at: str) -> std.json.Value needs { t3.World } {
+    if !i.enabled { return shown(i, t3.acp_registry.Look { status: "warning", message: "ACP Registry is disabled in T3 Code settings." }, .Null, at) }
+    let l = t3.acp_registry.look(i)
+    let w = t3.acp_registry.wish(i)
+    if !l.installed {
+        if !w.local && w.agent.len > 0 && t3.acp_registry.old() { ask_later(i.id) }
+        return shown(i, l, .Null, at)
+    }
+    let known = kept("providers:acp:${i.id}")
+    let valid = t3.dom.text(known, "mark") == mark(i, l) && (t3.dom.num(known, "until") ?? 0.0).to_i64() > t3.core.now_ms()
+    if !valid { ask_later(i.id); if w.local { l.version = t3.dom.text(t3.dom.get(known, "found"), "version") }; l.message = "Checking ACP authentication, models, and commands in the background..." }
+    shown(i, l, if valid { t3.dom.get(known, "found") } else { std.json.Value.Null }, at)
+}
+
+/// What to show before the first check.
+pub fn resting(i: t3.instances.Instance, at: str) -> std.json.Value needs { t3.World } {
+    shown(i, t3.acp_registry.Look { status: "warning", message: if i.enabled { "Checking ACP Registry agent readiness..." } else { "ACP Registry is disabled in T3 Code settings." } }, .Null, at)
+}
+
+priv fn ask_later(id: str) needs { t3.World } { if t3.memory.Memory.claim("providers:acp-busy:$id", []) { t3.jobs.Jobs.start("providers.acp", id) } }
+
+const ICONS: str = "https://cdn.agentclientprotocol.com/registry/v1/latest/"
+
+/// `found` is what a trial session showed, or `{failed, unauthenticated, method?, canSignIn}` when there was none.
+priv fn shown(i: t3.instances.Instance, l: t3.acp_registry.Look, found: std.json.Value, at: str) -> std.json.Value needs { t3.World } {
+    let w = t3.acp_registry.wish(i)
+    let failed = t3.dom.has(found, "failed")
+    let worked = found.is_object() && !failed
+    let d = t3.provider_status.Draft { installed: l.installed, version: l.version.clone(), status: l.status.clone(), message: l.message.clone() }
+    let auth = t3.dom.parse("{\"status\":\"unknown\"}")
+    let extra = t3.dom.parse("{}")
+    if failed {
+        d.status = "warning"
+        d.message = t3.dom.text(found, "failed")
+        if t3.dom.flag(found, "unauthenticated") { auth = t3.dom.merge(t3.dom.parse("{\"status\":\"unauthenticated\"}"), t3.dom.get(found, "method")) }
+    }
+    if worked {
+        if w.local { d.version = t3.dom.text(found, "version") }
+        d.commands = t3.dom.items(found, "commands")
+        d.skills = t3.dom.items(found, "skills")
+        d.models = t3.dom.items(found, "models")
+        for key in ["nativeSessions", "configurableProviders"] { t3.dom.set(mut extra, key, t3.dom.get(found, key)) }
+    } else { d.models = t3.models.with_custom([t3.dom.parse(DEFAULT)], i.config, t3.agent_checks.fallback(i.driver)) }
+    // A session works although no trial does: what it showed stands until a trial shows more.
+    if !worked && l.installed && i.enabled {
+        let live = t3.dom.get(kept("providers:acp-live:${i.id}"), "models")
+        if live.is_array() { d.status = "ready"; d.message = ""; d.models = t3.dom.list(live) }
+    }
+    if l.installed && t3.dom.text(auth, "status") == "unknown" && confirmed(i) { t3.dom.set(mut auth, "status", t3.dom.of_str("authenticated")) }
+    t3.dom.set(mut auth, "canLogout", t3.dom.of_bool(worked && t3.dom.flag(found, "canLogout")))
+    let page = kept("providers:acp-page:${i.id}")
+    if page.is_object() { t3.dom.set(mut auth, "action", page) }
+    d.auth = auth
+    let icon = t3.dom.text(found, "icon")
+    if !w.local && w.agent.len > 0 && t3.acp_registry.valid_id(w.agent) { t3.dom.set(mut extra, "iconUrl", t3.dom.of_str(if icon.starts_with(ICONS) { icon } else { "$ICONS${w.agent}.svg" })) }
+    let can = l.installed && (if found.is_object() && (worked || w.local) { t3.dom.flag(found, "canSignIn") } else { !w.local && w.agent.len > 0 })
+    t3.dom.set(mut extra, "setup", t3.dom.of([("canInstall", .Some(t3.dom.of_bool(false))), ("documentationUrl", if l.docs.len > 0 { .Some(t3.dom.of_str(l.docs)) } else { .None }), ("canAuthenticate", .Some(t3.dom.of_bool(can)))]))
+    d.extra = extra
+    t3.provider_status.stamp(i, d, at)
+}
+
+const DEFAULT: str = "{\"slug\":\"default\",\"name\":\"Default\",\"isCustom\":false,\"isDefault\":true,\"capabilities\":{\"optionDescriptors\":[]}}"
+
+/// The job behind `check`: reads the agent list again when it is old and holds a trial session.
+pub fn run(id: str) needs { t3.World } {
+    let i = t3.instances.find(id)
+    if i is .Some(x) { if x.enabled && x.driver == "acpRegistry" { look_closer(x) } }
+    let _ = t3.memory.Memory.remove("providers:acp-busy:$id")
+    if i is .Some(_) { t3.provider_store.refresh(id, false) }
+}
+
+priv fn look_closer(i: t3.instances.Instance) needs { t3.World } {
+    let w = t3.acp_registry.wish(i)
+    if !w.local && w.agent.len > 0 { let _ = t3.acp_registry.refreshed(FRESH, 60_000) }
+    let l = t3.acp_registry.look(i)
+    if !l.installed { return }
+    let key = "providers:acp:${i.id}"
+    let was = kept(key)
+    let m = mark(i, l)
+    if std.text.from_utf8_lossy((t3.memory.Memory.get("$ASKED${i.id}") ?? std.bytes.Bytes.new()).view_of()) != m { t3.memory.Memory.put("$ASKED${i.id}", m); t3.jobs.Jobs.start("providers.acp-methods", i.id) }
+    let found = tried(i, l.version)
+    let life: i64 = 5000
+    let few: i64 = 0
+    if !t3.dom.has(found, "failed") {
+        // An agent that lists one model may still be loading the others.
+        let own: u64 = 0
+        for x in t3.dom.items(found, "models") { if !t3.dom.flag(x, "isCustom") { own += 1 } }
+        life = FRESH
+        if own > 1 { let _ = t3.memory.Memory.remove("providers:acp-live:${i.id}") }
+        if own <= 1 { few = 1 + (if t3.dom.text(was, "mark") == m { (t3.dom.num(was, "few") ?? 0.0).to_i64() } else { 0i64 }); life = 30_000; for _ in 1..few { life = std.num.min(life * 2, 300_000) } }
+    } else if t3.dom.flag(found, "unauthenticated") && confirmed(i) { confirm(i, false) }
+    keep(key, t3.dom.of([("mark", .Some(t3.dom.of_str(m))), ("until", .Some(t3.dom.of_int(t3.core.now_ms() + life))), ("few", .Some(t3.dom.of_int(few))), ("found", .Some(found))]))
+}
+
+/// The environment and program of a trial session.
+priv fn program(i: t3.instances.Instance) -> Result<t3.acp_registry.Launch, t3.acp_probe.Fault> needs { t3.World } {
+    match t3.acp_registry.launch(i) { .Ok(l) => .Ok(l), .Err(r) => .Err(t3.acp_probe.of_refusal(r)) }
+}
+
+/// Holds a trial session and says what it showed.
+priv fn tried(i: t3.instances.Instance, version: str) -> std.json.Value needs { t3.World } {
+    let own = i.clone()
+    own.env = t3.provider_status.probe_env(i)
+    let l = match program(own) { .Ok(l) => l, .Err(f) => return failure(i, f, .Null) }
+    if !unrecorded(mut l, t3.acp_registry.wish(i).command) { return failure(i, t3.acp_probe.Fault { reason: "probe_failed", text: "Could not prepare temporary history for the DeepSeek Harness probe." }, .Null) }
+    let limit = t3.provider_status.limit_ms("ACP_REGISTRY", 60_000, i.env)
+    let until = t3.core.now_ms() + limit
+    let cwd = t3.core.Cfg.get().cwd
+    let c = match t3.acp_probe.open(i, l, "t3-code-provider-test", "", cwd, until) { .Ok(c) => c, .Err(f) => return failure(i, slow(f, limit), .Null) }
+    let out = match t3.acp_probe.ask(mut c, "session/new", t3.dom.of([("cwd", .Some(t3.dom.of_str(cwd))), ("mcpServers", .Some(t3.dom.of_list([])))]), until) {
+        .Ok(setup) => session(i, mut c, setup, version, l.icon, until)
+        .Err(f) => failure(i, slow(f, limit), c.hello)
+    }
+    t3.acp_probe.close(move c)
+    out
+}
+
+/// DeepSeek saves a session before its first prompt and cannot delete one, so a trial keeps its history in a temp folder.
+pub fn unrecorded(mut l: t3.acp_registry.Launch, command: str) -> bool needs { t3.World } {
+    let name = std.text.ascii_lower_str(t3.paths.base(if command.len > 0 { command.clone() } else { l.argv[0].clone() }))
+    if name != "dsh" && name != "dsh.cmd" && name != "dsh.exe" { return true }
+    let end = l.argv.len()
+    for k in 1..l.argv.len() { if l.argv[k] == "--" { end = k; break } }
+    let acp = end > 1 && l.argv[1] == "acp"
+    for k in 1..end { if l.argv[k] == "--profile=acp" || (l.argv[k] == "--profile" && k + 1 < end && l.argv[k + 1] == "acp") { acp = true } }
+    if !acp { return true }
+    let dir = t3.git.scratch("t3-dsh-acp-probe-") catch { std.sys.IoError { .. } => return false }
+    let v = t3.dom.parse("[{\"id\":\"session-persistence-jsonl\",\"config\":{\"root\":${std.json.encode("$dir/sessions")}}},{\"id\":\"session-projection-cache\",\"disabled\":true}]")
+    if (try std.sys.Fs.write("$dir/probe.json", std.bytes.of_str(v.encode()))) is .Err(_) { let _ = try std.sys.Fs.remove_tree(dir); return false }
+    let argv: Vec<str> = []
+    for k in 0..l.argv.len() { if k == end { argv.push("--patch"); argv.push("$dir/probe.json") }; argv.push(l.argv[k].clone()) }
+    if end == l.argv.len() { argv.push("--patch"); argv.push("$dir/probe.json") }
+    l.argv = argv
+    l.temp = dir
+    true
+}
+
+priv fn slow(f: t3.acp_probe.Fault, limit: i64) -> t3.acp_probe.Fault { if f.late { t3.acp_probe.Fault { reason: "probe_failed", text: "The ACP agent did not create a test session within ${t3.dom.of_num(limit.to_f64() / 1000.0).encode()} seconds. Agent startup may be slow; this check retries on the next provider refresh." } } else { f.clone() } }
+
+priv fn failure(i: t3.instances.Instance, f: t3.acp_probe.Fault, hello: std.json.Value) -> std.json.Value {
+    let r = t3.acp_probe.trouble(f, "probe_failed", "The ACP agent could not create a test session.", "", "")
+    let ways = t3.acp_probe.sign_ins(hello)
+    let out = t3.dom.of([("failed", .Some(t3.dom.of_str(r.message))), ("canSignIn", .Some(t3.dom.of_bool(ways.len() > 0))),
+    ])
+    if r.reason != "authentication_failed" { return out }
+    t3.dom.set(mut out, "unauthenticated", t3.dom.of_bool(true))
+    if ways.len() == 0 { return out }
+    let way = ways[0].clone()
+    for x in ways { if t3.dom.text(x, "id") == t3.acp_registry.wish(i).method { way = x.clone(); break } }
+    let (kind, name) = (t3.dom.text(way, "type"), t3.dom.text(way, "name"))
+    let vars = t3.maintenance.texts(way, "vars")
+    t3.dom.set(mut out, "method", t3.dom.of([("type", .Some(t3.dom.of_str(kind))), ("label", .Some(t3.dom.of_str(name)))]))
+    t3.dom.set(mut out, "failed", t3.dom.of_str(if kind == "terminal" { "Sign in in provider settings using \"$name\". The login terminal runs on this environment." }
+        else if kind == "env_var" && vars.len() > 0 { "Set ${std.text.join(vars, ", ")} under this instance's environment variables in provider settings. T3 Code will detect it on the next provider refresh." }
+        else { "Sign in in provider settings using \"$name\"." }))
+    out
+}
+
+/// What an open session shows. Ends it when the agent can delete sessions, so trials leave no history.
+priv fn session(i: t3.instances.Instance, mut c: t3.acp_probe.Conn, setup: std.json.Value, version: str, icon: str, until: i64) -> std.json.Value needs { t3.World } {
+    let sid = t3.dom.get(setup, "sessionId")
+    if c.options.is_null() { c.options = t3.acp_probe.options_of(setup) }
+    t3.acp_probe.listen(mut c, std.num.min(until, t3.core.now_ms() + 5000), |x| !x.commands.is_null() && t3.acp_probe.has_models(x.options, setup))
+    let first = t3.acp_probe.offer(c.options, setup, c.mode)
+    let own = t3.acp_probe.clip(t3.dom.text(t3.dom.get(c.hello, "agentInfo"), "version"), 128)
+    let release = t3.dom.of_str(if version.len > 0 { version } else { own })
+    let learned = learned_by(i)
+    if !learned.is_object() || t3.dom.get(learned, "version").encode() != release.encode() { learned = t3.dom.of([("version", .Some(release))]) }
+    learn(i, mut c, sid, first, setup, mut learned)
+    learnt(i, learned)
+    if t3.acp_probe.able(c, "sessionCapabilities.delete") { let _ = t3.acp_probe.ask(mut c, "session/delete", t3.dom.of([("sessionId", .Some(sid))]), t3.core.now_ms() + 5000) }
+    let (slash, skills) = t3.acp_probe.commands(c.commands)
+    let models = models_of(i, first, learned)
+    if t3.acp_probe.able(c, "promptCapabilities.audio") { for k in 0..models.len() { t3.dom.set(mut models[k], "supportsAudioInput", t3.dom.of_bool(true)) } }
+    t3.dom.of([
+        ("version", .Some(t3.dom.of_str(own))), ("models", .Some(t3.dom.of_list(models))),
+        ("commands", .Some(t3.dom.of_list(slash))), ("skills", .Some(t3.dom.of_list(skills))), ("canLogout", can(c, "auth.logout")), ("configurableProviders", can(c, "providers")),
+        ("canSignIn", .Some(t3.dom.of_bool(t3.acp_probe.sign_ins(c.hello).len() > 0))), ("icon", .Some(t3.dom.of_str(icon))),
+        ("nativeSessions", .Some(t3.dom.of([("canList", can(c, "sessionCapabilities.list")), ("canLoad", can(c, "loadSession")), ("canResume", can(c, "sessionCapabilities.resume")), ("canDelete", can(c, "sessionCapabilities.delete"))]))),
+    ])
+}
+
+priv fn can(c: t3.acp_probe.Conn, path: str) -> Option<std.json.Value> { .Some(t3.dom.of_bool(t3.acp_probe.able(c, path))) }
+
+/// Switches the trial session through the models whose own settings are unknown, and back: favourites first, then in the
+/// user's order. An agent that needs more than half a minute for 24 of them is left for the next check.
+priv fn learn(i: t3.instances.Instance, mut c: t3.acp_probe.Conn, sid: std.json.Value, first: t3.acp_probe.Offer, setup: std.json.Value, mut learned: std.json.Value) needs { t3.World } {
+    if first.switch.len == 0 || first.current.len == 0 { return }
+    let end = t3.core.now_ms() + 30_000
+    let settings = t3.instances.settings()
+    let mine = t3.dom.get(t3.dom.get(settings, "providerModelPreferences"), i.id)
+    let hidden = t3.maintenance.texts(mine, "hiddenModels")
+    let wanted: Vec<str> = []
+    for f in t3.dom.items(settings, "favorites") { if t3.dom.text(f, "provider") == i.id { wanted.push(t3.dom.text(f, "model")) } }
+    for m in t3.maintenance.texts(mine, "modelOrder") { wanted.push(m.clone()) }
+    let list: Vec<std.json.Value> = []
+    for w in wanted { for m in first.models { if t3.dom.text(m, "id") == w && !list.any(|x| t3.dom.text(x, "id") == w) { list.push(m.clone()) } } }
+    for m in first.models { if !wanted.contains(t3.dom.text(m, "id")) { list.push(m.clone()) } }
+    let tries: u64 = 0
+    let moved = false
+    let known = t3.dom.get(learned, "models")
+    if !known.is_object() { known = t3.dom.parse("{}") }
+    for m in list {
+        let id = t3.dom.text(m, "id")
+        if id == first.current || hidden.contains(id) || t3.dom.has(known, id) || t3.dom.get(m, "effort").is_object() || t3.core.now_ms() > end { continue }
+        moved = true
+        if tries > 0 && tries % 24 == 0 { end = t3.core.now_ms() + 30_000 }
+        tries += 1
+        if turned(mut c, sid, first.switch, id, end) {
+            let now = t3.acp_probe.offer(c.options, setup, c.mode)
+            if now.current != id { continue }
+            let own: Vec<std.json.Value> = []
+            for d in now.options { if now.of_model.contains(t3.dom.text(d, "id")) { own.push(d.clone()) } }
+            t3.dom.set(mut known, id, t3.dom.of_list(own))
+        }
+    }
+    t3.dom.set(mut learned, "models", known)
+    if moved { let _ = turned(mut c, sid, first.switch, first.current, t3.core.now_ms() + 5000) }
+}
+
+/// Sets a session's setting.
+pub fn turned(mut c: t3.acp_probe.Conn, sid: std.json.Value, switch: str, model: str, until: i64) -> bool needs { t3.World } {
+    let p = t3.dom.of([("sessionId", .Some(sid.clone())), ("configId", .Some(t3.dom.of_str(switch))), ("value", .Some(t3.dom.of_str(model))), ("type", if c.v2 { .Some(t3.dom.of_str("id")) } else { .None })])
+    if t3.acp_probe.ask(mut c, "session/set_config_option", p, until) is .Ok(r) {
+        let now = t3.acp_probe.options_of(r)
+        if !now.is_null() { c.options = now }
+        true
+    } else { false }
+}
+
+/// The picker's models: the current one with every setting, the others with those that all share and their own.
+priv fn models_of(i: t3.instances.Instance, o: t3.acp_probe.Offer, learned: std.json.Value) -> Vec<std.json.Value> {
+    let all = t3.models.with_descriptors(o.options)
+    if o.models.len() == 0 { let one = t3.dom.parse(DEFAULT); t3.dom.set(mut one, "capabilities", all); return t3.models.with_custom([one], i.config, all) }
+    let out: Vec<std.json.Value> = []
+    for m in o.models {
+        let id = t3.dom.text(m, "id")
+        let x = t3.dom.of([("slug", .Some(t3.dom.of_str(id))), ("name", .Some(t3.dom.get(m, "name"))), ("isCustom", .Some(t3.dom.of_bool(false)))])
+        if id == o.current { t3.dom.set(mut x, "isDefault", t3.dom.of_bool(true)); t3.dom.set(mut x, "capabilities", all); out.push(x); continue }
+        let list: Vec<std.json.Value> = []
+        for d in o.options { if !o.of_model.contains(t3.dom.text(d, "id")) { list.push(d.clone()) } }
+        if t3.dom.get(m, "effort").is_object() { list.push(t3.dom.get(m, "effort")) }
+        for d in t3.dom.items(t3.dom.get(learned, "models"), id) { if t3.models.descriptor(list, t3.dom.text(d, "id")).is_null() { list.push(d.clone()) } }
+        t3.dom.set(mut x, "capabilities", t3.models.with_descriptors(list))
+        out.push(x)
+    }
+    t3.models.with_custom(out, i.config, all)
+}
+
+// Saved sessions and providers
+
+priv fn refuse(reason: str, message: str) -> t3.rpc.Reply { t3.acp_registry.failed(t3.acp_registry.Refusal { reason: reason.clone(), message: message.clone() }) }
+
+/// `(folder of the project, instance)` for a management call, or the refusal.
+priv fn place(p: std.json.Value) -> Result<(str, t3.instances.Instance), t3.rpc.Reply> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let project = t3.dom.text(p, "projectId")
+    let root = t3.store.text(t3.store.Store.reader(), "SELECT workspace_root FROM projection_projects WHERE project_id = ? AND deleted_at IS NULL", [.Text(project.clone())])? ?? return .Err(refuse("project_not_found", "Project $project was not found."))
+    match agent(t3.dom.text(p, "instanceId")) { .Ok(i) => .Ok((root, i)), .Err(r) => .Err(r) }
+}
+
+priv fn agent(id: str) -> Result<t3.instances.Instance, t3.rpc.Reply> needs { t3.World } {
+    let i = t3.instances.find(id) ?? return .Err(refuse("instance_not_found", "Provider instance $id was not found."))
+    if i.driver != "acpRegistry" { return .Err(if t3.instances.known(i.driver) { refuse("session_list_unsupported", "Provider instance $id does not expose ACP session management.") } else { refuse("instance_not_found", "Provider instance $id was not found.") }) }
+    .Ok(i)
+}
+
+/// One request to an instance's agent outside of any session, a minute at most. Returns the greeting and the answer.
+priv fn once(i: t3.instances.Instance, cwd: str, method: str, params: std.json.Value) -> Result<(std.json.Value, std.json.Value), t3.acp_probe.Fault> needs { t3.World } {
+    let l = match program(i) { .Ok(l) => l, .Err(f) => return .Err(f) }
+    let until = t3.core.now_ms() + 60_000
+    let c = match t3.acp_probe.open(i, l, "t3-code-session-manager", "", cwd, until) { .Ok(c) => c, .Err(f) => return .Err(f) }
+    let r = t3.acp_probe.ask(mut c, if method == "logout" && c.v2 { "auth/logout" } else { method }, params, until)
+    let hello = c.hello.clone()
+    t3.acp_probe.close(move c)
+    match r { .Ok(v) => .Ok((hello, v)), .Err(f) => .Err(f) }
+}
+
+/// `once` with the refusal that belongs to `operation`.
+priv fn managed(i: t3.instances.Instance, cwd: str, method: str, params: std.json.Value) -> Result<(std.json.Value, std.json.Value), t3.acp_registry.Refusal> needs { t3.World } {
+    let f = match once(i, cwd, method, params) { .Ok(x) => return .Ok(x), .Err(f) => f }
+    let (reason, text, late, none, none_text) = match method {
+        "session/list" => ("probe_failed", "The ACP agent could not create a test session.", "The ACP session list request timed out.", "session_list_unsupported", "The ACP agent does not advertise session listing.")
+        "session/delete" => ("session_delete_failed", "Could not delete the ACP session.", "The ACP session delete request timed out.", "session_delete_unsupported", "The ACP agent does not advertise session deletion.")
+        "providers/list" => ("providers_list_failed", "Could not list ACP providers.", "The ACP provider list request timed out.", "providers_unsupported", "The ACP agent does not advertise provider configuration.")
+        "providers/set" => ("provider_configuration_failed", "Could not update the ACP provider configuration.", "The ACP provider configuration request timed out.", "providers_unsupported", "The ACP agent does not advertise provider configuration.")
+        _ => ("provider_configuration_failed", "Could not update the ACP provider configuration.", "The ACP provider disable request timed out.", "providers_unsupported", "The ACP agent does not advertise provider configuration.")
+    }
+    if f.late { return .Err(t3.acp_registry.Refusal { reason, message: late }) }
+    .Err(t3.acp_probe.trouble(f, reason, text, none, none_text))
+}
+
+const OWNER: str = r###"SELECT provider.thread_id FROM orchestration_v2_projection_provider_threads AS provider
+JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = provider.thread_id
+WHERE provider.driver = 'acpRegistry' AND provider.provider_instance_id = ?
+AND (CASE WHEN json_valid(provider.payload_json) THEN json_extract(provider.payload_json, '$.nativeThreadRef.nativeId') END) = ?
+AND thread.deleted_at IS NULL ORDER BY thread.updated_at DESC LIMIT 1"###
+
+/// The thread that holds a saved session and whether its history still has to be copied.
+priv fn holder(id: str, session: str) -> Option<(str, bool)> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    let owner = t3.store.text(db, OWNER, [.Text(id.clone()), .Text(session.clone())])? ?? "thread:provider:acpRegistry:provider-instance:$id:native-thread:${t3.acp_probe.component(session)}"
+    let v = t3.store.text(db, "SELECT json_object('origin', json_extract(payload_json, '$.historyOrigin'), 'run', (SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = t.thread_id LIMIT 1)) FROM orchestration_v2_projection_threads AS t WHERE thread_id = ? AND deleted_at IS NULL", [.Text(owner.clone())])? ?? return .None
+    let t = t3.dom.parse(v)
+    .Some((owner, t3.dom.text(t, "origin") != "v1_import" && t3.dom.opt(t, "run") is .None))
+}
+
+const PAGE: u64 = 256
+
+pub fn sessions(p: std.json.Value) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let (root, i) = match place(p)? { .Ok(x) => x, .Err(r) => return r }
+    if !t3.dom.flag(t3.dom.get(t3.provider_store.one(i.id), "nativeSessions"), "canList") { return refuse("session_list_unsupported", "The ACP agent does not advertise session listing.") }
+    let cursor = t3.dom.opt(p, "cursor")
+    let listed: std.json.Value = .Null
+    if cursor is .Some(token) {
+        // The rest of an answer that was too long for one page.
+        let rest = if token.starts_with("t3-sessions-") { kept("providers:acp-rest:${i.id}:$token") } else { std.json.Value.Null }
+        if rest.is_object() {
+            if t3.dom.text(rest, "cwd") != root || (t3.dom.num(rest, "until") ?? 0.0).to_i64() <= t3.core.now_ms() { return refuse("probe_failed", "The ACP session list expired. List sessions again.") }
+            listed = t3.dom.get(rest, "listed")
+        }
+    }
+    if listed.is_null() {
+        let (hello, r) = match managed(i, root, "session/list", t3.dom.of([("cwd", .Some(t3.dom.of_str(root))), ("cursor", t3.dom.some_str(cursor))])) { .Ok(x) => x, .Err(r) => return t3.acp_registry.failed(r) }
+        let next = t3.dom.opt(r, "nextCursor") ?? ""
+        if t3.acp_probe.units(next) > 65_536 { return refuse("probe_failed", "The ACP agent returned a session page cursor that is too long.") }
+        listed = page(hello, r, next)
+    }
+    let all = t3.dom.items(listed, "sessions")
+    let out: Vec<std.json.Value> = []
+    for s in all {
+        if out.len() == PAGE { break }
+        let x = s.clone()
+        if holder(i.id, t3.dom.text(s, "sessionId"))? is .Some(h) {
+            let (thread, pending) = h
+            t3.dom.set(mut x, "importedThreadId", t3.dom.of_str(thread))
+            if pending { t3.dom.set(mut x, "nativeHistoryPending", t3.dom.of_bool(true)) }
+        }
+        out.push(x)
+    }
+    let shown = listed.clone()
+    if all.len() > PAGE {
+        let token = "t3-sessions-${t3.core.uuid()}"
+        let rest: Vec<std.json.Value> = []
+        for k in PAGE..all.len() { rest.push(all[k].clone()) }
+        let l = listed.clone()
+        t3.dom.set(mut l, "sessions", t3.dom.of_list(rest))
+        for key in t3.memory.Memory.keys("providers:acp-rest:${i.id}:") { if (t3.dom.num(kept(key), "until") ?? 0.0).to_i64() <= t3.core.now_ms() { let _ = t3.memory.Memory.remove(key) } }
+        keep("providers:acp-rest:${i.id}:$token", t3.dom.of([("cwd", .Some(t3.dom.of_str(root))), ("until", .Some(t3.dom.of_int(t3.core.now_ms() + 600_000))), ("listed", .Some(l))]))
+        t3.dom.remove(mut shown, "longNextCursor")
+        t3.dom.set(mut shown, "nextCursor", t3.dom.of_str(token))
+    }
+    t3.dom.set(mut shown, "sessions", t3.dom.of_list(out))
+    .Ok(t3.dom.bytes(shown))
+}
+
+/// An agent's list of sessions without entries clients could not use.
+pub fn page(hello: std.json.Value, r: std.json.Value, next: str) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in t3.dom.items(r, "sessions") {
+        let id = t3.acp_probe.exact(t3.dom.text(s, "sessionId"), 1024) ?? continue
+        let cwd = t3.dom.text(s, "cwd")
+        if cwd.trim().len == 0 || t3.acp_probe.units(cwd) > 4096 { continue }
+        let more: Vec<std.json.Value> = []
+        for d in t3.maintenance.texts(s, "additionalDirectories") { if d.trim().len > 0 && t3.acp_probe.units(d) <= 4096 && more.len() < 32 { more.push(t3.dom.of_str(d)) } }
+        let (title, at) = (t3.acp_probe.clip(t3.dom.text(s, "title"), 1024), t3.acp_probe.clip(t3.dom.text(s, "updatedAt"), 128))
+        out.push(t3.dom.of([
+            ("sessionId", .Some(t3.dom.of_str(id))), ("cwd", .Some(t3.dom.of_str(cwd))), ("additionalDirectories", .Some(t3.dom.of_list(more))), ("title", .Some(if title.len > 0 { t3.dom.of_str(title) } else { std.json.Value.Null })),
+            ("updatedAt", .Some(if at.len > 0 { t3.dom.of_str(at) } else { std.json.Value.Null })), ("importedThreadId", .Some(.Null)),
+        ]))
+    }
+    let long = t3.acp_probe.units(next) > 2048
+    t3.dom.of([
+        ("sessions", .Some(t3.dom.of_list(out))), ("nextCursor", .Some(if next.len == 0 || long { std.json.Value.Null } else { t3.dom.of_str(next) })), ("longNextCursor", if long { .Some(t3.dom.of_str(next)) } else { .None }),
+        ("canLoad", .Some(t3.dom.of_bool(t3.acp_probe.able_in(hello, "loadSession")))), ("canResume", .Some(t3.dom.of_bool(t3.acp_probe.able_in(hello, "sessionCapabilities.resume")))), ("canDelete", .Some(t3.dom.of_bool(t3.acp_probe.able_in(hello, "sessionCapabilities.delete")))),
+    ])
+}
+
+pub fn delete(p: std.json.Value) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let (root, i) = match place(p)? { .Ok(x) => x, .Err(r) => return r }
+    let session = t3.dom.text(p, "sessionId")
+    if !t3.dom.flag(t3.dom.get(t3.provider_store.one(i.id), "nativeSessions"), "canDelete") { return refuse("session_delete_unsupported", "The ACP agent does not advertise session deletion.") }
+    if holder(i.id, session)? is .Some(_) { return refuse("session_delete_failed", "Delete the imported T3 thread before deleting its native ACP session.") }
+    if managed(i, root, "session/delete", t3.dom.of([("sessionId", .Some(t3.dom.of_str(session)))])) is .Err(r) { return t3.acp_registry.failed(r) }
+    for key in t3.memory.Memory.keys("providers:acp-rest:${i.id}:") {
+        let rest = kept(key)
+        let l = t3.dom.get(rest, "listed")
+        let left: Vec<std.json.Value> = []
+        for s in t3.dom.items(l, "sessions") { if t3.dom.text(s, "sessionId") != session { left.push(s.clone()) } }
+        t3.dom.set(mut l, "sessions", t3.dom.of_list(left))
+        t3.dom.set(mut rest, "listed", l)
+        keep(key, rest)
+    }
+    said("deleted", true)
+}
+
+/// Makes a thread that goes on with one of the agent's saved sessions and copies its history, or copies what is still missing.
+pub fn import(p: std.json.Value) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let (root, i) = match place(p)? { .Ok(x) => x, .Err(r) => return r }
+    let can = t3.dom.get(t3.provider_store.one(i.id), "nativeSessions")
+    if !t3.dom.flag(can, "canLoad") && !t3.dom.flag(can, "canResume") { return refuse("session_resume_unsupported", "The ACP agent cannot load or resume native sessions.") }
+    let session = t3.dom.text(p, "sessionId")
+    t3.git.lock("acp-import:${i.id}")
+    defer t3.git.unlock("acp-import:${i.id}")
+    if holder(i.id, session)? is .Some(h) {
+        let (thread, pending) = h
+        if !pending { return brought(thread, false) }
+        return history(thread, root)?
+    }
+    let models = t3.dom.items(t3.provider_store.one(i.id), "models")
+    let model = if models.len() > 0 { t3.dom.text(models[0], "slug") } else { "default" }
+    for m in models { if t3.dom.flag(m, "isDefault") { model = t3.dom.text(m, "slug"); break } }
+    let v = t3.js("{\"title\":\"Imported ACP session\",\"runtimeMode\":\"approval-required\",\"interactionMode\":\"default\",\"workspaceStrategy\":{\"type\":\"root\"},\"createdBy\":\"user\",\"creationSource\":\"web\",\"commandId\":${t3.q(t3.core.uuid())},\"projectId\":${t3.q(t3.dom.text(p, "projectId"))},\"modelSelection\":{\"instanceId\":${t3.q(i.id)},\"model\":${t3.q(model)}},\"importedNativeThread\":{\"ref\":{\"driver\":\"acpRegistry\",\"nativeId\":${t3.q(session)},\"strength\":\"strong\"}}}")
+    let about = t3.js(r#"{"itemIdentityVersion":2}"#)
+    if t3.dom.opt(p, "title") is .Some(t) { v.sets("title", t); about.sets("title", t) }
+    if t3.dom.opt(p, "updatedAt") is .Some(at) { about.sets("updatedAt", at) }
+    let native = v.get("importedNativeThread")
+    native.set("metadata", about)
+    v.set("importedNativeThread", native)
+    let made = t3.launch.launch(v) catch {
+        t3.launch.Failed { message, .. } => return t3.acp_registry.failed(t3.acp_registry.Refusal { reason: "session_import_failed", message: "Could not create a T3 thread for the ACP session.", extra: because(message) })
+        _ => ?
+    }
+    history(made.str("threadId"), root)?
+}
+
+priv fn because(message: str) -> std.json.Value { t3.dom.of([("cause", .Some(t3.dom.of([("name", .Some(t3.dom.of_str("Error"))), ("message", .Some(t3.dom.of_str(message)))])))]) }
+priv fn brought(thread: str, imported: bool) -> t3.rpc.Reply { .Ok(t3.dom.bytes(t3.dom.of([("threadId", .Some(t3.dom.of_str(thread))), ("imported", .Some(t3.dom.of_bool(imported)))]))) }
+priv fn history(thread: str, root: str) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    try { t3.agent_import.native(thread, root)? } catch {
+        t3.effects.Failed { message, .. } => return t3.acp_registry.failed(t3.acp_registry.Refusal { reason: "session_import_failed", message: "Could not import the ACP session history.", extra: t3.dom.merge(t3.dom.of([("threadId", .Some(t3.dom.of_str(thread)))]), because(message)) })
+        _ => ?
+    }
+    brought(thread, true)
+}
+
+priv fn listed(i: t3.instances.Instance, root: str) -> Result<Vec<std.json.Value>, t3.acp_registry.Refusal> needs { t3.World } {
+    let (_, r) = match managed(i, root, "providers/list", t3.dom.parse("{}")) { .Ok(x) => x, .Err(r) => return .Err(r) }
+    .Ok(offered(r))
+}
+
+/// The model providers an agent can use, without anything clients could not read.
+pub fn offered(r: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let seen: u64 = 0
+    for x in t3.dom.items(r, "providers") {
+        seen += 1
+        if seen > 64 { break }
+        let id = t3.acp_probe.exact(t3.dom.text(x, "providerId"), 256) ?? continue
+        let kinds: Vec<std.json.Value> = []
+        for s in t3.maintenance.texts(x, "supported") { if t3.acp_probe.exact(s, 64) is .Some(k) { if kinds.len() < 16 { kinds.push(t3.dom.of_str(k)) } } }
+        let now = t3.dom.get(x, "current")
+        let (kind, url) = (t3.acp_probe.exact(t3.dom.text(now, "apiType"), 64), t3.acp_probe.link(t3.dom.text(now, "baseUrl")))
+        let current = if kind is .Some(k) && url is .Some(u) { t3.dom.of([("apiType", .Some(t3.dom.of_str(k))), ("baseUrl", .Some(t3.dom.of_str(u)))]) } else { std.json.Value.Null }
+        out.push(t3.dom.of([("providerId", .Some(t3.dom.of_str(id))), ("supported", .Some(t3.dom.of_list(kinds))), ("required", .Some(t3.dom.of_bool(t3.dom.flag(x, "required")))), ("current", .Some(current))]))
+    }
+    out
+}
+
+pub fn providers(p: std.json.Value) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let (root, i) = match place(p)? { .Ok(x) => x, .Err(r) => return r }
+    if !t3.dom.flag(t3.provider_store.one(i.id), "configurableProviders") { return refuse("providers_unsupported", "The ACP agent does not advertise provider configuration.") }
+    match listed(i, root) { .Ok(l) => .Ok(t3.dom.bytes(t3.dom.of([("providers", .Some(t3.dom.of_list(l)))]))), .Err(r) => t3.acp_registry.failed(r) }
+}
+
+/// Points one of the agent's providers at another address (`on`), or turns it off. Running sessions end first.
+pub fn configure(p: std.json.Value, on: bool) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let (root, i) = match place(p)? { .Ok(x) => x, .Err(r) => return r }
+    let (id, kind) = (t3.dom.text(p, "providerId"), t3.dom.text(p, "apiType"))
+    if on && t3.dom.keys(t3.dom.get(p, "headers")).len() > 32 { return refuse("provider_configuration_failed", "ACP provider configuration accepts at most 32 headers.") }
+    let list = match listed(i, root) { .Ok(l) => l, .Err(r) => return t3.acp_registry.failed(r) }
+    let one: std.json.Value = .Null
+    for x in list { if t3.dom.text(x, "providerId") == id { one = x.clone(); break } }
+    if on && !t3.maintenance.texts(one, "supported").contains(kind) { return refuse("provider_configuration_failed", "Provider $id does not support $kind.") }
+    if !on && one.is_null() { return refuse("provider_configuration_failed", "Provider $id was not advertised by the ACP agent.") }
+    if !on && t3.dom.flag(one, "required") { return refuse("provider_configuration_failed", "Provider $id is required and cannot be disabled.") }
+    t3.runs_instances.signed_out(i.id, "Provider instance ${i.id} logged out.", true)?
+    let params = t3.dom.of([("providerId", .Some(t3.dom.of_str(id))), ("apiType", if on { .Some(t3.dom.of_str(kind)) } else { .None }), ("baseUrl", if on { .Some(t3.dom.get(p, "baseUrl")) } else { .None }), ("headers", if on && t3.dom.has(p, "headers") { .Some(t3.dom.get(p, "headers")) } else { .None })])
+    if managed(i, root, if on { "providers/set" } else { "providers/disable" }, params) is .Err(r) { return t3.acp_registry.failed(r) }
+    for k in ["providers:acp:${i.id}", "providers:acp-live:${i.id}"] { let _ = t3.memory.Memory.remove(k) }
+    t3.provider_store.refresh(i.id, false)
+    said(if on { "configured" } else { "disabled" }, true)
+}
+
+pub fn logout(p: std.json.Value) -> t3.rpc.Reply needs { t3.World } {
+    let i = match agent(t3.dom.text(p, "instanceId")) { .Ok(i) => i, .Err(r) => return r }
+    if !t3.dom.flag(t3.dom.get(t3.provider_store.one(i.id), "auth"), "canLogout") { return refuse("logout_unsupported", "The ACP agent does not advertise logout.") }
+    match t3.provider_auth.logout(i.id) {
+        .Fail(b) => {
+            let e = t3.dom.parse(std.text.from_utf8_lossy(b.view_of()))
+            let cause = t3.dom.of([("name", .Some(t3.dom.get(e, "_tag"))), ("message", .Some(t3.dom.get(e, "detail")))])
+            t3.acp_registry.failed(t3.acp_registry.Refusal { reason: "logout_failed", message: "Could not sign out of the ACP agent.", extra: t3.dom.of([("cause", .Some(cause))]) })
+        }
+        _ => said("loggedOut", true)
+    }
+}
+
+// Signing in
+
+const LATE: str = "The ACP agent did not advertise sign-in methods in time."
+
+const WAYS: str = "providers:acp-ways:"
+/// What the ways to sign in were last asked for.
+const ASKED: str = "providers:acp-asked:"
+
+/// The ways to sign in as last learned, Null when never.
+pub fn known_methods(id: str) -> std.json.Value needs { t3.World } { t3.dom.get(kept("$WAYS$id"), "methods") }
+
+/// Learns the ways to sign in and shows them.
+pub fn learn_methods(id: str) needs { t3.World } {
+    let i = t3.instances.find(id) ?? return
+    t3.git.lock("acp-methods:$id")
+    let found = methods(i, true)
+    t3.git.unlock("acp-methods:$id")
+    let known = known_methods(id)
+    match found { .Ok(m) => t3.provider_auth.offer(i, m, ""), .Err(why) => t3.provider_auth.offer(i, if known.is_array() { known } else { t3.dom.of_list([]) }, why) }
+}
+
+/// Somebody looks at the sign-in of an agent that was never asked.
+pub fn wondered(id: str) needs { t3.World } { if t3.memory.Memory.claim("$ASKED$id", []) { t3.jobs.Jobs.start("providers.acp-methods", id) } }
+
+/// Ends the agent that a sign-in talks to.
+pub fn stop(flow: str) needs { t3.World } {
+    if t3.memory.Memory.get("providers:acp-pid:$flow") is .Some(b) {
+        let pid = std.num.parse_i32(std.text.from_utf8_lossy(b.view_of())) ?? 0
+        if pid > 1 { t3.child.signal(pid, t3.child.TERM) }
+    }
+}
+
+/// The ways to sign in, asked from the agent once per version of it, or `again` when it has no version. `Err` is a message for the user.
+pub fn methods(i: t3.instances.Instance, again: bool) -> Result<std.json.Value, str> needs { t3.World } {
+    let l = t3.acp_registry.look(i)
+    if !l.installed { return .Err("Prepare this ACP agent before signing in.") }
+    let key = "$WAYS${i.id}"
+    let m = mark(i, l)
+    let known = kept(key)
+    if t3.dom.text(known, "mark") == m && !(again && l.version.len == 0) { return .Ok(t3.dom.get(known, "methods")) }
+    let p = match program(i) { .Ok(p) => p, .Err(f) => return .Err(with_detail("Could not prepare the selected ACP agent.", f)) }
+    let c = match t3.acp_probe.open(i, p, "t3-code-provider-auth", "", t3.core.Cfg.get().cwd, t3.core.now_ms() + 30_000) { .Ok(c) => c, .Err(f) => return .Err(if f.late { LATE } else { with_detail("Could not discover this agent's sign-in methods.", f) }) }
+    let list = offerable(t3.acp_probe.sign_ins(c.hello))
+    t3.acp_probe.close(move c)
+    keep(key, t3.dom.of([("mark", .Some(t3.dom.of_str(m))), ("methods", .Some(list.clone()))]))
+    .Ok(list)
+}
+
+/// The ways to sign in as clients see them.
+priv fn offerable(ways: Vec<std.json.Value>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for w in ways {
+        let kind = t3.dom.text(w, "type")
+        let x = w.clone()
+        t3.dom.remove(mut x, "vars")
+        if kind == "env_var" { t3.dom.set(mut x, "type", t3.dom.of_str("credentials")) }
+        out.push(x)
+    }
+    t3.dom.of_list(out)
+}
+
+/// `text` with what the agent said after it, when it answered with an error.
+priv fn with_detail(text: str, f: t3.acp_probe.Fault) -> str {
+    let out = text.clone()
+    for more in [if f.kind == "AcpRequestError" { f.text.clone() } else { "" }, f.data.clone()] {
+        let m = more.trim().clone()
+        if m.len == 0 || out.contains(m) { continue }
+        if t3.acp_probe.units(m) > 500 { m = "${t3.acp_probe.clip(m, 500)}…" }
+        out = "$out${if out.ends_with(".") { "" } else { "." }} $m"
+    }
+    out
+}
+
+/// Signs in with `method` and proves it with a session.
+pub fn sign_in(i: t3.instances.Instance, flow: str, method: str, until: i64) -> Result<bool, str> needs { t3.World } {
+    if !i.enabled { return .Err("Enable this provider before signing in.") }
+    let cwd = t3.core.Cfg.get().cwd
+    let p = match program(i) { .Ok(p) => p, .Err(f) => return .Err(with_detail("Could not prepare the selected ACP agent.", f)) }
+    let c = match t3.acp_probe.open(i, p, "t3-code-provider-auth", flow, cwd, until) { .Ok(c) => c, .Err(f) => return .Err(with_detail("Could not initialize the selected ACP agent.", f)) }
+    t3.memory.Memory.put("providers:acp-pid:$flow", "${c.talk.child.pid}")
+    let done = proven(i, mut c, flow, method, cwd, until)
+    let way = std.json.Value.Null
+    for w in t3.dom.items(c.hello, "authMethods") { if t3.dom.text(w, "id") == method { way = w.clone() } }
+    let _ = t3.memory.Memory.remove("providers:acp-pid:$flow")
+    t3.acp_probe.close(move c)
+    if done is .Ok(false) { done = in_terminal(i, p, way, flow, cwd, until) }
+    if done is .Err(why) { return .Err(why) }
+    confirm(i, true)
+    try_again(i.id)
+    t3.provider_store.refresh(i.id, false)
+    .Ok(true)
+}
+
+/// Runs the agent's own login program. Only an agent started after it reads what it saved.
+priv fn in_terminal(i: t3.instances.Instance, p: t3.acp_registry.Launch, way: std.json.Value, flow: str, cwd: str, until: i64) -> Result<bool, str> needs { t3.World } {
+    let argv = p.argv.clone()
+    for a in t3.dom.items(way, "args") { argv.push(a.as_str() ?? "") }
+    let own = t3.dom.get(way, "env")
+    let env: Vec<(str, str)> = []
+    let last: Vec<(str, str)> = [("TERM", "xterm-256color")]
+    for k in t3.dom.keys(own) { last.push((k.clone(), t3.dom.text(own, k))) }
+    for e in p.env { let at = e.find("=") ?? continue; env.push((e[0..t3.cut.at(e, at)].clone(), e[t3.cut.at(e, at + 1)..e.len].clone())) }
+    for (k, v) in last { env.retain(|e| e.0 != k); env.push((k.clone(), v.clone())) }
+    if t3.provider_terminal.run(i, flow, argv, env, until) is .Err(why) { return .Err(why) }
+    let again = match program(i) { .Ok(p) => p, .Err(f) => return .Err(with_detail("Could not prepare the selected ACP agent.", f)) }
+    let c = match t3.acp_probe.open(i, again, "t3-code-provider-auth", flow, cwd, until) { .Ok(c) => c, .Err(f) => return .Err(with_detail(AFTER, f)) }
+    if !t3.provider_auth.verifying(i, flow) { t3.acp_probe.close(move c); return .Err("") }
+    let r = t3.acp_probe.ask(mut c, "session/new", t3.dom.of([("cwd", .Some(t3.dom.of_str(cwd))), ("mcpServers", .Some(t3.dom.of_list([])))]), until)
+    let _ = t3.memory.Memory.remove("providers:acp-pid:$flow")
+    t3.acp_probe.close(move c)
+    match r { .Ok(_) => .Ok(true), .Err(f) => .Err(if f.late { "Sign-in expired. Start again." } else { with_detail(AFTER, f) }) }
+}
+
+const AFTER: str = "The provider could not create a session after terminal sign-in."
+
+/// `Ok(false)` when `method` wants a terminal.
+priv fn proven(i: t3.instances.Instance, mut c: t3.acp_probe.Conn, flow: str, method: str, cwd: str, until: i64) -> Result<bool, str> needs { t3.World } {
+    let kind = ""
+    for w in t3.acp_probe.sign_ins(c.hello) { if t3.dom.text(w, "id") == method { kind = t3.dom.text(w, "type") } }
+    if kind.len == 0 { return .Err("The agent no longer advertises this sign-in method.") }
+    if kind == "terminal" { return .Ok(false) }
+    if kind == "agent" {
+        if t3.acp_probe.ask(mut c, if c.v2 { "auth/login" } else { "authenticate" }, t3.dom.of([("methodId", .Some(t3.dom.of_str(method)))]), until) is .Err(f) { return .Err(if f.late { "Sign-in expired. Start again." } else { with_detail("The ACP agent could not complete sign-in.", f) }) }
+    }
+    if !t3.provider_auth.verifying(i, flow) { return .Err("") }
+    if t3.acp_probe.ask(mut c, "session/new", t3.dom.of([("cwd", .Some(t3.dom.of_str(cwd))), ("mcpServers", .Some(t3.dom.of_list([])))]), until) is .Err(f) { return .Err(if f.late { "Sign-in expired. Start again." } else { with_detail("The provider could not create a session after sign-in.", f) }) }
+    .Ok(true)
+}
+
+/// Asks the agent to end its sign-in. `Err` is a message for the user.
+pub fn sign_out(i: t3.instances.Instance) -> Result<str, str> needs { t3.World } {
+    if once(i, t3.core.Cfg.get().cwd, "logout", t3.dom.parse("{}")) is .Err(f) { return .Err(if f.late { "The ACP agent did not finish signing out in time." } else { with_detail("This ACP agent could not sign out. It may not advertise logout support.", f) }) }
+    confirm(i, false)
+    try_again(i.id)
+    t3.provider_store.refresh(i.id, false)
+    .Ok("Signed out.")
+}
+
+// What a running session shows
+
+/// Puts the models and settings a thread's session has now on its instance. `setup` holds the session's `modes` and `models`.
+pub fn live(id: str, options: std.json.Value, setup: std.json.Value, mode: str, audio: bool) needs { t3.World } {
+    let i = t3.instances.find(id) ?? return
+    let o = t3.acp_probe.offer(options, setup, mode)
+    let known = kept("providers:acp:$id")
+    let found = t3.dom.get(known, "found")
+    let probed: Vec<std.json.Value> = []
+    let usual = ""
+    t3.provider_store.change(id, |mut p| {
+        for m in t3.dom.items(p, "models") {
+            if t3.dom.flag(m, "isCustom") { continue }
+            probed.push(t3.dom.of([("id", .Some(t3.dom.get(m, "slug"))), ("name", .Some(t3.dom.get(m, "name")))]))
+            if t3.dom.flag(m, "isDefault") { usual = t3.dom.text(m, "slug") }
+        }
+    })
+    // One model that is not in a list to choose from may stand in for a list still loading.
+    if o.models.len() == 0 || (o.models.len() == 1 && o.switch.len == 0 && probed.len() > 1) {
+        for m in probed { if t3.dom.text(m, "id") == o.current { usual = o.current.clone() } }
+        o.models = probed.clone()
+        o.current = usual.clone()
+    }
+    let learned = learned_by(i)
+    if !learned.is_object() { learned = t3.dom.of([("version", .Some(t3.dom.get(found, "version")))]) }
+    if o.current.len > 0 {
+        let own: Vec<std.json.Value> = []
+        for d in o.options { if o.of_model.contains(t3.dom.text(d, "id")) { own.push(d.clone()) } }
+        let by = t3.dom.get(learned, "models")
+        if !by.is_object() { by = t3.dom.parse("{}") }
+        t3.dom.set(mut by, o.current, t3.dom.of_list(own))
+        t3.dom.set(mut learned, "models", by)
+        learnt(i, learned)
+    }
+    let models = models_of(i, o, learned)
+    if audio { for k in 0..models.len() { t3.dom.set(mut models[k], "supportsAudioInput", t3.dom.of_bool(true)) } }
+    if found.is_object() && !t3.dom.has(found, "failed") {
+        t3.dom.set(mut found, "models", t3.dom.of_list(models.clone()))
+        t3.dom.set(mut known, "found", found)
+        keep("providers:acp:$id", known)
+    }
+    keep("providers:acp-live:$id", t3.dom.of([("models", .Some(t3.dom.of_list(models.clone())))]))
+    t3.provider_store.change(id, |mut p| {
+        t3.dom.remove(mut p, "message")
+        if t3.dom.flag(p, "enabled") { t3.dom.set(mut p, "status", t3.dom.of_str("ready")) }
+        t3.dom.set(mut p, "models", t3.dom.of_list(t3.provider_store.merged_models(p, t3.dom.items(p, "models"), models)))
+    })
+    let efforts: Vec<std.json.Value> = []
+    for d in o.options { if t3.dom.text(d, "role") == "reasoning" && t3.dom.has(d, "currentValue") { efforts.push(t3.dom.of([("id", .Some(t3.dom.get(d, "id"))), ("value", .Some(t3.dom.get(d, "currentValue")))])) } }
+    keep("acp:efforts:$id", t3.dom.of_list(efforts))
+}
+
+/// Puts the commands a thread's session offers now on its instance.
+pub fn live_commands(id: str, list: std.json.Value) needs { t3.World } {
+    let (slash, skills) = t3.acp_probe.commands(list)
+    let known = kept("providers:acp:$id")
+    let found = t3.dom.get(known, "found")
+    if found.is_object() && !t3.dom.has(found, "failed") {
+        t3.dom.set(mut found, "commands", t3.dom.of_list(slash.clone()))
+        t3.dom.set(mut found, "skills", t3.dom.of_list(skills.clone()))
+        t3.dom.set(mut known, "found", found)
+        keep("providers:acp:$id", known)
+    }
+    t3.provider_store.change(id, |mut p| {
+        t3.dom.set(mut p, "slashCommands", t3.dom.of_list(slash.clone()))
+        t3.dom.set(mut p, "skills", t3.dom.of_list(skills.clone()))
+    })
+    let names: Vec<std.json.Value> = []
+    for x in skills { names.push(t3.dom.get(x, "name")) }
+    keep("acp:skills:$id", t3.dom.of_list(names))
+}

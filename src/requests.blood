@@ -1,0 +1,286 @@
+/// Approvals and questions an agent waits on.
+namespace t3.requests
+
+/// Closes an open request nobody will answer, with the node and card that show it.
+pub fn close(mut p: t3.orch.Plan, a: t3.V, status: str, reason: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = a.clone()
+    r.sets("status", status)
+    let c = t3.js(r#"{"type":"not_resumable"}"#)
+    c.sets("reason", reason)
+    r.set("responseCapability", c)
+    r.sets("resolvedAt", p.now)
+    p.emit("runtime-request.updated", r, "", a.str("nodeId"))
+    let n = t3.orch.one("nodes", "node_id", a.str("nodeId"))?
+    if !n.is_null() && t3.orch.unfinished(n.str("status")) {
+        n.sets("status", status)
+        n.sets("completedAt", p.now)
+        p.emit("node.updated", n, n.str("runId"), n.str("id"))
+    }
+    let i = card(p.thread, a.str("id"))?
+    if !i.is_null() && t3.orch.unfinished(i.str("status")) {
+        i.sets("status", status)
+        i.sets("completedAt", p.now)
+        i.sets("updatedAt", p.now)
+        p.emit("turn-item.updated", i, i.str("runId"), i.str("nodeId"))
+    }
+}
+
+/// A request of `thread`; one of another thread is not found, so nobody answers it from here.
+priv fn asked(thread: str, request: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.row("select payload_json from orchestration_v2_projection_runtime_requests where thread_id = ? and runtime_request_id = ?", [.Text(thread.clone()), .Text(request.clone())])?
+}
+
+/// The turn item that shows a request.
+pub fn card(thread: str, request: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') in ('approval_request','user_input_request') and json_extract(payload_json,'$.requestId') = ?", [.Text(thread.clone()), .Text(request.clone())])?
+}
+
+/// Whether an answer says something: text, or a non-empty list of it.
+priv fn says(a: t3.V) -> bool {
+    if a.len() > 0 { for i in 0..a.len() { if a.item(i).text().trim().len == 0 { return false } }; return true }
+    a.text().trim().len > 0
+}
+/// What the person saw for a chosen value.
+priv fn label(q: t3.V, value: str) -> str {
+    let o = q.get("options")
+    for i in 0..o.len() { if o.item(i).defined("value") && o.item(i).str("value") == value { return o.item(i).str("label") } }
+    value.clone()
+}
+priv fn reply(q: t3.V, a: t3.V) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(q.str("question"))
+    b.push_str("\n")
+    if a.len() == 0 { b.push_str(label(q, a.text()).trim()) }
+    for i in 0..a.len() { if i > 0 { b.push_str(", ") }; b.push_str(label(q, a.item(i).text())) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// `runtime-request.respond`: records the answer and queues its delivery to the agent.
+pub fn respond(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let id = c.str("requestId")
+    let _ = t3.orch.known(p.thread)?
+    let r = asked(p.thread, id)?
+    if r.is_null() { fail p.no("Runtime request $id was not found.") }
+    if r.str("status") != "pending" { fail p.no("Runtime request $id is ${r.str("status")}.") }
+    let how = r.str("responseCapability.type")
+    let live = how == "live"
+    if how == "not_resumable" { fail p.no(r.str("responseCapability.reason")) }
+    let decision = c.str("decision")
+    if c.defined("feedback") && (!live || !r.bool("responseCapability.supportsFeedback") || r.str("kind") == "user_input" || decision != "decline" || c.str("feedback").trim().len == 0) {
+        fail p.no("Feedback requires a live approval that supports it and a decline decision.")
+    }
+    let sid = if live { r.str("responseCapability.providerSessionId") } else { "" }
+    let s = if live { t3.orch.one("provider_sessions", "provider_session_id", sid)? } else { t3.js_null() }
+    if live && s.is_null() { fail p.no("Provider session $sid was not found.") }
+    let node = t3.orch.one("nodes", "node_id", r.str("nodeId"))?
+    let item = card(p.thread, id)?
+    let asks = item.str("type") == "user_input_request"
+    if decision == "acceptAlways" && item.str("type") == "approval_request" && !c.bool("mayRemember") {
+        let options = item.get("options")
+        for i in 0..options.len() { if options.item(i).str("decision") == "acceptAlways" && options.item(i).str("scope") == "project" { fail p.no("Changing project tool approvals requires permission to change settings.") } }
+    }
+    let questions = item.get("questions")
+    // An answer may come wrapped as {"answers": [..]}; the agent gets the plain value.
+    let answers = c.get("answers")
+    if c.defined("answers") && r.str("kind") == "user_input" {
+        for k in answers.keys() { let a = answers.get_key(k); if a.defined("answers") { answers.set(k, a.get("answers")) } }
+    }
+    if decision == "acceptAlways" && item.str("type") == "approval_request" && !c.bool("mayRemember") {
+        let o = item.get("options")
+        for i in 0..o.len() { if o.item(i).str("decision") == "acceptAlways" && o.item(i).str("scope") == "project" { fail p.no("Changing project tool approvals requires permission to change settings.") } }
+    }
+    if live && asks && c.defined("answers") {
+        for k in answers.keys() {
+            let known = false
+            for i in 0..questions.len() { if questions.item(i).str("id") == k { known = true } }
+            if !known { fail p.no("No question has the id \"$k\". Key each answer by a question id.") }
+        }
+    }
+    let status = if decision == "decline" || decision == "cancel" { "cancelled" } else { "completed" }
+    let words: Vec<str> = []
+    if how == "message" && status == "completed" {
+        if !asks { fail p.no("The question for this request was not found.") }
+        let t = t3.orch.known(p.thread)?
+        t3.send.moved(t)?
+        let free = c.has("modelSelection") && t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ? and status in ('preparing','starting','running','waiting','queued')", [.Text(p.thread.clone())])? == 0
+        if !t3.instances.allowed(t.str("projectId"), if free { c.str("modelSelection.instanceId") } else { t.str("providerInstanceId") }) { fail p.no("The provider for this project is disabled.") }
+        for i in 0..questions.len() {
+            let q = questions.item(i)
+            let a = answers.get_key(q.str("id"))
+            if q.bool("multiSelect") && !q.bool("required") && a.raw.is_array() && a.len() == 0 { words.push("${q.str("question")}\nNone selected"); continue }
+            let files = c.get("attachmentsByQuestionId").get_key(q.str("id")).len() > 0
+            if !says(a) && !files {
+                if q.defined("required") && !q.bool("required") { continue }
+                fail p.no("Answer each question before sending.")
+            }
+            words.push(if says(a) { reply(q, a) } else { q.str("question") })
+        }
+        if words.len() == 0 { fail p.no("Enter an answer before sending.") }
+    }
+    if live && asks && status == "completed" {
+        for i in 0..questions.len() { let a = answers.get_key(questions.item(i).str("id")); if says(a) { words.push(reply(questions.item(i), a)) } }
+    }
+    let run = node.str("runId")
+    // The answer goes into the turn that asked, which keeps the modes it started with.
+    if live && c.has("modeLimit") { p.limit(t3.orch.one("run_attempts", "attempt_id", t3.orch.one("runs", "run_id", run)?.str("activeAttemptId"))?.get("startedModes"))? }
+    let said = ""
+    let message = ""
+    let by = "user"
+    let source = "server"
+    if c.defined("feedback") { said = c.str("feedback"); message = "approval-feedback:$id" }
+    else if live && words.len() > 0 && c.has("createdBy") {
+        said = join(words)
+        message = "async-answer:$id"
+        by = c.str("createdBy")
+        if c.has("creationSource") { source = c.str("creationSource") }
+    }
+    if message.len > 0 {
+        let m = t3.js("{}")
+        m.sets("id", message)
+        m.sets("threadId", p.thread)
+        m.setq("runId", run)
+        m.set("nodeId", r.get("nodeId"))
+        m.sets("role", "user")
+        m.sets("text", said)
+        m.set("attachments", t3.js("[]"))
+        m.setb("streaming", false)
+        m.sets("createdBy", by)
+        m.sets("creationSource", source)
+        m.sets("createdAt", p.now)
+        m.sets("updatedAt", p.now)
+        p.emit("message.updated", m, run, r.str("nodeId"))
+        let u = t3.js("{}")
+        u.sets("id", t3.ids.message_item(message))
+        u.sets("threadId", p.thread)
+        u.setq("runId", run)
+        u.set("nodeId", r.get("nodeId"))
+        u.set("providerThreadId", if item.has("providerThreadId") { item.get("providerThreadId") } else { node.get("providerThreadId") })
+        u.set("providerTurnId", r.get("providerTurnId"))
+        u.setn("nativeItemRef")
+        u.setn("parentItemId")
+        u.seti("ordinal", t3.orch.next_item(p.thread)?)
+        u.sets("status", "completed")
+        u.setn("title")
+        for k in ["startedAt", "completedAt", "updatedAt"] { u.sets(k, p.now) }
+        u.sets("type", "user_message")
+        u.sets("messageId", message)
+        u.sets("inputIntent", "steer")
+        u.sets("text", said)
+        u.set("attachments", t3.js("[]"))
+        u.sets("createdBy", by)
+        u.sets("creationSource", source)
+        p.emit("turn-item.updated", u, run, r.str("nodeId"))
+    }
+    let done = r.clone()
+    done.sets("status", "resolved")
+    done.sets("resolvedAt", p.now)
+    for k in ["decision", "feedback"] { if c.defined(k) { done.set(k, c.get(k)) } }
+    if c.defined("answers") { done.set("answers", answers) }
+    p.emit("runtime-request.updated", done, run, r.str("nodeId"), s.str("driver"), s.str("providerInstanceId"))
+    if !node.is_null() {
+        node.sets("status", status)
+        node.sets("completedAt", p.now)
+        p.emit("node.updated", node, run, node.str("id"), s.str("driver"), s.str("providerInstanceId"))
+    }
+    if !item.is_null() {
+        if asks && c.defined("answers") {
+            let qa = t3.js("{}")
+            qa.sets("requestId", id)
+            qa.set("answers", answers)
+            qa.set("attachmentsByQuestionId", if c.has("attachmentsByQuestionId") { c.get("attachmentsByQuestionId") } else { t3.js("{}") })
+            let text = t3.js("{}")
+            for i in 0..questions.len() { text.set(questions.item(i).str("id"), questions.item(i).get("question")) }
+            qa.set("questionTextById", text)
+            item.set("questionAnswer", qa)
+        }
+        item.sets("status", status)
+        item.sets("completedAt", p.now)
+        item.sets("updatedAt", p.now)
+        p.emit("turn-item.updated", item, item.str("runId"), item.str("nodeId"), s.str("driver"), s.str("providerInstanceId"))
+    }
+    if how == "message" {
+        if status == "cancelled" { return }
+        // The turn that asked is over: the answer goes to the agent as a message.
+        let m = t3.js(r#"{"type":"message.dispatch"}"#)
+        m.set("commandId", c.get("commandId"))
+        m.set("threadId", c.get("threadId"))
+        m.sets("messageId", "async-answer:$id")
+        if c.has("modeLimit") { m.set("modeLimit", c.get("modeLimit")) }
+        m.sets("text", join(words))
+        let files = t3.js("[]")
+        let by_question = c.get("attachmentsByQuestionId")
+        for k in by_question.keys() { let l = by_question.get_key(k); for i in 0..l.len() { files.push(l.item(i)) } }
+        m.set("attachments", files)
+        m.sets("createdBy", "user")
+        m.sets("creationSource", "server")
+        if c.has("modelSelection") && t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ? and status in ('preparing','starting','running','waiting','queued')", [.Text(p.thread.clone())])? == 0 { m.set("modelSelection", c.get("modelSelection")) }
+        let turn = t3.send.running(p.thread)?
+        let mode = t3.js(r#"{"type":"queue_after_active"}"#)
+        if turn.bool("session.capabilities.turns.supportsActiveSteering") { mode = t3.js(r#"{"type":"steer_active"}"#); mode.set("targetRunId", turn.get("run.id")) }
+        m.set("dispatchMode", mode)
+        p.cmd = m
+        t3.send.message(mut p)?
+        t3.delegate.follow(mut p)?
+        return
+    }
+    if !live { return }
+    if r.str("kind") == "user_input" && status == "completed" {
+        let t = t3.orch.thread(p.thread)?
+        if t.has("snoozedUntil") {
+            t.setn("snoozedUntil")
+            t.setn("snoozedAt")
+            t.sets("updatedAt", p.now)
+            p.thread_event("thread.unsnoozed", t)
+        }
+    }
+    let e = t3.js(r#"{"type":"runtime-request.respond"}"#)
+    e.sets("providerSessionId", sid)
+    e.sets("requestId", id)
+    for k in ["decision", "feedback"] { if c.defined(k) { e.set(k, c.get(k)) } }
+    if c.defined("answers") { e.set("answers", answers) }
+    p.effect(e, id)
+}
+
+priv fn join(words: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..words.len() { if i > 0 { b.push_str("\n\n") }; b.push_str(words[i]) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// `thread.user-input.dismiss`: drops a question that no longer holds a turn.
+pub fn dismiss(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let _ = t3.orch.known(p.thread)?
+    let r = asked(p.thread, p.cmd.str("requestId"))?
+    if r.str("status") != "pending" { fail p.no("This question has already been answered.") }
+    if r.str("kind") != "user_input" || r.str("responseCapability.type") != "message" { fail p.no("This question needs an answer. Answer it or stop the turn.") }
+    p.cmd.del("answers")
+    p.cmd.sets("decision", "cancel")
+    respond(mut p)?
+}
+
+/// Shows that an answer may not have reached the agent: it stays recorded, and nobody waits in silence.
+pub fn undelivered(mut p: t3.orch.Plan, id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t3.orch.thread(p.thread)?
+    let r = t3.orch.one("runtime_requests", "runtime_request_id", id)?
+    let n = t3.orch.one("nodes", "node_id", r.str("nodeId"))?
+    if t.is_null() || t.has("deletedAt") || n.is_null() { return }
+    let i = t3.js("{}")
+    i.sets("id", "turn-item:runtime-request-delivery-failure:$id")
+    i.sets("threadId", p.thread)
+    for k in ["runId"] { i.set(k, n.get(k)) }
+    i.set("nodeId", n.get("id"))
+    i.set("providerThreadId", n.get("providerThreadId"))
+    i.set("providerTurnId", n.get("providerTurnId"))
+    i.setn("nativeItemRef")
+    i.setn("parentItemId")
+    i.seti("ordinal", t3.orch.next_item(p.thread)?)
+    i.sets("status", "failed")
+    i.sets("title", "Answer delivery not confirmed")
+    for k in ["startedAt", "completedAt", "updatedAt"] { i.sets(k, p.now) }
+    i.sets("type", "error")
+    let f = t3.js(r#"{"class":"transport_error","message":"","code":null,"retryable":null}"#)
+    f.sets("message", "T3 Code could not confirm that your answer reached the agent. If the run stays stuck, stop it and try again.")
+    i.set("failure", f)
+    p.emit("turn-item.updated", i, n.str("runId"), n.str("id"), "", t.str("providerInstanceId"))
+}

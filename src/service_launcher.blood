@@ -1,0 +1,221 @@
+/// `t3b __service-launcher`: the program the service manager starts (`serviceLauncher.ts`). It starts the version
+/// `service-state.json` names, waits while another server has the T3 home, and says when a stop is for good.
+// The original also tries out updates it downloaded here; ours are refused, so one it left behind is only closed.
+namespace t3.service_launcher
+
+pub bundle Machine = { std.sys.Host, t3.child.Os, t3.procs.Kernel, t3.signals.Sys, t3.sqlite.Lib }
+
+priv const OWNED: i32 = 78
+priv const ROOM: u64 = 67_108_864
+priv const LOG_MAX: u64 = 10_485_760
+
+priv enum Ended { Stopped, Code(i32) }
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("[service-launcher] $line") }
+priv fn text_of(path: str) -> str needs { std.sys.Fs } { let t: Option<str> = try std.sys.Fs.read_text(path); t ?? "" }
+priv fn gone(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// Whether a runtime was copied whole.
+priv fn whole(base: str, version: str) -> bool needs { std.sys.Fs } {
+    let dir = "$base/runtime/versions/$version"
+    (std.sys.Fs.exists("$dir/t3") ?? false) && text_of("$dir/.install-complete").trim() == version
+}
+
+/// The newest runtime there is, for a T3 home whose state file is lost.
+priv fn newest(base: str) -> Option<str> needs { std.sys.Fs } {
+    let best: Option<str> = .None
+    let all: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("$base/runtime/versions")
+    for e in all ?? [] {
+        if t3.semver.parse(e.name) is .None || !whole(base, e.name) { continue }
+        if best is .Some(b) && t3.semver.compare(e.name, b) <= 0 { continue }
+        best = .Some(e.name.clone())
+    }
+    best
+}
+
+priv fn write_state(base: str, active: str, update: str) needs { Machine } fails { std.sys.IoError } {
+    let more = ""
+    if update.len > 0 {
+        let lines: Vec<str> = []
+        for f in t3.doc.fields(update) { lines.push("    \"${f.key}\": ${f.raw}") }
+        more = ",\n  \"update\": {\n${std.text.join(lines, ",\n")}\n  }"
+    }
+    t3.settings.replace_file("$base/runtime/service-state.json", "{\n  \"protocol\": 4,\n  \"activeVersion\": ${std.json.encode(active)}$more\n}\n", 0o600)?
+}
+
+/// What to run, with what an earlier launcher left unfinished closed.
+priv fn chosen(base: str) -> t3.service.Chosen needs { Machine } fails { std.sys.IoError, t3.service.Trouble } {
+    let file = "$base/runtime/service-state.json"
+    let held = t3.service.hold(file)?
+    defer t3.service.release(held)
+    if !std.sys.Fs.exists(file)? {
+        write_state(base, newest(base) ?? fail t3.service.Trouble { message: "Service state is missing and no installed runtime was found." }, "")?
+    }
+    let s = t3.service.state_of(text_of(file)) ?? fail t3.service.Trouble { message: "Service state is invalid or unsupported." }
+    if t3.doc.text(s.update, "status") == "pending" {
+        let id = t3.doc.text(s.update, "id")
+        if std.sys.Fs.exists("$base/runtime/db-backup/$id/.restore-pending")? {
+            fail t3.service.Trouble { message: "An update was interrupted while its database was being put back. Start the T3 Code version that made it once, so that it can finish." }
+        }
+        s.update = "{\"id\":${std.json.encode(id)},\"fromVersion\":${std.json.encode(t3.doc.text(s.update, "fromVersion"))},\"targetVersion\":${std.json.encode(t3.doc.text(s.update, "targetVersion"))},\"status\":\"failed\",\"reason\":\"target-runtime-missing\"}"
+        write_state(base, s.active, s.update)?
+    }
+    // The version someone waits for runs now. A later one is still to come.
+    let mark = "$base/runtime/.restart-pending"
+    let awaited = text_of(mark).trim().clone()
+    if awaited.len > 0 && t3.semver.compare(awaited, s.active) <= 0 { gone(mark) }
+    s
+}
+
+/// The file the service manager appends our output to.
+priv fn log_of(env: Vec<str>) -> str needs { std.sys.Fs } {
+    let name = t3.instances.get(env, "T3_BOOT_SERVICE_UNIT") ?? return ""
+    let home = t3.instances.get(env, "HOME") ?? return ""
+    let config = t3.instances.get(env, "XDG_CONFIG_HOME") ?? ""
+    let path = if name.ends_with(".plist") { "$home/Library/LaunchAgents/$name" } else { "${if config.starts_with("/") { config } else { "$home/.config" }}/systemd/user/$name" }
+    t3.service.log_in(text_of(path)) ?? ""
+}
+
+/// The manager keeps the log open, so a long one is copied aside and emptied where it is.
+priv fn shorten(log: str) needs { std.sys.Fs, std.sys.Random } {
+    if log.len == 0 { return }
+    let at: Option<std.sys.Stat> = try std.sys.Fs.stat(log)
+    if at is .Some(s) && s.len > LOG_MAX {} else { return }
+    if (try std.sys.Fs.copy_file_with(log, "$log.1.tmp", std.sys.CopyOptions {})) is .Ok(_) { let _ = try std.sys.Fs.rename("$log.1.tmp", "$log.1") }
+    let fd = std.sys.Fs.open(log, .ReadWrite) catch { std.sys.IoError { .. } => return }
+    let _ = try std.sys.Fs.truncate(fd, 0)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Free bytes where `path` is, or where its nearest folder is.
+priv fn free(path: str) -> u64 needs { t3.procs.Kernel } {
+    if t3.procs.space(path) is .Some((n, _)) { return n.to_u64() }
+    if path.len < 2 { ROOM } else { free(t3.paths.dir(path)) }
+}
+
+/// Starts the server with our own input and output, in our process group, so the manager can end it with us.
+fn begin(argv: Vec<str>, env: Vec<str>) -> i32 needs { t3.child.Os } fails { std.os.Errno } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    for fd in [0i32, 1, 2] { let _ = std.sys.ProcSys.actions_dup(mut actions, fd, fd) }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, t3.child.CLOEXEC_DEFAULT)
+    let _ = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attrs), argv, env)?
+    pid.value
+}
+
+/// How the child ended, `None` while it runs. A signal counts from 1000.
+fn ended(pid: i32) -> Option<i32> needs { t3.child.Waits } {
+    let st = std.sys.SpawnStatus { value: 0 }
+    let done = std.sys.ProcSys.wait(pid, mut st, 1) catch { std.os.Errno { code } => return if code == 4 { .None } else { .Some(-1) } }
+    if done == 0 { return .None }
+    let sig = st.value & 127
+    .Some(if sig == 0 { (st.value >> 8) & 255 } else { 1000 + sig })
+}
+
+fn how(code: i32) -> str {
+    match code { 1001 => "SIGHUP", 1002 => "SIGINT", 1003 => "SIGQUIT", 1004 => "SIGILL", 1005 => "SIGTRAP", 1006 => "SIGABRT", 1008 => "SIGFPE", 1009 => "SIGKILL", 1010 => "SIGBUS", 1011 => "SIGSEGV", 1013 => "SIGPIPE", 1015 => "SIGTERM", _ => "$code" }
+}
+
+/// Waits for the server to end, or for the manager to end us both.
+priv fn watch(pid: i32, base: str, log: str, q: i32) -> Ended needs { Machine } {
+    let turn: u64 = 0
+    loop {
+        if t3.signals.pause(q) {
+            // Written first: the server reads in it that it does not come back.
+            let _ = try t3.settings.replace_file("$base/runtime/.service-stopping", "", 0o600)
+            let _ = std.sys.ProcSys.kill(pid, t3.child.TERM)
+            for _ in 0..100 {
+                if ended(pid) is .Some(_) { return .Stopped }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            let _ = std.sys.ProcSys.kill(pid, t3.child.KILL)
+            let _ = t3.child.wait(pid)
+            return .Stopped
+        }
+        if ended(pid) is .Some(code) { return .Code(code) }
+        turn += 1
+        if turn % 600 == 0 { shorten(log) }
+    }
+}
+
+/// Waits half a minute. `false` when we are to end.
+priv fn rest(q: i32) -> bool needs { Machine } {
+    for _ in 0..30 { if t3.signals.pause(q) { return false } }
+    true
+}
+
+/// Waits until there is room to start. `false` when we are to end.
+priv fn roomy(base: str, q: i32) -> bool needs { Machine } {
+    let left = free("$base/userdata")
+    if left >= ROOM { return true }
+    say("T3 Code needs at least $ROOM bytes free before starting the server; $left bytes available. Waiting for free space before retrying.")
+    while rest(q) { if free("$base/userdata") >= ROOM { return true } }
+    false
+}
+
+/// Held while a server runs or is about to: a remote launch then waits for ours instead of starting its own.
+priv fn serving(base: str) -> Option<t3.sqlite.Db> needs { t3.sqlite.Lib } {
+    let db = t3.sqlite.Db.open("$base/runtime/service-serving.lock", false) catch { t3.sqlite.SqlError { .. } => return .None }
+    if (try db.script("PRAGMA busy_timeout = 250; BEGIN EXCLUSIVE")) is .Ok(_) { return .Some(db) }
+    db.close()
+    .None
+}
+
+priv fn taken(base: str) -> bool needs { t3.sqlite.Lib } {
+    let lock = t3.cli.own("$base/userdata") catch { t3.sqlite.SqlError { .. } => return false }
+    if lock is .Some(db) { db.close(); false } else { true }
+}
+
+/// Another server has this T3 home: waits until it is free twice in a row, as an app that restarts lets go of it for a moment.
+priv fn idle(base: str, q: i32) -> bool needs { Machine } {
+    say("Another T3 Code server owns this T3 home. This service starts again once it stops.")
+    let clear: u64 = 0
+    while clear < 2 {
+        if !rest(q) { return false }
+        clear = if taken(base) { 0 } else { clear + 1 }
+    }
+    say("The T3 home is free again. Starting the server.")
+    true
+}
+
+priv fn go(env: Vec<str>) needs { Machine } fails { t3.service.Trouble, std.sys.IoError, std.os.Errno } {
+    let base = (t3.instances.get(env, "T3CODE_HOME") ?? "").trim().clone()
+    if base.len == 0 { fail t3.service.Trouble { message: "T3CODE_HOME is required by the T3 Code service launcher." } }
+    let q = t3.signals.open()
+    let log = log_of(env)
+    shorten(log)
+    gone("$base/runtime/.service-stopping")
+    let s = chosen(base)?
+    if !whole(base, s.active) { fail t3.service.Trouble { message: "Selected t3@${s.active} runtime is missing or incomplete." } }
+    let dir = "$base/runtime/versions/${s.active}"
+    let argv: Vec<str> = ["$dir/t3", "serve"]
+    if std.sys.Fs.exists("$dir/client")? { argv.push("--client"); argv.push("$dir/client") }
+    let own = t3.service_env.merged(base, env)
+    let last = if s.update.len == 0 { "" } else { ",\"update\":${s.update}" }
+    t3.instances.put(mut own, "T3_SERVICE_LAUNCHER_CONTEXT", "{\"protocol\":4,\"childVersion\":${std.json.encode(s.active)}$last,\"waitsForMigrations\":true}")
+    loop {
+        if !roomy(base, q) { return }
+        let code: i32 = 0
+        {
+            let lock = serving(base)
+            defer { if lock is .Some(db) { db.close() } }
+            match watch(begin(argv, own)?, base, log, q) { .Stopped => return, .Code(n) => { code = n } }
+        }
+        if code == OWNED { if !idle(base, q) { return } }
+        // The manager starts us again; a full disk would only make that a circle.
+        else if free("$base/userdata") >= ROOM { fail t3.service.Trouble { message: "Active child exited unexpectedly (${how(code)})." } }
+    }
+}
+
+pub fn main(env: Vec<str>) -> u8 needs { Machine } {
+    try { go(env)?; 0 } catch {
+        t3.service.Trouble { message } => { say(message); 1 }
+        std.sys.IoError { path, .. } => { say("cannot use $path"); 1 }
+        std.os.Errno { code } => { say("system error $code"); 1 }
+    }
+}

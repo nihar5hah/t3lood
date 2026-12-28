@@ -1,0 +1,1255 @@
+/// Terminals. One task, `terminal:manager`, owns every session: requests, output and exits reach it
+/// as messages in order, so nothing here needs a lock. `t3.pty_job` runs the shells.
+namespace t3.terminal
+
+priv const BOX: str = "terminal"
+priv const DEFAULT_ID: str = "term-1"
+priv const INACTIVE_MAX: u64 = 128
+priv const DELTAS_MAX: u64 = 4096
+/// Unsent output for one viewer; past it the viewer skips ahead to a fresh snapshot.
+priv const BACKLOG_MAX: u64 = 8 * 1024 * 1024
+priv const PASTE_IDLE_MS: i64 = 15_000
+priv const PASTE_START: str = "\x1b[200~"
+priv const PASTE_END: str = "\x1b[201~"
+
+/// Where the output of one event ended, for clients that catch up from a sequence number.
+priv struct Delta {
+    seq: i64,
+    at: u64,
+    /// A sequence was still open there, so nobody can start from it.
+    open: bool,
+}
+
+/// A split write that others wait for.
+priv struct Paste {
+    slot: u64,
+    bracketed: bool,
+    last: i64,
+    tail: str,
+}
+
+priv struct Ask {
+    slot: u64,
+    rid: str,
+}
+
+priv struct Session {
+    thread: str,
+    id: str,
+    cwd: str,
+    tree: Option<str>,
+    /// `starting`, `running`, `exited` or `error`.
+    status: str = "starting",
+    pid: i64 = 0,
+    /// The running shell's job number, 0 when there is none.
+    job: i64 = 0,
+    shell: str = "",
+    past: t3.history.History,
+    held: t3.history.Held,
+    generation: str = "",
+    seq: i64 = 0,
+    cols: i64,
+    rows: i64,
+    code: Option<i64> = .None,
+    signal: Option<i64> = .None,
+    updated: str = "",
+    busy: bool = false,
+    child: str = "",
+    env: Vec<(str, str)>,
+    unset: Vec<str>,
+    settle: bool = false,
+    error: str = "",
+    deltas: Vec<Delta>,
+    base: Delta,
+    paste: Option<Paste> = .None,
+    /// Requests that wait for the shell to start, or for a paste to end.
+    waiting: Vec<std.bytes.Bytes>,
+    asks: Vec<Ask>,
+    /// Queries history leaves out, with the event they came in, for a viewer that skipped it.
+    asked: Vec<(i64, str)> = [],
+}
+
+/// One open `terminal.attach` or `terminal.observe` stream.
+priv struct Viewer {
+    topic: str,
+    slot: u64,
+    rid: str,
+    thread: str,
+    id: str,
+    attached: bool,
+    /// Its first snapshot has gone out.
+    live: bool = false,
+    behind: bool = false,
+    /// The last event it was sent, and the session that was from.
+    seen: i64 = 0,
+    generation: str = "",
+    most: Option<u64>,
+    states: bool,
+}
+
+/// One client's size for one terminal, however many streams it has open.
+priv struct Seat {
+    slot: u64,
+    thread: str,
+    id: str,
+    cols: i64 = 0,
+    rows: i64 = 0,
+    /// Its replies to terminal queries reach the shell; the others' are dropped.
+    answers: bool = false,
+}
+
+priv struct Dying {
+    job: i64,
+    pid: i64,
+    since: i64,
+}
+
+priv struct State {
+    manager: str,
+    sessions: Vec<Session>,
+    viewers: Vec<Viewer>,
+    seats: Vec<Seat>,
+    dying: Vec<Dying>,
+    /// Keys closed since the server started: a resuming client must not bring them back.
+    closed: Vec<str>,
+    generation: i64 = 0,
+    jobs: i64 = 0,
+}
+
+/// Answers this module's RPC methods; `.Unknown` for any other.
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    if c.tag == "subscribeTerminalMetadata" {
+        t3.hub.Hub.hold(c.slot, c.rid, "terminals")
+        return forward(c, "", p)?
+    }
+    if !c.tag.starts_with("terminal.") { return t3.processes.rpc(c, p)? }
+    let _ = name(p, "threadId", 0)?
+    if c.tag != "terminal.close" || p.opt_field("terminalId")? is .Some(_) { let _ = name(p, "terminalId", 128)? }
+    match c.tag {
+        "terminal.open" | "terminal.attach" => {
+            if c.tag == "terminal.open" || p.opt_field("cwd")? is .Some(_) { let _ = t3.files.text(p, "cwd", 1 << 20)? }
+            let _ = size(p, "cols", 1000)?
+            let _ = size(p, "rows", 500)?
+            let _ = pairs(p)?
+            let _ = p.bool_or("stopOnSettle", false)?
+            let _ = p.bool_or("restartIfNotRunning", false)?
+            let _ = p.bool_or("resume", false)?
+        }
+        "terminal.observe" | "terminal.clear" | "terminal.close" => {}
+        "terminal.resize" => { if size(p, "cols", 1000)? is .None || size(p, "rows", 500)? is .None { fail t3.files.bad() } }
+        "terminal.write" => {
+            let n = t3.files.units(p.field("data")?.as_str()?)
+            if n > 65_536 || (p.str_or("plainWrite", "")? == "abort") != (n == 0) { fail t3.files.bad() }
+        }
+        _ => return .Unknown
+    }
+    let extra = ""
+    if c.tag == "terminal.attach" || c.tag == "terminal.observe" {
+        let _ = p.i64_or("maxHistoryBytes", 0)?
+        let _ = p.i64_or("afterSequence", 0)?
+        extra = "terminal:${t3.core.uuid()}"
+        t3.hub.Hub.hold(c.slot, c.rid, extra)
+    }
+    forward(c, extra, p)?
+}
+
+/// A trimmed name that is not empty; `max` 0 means any length.
+priv fn name(p: std.json.Cursor, key: str, max: u64) -> str fails { std.json.Bad } {
+    let v = p.field(key)?.as_str()?.trim().clone()
+    if v.len == 0 || (max > 0 && t3.files.units(v) > max) || v.contains("\0") { fail t3.files.bad() }
+    v
+}
+
+priv fn size(p: std.json.Cursor, key: str, max: i64) -> Option<i64> fails { std.json.Bad } {
+    let v = p.opt_field(key)? ?? return .None
+    let n = v.as_i64()?
+    if n < 1 || n > max { fail t3.files.bad() }
+    .Some(n)
+}
+
+/// The extra environment, sorted by name.
+priv fn pairs(p: std.json.Cursor) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let e = p.opt_field("env")? ?? return out
+    while e.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        let named = k.len > 0 && k.len <= 128
+        for i in 0..k.len {
+            let c = k.byte(i)
+            if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (i > 0 && c >= 48 && c <= 57)) { named = false }
+        }
+        // The original drops names no shell could use.
+        if !named { continue }
+        let v = f.value.as_str()?
+        if t3.files.units(v) > 8192 || v.contains("\0") || out.len() == 128 { fail t3.files.bad() }
+        out.push((k, v))
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+priv fn forward(c: t3.rpc.Call, extra: str, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad } {
+    let b = t3.json.bytes("r{\"tag\":${std.json.encode(c.tag)},\"slot\":${c.slot},\"rid\":${std.json.encode(c.rid)},\"topic\":\"$extra\",\"p\":")
+    b.push_bytes(p.raw()?)
+    b.push_byte(125)
+    if !t3.jobs.Jobs.post(BOX, b.view_of()) { return .Die("Terminals are not available.") }
+    .Stream
+}
+
+/// Answers this module's HTTP paths; `None` for any other.
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    let _ = req
+    .None
+}
+
+/// Runs this module's background job; `false` when `kind` is not its own.
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    match kind {
+        "terminal:manager" => manage()
+        "terminal:shells" => t3.pty_job.run()
+        "terminal:restore" => restore(arg)
+        _ => return t3.processes.background(kind, arg)
+    }
+    true
+}
+
+/// Runs once before the server accepts connections.
+pub fn start() needs { t3.World } {
+    let _ = try std.sys.Fs.make_dir_all(logs())
+    let _ = t3.jobs.Jobs.open(BOX)
+    let _ = t3.jobs.Jobs.open(t3.pty_job.BOX)
+    t3.jobs.Jobs.start("terminal:manager", "")
+    t3.jobs.Jobs.start("terminal:shells", "")
+    t3.processes.start()
+}
+
+/// Runs once a second, on one shared task: start a job for anything slow.
+pub fn tick(now: i64) needs { t3.World } {
+    let _ = t3.jobs.Jobs.post(BOX, "t")
+    t3.processes.tick(now)
+}
+
+/// Closes a thread's terminals: every one, and their saved output too when `erase`.
+pub fn close_thread(thread: str, erase: bool) needs { t3.World } {
+    let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("r{\"tag\":\"terminal.close\",\"slot\":0,\"rid\":\"\",\"topic\":\"\",\"p\":{\"threadId\":${std.json.encode(thread)},\"deleteHistory\":$erase}}"))
+}
+
+/// A thread was settled: closes the terminals that asked for it and those that run nothing.
+pub fn settle(thread: str) needs { t3.World } { let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("q$thread")) }
+
+/// Closes one terminal while `pid` is still its shell: a busy one only when `busy`.
+pub fn close_shell(thread: str, id: str, pid: i64, busy: bool) needs { t3.World } { let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("k$pid $busy\n$thread\0$id")) }
+
+/// Before the thread and id of each terminal that starts or runs: where it was opened, `cwd` and worktree.
+pub const PLACES: str = "terminal:at:"
+
+/// Whether a terminal of the thread runs a command that settling would not stop.
+pub fn busy(thread: str) -> bool needs { t3.World } { t3.memory.Memory.keys("terminal:busy:$thread\0").len() > 0 }
+
+priv fn logs() -> str needs { t3.World } { "${t3.core.Cfg.get().state}/logs/terminals" }
+
+priv fn manage() needs { t3.World } {
+    let s = State { manager: t3.core.uuid(), sessions: [], viewers: [], seats: [], dying: [], closed: [] }
+    while !t3.jobs.Jobs.stopped() {
+        let m = t3.jobs.Jobs.take(BOX)
+        let v = m.view_of()
+        if v.len == 0 { continue }
+        match v[0] {
+            114 => { let _ = try request(mut s, v[1..v.len], true) }
+            82 => { let _ = try request(mut s, v[1..v.len], false) }
+            111 => output(mut s, v)
+            115 | 102 | 120 => shell_event(mut s, v)
+            107 => {
+                let (h, from) = header(v)
+                let table = t3.procs.table()
+                let name = std.text.from_utf8_lossy(v[from..v.len])
+                close_where(mut s, name[0..t3.cut.at(name, name.find("\0") ?? 0)].clone()) { x => "${x.thread}\0${x.id}" == name && "${x.pid}" == h[0] && (h[1] == "true" || !inspect(table, x.pid.to_i32(), x.shell).busy) }
+            }
+            113 => settle_now(mut s, std.text.from_utf8_lossy(v[1..v.len]))
+            116 => each_second(mut s)
+            _ => {}
+        }
+    }
+    for x in mut s.sessions { save(mut x) }
+    for x in s.sessions { signal(x.pid, 1); signal(x.pid, 15) }
+    let until = t3.core.now_ms() + 1000
+    t3.pty_job.tell(0, "")
+    while t3.core.now_ms() < until && t3.jobs.Jobs.names("terminal:").len() > 0 { std.sys.Clock.sleep(std.time.millis(20)) }
+    for x in s.sessions { signal(x.pid, 9) }
+    for d in s.dying { signal(d.pid, 9) }
+}
+
+priv fn at(s: State, thread: str, id: str) -> Option<u64> {
+    for i in 0..s.sessions.len() { if s.sessions[i].thread == thread && s.sessions[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn by_job(s: State, job: i64) -> Option<u64> {
+    for i in 0..s.sessions.len() { if s.sessions[i].job == job { return .Some(i) } }
+    .None
+}
+
+/// The number after a message's first byte, and where its next line starts.
+priv fn header(v: [u8]) -> (Vec<str>, u64) {
+    let n: u64 = 1
+    while n < v.len && v[n] != 10 { n += 1 }
+    (std.text.split_whitespace(std.text.from_utf8_lossy(v[1..n])), if n < v.len { n + 1 } else { n })
+}
+
+// --- What the shells report
+
+priv fn output(mut s: State, v: [u8]) needs { t3.World } {
+    let (h, from) = header(v)
+    let job = std.text.parse_i64(h[0]) ?? 0
+    if by_job(s, job) is .Some(i) {
+        let data = v[from..v.len]
+        let kept = std.bytes.Bytes.new()
+        t3.history.sanitize(mut s.sessions[i].held, data, mut kept)
+        s.sessions[i].past.append(kept.view_of())
+        step(mut s.sessions[i])
+        mark(mut s.sessions[i])
+        if s.sessions[i].held.asked.len() > 0 { asked(mut s.sessions[i]) }
+        let b = event(s.sessions[i], "output")
+        t3.json.kstr(mut b, "data", std.text.from_utf8_lossy(data))
+        t3.json.end_obj(mut b)
+        send(mut s, i, b.view_of())
+    }
+    t3.pty_job.tell(job, "a")
+}
+
+/// Keeps the queries this event's output held, the latest 4,096 bytes of them.
+priv fn asked(mut x: Session) {
+    x.asked.push((x.seq, std.text.from_utf8_lossy(x.held.asked.view_of())))
+    x.held.asked.clear()
+    let size: u64 = 0
+    for (_, q) in x.asked { size += q.len }
+    while size > 4096 {
+        size -= x.asked[0].1.len
+        let _ = try x.asked.remove(0)
+    }
+}
+
+priv fn answered(mut x: Session, seen: i64) { x.asked.retain { q => q.0 > seen } }
+
+/// Records where this event's output ended.
+priv fn mark(mut x: Session) {
+    x.deltas.push(Delta { seq: x.seq, at: x.past.appended, open: x.held.text.len() > 0 })
+    let drop: u64 = 0
+    while x.deltas.len() - drop > DELTAS_MAX || x.past.appended - (if drop == 0 { x.base.at } else { x.deltas[drop - 1].at }) > t3.history.CLIENT_BYTES { drop += 1 }
+    if drop == 0 { return }
+    let last = drop - 1
+    x.base = Delta { seq: x.deltas[last].seq, at: x.deltas[last].at, open: x.deltas[last].open }
+    let rest: Vec<Delta> = []
+    for k in drop..x.deltas.len() { rest.push(Delta { seq: x.deltas[k].seq, at: x.deltas[k].at, open: x.deltas[k].open }) }
+    x.deltas = rest
+}
+
+priv fn step(mut x: Session) needs { t3.World } {
+    x.seq += 1
+    x.updated = t3.core.now_iso()
+}
+
+priv fn fresh(mut s: State, i: u64) {
+    s.generation += 1
+    s.sessions[i].generation = "${s.manager}:${s.generation}"
+    s.sessions[i].deltas.clear()
+    s.sessions[i].asked.clear()
+    s.sessions[i].base = Delta { seq: s.sessions[i].seq, at: s.sessions[i].past.appended, open: s.sessions[i].held.text.len() > 0 }
+}
+
+priv fn shell_event(mut s: State, v: [u8]) needs { t3.World } {
+    let (h, from) = header(v)
+    let job = std.text.parse_i64(h[0]) ?? 0
+    let ended = v[0] == 120
+    if ended { s.dying.retain { d => d.job != job } }
+    let i = by_job(s, job) ?? return
+    if ended {
+        stopped(mut s, i)
+        s.sessions[i].code = try std.text.parse_i64(h[1])
+        s.sessions[i].signal = try std.text.parse_i64(h[2])
+        step(mut s.sessions[i])
+        let b = event(s.sessions[i], "exited")
+        number(mut b, "exitCode", s.sessions[i].code)
+        number(mut b, "exitSignal", s.sessions[i].signal)
+        t3.json.end_obj(mut b)
+        send(mut s, i, b.view_of())
+        save(mut s.sessions[i])
+        changed(s.sessions[i])
+        resume(mut s, i)
+        evict(mut s)
+        return
+    }
+    let text = std.text.from_utf8_lossy(v[from..v.len])
+    if v[0] == 115 {
+        s.sessions[i].pid = std.text.parse_i64(h[1]) ?? 0
+        s.sessions[i].shell = text
+        s.sessions[i].status = "running"
+        // Sizes that arrived meanwhile.
+        t3.pty_job.tell(job, std.bytes.of_str("z${s.sessions[i].cols} ${s.sessions[i].rows}"))
+    } else {
+        s.sessions[i].status = "error"
+        let _ = t3.memory.Memory.remove("$PLACES${s.sessions[i].thread}\0${s.sessions[i].id}")
+        s.sessions[i].error = text
+        s.sessions[i].job = 0
+    }
+    step(mut s.sessions[i])
+    fresh(mut s, i)
+    greet(mut s, i, v[0] == 115)
+}
+
+/// The shell started or failed to: tells everyone, then runs what waited for it.
+priv fn greet(mut s: State, i: u64, up: bool) needs { t3.World } {
+    let b = if up {
+        t3.json.bytes("{\"type\":\"snapshot\",\"snapshot\":")
+    } else {
+        let e = event(s.sessions[i], "error")
+        t3.json.kstr(mut e, "message", s.sessions[i].error)
+        t3.json.end_obj(mut e)
+        e
+    }
+    for k in 0..s.viewers.len() {
+        if s.viewers[k].thread != s.sessions[i].thread || s.viewers[k].id != s.sessions[i].id { continue }
+        if !s.viewers[k].live { first(mut s.viewers[k], s.sessions[i], .None); continue }
+        if up { snapshot_to(mut s.viewers[k], s.sessions[i]) } else { t3.hub.Hub.push(s.viewers[k].slot, s.viewers[k].rid, b.view_of()) }
+    }
+    let _ = t3.jobs.Jobs.post(t3.worktree_script.box(s.sessions[i].thread, s.sessions[i].id), std.bytes.of_str(if up { "s${s.sessions[i].pid}\n${s.sessions[i].shell}" } else { "f" }))
+    for a in s.sessions[i].asks { reply(a.slot, a.rid, .Ok(full(s.sessions[i]))) }
+    s.sessions[i].asks.clear()
+    changed(s.sessions[i])
+    resume(mut s, i)
+    if !up { evict(mut s) }
+}
+
+/// Runs the requests a session held back.
+priv fn resume(mut s: State, i: u64) needs { t3.World } {
+    let list = std.mem.replace(mut s.sessions[i].waiting, [])
+    for m in list { let _ = try request(mut s, m.view_of(), true) }
+}
+
+/// Forgets the shell without telling anyone.
+priv fn stopped(mut s: State, i: u64) needs { t3.World } {
+    s.sessions[i].job = 0
+    s.sessions[i].pid = 0
+    s.sessions[i].status = "exited"
+    s.sessions[i].busy = false
+    s.sessions[i].child = ""
+    s.sessions[i].paste = .None
+    s.sessions[i].held = t3.history.Held.none()
+    let key = "${s.sessions[i].thread}\0${s.sessions[i].id}"
+    let _ = t3.memory.Memory.remove("terminal:pids:$key")
+    let _ = t3.memory.Memory.remove("terminal:busy:$key")
+    let _ = t3.memory.Memory.remove("$PLACES$key")
+}
+
+priv fn signal(pid: i64, sig: i32) needs { t3.World } { if pid > 1 { let _ = std.sys.ProcSys.kill(pid.to_i32(), sig) } }
+
+/// Hangup reaches the shell's background jobs too; interactive shells ignore the rest until the kill.
+priv fn kill(mut s: State, job: i64, pid: i64) needs { t3.World } {
+    signal(pid, 1)
+    signal(pid, 15)
+    s.dying.push(Dying { job, pid, since: t3.core.now_ms() })
+}
+
+priv fn stop(mut s: State, i: u64) needs { t3.World } {
+    let job = s.sessions[i].job
+    if job == 0 { return }
+    let pid = s.sessions[i].pid
+    stopped(mut s, i)
+    s.sessions[i].updated = t3.core.now_iso()
+    if pid > 0 { kill(mut s, job, pid) }
+}
+
+/// Drops the oldest finished sessions once there are too many; their output stays on disk.
+priv fn evict(mut s: State) needs { t3.World } {
+    loop {
+        let n: u64 = 0
+        let oldest: Option<u64> = .None
+        for i in 0..s.sessions.len() {
+            if s.sessions[i].status != "exited" && s.sessions[i].status != "error" { continue }
+            n += 1
+            let first = match oldest { .Some(o) => s.sessions[i].updated < s.sessions[o].updated, .None => true }
+            if first { oldest = .Some(i) }
+        }
+        if n <= INACTIVE_MAX { return }
+        forget(mut s, oldest ?? return)
+    }
+}
+
+/// Takes a session off the list and tells whoever lists terminals.
+priv fn forget(mut s: State, i: u64) needs { t3.World } {
+    save(mut s.sessions[i])
+    let key = "${s.sessions[i].thread}\0${s.sessions[i].id}"
+    if !s.closed.contains(key) { s.closed.push(key) }
+    t3.hub.Hub.publish("terminals", 0, std.bytes.of_str("{\"type\":\"remove\",\"threadId\":${std.json.encode(s.sessions[i].thread)},\"terminalId\":${std.json.encode(s.sessions[i].id)}}"))
+    let _ = try s.sessions.remove(i)
+}
+
+// --- What clients see
+
+/// The start of an event: the caller adds its fields and closes it.
+priv fn event(x: Session, kind: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "threadId", x.thread)
+    t3.json.kstr(mut b, "terminalId", x.id)
+    t3.json.kint(mut b, "sequence", x.seq)
+    t3.json.kstr(mut b, "type", kind)
+    b
+}
+
+priv fn number(mut b: std.bytes.Bytes, k: str, v: Option<i64>) { t3.json.key(mut b, k); if v is .Some(n) { t3.json.int(mut b, n) } else { t3.json.null(mut b) } }
+
+/// What a terminal is called: the command it runs, or its number.
+priv fn label(x: Session) -> str {
+    if x.busy && x.child.trim().len > 0 { return clip(x.child.trim()) }
+    clip(title(x.id))
+}
+
+priv fn clip(v: str) -> str { if t3.files.units(v) <= 128 { v.clone() } else { v[0..t3.cut.at(v, v.floor_char_boundary(128))].clone() } }
+
+/// `term-3` and `terminal-3-<uuid>` are "Terminal 3"; other names stay as they are.
+pub fn title(id: str) -> str {
+    let low = std.text.lower(id)
+    let from: u64 = if low.starts_with("terminal-") { 9 } else if low.starts_with("term-") { 5 } else { return id.clone() }
+    let end = from
+    while end < low.len && low.byte(end) >= 48 && low.byte(end) <= 57 { end += 1 }
+    if end == from { return id.clone() }
+    if end < low.len {
+        if low.len - end != 37 { return id.clone() }
+        for k in 0..37u64 {
+            let c = low.byte(end + k)
+            let dash = k == 0 || k == 9 || k == 14 || k == 19 || k == 24
+            if dash != (c == 45) || (!dash && !((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) { return id.clone() }
+        }
+    }
+    "Terminal ${low[t3.cut.from(low, from, end)..t3.cut.at(low, end)]}"
+}
+
+priv fn identity(mut b: std.bytes.Bytes, x: Session) {
+    t3.json.kstr(mut b, "threadId", x.thread)
+    t3.json.kstr(mut b, "terminalId", x.id)
+    t3.json.kstr(mut b, "cwd", x.cwd)
+    t3.json.key(mut b, "worktreePath")
+    if x.tree is .Some(t) { t3.json.str(mut b, t) } else { t3.json.null(mut b) }
+    t3.json.kstr(mut b, "status", x.status)
+    number(mut b, "pid", if x.pid > 0 { .Some(x.pid) } else { .None })
+}
+
+priv fn snapshot(x: Session, past: [u8], state: u32, more: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(past.len + 512)
+    t3.json.obj(mut b)
+    identity(mut b, x)
+    t3.json.kbool(mut b, "supportsConditionalWrites", true)
+    t3.json.kstr(mut b, "history", std.text.from_utf8_lossy(past))
+    if state != 0 { t3.json.kint(mut b, "historySequenceState", state.to_i64()) }
+    number(mut b, "exitCode", x.code)
+    number(mut b, "exitSignal", x.signal)
+    t3.json.kstr(mut b, "label", label(x))
+    t3.json.kstr(mut b, "updatedAt", x.updated)
+    t3.json.kint(mut b, "sequence", x.seq)
+    t3.json.kstr(mut b, "sessionGeneration", x.generation)
+    if more { t3.json.kbool(mut b, "incremental", true) }
+    t3.json.kint(mut b, "cols", x.cols)
+    t3.json.kint(mut b, "rows", x.rows)
+    if x.error.len > 0 { t3.json.kstr(mut b, "error", x.error) }
+    t3.json.end_obj(mut b)
+    b
+}
+
+priv fn full(x: Session) -> std.bytes.Bytes {
+    let (past, _) = x.held.snapshot(x.past.view(), false)
+    snapshot(x, past.view_of(), 0, false)
+}
+
+/// The snapshot event for one viewer, no longer than it keeps.
+priv fn snapshot_event(v: Viewer, x: Session) -> std.bytes.Bytes {
+    let (past, state) = x.held.snapshot(x.past.view(), v.states)
+    let b = t3.json.bytes("{\"type\":\"snapshot\",\"snapshot\":")
+    if v.most is .Some(n) {
+        let (kept, s) = t3.history.bounded(past.view_of(), state, n)
+        b.push_bytes(snapshot(x, kept.view_of(), if v.states { s } else { 0 }, false).view_of())
+    } else {
+        b.push_bytes(snapshot(x, past.view_of(), state, false).view_of())
+    }
+    b.push_byte(125)
+    b
+}
+
+priv fn snapshot_to(mut v: Viewer, x: Session) needs { t3.World } {
+    v.behind = false
+    t3.hub.Hub.push(v.slot, v.rid, snapshot_event(v, x).view_of())
+    let missed = std.bytes.Bytes.new()
+    if v.attached && v.generation == x.generation { for (seq, q) in x.asked { if seq > v.seen { missed.push_str(q) } } }
+    saw(mut v, x)
+    if missed.len() == 0 { return }
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "threadId", x.thread)
+    t3.json.kstr(mut b, "terminalId", x.id)
+    t3.json.kstr(mut b, "type", "output")
+    t3.json.kstr(mut b, "data", std.text.from_utf8_lossy(missed.view_of()))
+    t3.json.end_obj(mut b)
+    t3.hub.Hub.push(v.slot, v.rid, b.view_of())
+}
+
+priv fn saw(mut v: Viewer, x: Session) { v.seen = x.seq; v.generation = x.generation.clone() }
+
+/// A stream's first value: what it missed when it can say where it stopped, or everything.
+priv fn first(mut v: Viewer, x: Session, since: Option<std.bytes.Bytes>) needs { t3.World } {
+    v.live = true
+    saw(mut v, x)
+    let b = if since is .Some(more) {
+        let e = t3.json.bytes("{\"type\":\"snapshot\",\"snapshot\":")
+        e.push_bytes(snapshot(x, more.view_of(), 0, true).view_of())
+        e.push_byte(125)
+        e
+    } else { snapshot_event(v, x) }
+    t3.hub.Hub.release(v.slot, v.rid, b.view_of(), 0)
+}
+
+/// The output after `seq`, when the viewer saw this very session and all of it is still here.
+priv fn since(x: Session, p: std.json.Cursor) -> Option<std.bytes.Bytes> fails { std.json.Bad } {
+    let seq = (p.opt_field("afterSequence")? ?? return .None).as_i64()?
+    if p.str_or("sessionGeneration", "")? != x.generation || seq < x.base.seq || seq > x.seq || x.held.text.len() > 0 { return .None }
+    let from = x.base.at
+    let open = x.base.open
+    for d in x.deltas { if d.seq <= seq { from = d.at; open = d.open } }
+    let n = x.past.appended - from
+    if open && n > 0 { return .None }
+    let v = x.past.view()
+    if n > v.len || n.to_i64() > p.i64_or("maxHistoryBytes", std.i64.MAX)? { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(v[v.len - n..v.len])
+    .Some(b)
+}
+
+/// Sends an event to everyone watching the session.
+priv fn send(mut s: State, i: u64, e: [u8]) needs { t3.World } {
+    let _ = t3.jobs.Jobs.post(t3.worktree_script.box(s.sessions[i].thread, s.sessions[i].id), e)
+    for k in 0..s.viewers.len() {
+        if !s.viewers[k].live || s.viewers[k].thread != s.sessions[i].thread || s.viewers[k].id != s.sessions[i].id { continue }
+        let waiting = t3.hub.Hub.backlog(s.viewers[k].slot, s.viewers[k].rid)
+        if waiting > BACKLOG_MAX { s.viewers[k].behind = true }
+        if !s.viewers[k].behind { t3.hub.Hub.push(s.viewers[k].slot, s.viewers[k].rid, e); saw(mut s.viewers[k], s.sessions[i]) }
+        else if waiting == 0 { snapshot_to(mut s.viewers[k], s.sessions[i]) }
+    }
+}
+
+priv fn summary(x: Session) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    identity(mut b, x)
+    number(mut b, "exitCode", x.code)
+    number(mut b, "exitSignal", x.signal)
+    t3.json.kbool(mut b, "hasRunningSubprocess", x.busy)
+    t3.json.kstr(mut b, "label", label(x))
+    t3.json.kstr(mut b, "updatedAt", x.updated)
+    t3.json.end_obj(mut b)
+    b
+}
+
+priv fn changed(x: Session) needs { t3.World } {
+    let b = t3.json.bytes("{\"type\":\"upsert\",\"terminal\":")
+    b.push_bytes(summary(x).view_of())
+    b.push_byte(125)
+    t3.hub.Hub.publish("terminals", 0, b.view_of())
+}
+
+priv fn activity(mut s: State, i: u64, sized: bool) needs { t3.World } {
+    step(mut s.sessions[i])
+    let b = event(s.sessions[i], "activity")
+    t3.json.kbool(mut b, "hasRunningSubprocess", s.sessions[i].busy)
+    t3.json.kstr(mut b, "label", label(s.sessions[i]))
+    if sized { t3.json.kint(mut b, "cols", s.sessions[i].cols); t3.json.kint(mut b, "rows", s.sessions[i].rows) }
+    t3.json.end_obj(mut b)
+    send(mut s, i, b.view_of())
+    changed(s.sessions[i])
+}
+
+// --- Sizes: attached clients share one grid, the smallest of theirs
+
+/// Drops the streams that ended; a client that left may let the grid grow.
+priv fn prune(mut s: State) needs { t3.World } {
+    let open: Vec<str> = []
+    for u in t3.hub.Hub.subs("terminal:") { open.push(u.topic.clone()) }
+    let before = s.viewers.len()
+    s.viewers.retain { v => open.contains(v.topic) }
+    if s.viewers.len() == before { return }
+    let k: u64 = 0
+    while k < s.seats.len() {
+        let here = false
+        for v in s.viewers { if v.attached && v.slot == s.seats[k].slot && v.thread == s.seats[k].thread && v.id == s.seats[k].id { here = true } }
+        if here { k += 1; continue }
+        let thread = s.seats[k].thread.clone()
+        let id = s.seats[k].id.clone()
+        let _ = try s.seats.remove(k)
+        fit(mut s, thread, id)
+    }
+}
+
+priv fn seat(s: State, slot: u64, thread: str, id: str) -> Option<u64> {
+    for k in 0..s.seats.len() { if s.seats[k].slot == slot && s.seats[k].thread == thread && s.seats[k].id == id { return .Some(k) } }
+    .None
+}
+
+priv fn grid(s: State, thread: str, id: str) -> Option<(i64, i64)> {
+    let cols: i64 = 0
+    let rows: i64 = 0
+    for x in s.seats {
+        if x.thread != thread || x.id != id || x.cols == 0 { continue }
+        if cols == 0 || x.cols < cols { cols = x.cols }
+        if rows == 0 || x.rows < rows { rows = x.rows }
+    }
+    if cols == 0 { .None } else { .Some((cols, rows)) }
+}
+
+priv fn fit(mut s: State, thread: str, id: str) needs { t3.World } {
+    if grid(s, thread, id) is .Some((cols, rows)) { if at(s, thread, id) is .Some(i) { resize(mut s, i, cols, rows) } }
+}
+
+priv fn resize(mut s: State, i: u64, cols: i64, rows: i64) needs { t3.World } {
+    if s.sessions[i].status != "running" || (s.sessions[i].cols == cols && s.sessions[i].rows == rows) { return }
+    s.sessions[i].cols = cols
+    s.sessions[i].rows = rows
+    t3.pty_job.tell(s.sessions[i].job, std.bytes.of_str("z$cols $rows"))
+    activity(mut s, i, true)
+}
+
+/// The first attached client to answer a query keeps answering until it leaves or falls behind.
+priv fn answers(mut s: State, slot: u64, thread: str, id: str) -> bool {
+    let mine = seat(s, slot, thread, id) ?? return false
+    for v in s.viewers { if v.behind && v.slot == slot && v.thread == thread && v.id == id { return false } }
+    if s.seats[mine].answers { return true }
+    for k in 0..s.seats.len() {
+        if !s.seats[k].answers || s.seats[k].thread != thread || s.seats[k].id != id { continue }
+        let behind = false
+        for v in s.viewers { if v.behind && v.slot == s.seats[k].slot && v.thread == thread && v.id == id { behind = true } }
+        if !behind { return false }
+        s.seats[k].answers = false
+    }
+    s.seats[mine].answers = true
+    true
+}
+
+// --- What clients ask for
+
+/// A failure the client is told about, as JSON.
+pub struct Failed { body: str }
+
+priv fn reply(slot: u64, rid: str, move r: t3.rpc.Reply) needs { t3.World } { if rid.len > 0 { t3.rpc.answer(slot, rid, move r) } }
+
+priv fn failure(slot: u64, rid: str, body: str) needs { t3.World } { reply(slot, rid, .Fail(t3.json.bytes(body))) }
+
+/// `fresh`: a worktree that is gone may still be brought back for it.
+priv fn request(mut s: State, v: [u8], fresh: bool) needs { t3.World } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(v)
+    let tag = c.field("tag")?.as_str()?
+    let slot = c.field("slot")?.as_u64()?
+    let rid = c.field("rid")?.as_str()?
+    let topic = c.field("topic")?.as_str()?
+    let p = c.field("p")?
+    if tag == "subscribeTerminalMetadata" { return listing(s, slot, rid) }
+    let thread = p.field("threadId")?.as_str()?.trim().clone()
+    let id = if p.opt_field("terminalId")? is .Some(t) { t.as_str()?.trim().clone() } else { "" }
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].thread == thread && (id.len == 0 || s.sessions[i].id == id) && s.sessions[i].status == "starting" {
+            return wait(mut s.sessions[i], v)
+        }
+    }
+    let i = at(s, thread, id)
+    match tag {
+        "terminal.open" => {
+            let (n, launched) = open(mut s, thread, id, p) catch {
+                Failed { body } => return if !fresh || !(restores(thread, body, p, v) ?? false) { failure(slot, rid, body) }
+                std.json.Bad { .. } => return failure(slot, rid, lookup(thread, id))
+            }
+            if launched { s.sessions[n].asks.push(Ask { slot, rid }) } else { reply(slot, rid, .Ok(full(s.sessions[n]))) }
+        }
+        "terminal.attach" | "terminal.observe" => {
+            watch(mut s, slot, rid, topic, thread, id, tag == "terminal.attach", p) catch {
+                Failed { body } => {
+                    if fresh && (restores(thread, body, p, v) ?? false) { return s.viewers.retain { w => w.topic != topic } }
+                    let _ = t3.hub.Hub.unsubscribe(slot, rid)
+                    prune(mut s)
+                    failure(slot, rid, body)
+                }
+                std.json.Bad { .. } => {}
+            }
+        }
+        "terminal.write" => write(mut s, i, v, slot, rid, p) catch {
+            Failed { body } => failure(slot, rid, body)
+            std.json.Bad { .. } => failure(slot, rid, lookup(thread, id))
+        }
+        "terminal.resize" => {
+            prune(mut s)
+            let cols = p.field("cols")?.as_i64()?
+            let rows = p.field("rows")?.as_i64()?
+            if seat(s, slot, thread, id) is .Some(k) {
+                s.seats[k].cols = cols
+                s.seats[k].rows = rows
+                fit(mut s, thread, id)
+            } else if grid(s, thread, id) is .None && i is .Some(n) {
+                // A caller that is not attached cannot override the viewers that are.
+                resize(mut s, n, cols, rows)
+            }
+            reply(slot, rid, .Done)
+        }
+        "terminal.clear" => {
+            clear(mut s, i ?? return failure(slot, rid, lookup(thread, id)))
+            reply(slot, rid, .Done)
+        }
+        "terminal.close" => {
+            let erase = p.bool_or("deleteHistory", false)?
+            if id.len > 0 {
+                if i is .Some(n) { close(mut s, n) }
+                if erase { for f in paths(thread, id) { let _ = try std.sys.Fs.remove(f) } }
+            } else {
+                close_where(mut s, thread) { _ => true }
+                if erase { erase_thread(thread) }
+            }
+            reply(slot, rid, .Done)
+        }
+        _ => {}
+    }
+}
+
+/// Whether a job now brings back the thread's own worktree, after which the request runs again.
+priv fn restores(thread: str, why: str, p: std.json.Cursor, v: [u8]) -> bool needs { t3.World } fails { std.json.Bad } {
+    if !why.contains("\"TerminalCwdNotFoundError\"") { return false }
+    let w = worktree(thread) ?? return false
+    if t3.paths.inside(w, t3.paths.resolve("/", p.field("cwd")?.as_str()?)) is .None { return false }
+    t3.jobs.Jobs.start("terminal:restore", std.text.from_utf8_lossy(v))
+    true
+}
+
+/// Without the worktree the request fails the way it did before.
+priv fn restore(v: str) needs { t3.World } {
+    let _: Option<()> = try {
+        let b = std.bytes.of_str(v)
+        let thread = std.json.Cursor.new(b).field("p")?.field("threadId")?.as_str()?.trim().clone()
+        let _ = t3.restore.worktree(t3.orch.thread(thread)?)?
+    }
+    let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("R$v"))
+}
+
+priv fn wait(mut x: Session, v: [u8]) {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(v)
+    x.waiting.push(b)
+}
+
+priv fn lookup(thread: str, id: str) -> str { tagged("TerminalSessionLookupError", thread, id) }
+
+priv fn tagged(tag: str, thread: str, id: str) -> str { "{\"_tag\":\"$tag\",\"threadId\":${std.json.encode(thread)},\"terminalId\":${std.json.encode(id)}}" }
+
+priv fn listing(s: State, slot: u64, rid: str) needs { t3.World } {
+    let order: Vec<u64> = []
+    for i in 0..s.sessions.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let x = s.sessions[a]
+        let y = s.sessions[b]
+        y.updated.cmp(x.updated).then(x.thread.cmp(y.thread)).then(x.id.cmp(y.id))
+    }
+    let b = t3.json.bytes("{\"type\":\"snapshot\",\"terminals\":[")
+    for i in order { t3.json.raw(mut b, summary(s.sessions[i]).view_of()) }
+    b.push_str("],\"managerId\":\"${s.manager}\"}")
+    t3.hub.Hub.release(slot, rid, b.view_of(), 0)
+}
+
+priv fn viewer(s: State, topic: str) -> Option<u64> {
+    for k in 0..s.viewers.len() { if s.viewers[k].topic == topic { return .Some(k) } }
+    .None
+}
+
+/// Starts a stream: at once when the session is there, or once its shell has started.
+priv fn watch(mut s: State, slot: u64, rid: str, topic: str, thread: str, id: str, attached: bool, p: std.json.Cursor) needs { t3.World } fails { Failed, std.json.Bad } {
+    prune(mut s)
+    let most: Option<u64> = if p.opt_field("maxHistoryBytes")? is .Some(n) { .Some(n.as_u64()?) } else { .None }
+    s.viewers.push(Viewer { topic: topic.clone(), slot, rid: rid.clone(), thread: thread.clone(), id: id.clone(), attached, most, states: p.bool_or("supportsSnapshotSequenceState", false)? })
+    let cols = p.i64_or("cols", 0)?
+    let rows = p.i64_or("rows", 0)?
+    if attached {
+        let k = seat(s, slot, thread, id) ?? {
+            s.seats.push(Seat { slot, thread: thread.clone(), id: id.clone() })
+            s.seats.len() - 1
+        }
+        // Resizes own a client's size after its first; attach retries resend the original.
+        if s.seats[k].cols == 0 && cols > 0 && rows > 0 { s.seats[k].cols = cols; s.seats[k].rows = rows }
+    }
+    let again = p.bool_or("resume", false)?
+    let cwd = attached && p.opt_field("cwd")? is .Some(_)
+    let i = at(s, thread, id) ?? {
+        if attached && again && s.closed.contains("$thread\0$id") {
+            let k = viewer(s, topic) ?? return
+            s.viewers[k].live = true
+            t3.hub.Hub.release(slot, rid, std.bytes.of_str("{\"type\":\"closed\",\"threadId\":${std.json.encode(thread)},\"terminalId\":${std.json.encode(id)}}"), 0)
+            return
+        }
+        if !cwd { fail Failed { body: lookup(thread, id) } }
+        let _ = open(mut s, thread, id, p)?
+        return
+    }
+    if attached {
+        if cwd && !again && s.sessions[i].job == 0 && p.bool_or("restartIfNotRunning", false)? {
+            let _ = open(mut s, thread, id, p)?
+            return
+        }
+        let (c, r) = grid(s, thread, id) ?? (if cols > 0 { cols } else { s.sessions[i].cols }, if rows > 0 { rows } else { s.sessions[i].rows })
+        resize(mut s, i, c, r)
+        if !again { s.sessions[i].settle = p.bool_or("stopOnSettle", s.sessions[i].settle)? }
+    }
+    let k = viewer(s, topic) ?? return
+    first(mut s.viewers[k], s.sessions[i], since(s.sessions[i], p)?)
+}
+
+/// Finds or makes the session, and starts a shell unless it has the right one. Says whether it did.
+priv fn open(mut s: State, thread: str, id: str, p: std.json.Cursor) -> (u64, bool) needs { t3.World } fails { Failed, std.json.Bad } {
+    let cwd = p.field("cwd")?.as_str()?
+    let env = pairs(p)?
+    let unset: Vec<str> = []
+    if p.opt_field("providerInstanceId")? is .Some(v) {
+        t3.terminal_env.provider(v.as_str()?.trim(), mut env, mut unset) catch { t3.terminal_env.NoProvider { body } => fail Failed { body }, _ => ? }
+    }
+    let tree: Option<Option<str>> = if p.get_field("worktreePath")? is .Some(_) { .Some(if p.opt_field("worktreePath")? is .Some(t) { .Some(t.as_str()?) } else { .None }) } else { .None }
+    if worktree(thread) is .Some(w) { if t3.paths.inside(w, t3.paths.resolve("/", cwd)) is .Some(_) { tree = .Some(.Some(w)) } }
+    let st = t3.paths.stat(cwd) catch {
+        std.sys.IoError { kind, .. } => {
+            let why = if kind is .NotFound { "{\"_tag\":\"TerminalCwdNotFoundError\",\"cwd\":${std.json.encode(cwd)}}" } else { "{\"_tag\":\"TerminalCwdStatError\",\"cwd\":${std.json.encode(cwd)},\"cause\":${std.json.encode(t3.paths.node_error(kind, "stat", cwd))}}" }
+            fail Failed { body: why }
+        }
+    }
+    if !(st.kind is .Dir) { fail Failed { body: "{\"_tag\":\"TerminalCwdNotDirectoryError\",\"cwd\":${std.json.encode(cwd)}}" } }
+    let shared = grid(s, thread, id)
+    let settle = p.opt_field("stopOnSettle")?
+    let i = at(s, thread, id) ?? {
+        let (cols, rows) = shared ?? (p.i64_or("cols", 120)?, p.i64_or("rows", 30)?)
+        let past = load(thread, id)
+        let base = Delta { seq: 0, at: past.appended, open: false }
+        s.closed.retain { k => k != "$thread\0$id" }
+        s.sessions.push(Session {
+            thread: thread.clone(), id: id.clone(), cwd, tree: tree ?? .None, past, held: t3.history.Held.none(), cols, rows,
+            env, unset, settle: p.bool_or("stopOnSettle", false)?, deltas: [], base, waiting: [], asks: [],
+        })
+        let n = s.sessions.len() - 1
+        fresh(mut s, n)
+        launch(mut s, n, cols, rows)
+        return (n, true)
+    }
+    if settle is .Some(v) { s.sessions[i].settle = v.as_bool()? }
+    let (cols, rows) = shared ?? (p.i64_or("cols", s.sessions[i].cols)?, p.i64_or("rows", s.sessions[i].rows)?)
+    let next = tree ?? s.sessions[i].tree.clone()
+    let moved = s.sessions[i].cwd != cwd || s.sessions[i].env != env || s.sessions[i].unset != unset || s.sessions[i].tree != next
+    if !moved && s.sessions[i].job != 0 {
+        resize(mut s, i, cols, rows)
+        return (i, false)
+    }
+    stop(mut s, i)
+    s.sessions[i].cwd = cwd
+    s.sessions[i].tree = next
+    s.sessions[i].env = env
+    s.sessions[i].unset = unset
+    s.sessions[i].held = t3.history.Held.none()
+    s.sessions[i].past.clear()
+    fresh(mut s, i)
+    save(mut s.sessions[i])
+    launch(mut s, i, cols, rows)
+    (i, true)
+}
+
+priv fn launch(mut s: State, i: u64, cols: i64, rows: i64) needs { t3.World } {
+    s.jobs += 1
+    s.sessions[i].job = s.jobs
+    s.sessions[i].status = "starting"
+    t3.memory.Memory.put("$PLACES${s.sessions[i].thread}\0${s.sessions[i].id}", std.bytes.of_str("${s.sessions[i].cwd}\0${s.sessions[i].tree ?? ""}"))
+    s.sessions[i].cols = cols
+    s.sessions[i].rows = rows
+    s.sessions[i].code = .None
+    s.sessions[i].signal = .None
+    s.sessions[i].error = ""
+    s.sessions[i].updated = t3.core.now_iso()
+    t3.pty_job.start(t3.pty_job.Launch {
+        id: s.jobs, thread: s.sessions[i].thread.clone(), terminal: s.sessions[i].id.clone(), cwd: s.sessions[i].cwd.clone(),
+        cols: cols.to_u16(), rows: rows.to_u16(), env: s.sessions[i].env.clone(), unset: s.sessions[i].unset.clone(),
+    })
+}
+
+/// The thread's own checkout, when it has one.
+priv fn worktree(thread: str) -> Option<str> needs { t3.World } {
+    let r: Option<Option<str>> = try t3.store.text(t3.store.Store.reader(), "SELECT json_extract(payload_json, '$.worktreePath') FROM orchestration_v2_projection_threads WHERE thread_id = ?", [t3.sqlite.Val.Text(thread.clone())])
+    let w = (r ?? .None) ?? return .None
+    if w.len == 0 { .None } else { .Some(w) }
+}
+
+priv fn close(mut s: State, i: u64) needs { t3.World } {
+    stop(mut s, i)
+    step(mut s.sessions[i])
+    let b = event(s.sessions[i], "closed")
+    t3.json.end_obj(mut b)
+    send(mut s, i, b.view_of())
+    forget(mut s, i)
+}
+
+priv fn close_where(mut s: State, thread: str, which: (Session) -> bool) needs { t3.World } {
+    let i: u64 = 0
+    while i < s.sessions.len() { if s.sessions[i].thread == thread && which(s.sessions[i]) { close(mut s, i) } else { i += 1 } }
+}
+
+priv fn settle_now(mut s: State, thread: str) needs { t3.World } {
+    let table = t3.procs.table()
+    close_where(mut s, thread) { x => x.settle || (x.status == "running" && !inspect(table, x.pid.to_i32(), x.shell).busy) }
+}
+
+priv fn clear(mut s: State, i: u64) needs { t3.World } {
+    // Controls inside an unfinished CSI have already run.
+    let held = s.sessions[i].held.text.view_of()
+    if held.len > 1 && held[1] == 91 && !s.sessions[i].held.over {
+        let b = std.bytes.Bytes.new()
+        for c in held { if c > 15 { b.push_byte(c) } }
+        s.sessions[i].held.text = b
+    }
+    s.sessions[i].past.clear()
+    step(mut s.sessions[i])
+    fresh(mut s, i)
+    save(mut s.sessions[i])
+    let b = event(s.sessions[i], "cleared")
+    let open = s.sessions[i].held.replay()
+    if open.len > 0 { t3.json.kstr(mut b, "pendingControlSequence", open) }
+    t3.json.end_obj(mut b)
+    send(mut s, i, b.view_of())
+}
+
+priv fn refused(x: Session, why: str) -> Failed { Failed { body: std.text.from_utf8_lossy(t3.pty_job.write_error(x.thread, x.id, x.pid, why).view_of()) } }
+
+/// Hands bytes to the shell's writer, which answers the request once they are written.
+priv fn hand(mut x: Session, who: str, data: [u8]) needs { t3.World } {
+    let b = t3.json.bytes("w$who\n")
+    b.push_bytes(data)
+    t3.pty_job.tell(x.job, b.view_of())
+}
+
+priv fn write(mut s: State, at: Option<u64>, v: [u8], slot: u64, rid: str, p: std.json.Cursor) needs { t3.World } fails { Failed, std.json.Bad } {
+    let expected = p.i64_or("expectedPid", 0)?
+    let i = at ?? {
+        if expected > 0 { fail Failed { body: "{\"_tag\":\"TerminalProcessChangedError\"}" } }
+        fail Failed { body: lookup(p.field("threadId")?.as_str()?.trim(), p.field("terminalId")?.as_str()?.trim()) }
+    }
+    if expected > 0 && s.sessions[i].pid != expected { fail Failed { body: "{\"_tag\":\"TerminalProcessChangedError\"}" } }
+    if s.sessions[i].job == 0 {
+        if s.sessions[i].status == "exited" { return reply(slot, rid, .Done) }
+        fail Failed { body: tagged("TerminalNotRunningError", s.sessions[i].thread, s.sessions[i].id) }
+    }
+    let is_reply = p.bool_or("reply", false)?
+    if is_reply {
+        prune(mut s)
+        let thread = s.sessions[i].thread.clone()
+        let id = s.sessions[i].id.clone()
+        if !answers(mut s, slot, thread, id) { return reply(slot, rid, .Done) }
+    }
+    // Its writer answered what it was shown, so nobody else is asked again.
+    for w in s.viewers {
+        if w.attached && w.slot == slot && w.thread == s.sessions[i].thread && w.id == s.sessions[i].id && w.generation == s.sessions[i].generation {
+            answered(mut s.sessions[i], w.seen)
+        }
+    }
+    let binary = p.bool_or("binary", false)?
+    let marked = p.str_or("bracketedPaste", "")?
+    let plain = p.str_or("plainWrite", "")?
+    let bracketed = marked.len > 0
+    let phase = if bracketed { marked } else { plain }
+    let text = p.field("data")?.as_str()?
+    let data = if binary { narrow(text) } else { t3.json.bytes(text) }
+    let who = if rid.len > 0 { "$slot $rid" } else { "" }
+    if phase.len > 0 && (binary || is_reply || (bracketed && plain.len > 0)) { fail refused(s.sessions[i], "Invalid split terminal write") }
+    let now = t3.core.now_ms()
+    if phase.len > 0 && phase != "start" {
+        let active = if s.sessions[i].paste is .Some(o) { o.slot == slot && o.bracketed == bracketed } else { false }
+        if !active {
+            if phase == "abort" { return reply(slot, rid, .Done) }
+            fail refused(s.sessions[i], "Split terminal write is no longer active")
+        }
+        let tail = "${(s.sessions[i].paste ?? return).tail}$text"
+        if bracketed && phase == "end" && !tail.ends_with(PASTE_END) { fail refused(s.sessions[i], "Missing end of bracketed paste") }
+        if phase == "continue" {
+            s.sessions[i].paste = .Some(Paste { slot, bracketed, last: now, tail: ending(tail) })
+            return hand(mut s.sessions[i], who, data.view_of())
+        }
+        if phase == "abort" && bracketed { hand(mut s.sessions[i], who, std.bytes.of_str(PASTE_END)) }
+        else if phase == "abort" { reply(slot, rid, .Done) }
+        else { hand(mut s.sessions[i], who, data.view_of()) }
+        s.sessions[i].paste = .None
+        return resume(mut s, i)
+    }
+    if s.sessions[i].paste is .Some(o) {
+        if phase == "start" && o.slot == slot { fail refused(s.sessions[i], "Split terminal write already active") }
+        return wait(mut s.sessions[i], v)
+    }
+    if phase == "start" {
+        if bracketed && !text.starts_with(PASTE_START) { fail refused(s.sessions[i], "Missing start of bracketed paste") }
+        s.sessions[i].paste = .Some(Paste { slot, bracketed, last: now, tail: ending(text) })
+    }
+    hand(mut s.sessions[i], who, data.view_of())
+}
+
+/// Enough of the text's end to see a marker that the next piece completes.
+priv fn ending(t: str) -> str { t[t3.cut.at(t, t.floor_char_boundary(if t.len < 5 { 0 } else { t.len - 5 }))..t.len].clone() }
+
+/// One byte per character.
+pub fn narrow(t: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(t.len)
+    let i: u64 = 0
+    while i < t.len {
+        let c = t.byte(i)
+        let n: u64 = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+        b.push_byte(if n == 1 { c } else { ((t.byte(i + n - 2) & 3) << 6) | (t.byte(i + n - 1) & 63) })
+        i += n
+    }
+    b
+}
+
+// --- Saved output
+
+priv fn b64(v: str) -> str { std.enc.base64_str(std.bytes.of_str(v), .UrlNoPad) }
+priv fn digest(v: str) -> str { std.enc.base64_str(std.crypto.sha256(v), .UrlNoPad) }
+
+priv fn legacy(thread: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..thread.len {
+        let c = thread.byte(i)
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 95 || c == 45 { b.push_byte(c) } else if c < 128 || c >= 192 { b.push_byte(95) }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Where a terminal's output is saved, then the names older versions gave the file.
+pub fn names(thread: str, id: str) -> Vec<str> {
+    let first = id == DEFAULT_ID
+    let plain = "terminal_${b64(thread)}${if first { "" } else { "_${b64(id)}" }}.log"
+    let out: Vec<str> = []
+    if plain.len > 143 { out.push("terminal_sha256.${digest(thread)}${if first { "" } else { "_${digest(id)}" }}.log") } else { out.push(plain) }
+    let old = legacy(thread)
+    if first && old.len < 252 && !std.text.lower(old).starts_with("terminal_") { out.push("$old.log") }
+    out
+}
+
+priv fn paths(thread: str, id: str) -> Vec<str> needs { t3.World } {
+    let out: Vec<str> = []
+    for n in names(thread, id) { out.push("${logs()}/$n") }
+    out
+}
+
+priv fn load(thread: str, id: str) -> t3.history.History needs { t3.World } {
+    let files = paths(thread, id)
+    for k in 0..files.len() {
+        let b = std.bytes.Bytes.new()
+        (std.sys.Fs.read_into(files[k], mut b)) catch { std.sys.IoError { .. } => continue }
+        let h = t3.history.History.new(t3.history.inherited(b.view_of()).view_of())
+        if k > 0 { if (try std.sys.Fs.write_atomic(files[0], b.view_of())) is .Ok(_) { let _ = try std.sys.Fs.remove(files[k]) } }
+        return h
+    }
+    t3.history.History.new("")
+}
+
+priv fn save(mut x: Session) needs { t3.World } {
+    if !x.past.dirty() { return }
+    let file = paths(x.thread, x.id)[0]
+    let (b, add) = x.past.unsaved()
+    let ok = if add { append(file, b.view_of()) } else { (try std.sys.Fs.write_atomic(file, b.view_of())) is .Ok(_) }
+    if ok { x.past.wrote(b.len(), add) } else { x.past.whole = true }
+}
+
+priv fn append(file: str, bytes: [u8]) -> bool needs { t3.World } {
+    let fd = std.sys.Fs.open(file, .Append) catch { std.sys.IoError { .. } => return false }
+    let done = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    done is .Ok(_)
+}
+
+priv fn erase_thread(thread: str) needs { t3.World } {
+    let old = "${legacy(thread)}.log"
+    let parts = ["terminal_${b64(thread)}", "terminal_sha256.${digest(thread)}"]
+    for e in std.sys.Fs.list(logs()) catch { std.sys.IoError { .. } => return } {
+        let mine = e.name == old && !std.text.lower(old).starts_with("terminal_")
+        for q in parts { if e.name == "$q.log" || e.name.starts_with("${q}_") { mine = true } }
+        if mine { let _ = try std.sys.Fs.remove("${logs()}/${e.name}") }
+    }
+}
+
+// --- Once a second
+
+priv fn each_second(mut s: State) needs { t3.World } {
+    prune(mut s)
+    let now = t3.core.now_ms()
+    for d in s.dying { if now - d.since > 1000 { signal(d.pid, 9) } }
+    let table: Vec<t3.procs.Proc> = []
+    for x in s.sessions { if x.status == "running" { table = t3.procs.table(); break } }
+    for i in 0..s.sessions.len() {
+        if i >= s.sessions.len() { break }
+        save(mut s.sessions[i])
+        if s.sessions[i].status != "running" { continue }
+        look(mut s, i, table)
+        // The rest of the paste never came: close its bracket and let the others type.
+        let idle = if s.sessions[i].paste is .Some(o) { now - o.last > PASTE_IDLE_MS } else { false }
+        if idle {
+            if (s.sessions[i].paste ?? continue).bracketed { hand(mut s.sessions[i], "", std.bytes.of_str(PASTE_END)) }
+            s.sessions[i].paste = .None
+            resume(mut s, i)
+        }
+    }
+    for k in 0..s.viewers.len() {
+        if s.viewers[k].behind && t3.hub.Hub.backlog(s.viewers[k].slot, s.viewers[k].rid) == 0 {
+            if at(s, s.viewers[k].thread, s.viewers[k].id) is .Some(i) { snapshot_to(mut s.viewers[k], s.sessions[i]) }
+        }
+    }
+}
+
+pub struct Work {
+    busy: bool = false,
+    child: str = "",
+    /// The shell and everything below it, while it runs something.
+    pids: Vec<i32>,
+}
+
+/// What a shell is running, from the process table.
+pub fn inspect(table: Vec<t3.procs.Proc>, pid: i32, shell: str) -> Work {
+    let root = ""
+    let foreground: i32 = pid
+    let kids: Vec<u64> = []
+    for k in 0..table.len() {
+        if table[k].pid == pid { root = table[k].name.trim().clone(); foreground = table[k].foreground }
+        if table[k].ppid == pid { kids.push(k) }
+    }
+    kids.sort_by { a, b => table[a].pid.cmp(table[b].pid) }
+    let bare = if root.starts_with("-") { root[t3.cut.at(root, 1)..root.len].clone() } else { root.clone() }
+    let known = match bare { "bash" | "zsh" | "fish" | "sh" | "dash" | "ksh" | "mksh" | "tcsh" | "csh" | "nu" => true, _ => false }
+    // `exec <command>` replaces the shell with the command.
+    let child = if shell.len > 0 && root.len > 0 && root != t3.paths.base(shell) && !known { root.clone() } else { "" }
+    let busy = child.len > 0
+    for k in kids {
+        if busy { break }
+        // Prompt themes fork childless copies of the shell; a foreground job has its own group.
+        let parent = false
+        for q in table { if q.ppid == table[k].pid { parent = true } }
+        if table[k].name.trim() != root || parent || foreground != pid { busy = true; child = table[k].name.trim().clone() }
+    }
+    if !busy { return Work { pids: [] } }
+    let pids: Vec<i32> = [pid]
+    let k: u64 = 0
+    while k < pids.len() {
+        for q in table { if q.ppid == pids[k] && !pids.contains(q.pid) { pids.push(q.pid) } }
+        k += 1
+    }
+    Work { busy, child, pids }
+}
+
+priv fn look(mut s: State, i: u64, table: Vec<t3.procs.Proc>) needs { t3.World } {
+    let w = inspect(table, s.sessions[i].pid.to_i32(), s.sessions[i].shell)
+    let key = "${s.sessions[i].thread}\0${s.sessions[i].id}"
+    let ids: Vec<str> = []
+    for p in w.pids { ids.push("$p") }
+    if w.busy { t3.memory.Memory.put("terminal:pids:$key", std.bytes.of_str(std.text.join(ids, " "))) } else { let _ = t3.memory.Memory.remove("terminal:pids:$key") }
+    if w.busy && !s.sessions[i].settle { t3.memory.Memory.put("terminal:busy:$key", "1") } else { let _ = t3.memory.Memory.remove("terminal:busy:$key") }
+    if w.busy == s.sessions[i].busy && w.child == s.sessions[i].child { return }
+    s.sessions[i].busy = w.busy
+    s.sessions[i].child = w.child
+    activity(mut s, i, false)
+}

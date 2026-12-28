@@ -1,0 +1,255 @@
+/// Finds the pull request of each thread's branch and keeps it on the thread, and links the open ones of the other
+/// repositories a thread changed: the original's `ThreadPullRequestService`.
+namespace t3.branch_pulls
+
+const BOX: str = "branch.pulls"
+const MINUTE: i64 = 60000
+/// A settled thread without one is looked at this often after a start, and at most so many of them.
+const TRIES: i64 = 5
+const OLD: i64 = 64
+
+/// Takes note of a stored event that can change a thread's pull request. Called for every event, in order.
+pub fn stored(s: t3.events.Stored) needs { t3.events.Writing } {
+    let fresh = match s.event.kind {
+        "thread.created" | "thread.unarchived" | "thread.metadata-updated" => false,
+        "thread.unsettled" | "checkpoint.captured" => true,
+        "run.updated" => { if !(t3.doc.text(s.payload, "status") is "completed" | "failed" | "cancelled" | "interrupted") { return }; true }
+        _ => return,
+    }
+    let o = t3.js("{}")
+    o.sets("thread", s.event.thread)
+    o.setb("fresh", fresh)
+    let _ = t3.jobs.Jobs.post(BOX, o.bytes().view_of())
+}
+
+struct Watch {
+    /// Settled threads still to be looked at after the start, with the tries they have left.
+    old: Map<str, i64>,
+    /// When a branch was last looked up, and whether it had a pull request.
+    reads: Map<str, (i64, bool)>,
+}
+
+/// The background job: looks at once after an event, and at every branch each minute while somebody is there to see it.
+// ponytail: one lookup at a time; a few at once when a sweep over many branches takes longer than a minute.
+pub fn watch() needs { t3.World } {
+    if !t3.jobs.Jobs.open(BOX) { return }
+    defer t3.jobs.Jobs.close(BOX)
+    let w = Watch { old: Map.new(), reads: Map.new() }
+    let next: i64 = 0
+    while !t3.jobs.Jobs.stopped() {
+        let wait = std.num.max(next - t3.core.now_ms(), 0)
+        let m = if wait == 0 { t3.jobs.Jobs.try_take(BOX) } else { t3.jobs.Jobs.take_for(BOX, wait.to_u64()) }
+        // The events at the end of a turn share one look.
+        let asked: Vec<(str, bool)> = []
+        while m is .Some(b) {
+            if b.len() == 0 { return }
+            let v = t3.js_bytes(b.view_of())
+            let known = false
+            for i in 0..asked.len() { if asked[i].0 == v.str("thread") { known = true; if v.bool("fresh") { asked[i].1 = true } } }
+            if !known { asked.push((v.str("thread"), v.bool("fresh"))) }
+            m = t3.jobs.Jobs.try_take(BOX)
+        }
+        for (thread, fresh) in asked { if t3.jobs.Jobs.stopped() { return }; said(try { one(mut w, thread, fresh)?; "" } catch { t3.sqlite.SqlError { message, .. } => message }) }
+        if t3.core.now_ms() < next { continue }
+        if next == 0 || t3.activity.watched() { said(try { sweep(mut w, next == 0)?; "" } catch { t3.sqlite.SqlError { message, .. } => message }) }
+        next = t3.core.now_ms() + MINUTE
+    }
+}
+priv fn said(why: str) needs { std.sys.Stdio } { if why.len > 0 { std.sys.Stdio.eprintln("pull requests of branches: $why") } }
+
+priv fn one(mut w: Watch, thread: str, fresh: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t3.orch.thread(thread)?
+    if t.is_null() || t.has("deletedAt") || t.has("archivedAt") { let _ = w.old.remove(thread); return }
+    let p = t3.projects.row(t.str("projectId"))?
+    if p.is_null() || p.has("deletedAt") { return }
+    if t.has("branch") || t.has("branchPullRequest") {
+        let cwd = folder(t, p)
+        keep(mut w, [t.clone()], p, cwd, fresh)?
+    }
+    others(t, p, fresh)?
+}
+
+priv fn folder(t: t3.V, p: t3.V) -> str needs { t3.World } {
+    let tree = t.str("worktreePath")
+    // A worktree that is gone, or lost its `.git`, leaves the project's own checkout.
+    if tree.len > 0 && (std.sys.Fs.exists("$tree/.git") ?? true) { tree } else { p.str("workspaceRoot") }
+}
+
+priv const SEEN: str = "deleted_at is null and archived_at is null and json_extract(payload_json,'$.lineage.relationshipToParent') is not 'subagent'"
+priv const DONE: str = "(json_extract(payload_json,'$.settledAt') is not null or json_extract(payload_json,'$.settledOverride') is 'settled')"
+
+priv fn sweep(mut w: Watch, first: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if first { for x in move t3.orch.rows("select json_quote(thread_id) from orchestration_v2_projection_threads where $SEEN and $DONE and json_extract(payload_json,'$.branch') is not null and json_extract(payload_json,'$.branchPullRequest') is null order by updated_at desc, thread_id limit $OLD", [])? { let _ = w.old.insert(x.text(), TRIES) } }
+    let ids = t3.js("[]")
+    for k in w.old.keys() { ids.push(t3.js(t3.q(k))) }
+    let groups: Map<str, Vec<t3.V>> = Map.new()
+    let order: Vec<str> = []
+    let projects: Map<str, t3.V> = Map.new()
+    for t in move t3.orch.rows("select payload_json from orchestration_v2_projection_threads where $SEEN and (not $DONE or thread_id in (select value from json_each(?))) and (json_extract(payload_json,'$.branch') is not null or json_extract(payload_json,'$.branchPullRequest') is not null) order by rowid", [.Text(ids.json())])? {
+        let id = t.str("projectId")
+        if !projects.contains(id) { projects.insert(id.clone(), t3.projects.row(id)?) }
+        let p = projects.get(id) ?? continue
+        if p.is_null() || p.has("deletedAt") { let _ = w.old.remove(t.str("id")); continue }
+        let k = "$id\n${folder(t, p)}\n${t.str("branch")}"
+        if !groups.contains(k) { groups.insert(k.clone(), []); order.push(k.clone()) }
+        let _ = groups.modify(k, |mut l| { l.push(t.clone()) })
+    }
+    // Branches without one are asked for less the longer they lie still, and only a few each time.
+    let now = t3.core.now_ms()
+    let turns: Vec<(i64, i64, str)> = []
+    let chosen: Vec<str> = []
+    for k in order {
+        let g = groups.get(k) ?? continue
+        if !g.any({ t => t.has("branchPullRequest") }) && g[0].has("branch") && !g.any({ t => w.old.contains(t.str("id")) }) {
+            let (at, found) = w.reads.get(k) ?? (0, false)
+            let last: i64 = 0
+            for t in g { last = std.num.max(last, t3.core.parse_iso(t.str("updatedAt"))) }
+            if !found { if due(at, now, last) { turns.push((at, 0 - last, k.clone())) }; continue }
+        }
+        chosen.push(k.clone())
+    }
+    for k in choose(move turns) { w.reads.insert(k.clone(), (now, false)); chosen.push(k.clone()) }
+    for k in chosen {
+        if t3.jobs.Jobs.stopped() { return }
+        let g = groups.get(k) ?? continue
+        let p = projects.get(g[0].str("projectId")) ?? continue
+        let at = std.text.split(k, "\n")
+        keep(mut w, g, p, at[1].clone(), false)?
+    }
+    for k in w.reads.keys() { if !groups.contains(k) { let _ = w.reads.remove(k) } }
+}
+
+/// How long a branch without a pull request is left alone after it lay still for `idle`.
+priv fn pause(idle: i64) -> i64 { let x = idle / 12; if x < 30 * MINUTE { 30 * MINUTE } else if x > 1440 * MINUTE { 1440 * MINUTE } else { x } }
+
+/// Whether a branch without a pull request, last read `at` (0 for never) and last busy at `active`, is asked again.
+pub fn due(at: i64, now: i64, active: i64) -> bool { at == 0 || now - at >= pause(now - active) }
+/// The branches one sweep asks (`makeNoPullRequestRechecks`), of `(read at, minus last busy, branch)`: the longest unread first, then the busiest.
+pub fn choose(move all: Vec<(i64, i64, str)>) -> Vec<str> {
+    all.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let out: Vec<str> = []
+    for x in all { if out.len() < 4 && !out.contains(x.2) { out.push(x.2.clone()) } }
+    out
+}
+
+/// Looks up the branch that all of `group` are on, and stores what changed for each.
+priv fn keep(mut w: Watch, group: Vec<t3.V>, p: t3.V, cwd: str, fresh: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let branch = group[0].str("branch")
+    let root = p.str("workspaceRoot")
+    let found = t3.js_null()
+    let state = ""
+    let ended: i64 = 0
+    if branch.len > 0 {
+        let who = t3.forge.identity(root)
+        if !who.has("displayName") { for t in group { let _ = w.old.remove(t.str("id")) }; return }
+        let (pull, read) = t3.vcs_status.branch_look(cwd, branch, fresh)
+        if !read { for t in group { again(mut w, t.str("id")) }; return }
+        w.reads.insert("${p.str("id")}\n$cwd\n$branch", (t3.core.now_ms(), pull is .Some(_)))
+        if pull is .Some(x) {
+            let at = t3.forge.target(x.url)
+            // The host may answer for the repository this one was forked from.
+            if "${at.str("host")}/${at.str("repository")}" == std.text.lower(who.str("canonicalKey")) {
+                found = t3.js("{}")
+                found.set("projectId", p.get("id"))
+                found.set("repository", who.get("displayName"))
+                found.seti("number", x.number)
+                found.sets("url", x.url)
+                state = x.state.clone()
+            }
+            if found.is_null() { for t in group { let _ = w.old.remove(t.str("id")) }; return }
+            // One that ended before a thread began is not that thread's, unless it was checked out for it.
+            if state != "open" && group.any({ t => !same(t.get("branchPullRequest"), found) }) && t3.git.config(cwd, "branch.$branch.t3-pull-request") != x.url {
+                let s = standing(x.url)
+                ended = t3.core.parse_iso(s.str(if state == "merged" { "mergedAt" } else { "closedAt" }))
+            }
+        }
+    }
+    for t in group {
+        let old = t.get("branchPullRequest")
+        let new = if ended > 0 && ended < t3.core.parse_iso(t.str("createdAt")) && !same(old, found) { t3.js_null() } else { found.clone() }
+        if new.is_null() && branch.len > 0 && !t.has("worktreePath") && !old.is_null() {
+            // The branch was deleted after its pull request ended: the thread keeps it.
+            let s = standing(old.str("url"))
+            if s.is_null() { again(mut w, t.str("id")); continue }
+            if s.str("headBranch") == branch && s.str("state") is "merged" | "closed" { new = old.clone() }
+        }
+        let c = t3.js(r#"{"type":"thread.pull-request.sync"}"#)
+        let link = t.get("linkedPullRequest")
+        if t.get("pullRequests").len() == 0 && !link.is_null() && state == "open" && !same(link, found) {
+            let s = standing(link.str("url"))
+            if s.is_null() { again(mut w, t.str("id")); continue }
+            if s.str("state") is "merged" | "closed" { c.set("linkedPullRequest", found) }
+        }
+        if same(old, new) && !c.has("linkedPullRequest") { let _ = w.old.remove(t.str("id")); continue }
+        c.sets("commandId", "server:thread-pull-request:${t.str("id")}:${t3.core.uuid()}")
+        c.set("threadId", t.get("id"))
+        c.set("projectId", p.get("id"))
+        c.set("branchPullRequest", new)
+        let e = t3.js("{}")
+        e.sets("workspaceRoot", root)
+        for k in ["branch", "worktreePath", "linkedPullRequest", "branchPullRequest"] { e.set(k, t.get(k)) }
+        c.set("expected", e)
+        // A thread that changed meanwhile sends an event of its own, which looks again.
+        if t3.commands.dispatch(c)? is .Err(_) { again(mut w, t.str("id")) } else { let _ = w.old.remove(t.str("id")) }
+    }
+}
+priv fn again(mut w: Watch, id: str) { if w.old.lookup(id) is .Some(n) { if n <= 1 { let _ = w.old.remove(id) } else { w.old.insert(id.clone(), n - 1) } } }
+
+/// Whether two references name the same pull request.
+pub fn same(a: t3.V, b: t3.V) -> bool {
+    if a.is_null() || b.is_null() { return a.is_null() && b.is_null() }
+    a.str("projectId") == b.str("projectId") && std.text.lower(a.str("repository")) == std.text.lower(b.str("repository")) && a.int("number") == b.int("number") && a.str("url") == b.str("url")
+}
+
+/// How a pull request stands on its host; null when that cannot be read.
+priv fn standing(url: str) -> t3.V needs { t3.World } {
+    let at = t3.forge.target(url)
+    if at.is_null() { return at }
+    let r: Option<t3.V> = try t3.github.state("${at.str("host")}/${at.str("repository")}", at.int("number"))
+    r ?? t3.js_null()
+}
+
+/// Links the open pull requests of the project's other repositories that this thread changed.
+priv fn others(t: t3.V, p: t3.V, fresh: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let tracked = p.get("trackedFolders")
+    if tracked.len() == 0 { return }
+    let done: Vec<str> = []
+    for s in move t3.orch.all("checkpoint_scopes", t.str("id"))? {
+        let (path, cwd) = (s.str("repositoryPath"), s.str("cwd"))
+        let ours = false
+        for i in 0..tracked.len() { if path.len > 0 && tracked.item(i).str("path") == path { ours = true } }
+        if !ours || done.contains(cwd) { continue }
+        done.push(cwd.clone())
+        let branch = t3.git.ask(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+        if branch.len == 0 || (t.has("worktreePath") && branch != t.str("branch")) { continue }
+        let names = t3.refs.remotes(cwd)
+        let main = if names.len() > 0 { t3.refs.default_branch(cwd, t3.refs.primary(names)) } else { "" }
+        if if main.len > 0 { branch == main } else { branch == "main" || branch == "master" } { continue }
+        let x = t3.vcs_status.branch_look(cwd, branch, fresh).0 ?? continue
+        let at = t3.forge.target(x.url)
+        if at.is_null() || x.state != "open" { continue }
+        let links = t3.links.of(t3.orch.thread(t.str("id"))?)
+        let known = false
+        for i in 0..links.len() { if t3.links.key(links.item(i)) == t3.links.key(at) { known = true } }
+        if known { continue }
+        let c = t3.js(r#"{"type":"thread.pull-request.link","source":"created"}"#)
+        c.sets("commandId", "server:thread-repository-pull-request:${t.str("id")}:${t3.core.uuid()}")
+        c.set("threadId", t.get("id"))
+        for k in ["host", "repository", "number"] { c.set(k, at.get(k)) }
+        c.sets("url", x.url)
+        let _ = t3.commands.dispatch(c)?
+    }
+}
+
+test "branch pulls: a still branch is asked for less, and only the same pull request is the same" {
+    assert pause(0) == 1800000 && pause(86400000) == 7200000 && pause(864000000) == 72000000 && pause(8640000000) == 86400000
+    assert due(0, 9, 9) && !due(1, 1800000, 1800000) && due(1, 1800001, 1800001)
+    let turns: Vec<(i64, i64, str)> = [(5, -9, "e"), (0, -1, "b"), (0, -7, "a"), (0, 0, "a"), (3, -1, "d"), (2, -1, "c")]
+    assert std.text.join(choose(move turns), " ") == "a b c d"
+    let a = t3.js("{\"projectId\":\"p\",\"repository\":\"Acme/w\",\"number\":4,\"url\":\"u\"}")
+    let b = a.clone()
+    b.sets("repository", "acme/W")
+    assert same(a, b) && !same(a, t3.js_null()) && same(t3.js_null(), t3.js_null())
+    b.seti("number", 5)
+    assert !same(a, b)
+}

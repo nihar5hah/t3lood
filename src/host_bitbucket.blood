@@ -1,0 +1,449 @@
+/// Bitbucket as a code host: change requests, repositories and sign-ins. The original's `packages/source-control-bitbucket/src/server`.
+/// Every function here is one operation, called by the plain matches in forge_provider.blood; docs/notes/hosts.md says what each gets
+/// and answers. Requests and sign-in are in host_bitbucket_api.blood, the git side in host_bitbucket_git.blood.
+namespace t3.host_bitbucket
+
+priv const KIND: str = "bitbucket"
+
+/// Whether change requests can be browsed here.
+pub const READY: bool = true
+pub const CAPABILITIES: str = r#"{"diff":true,"comment":true,"actions":["merge","close"],"mergeMethods":["merge","squash","rebase"],"search":true,"reactions":false,"mentions":false,"referenceSigils":[],"review":{"inlineComment":true,"reply":true,"resolve":true,"verdicts":["comment","approve","request-changes"]},"reviewers":{"request":true,"listCandidates":true,"searchCandidates":true},"edit":{"changeRequest":true,"comment":true},"viewedFiles":"environment"}"#
+/// What to do without the tool or credential, and with one the host refuses; "" tells the failure's own words.
+pub const MISSING: str = "Bitbucket needs API credentials on the server. Add them in Settings → Source control & issues."
+pub const REFUSED: str = ""
+
+// Change requests: `v` says the host, the repository, the checkout and who waits; `i` holds the operation's own fields.
+
+pub fn perform(v: t3.forge.Via, op: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } { act(v, op, i) catch { e => fail within(e, "request") } }
+priv fn act(v: t3.forge.Via, op: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let w = Wait { interactive: v.interactive }
+    let n = i.int("number")
+    // These need no repository.
+    if op == "getViewer" { let o = t3.js("{}"); o.sets("viewer", viewer(w, ["nickname", "display_name"])?); return o }
+    if op == "setReaction" { fail t3.forge.Failed { host: HOST, tag: "", detail: "Bitbucket does not support reactions." } }
+    if op == "getDiff" && i.has("commit") && !t3.github.is_sha(i.str("commit")) { fail t3.forge.Failed { tag: "BitbucketDiffCommitError", host: HOST, detail: "The named commit was not a commit sha.", message: "Bitbucket failed in getPullRequestDiff: The named commit was not a commit sha." } }
+    if op == "getFileRevisions" && i.get("paths").len() == 0 { return t3.js("{\"revisions\":{},\"complete\":false}") }
+    if v.repository == "" { fail t3.forge.lacks() }
+    let r = repository(v.repository)?
+    let at = "${r.path}/pullrequests/$n"
+    match op {
+        "listChangeRequests" => pulls(w, r, i)?
+        "getChangeRequest" => detail(w, r, n)?
+        "getChangeRequestSummary" => { let (p, sums) = measured(w, r, n, true)?; let o = acted(p); o.merge(sums); o }
+        "getChangeRequestPreview" => { let p = pull(w, at)?; let o = t3.js("{}"); for f in ["number", "title", "url", "author", "state", "isDraft", "createdAt"] { o.set(f, p.get(f)) }; o }
+        "getChangeRequestChecks" => checks_of(w, at)?
+        "getChangeRequestActivity" => activity(w, at)?
+        "getViewerPermissions" => allowed(may_write(w, r)?)
+        "getDiff" => { let (patch, cut) = send(w, .Get, if i.has("commit") { "${r.path}/diff/${i.str("commit")}" } else { "$at/diff" })?; t3.js("{\"patch\":${t3.q(patch)},\"truncated\":$cut,\"nextCursor\":null}") }
+        "getFileRevisions" => revisions(w, r, n, i.get("paths"))?
+        "getCheckLogs" => logs(w, r, i)?
+        "rerunChecks" => rerun(w, r, i.get("checks"))?
+        "listReviewerCandidates" => candidates(w, r, at, std.text.lower(i.str("query").trim()))?
+        "setReviewerRequest" => ask_for(w, at, i)?
+        "runAction" => {
+            let how = match i.str("mergeMethod") { "squash" => "squash", "rebase" => "rebase_fast_forward", _ => "merge_commit" }
+            let (text, _) = if i.str("action") == "merge" { send(w, .Post, "$at/merge", "{\"merge_strategy\":\"$how\"}")? } else { send(w, .Post, "$at/decline")? }
+            // A merge that takes long answers with a task instead.
+            if whole(t3.js(text)) is .Some(p) { acted(p) } else { t3.js_null() }
+        }
+        // Only what changed, so nobody else's edit of the other is lost.
+        "updateChangeRequest" => { let o = t3.js("{}"); if i.has("title") { o.sets("title", i.str("title")) }; if i.has("body") { o.sets("description", i.str("body")) }; done(w, .Put, at, o.json())? }
+        "comment" => done(w, .Post, "$at/comments", said(i.str("body")).json())?
+        "updateComment" => done(w, .Put, "$at/comments/${part(i.str("commentId"))}", said(i.str("body")).json())?
+        "replyToThread" => { let o = said(i.str("body")); let n: Option<i64> = try std.text.parse_i64(i.str("threadId")); let id = if n is .Some(x) { "$x" } else { "null" }; o.set("parent", t3.js("{\"id\":$id}")); done(w, .Post, "$at/comments", o.json())? }
+        "setThreadResolution" => done(w, if i.bool("resolved") { .Post } else { .Delete }, "$at/comments/${part(i.str("threadId"))}/resolve")?
+        "submitReview" => review(w, at, i)?
+        _ => fail t3.forge.lacks()
+    }
+}
+
+
+priv fn done(w: Wait, method: http.Method, to: str, body: str = "") -> t3.V needs { t3.World } fails { t3.forge.Failed } { let _ = send(w, method, to, body)?; t3.js_null() }
+priv fn said(body: str) -> t3.V { t3.js("{\"content\":{\"raw\":${t3.q(body)}}}") }
+
+priv fn viewer(w: Wait, names: Vec<str>) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let u = t3.js(send(w, .Get, "/user")?.0)
+    if !u.raw.is_object() { fail unreadable("getViewer") }
+    let s = first(u, names)
+    if s == "" { fail t3.forge.Failed { tag: "BitbucketViewerUnavailableError", host: HOST, detail: "Bitbucket returned no account name for the configured credentials.", message: "Bitbucket failed in getViewer: Bitbucket returned no account name for the configured credentials." } }
+    s
+}
+
+// What Bitbucket's answers say. Texts in them are trimmed, and what is empty then is not there.
+
+/// A time as `toISOString` writes it.
+priv fn when(s: str) -> str { let t = t3.core.parse_iso(s); if t == 0 { s.clone() } else { t3.core.iso(t) } }
+priv fn is_text(v: t3.V, path: str) -> bool { v.get(path).raw.as_str() is .Some(_) }
+
+/// Apps have no nickname.
+priv fn actor(u: t3.V) -> t3.V {
+    let login = first(u, ["nickname", "display_name"])
+    if login == "" { return t3.js_null() }
+    t3.js("{\"login\":${t3.q(login)},\"name\":${t3.qn(t3.github.trimmed(u, "display_name"))},\"avatarUrl\":${t3.qn(t3.github.trimmed(u, "links.avatar.href"))}}")
+}
+
+priv fn state_of(s: str) -> str { match std.text.upper(s.trim()) { "MERGED" => "merged", "DECLINED" | "SUPERSEDED" => "closed", _ => "open" } }
+
+/// A change request as lists show it, with `body`, `baseSha`, `closedAt`, `reviewers`, `ids` (theirs) and `reviews` beside; `None` for one that is not whole.
+priv fn whole(p: t3.V) -> Option<t3.V> {
+    let (head, base, url) = (t3.github.trimmed(p, "source.branch.name"), t3.github.trimmed(p, "destination.branch.name"), t3.github.trimmed(p, "links.html.href"))
+    if !p.get("id").raw.is_number() || !is_text(p, "title") || !is_text(p, "created_on") || !is_text(p, "updated_on") || head == "" || base == "" || url == "" { return .None }
+    let n = p.int("id")
+    let o = t3.js("{\"number\":$n,\"title\":${t3.q(p.str("title"))},\"url\":${t3.q(url)},\"headBranch\":${t3.q(head)},\"baseBranch\":${t3.q(base)},\"state\":\"${state_of(p.str("state"))}\",\"isDraft\":${p.bool("draft")},\"mergeability\":\"unknown\",\"additions\":0,\"deletions\":0,\"labels\":[]}")
+    o.set("author", actor(p.get("author")))
+    o.sets("createdAt", when(p.str("created_on")))
+    o.sets("updatedAt", when(p.str("updated_on")))
+    o.sets("baseSha", t3.github.trimmed(p, "destination.commit.hash"))
+    o.sets("body", p.str("description"))
+    o.setq("closedAt", if p.has("closed_on") { when(p.str("closed_on")) } else { "" })
+    let (sha, repo) = (t3.github.trimmed(p, "source.commit.hash"), t3.github.trimmed(p, "source.repository.full_name"))
+    if sha != "" { o.sets("headSha", sha) }
+    if repo != "" { o.sets("headRepositoryNameWithOwner", repo) }
+    let (logins, people, ids, votes) = (t3.js("[]"), t3.js("[]"), t3.js("[]"), t3.js("[]"))
+    for r in t3.github.items_of(p.get("reviewers")) {
+        let a = actor(r)
+        if !a.is_null() { people.push(a); logins.push(a.get("login")) }
+        let id = t3.github.trimmed(r, "uuid")
+        if id != "" { ids.push(t3.js_str(id)) }
+    }
+    for x in t3.github.items_of(p.get("participants")) {
+        let (a, at) = (actor(x.get("user")), t3.github.trimmed(x, "participated_on"))
+        let vote = t3.github.trimmed(x, "state")
+        if vote == "" && x.bool("approved") { vote = "approved" }
+        if a.is_null() || at == "" || vote == "" { continue }
+        let c = t3.js("{\"id\":${t3.q("$n:${a.str("login")}")},\"kind\":\"review\",\"body\":\"\",\"createdAt\":${t3.q(when(at))},\"url\":null,\"path\":null,\"reviewState\":${t3.q(vote)}}")
+        c.set("author", a)
+        votes.push(c)
+    }
+    o.set("reviewRequestLogins", logins)
+    o.set("reviewers", people)
+    o.set("ids", ids)
+    o.set("reviews", votes)
+    .Some(o)
+}
+priv fn row(p: t3.V) -> t3.V { let o = p.clone(); for f in ["body", "baseSha", "closedAt", "reviewers", "ids", "reviews"] { o.del(f) }; o }
+/// What a write answers with: it knows neither line counts, conflicts nor when it was closed.
+priv fn acted(p: t3.V) -> t3.V { let o = t3.js("{}"); for f in ["number", "title", "url", "author", "headBranch", "baseBranch", "state", "isDraft", "updatedAt", "headSha"] { if p.defined(f) { o.set(f, p.get(f)) } }; o }
+
+/// `closed_on` is only told when asked for.
+priv fn pull(w: Wait, at: str, more: str = "?fields=%2Bclosed_on") -> t3.V needs { t3.World } fails { t3.forge.Failed } { whole(t3.js(send(w, .Get, "$at$more")?.0)) ?? fail unreadable("getPullRequest") }
+
+// Lists.
+
+/// A text inside a filter's quotes.
+priv fn quoted(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+priv fn pulls(w: Wait, r: Repo, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let f: Vec<str> = []
+    let words = i.str("query").trim().clone()
+    if words != "" { f.push("(title ~ ${quoted(words)} OR description ~ ${quoted(words)})") }
+    if i.has("filters.author") {
+        let who = i.str("filters.author").trim().clone()
+        let low = std.text.lower(who)
+        if (low == "me" || low == "@me") && i.str("viewer").trim() != "" { who = i.str("viewer") }
+        f.push("(author.nickname = ${quoted(who)} OR author.display_name = ${quoted(who)})")
+    }
+    if i.has("filters.draft") { f.push("draft = ${i.str("filters.draft") == "only"}") }
+    if i.has("cursor") {
+        // Bitbucket keeps microseconds: the cursor's whole millisecond is read again, without those already sent.
+        let (until, at) = (i.str("cursor.updatedBefore"), t3.core.parse_iso(i.str("cursor.updatedBefore")))
+        f.push(if at == 0 { "updated_on <= $until" } else { "updated_on < ${t3.core.iso(at + 1)}" })
+        for n in t3.github.items_of(i.get("cursor.seenAt")) { f.push("id != ${n.json()}") }
+    }
+    let states = match i.str("state") { "merged" => "state=MERGED", "closed" => "state=DECLINED&state=SUPERSEDED", "all" => "state=OPEN&state=MERGED&state=DECLINED&state=SUPERSEDED", _ => "state=OPEN" }
+    // Lists leave the reviewers out unless asked.
+    let next = "${r.path}/pullrequests?$states&pagelen=50&sort=-updated_on&fields=%2Bvalues.reviewers${if f.len() > 0 { "&q=${part(std.text.join(f, " AND "))}" } else { "" }}"
+    let (items, found, limit) = (t3.js("[]"), 0i64, i.int("limit"))
+    for _ in 0..10 {
+        let (some, more) = page(w, "listPullRequests", next)?
+        for x in some { if whole(x) is .Some(p) { found += 1; if found <= limit { items.push(row(p)) } } }
+        next = more
+        if next == "" || found >= limit { break }
+    }
+    let o = t3.js("{\"continues\":true}")
+    o.set("items", items)
+    o.setb("truncated", next != "" || found > limit)
+    o
+}
+
+// One change request. What two commits decide is kept by both, for a quarter of an hour at most.
+
+/// Whether a read that may be missing must fail the whole: at a limit, during a pause and with a locked credential.
+priv fn stops(e: t3.forge.Failed) -> bool { e.status == 429 || e.tag == "SourceControlRateLimitPausedError" || e.tag == "SettingsSecretUnresolvedError" }
+
+priv fn sizes(w: Wait, at: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let (more, less, files) = (0i64, 0i64, 0i64)
+    for p in pages(w, "getDiffStat", "$at/diffstat?pagelen=50")?.0 { for f in p { more += f.int("lines_added"); less += f.int("lines_removed"); files += 1 } }
+    t3.js("{\"additions\":$more,\"deletions\":$less,\"changedFiles\":$files}")
+}
+priv fn conflicts(w: Wait, at: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } { t3.js_str(if page(w, "getMergeability", "$at/conflicts")?.0.len() == 0 { "mergeable" } else { "conflicting" }) }
+
+/// A change request and what other requests know of it: its size, whether it merges, when it ended and, `with` them, its checks' state.
+priv fn measured(w: Wait, r: Repo, n: i64, with: bool) -> (t3.V, t3.V) needs { t3.World } fails { t3.forge.Failed } {
+    let at = "${r.path}/pullrequests/$n"
+    scope {
+        let badge = fork { if with { try known_checks(w, at) } else { Result<Option<Vec<t3.V>>, t3.forge.Failed>.Ok(.None) } }
+        let read = try {
+            let p = pull(w, at)?
+            let pair = if p.str("headSha") == "" || p.str("baseSha") == "" { "" } else { "${r.full} $n ${p.str("headSha")} ${p.str("baseSha")}" }
+            let minutes: i64 = if pair == "" { 0 } else { 15 * 60_000 }
+            let name = if pair == "" { at } else { pair }
+            let other = fork { try t3.forge.kept("bitbucket:conflicts", name, 256, { _ => minutes }, { _ => try conflicts(w, at) }) }
+            let own = try t3.forge.kept("bitbucket:sizes", name, 256, { _ => minutes }, { _ => try sizes(w, at) })
+            let merges = std.tasks.Task.join_ok(move other)
+            let o = own?
+            o.set("mergeability", match merges { .Ok(m) => m.clone(), .Err(e) => { if stops(e) { fail e.clone() }; t3.js_str("unknown") } })
+            (p, o)
+        }
+        let checks = std.tasks.Task.join_ok(move badge)
+        let (p, o) = read?
+        if checks? is .Some(c) { o.setq("checksState", state(c)) }
+        for s in ["merged", "closed"] { o.set("${s}At", if p.str("state") == s { p.get("closedAt") } else { t3.js_null() }) }
+        (p, o)
+    }
+}
+
+/// `None` when Bitbucket would not tell, which is not the same as none.
+priv fn known_checks(w: Wait, at: str) -> Option<Vec<t3.V>> needs { t3.World } fails { t3.forge.Failed } {
+    let r = try checks(w, at)
+    match r { .Ok(c) => .Some(c.clone()), .Err(e) => { if stops(e) { fail e.clone() }; .None } }
+}
+priv fn state(checks: Vec<t3.V>) -> str { let s: Vec<str> = []; for c in checks { s.push(c.str("status")) }; t3.github.rollup(s) }
+
+/// The builds of the head commit, failed ones first.
+priv fn checks(w: Wait, at: str) -> Vec<t3.V> needs { t3.World } fails { t3.forge.Failed } {
+    let (bad, fine): (Vec<t3.V>, Vec<t3.V>) = ([], [])
+    for p in pages(w, "listChecks", "$at/statuses?pagelen=50")?.0 { for c in statuses(p) { if c.str("status") == "failure" || c.str("status") == "cancelled" { bad.push(c.clone()) } else { fine.push(c.clone()) } } }
+    for c in fine { bad.push(c.clone()) }
+    bad
+}
+/// One check for each key and name: a build that ran again keeps both, and the later one counts.
+priv fn statuses(page: Vec<t3.V>) -> Vec<t3.V> {
+    let all: Vec<t3.github.Entry> = []
+    for s in page {
+        let name = first(s, ["name", "key"])
+        if name == "" { continue }
+        let c = t3.js("{\"name\":${t3.q(name)},\"status\":\"${match std.text.upper(s.str("state").trim()) { "SUCCESSFUL" => "success", "FAILED" => "failure", "STOPPED" => "cancelled", "INPROGRESS" => "pending", _ => "neutral" }}\",\"description\":${t3.qn(t3.github.trimmed(s, "description"))},\"url\":${t3.qn(t3.github.trimmed(s, "url"))}}")
+        // Whoever posts a status chooses its address, but Bitbucket itself says which commit it is on.
+        let sha = t3.github.trimmed(s, "commit.hash")
+        if t3.github.is_sha(sha) { c.sets("nativeId", sha) }
+        all.push(t3.github.Entry { check: c, workflow: t3.github.trimmed(s, "key"), at: "" })
+    }
+    t3.github.deduped(all)
+}
+priv fn checks_of(w: Wait, at: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    scope {
+        let one = fork { try pull(w, at) }
+        let list = try checks(w, at)
+        let p = std.tasks.Task.join_ok(move one)
+        let o = t3.js("{}")
+        o.set("state", (p?).get("state"))
+        o.set("checks", t3.github.list_of(list?))
+        o
+    }
+}
+
+/// Bitbucket stops telling this at times (CHANGE-2770); the write itself then says no.
+priv fn may_write(w: Wait, r: Repo) -> bool needs { t3.World } fails { t3.forge.Failed } {
+    let a = try send(w, .Get, "/user/workspaces/${part(r.workspace)}/permissions/repositories?q=${part("repository.full_name=${quoted(r.full)}")}")
+    match a {
+        .Err(e) => if e.kind == "forbidden" || e.status == 404 || e.status == 410 { true } else { fail e.clone() }
+        .Ok((text, _)) => {
+            let v = t3.js(text)
+            if !v.raw.is_object() { fail unreadable("getRepositoryPermission") }
+            let p = std.text.lower(t3.github.trimmed(v.get("values").item(0), "permission"))
+            p == "" || p == "admin" || p == "write"
+        }
+    }
+}
+/// Everybody may decline a request of their own, and nothing here says whose this is: a control too many is the smaller mistake.
+priv fn allowed(write: bool) -> t3.V { t3.js("{\"actions\":${if write { "[\"merge\",\"close\"]" } else { "[\"close\"]" }},\"comment\":true,\"resolve\":true,\"verdicts\":[\"comment\",\"approve\",\"request-changes\"],\"requestReviewers\":true}") }
+
+priv fn detail(w: Wait, r: Repo, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    scope {
+        let list = fork { try known_checks(w, "${r.path}/pullrequests/$n") }
+        let write = fork { try may_write(w, r) }
+        let read = try measured(w, r, n, false)
+        let found = std.tasks.Task.join_ok(move list)
+        let can = std.tasks.Task.join_ok(move write)
+        let (p, sums) = read?
+        let o = row(p)
+        o.merge(sums)
+        o.set("body", p.get("body"))
+        o.set("reviewers", p.get("reviewers"))
+        o.set("checks", t3.js("[]"))
+        if found? is .Some(c) { o.set("checks", t3.github.list_of(c)); o.setq("checksState", state(c)) }
+        // Which ways of merging a repository allows is not told either.
+        o.set("mergeCapabilities", t3.js("{\"merge\":true,\"squash\":true,\"rebase\":true}"))
+        o.set("viewerPermissions", allowed(match can { .Ok(b) => b, .Err(e) => { if stops(e) { fail e.clone() }; true } }))
+        o
+    }
+}
+
+// The conversation.
+
+priv fn activity(w: Wait, at: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    scope {
+        let talk = fork { try pages(w, "listComments", "$at/comments?pagelen=50", 10) }
+        let work = fork { try pages(w, "listCommits", "$at/commits?pagelen=50") }
+        let read = try pull(w, at)
+        let told = std.tasks.Task.join_ok(move talk)
+        let made = std.tasks.Task.join_ok(move work)
+        let p = read?
+        let (all, cut): (Vec<t3.V>, bool) = ([], true)
+        match told { .Ok((l, more)) => { cut = more; for x in l { for c in x { if whole_comment(c) { all.push(c.clone()) } } } }, .Err(e) => if stops(e) { fail e.clone() } }
+        // The newest commit comes first; people read the oldest first.
+        let commits: Vec<t3.V> = []
+        match made { .Ok((l, _)) => for x in l { for c in x { if commit(c) is .Some(y) { commits.push(y) } } }, .Err(e) => if stops(e) { fail e.clone() } }
+        commits.reverse()
+        let out: Vec<t3.V> = []
+        for c in all {
+            let o = remark(c)
+            let path = c.str("inline.path")
+            o.sets("kind", if path == "" { "issue-comment" } else { "review-comment" })
+            o.setq("path", path)
+            o.setn("reviewState")
+            out.push(o)
+        }
+        for x in t3.github.items_of(p.get("reviews")) { out.push(x.clone()) }
+        t3.github.by_time(mut out)
+        let o = t3.js("{\"commentCount\":${out.len()},\"commentsTruncated\":$cut}")
+        o.set("comments", t3.github.list_of(out))
+        o.set("reviewThreads", t3.github.list_of(threads(all)))
+        o.set("commits", t3.github.list_of(commits))
+        o
+    }
+}
+/// Neither deleted, still a draft nor empty.
+priv fn whole_comment(c: t3.V) -> bool { c.get("id").raw.is_number() && is_text(c, "created_on") && !c.bool("deleted") && !c.bool("pending") && c.str("content.raw").trim() != "" }
+priv fn remark(c: t3.V) -> t3.V {
+    let o = t3.js("{\"id\":\"${c.int("id")}\",\"body\":${t3.q(c.str("content.raw"))},\"createdAt\":${t3.q(when(c.str("created_on")))},\"url\":${t3.qn(t3.github.trimmed(c, "links.html.href"))}}")
+    o.set("author", actor(c.get("user")))
+    o
+}
+/// The comments on lines with their answers, which may be pages apart.
+priv fn threads(all: Vec<t3.V>) -> Vec<t3.V> {
+    let at: Map<i64, u64> = Map.new()
+    for k in 0..all.len() { at.insert(all[k].int("id"), k) }
+    // The comments of each first one, by its place.
+    let under: Map<u64, Vec<t3.V>> = Map.new()
+    let tops: Vec<u64> = []
+    for k in 0..all.len() {
+        let top = k
+        for _ in 0..all.len() { if !all[top].has("parent.id") { break }; top = at.get(all[top].int("parent.id")) ?? break }
+        if all[top].str("inline.path") == "" { continue }
+        if top == k { tops.push(k) }
+        let some = under.get(top) ?? []
+        some.push(all[k].clone())
+        under.insert(top, some)
+    }
+    let out: Vec<t3.V> = []
+    for k in tops {
+        let c = all[k].clone()
+        let left = !c.has("inline.to")
+        let line = c.int(if left { "inline.from" } else { "inline.to" })
+        let o = t3.js("{\"id\":\"${c.int("id")}\",\"path\":${t3.q(c.str("inline.path"))},\"line\":${if line > 0 { "$line" } else { "null" }},\"side\":\"${if left { "left" } else { "right" }}\",\"isResolved\":${c.has("resolution")},\"isOutdated\":${c.bool("inline.outdated")}}")
+        let some = under.get(k) ?? []
+        some.sort_by({ a, b => a.str("created_on").cmp(b.str("created_on")) })
+        let l = t3.js("[]")
+        for x in some { l.push(remark(x)) }
+        o.set("comments", l)
+        out.push(o)
+    }
+    out
+}
+test "conversations on lines from a flat list of comments" {
+    let all = t3.js(r#"[{"id":3,"parent":{"id":2},"content":{"raw":"later"},"created_on":"2026-01-03"},{"id":1,"inline":{"path":"a","from":4},"content":{"raw":"old line"},"created_on":"2026-01-01"},{"id":2,"parent":{"id":1},"inline":{"path":"a","from":4},"content":{"raw":"reply"},"created_on":"2026-01-02"},{"id":9,"content":{"raw":"on no line"},"created_on":"2026-01-01"}]"#)
+    let out = threads(t3.github.items_of(all))
+    assert out.len() == 1 && out[0].str("id") == "1" && out[0].str("side") == "left" && out[0].int("line") == 4
+    let said = t3.github.items_of(out[0].get("comments"))
+    assert said.len() == 3 && said[2].str("id") == "3"
+}
+priv fn commit(c: t3.V) -> Option<t3.V> {
+    let (sha, at) = (t3.github.trimmed(c, "hash"), t3.github.trimmed(c, "date"))
+    if sha == "" || at == "" { return .None }
+    let text = c.str("message")
+    let o = t3.js("{\"oid\":${t3.q(sha)},\"messageHeadline\":${t3.q(text[0..t3.cut.at(text, text.find("\n") ?? text.len)])},\"committedDate\":${t3.q(when(at))},\"authors\":[]}")
+    let (who, raw) = (actor(c.get("author.user")), t3.github.trimmed(c, "author.raw"))
+    if who.is_null() && raw != "" { who = t3.js("{\"login\":${t3.q(raw)},\"name\":${t3.q(raw)},\"avatarUrl\":null}") }
+    if !who.is_null() { let l = t3.js("[]"); l.push(who); o.set("authors", l) }
+    .Some(o)
+}
+
+/// One after the other, the verdict last: a review that fails halfway must not leave an approval.
+priv fn review(w: Wait, at: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    for c in t3.github.items_of(i.get("comments")) {
+        let p = c.get("position")
+        let o = said(c.str("body"))
+        let old = p.str("kind") == "deleted" || p.str("kind") == "context" && p.str("side") == "left"
+        o.set("inline", t3.js("{\"path\":${t3.q(c.str("path"))},${if old { "\"from\":${p.int("oldLine")}" } else { "\"to\":${p.int("newLine")}" }}}"))
+        let _ = send(w, .Post, "$at/comments", o.json())?
+    }
+    if i.str("body").trim() != "" { let _ = send(w, .Post, "$at/comments", said(i.str("body")).json())? }
+    if i.str("verdict") == "comment" { t3.js_null() } else { done(w, .Post, "$at/${i.str("verdict")}")? }
+}
+
+/// The head's blob of every file of the patch: "" for one that is not in it, unless the patch was cut.
+priv fn revisions(w: Wait, r: Repo, n: i64, paths: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let v = t3.forge.kept("bitbucket:revisions", "${r.full} $n", 16, { _ => 5_000 }, { _ => try named_revisions(w, "${r.path}/pullrequests/$n/diff") })?
+    if v.bool("complete") {
+        let all = v.get("revisions")
+        for p in t3.github.items_of(paths) { if all.get_key(p.text()).is_null() { all.sets(p.text(), "") } }
+        v.set("revisions", all)
+    }
+    v
+}
+priv fn named_revisions(w: Wait, to: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let (patch, cut) = send(w, .Get, to)?
+    let all = t3.js("{}")
+    for p in t3.github.parts_of(patch) { let name = if p.gone || p.new == "" { p.old } else { p.new }; if name != "" && p.revision != "" { all.sets(name, p.revision) } }
+    let o = t3.js("{\"complete\":${!cut}}")
+    o.set("revisions", all)
+    o
+}
+
+// Reviewers.
+
+priv fn members(w: Wait, to: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } { let l = t3.js("[]"); for p in pages(w, "listReviewerCandidates", to)?.0 { for m in p { l.push(m) } }; l }
+
+/// The people of the workspace but the author. Bitbucket cannot search them, so words are looked for among all.
+priv fn candidates(w: Wait, r: Repo, at: str, words: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let to = "/workspaces/${part(r.workspace)}/members?pagelen=50"
+    scope {
+        let one = fork { try pull(w, at, "") }
+        let read = try {
+            if words == "" { page(w, "listReviewerCandidates", to)? } else {
+                // By account too, as the credential can change; without an account they are read each time.
+                let who: Option<str> = try viewer(w, ["account_id", "uuid"])
+                let l = if who is .Some(a) { t3.forge.kept("bitbucket:members", "$a ${r.workspace}", 4, { _ => 60_000 }, { _ => try members(w, to) })? } else { members(w, to)? }
+                (t3.github.items_of(l), "")
+            }
+        }
+        let p = std.tasks.Task.join_ok(move one)?
+        let (all, more) = read?
+        let l = t3.js("[]")
+        for m in all {
+            let u = m.get("user")
+            let (c, id, account) = (actor(u), t3.github.trimmed(u, "uuid"), t3.github.trimmed(u, "account_id"))
+            if c.is_null() || id == "" || c.str("login") == p.str("author.login") { continue }
+            // Shown as the login then, so that who matches logins takes it; writes go by the id.
+            if words != "" && std.text.lower(account) == words { c.sets("login", account) } else if words != "" && !std.text.lower(c.str("login")).contains(words) && !std.text.lower(c.str("name")).contains(words) && std.text.lower(id) != words { continue }
+            c.sets("id", id)
+            c.sets("kind", "user")
+            c.setb("isRequested", p.get("ids").holds(id))
+            l.push(c)
+        }
+        let o = t3.js("{\"truncated\":${more != ""}}")
+        o.set("candidates", l)
+        o
+    }
+}
+/// Bitbucket only takes the whole list.
+priv fn ask_for(w: Wait, at: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let ids: Vec<str> = []
+    for x in t3.github.items_of(pull(w, at, "")?.get("ids")) { if !ids.contains(x.text()) { ids.push(x.text()) } }
+    for x in t3.github.items_of(i.get("reviewers")) { let id = x.str("id"); if !i.bool("requested") { ids = ids.filter({ y => y != id }) } else if !ids.contains(id) { ids.push(id) } }
+    let l = t3.js("[]")
+    for id in ids { l.push(t3.js("{\"uuid\":${t3.q(id)}}")) }
+    done(w, .Put, at, "{\"reviewers\":${l.json()}}")?
+}

@@ -1,0 +1,130 @@
+/// `t3 trace summary`: what a server's trace file says about its spans.
+namespace t3.cli_trace
+
+priv struct Named { name: str, times: Vec<f64>, interrupted: i64 = 0, failed: i64 = 0 }
+
+/// What a line says about one span.
+priv struct Span { name: str, ms: f64, end: i64, interrupted: bool, failed: bool }
+
+/// An optional object: `None` for something else.
+priv fn part(v: t3.V, key: str) -> Option<t3.V> {
+    if !v.defined(key) { return .Some(t3.js("{}")) }
+    let x = v.get_key(key)
+    if x.raw is .Object { .. } { .Some(x) } else { .None }
+}
+
+priv fn worded(v: t3.V, key: str) -> bool { !v.defined(key) || v.get_key(key).raw is .Str { .. } }
+
+priv fn span(line: str) -> Option<Span> {
+    let v = t3.js(line)
+    let exit = part(v, "exit") ?? return .None
+    let status = part(v, "status") ?? return .None
+    let more = part(v, "attributes") ?? return .None
+    let ms = t3.shape.number(v.get_key("durationMs").raw) ?? return .None
+    if v.get_key("name").raw is .Str { .. } {} else { return .None }
+    if v.defined("exit") && !(exit.get_key("_tag").raw is .Str { .. }) { return .None }
+    if !worded(status, "code") || !worded(status, "message") { return .None }
+    let end = std.text.parse_i64(v.str("endTimeUnixNano").trim()) ?? return .None
+    if end / 1_000_000 > 8_640_000_000_000_000 { return .None }
+    let how = exit.str("_tag")
+    let code = status.str("code")
+    // OTLP errors use code 2; an interruption is told by an attribute, or by code 1 in older files.
+    .Some(Span {
+        name: v.str("name"), ms, end, failed: how == "Failure" || code == "2",
+        interrupted: how == "Interrupted" || (more.get_key("effect.fiber.interrupted").raw.as_bool() ?? false) || (code == "1" && status.str("message") == "Interrupted"),
+    })
+}
+
+/// With one decimal, as `toFixed(1)`.
+priv fn tenths(x: f64) -> str { let n = (x * 10.0 + 0.5).to_i64(); "${n / 10}.${n % 10}" }
+
+priv fn round(x: f64) -> i64 { let n = (x + 0.5).to_i64(); if n.to_f64() > x + 0.5 { n - 1 } else { n } }
+
+priv fn time(ms: f64) -> str {
+    if round(ms) < 1000 { return "${round(ms)}ms" }
+    let n = round(ms / 100.0)
+    if n % 10 == 0 { "${n / 10}s" } else { "${n / 10}.${n % 10}s" }
+}
+
+/// The smallest value at least `p` tenths of them do not exceed.
+priv fn at(sorted: Vec<f64>, p: u64) -> f64 { sorted[(p * sorted.len() + 9) / 10 - 1] }
+
+priv fn skipped(n: i64) -> str { if n == 1 { "Skipped 1 line that is not a span." } else { "Skipped $n lines that are not spans." } }
+
+pub fn run(a: t3.cli_parse.Args, p: t3.cli.Place) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { t3.cli.Mistake } {
+    t3.cli_env.check("T3CODE_TRACE_MAX_FILES")?
+    let set = std.sys.Env.var("T3CODE_TRACE_FILE") ?? ""
+    let path = if set.len > 0 { set } else { "${p.state}/logs/server.trace.ndjson" }
+    let limit = std.text.parse_u64(a.get("limit") ?? "25") ?? 25
+    let files = t3.cli_parse.integer(std.sys.Env.var("T3CODE_TRACE_MAX_FILES") ?? "").ok() ?? 10
+    let now = t3.core.now_ms()
+    let since: Option<i64> = if a.get("since") is .Some(s) { t3.cli.duration(s) } else { .None }
+    let named: Vec<Named> = []
+    let count: i64 = 0
+    let odd: i64 = 0
+    let first: i64 = 0
+    let last: i64 = 0
+    let read = false
+    let unread: Vec<str> = []
+    for i in 0..files + 1 {
+        let one = if i < files { "$path.${files - i}" } else { path.clone() }
+        let whole = std.sys.Fs.read(one) catch {
+            std.sys.IoError { kind, .. } => { if !(kind is .NotFound) { unread.push(one) }; continue }
+        }
+        read = true
+        for line in std.text.split(std.text.from_utf8_lossy(whole.view_of()), "\n") {
+            if line.trim().len == 0 { continue }
+            let s = span(line) ?? { odd += 1; continue }
+            if since is .Some(d) { if s.end < (now - d) * 1_000_000 || s.end >= (now + 1) * 1_000_000 { continue } }
+            if count == 0 || s.end < first { first = s.end }
+            if count == 0 || s.end > last { last = s.end }
+            count += 1
+            // ponytail: found by scanning, which suits the few hundred names a server has.
+            let i: u64 = 0
+            while i < named.len() && named[i].name != s.name { i += 1 }
+            if i == named.len() { named.push(Named { name: s.name.clone(), times: [] }) }
+            named[i].times.push(s.ms)
+            if s.interrupted { named[i].interrupted += 1 }
+            if s.failed { named[i].failed += 1 }
+        }
+    }
+    if unread.len() > 0 && count == 0 && !read { fail t3.cli.no("TraceFileReadError", "Failed to read local trace file '${unread[0]}'.") }
+    for u in unread { std.sys.Stdio.eprintln("Failed to read local trace file '$u'.") }
+    if count == 0 {
+        let more = if odd > 0 { " ${skipped(odd)}" } else { "" }
+        t3.cli.say("No spans found in $path or its rotated files${if since is .Some(_) { " in that window" } else { "" }}.$more")
+        return
+    }
+    let minutes = (last - first).to_f64() / 60_000_000_000.0
+    named.sort_by({ x, y => if x.times.len() != y.times.len() { y.times.len().cmp(x.times.len()) } else { t3.paths.collate(x.name, y.name, false) } })
+    let rows: Vec<Vec<str>> = [["span", "count", "/min", "p50", "p90", "max", "interrupted", "failed"]]
+    for i in 0..(if limit < named.len() { limit } else { named.len() }) {
+        let n = named[i].clone()
+        let times = n.times.clone()
+        times.sort_by({ x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } })
+        let rate = n.times.len().to_f64() / minutes
+        rows.push([n.name.clone(), "${times.len()}", if minutes <= 0.0 { "-" } else if rate < 0.1 { "<0.1" } else { tenths(rate) }, time(at(times, 5)), time(at(times, 9)), time(times[times.len() - 1]), "${n.interrupted}", "${n.failed}"])
+    }
+    let wide = tenths(minutes)
+    if wide.ends_with(".0") { wide = wide[0..t3.cut.at(wide, t3.cut.less(wide.len, 2))].clone() }
+    t3.cli.say("$count ${if count == 1 { "span" } else { "spans" }} ended from ${t3.core.iso(first / 1_000_000)} to ${t3.core.iso(last / 1_000_000)} ($wide min).")
+    if odd > 0 { t3.cli.say(skipped(odd)) }
+    t3.cli.say("")
+    let widths: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    for r in rows { for i in 0..r.len() { if t3.shape.units(r[i]) > widths[i] { widths[i] = t3.shape.units(r[i]) } } }
+    for r in rows {
+        let line = ""
+        for i in 0..r.len() {
+            let pad = " ".repeat(widths[i] - t3.shape.units(r[i]))
+            line.push(if i == 0 { "${r[i]}$pad" } else { "  $pad${r[i]}" })
+        }
+        t3.cli.say(line)
+    }
+    if named.len() > limit { let n = named.len() - limit; t3.cli.say("\n$n more ${if n == 1 { "span name" } else { "span names" }}. Use --limit to show more.") }
+}
+
+test "times and rates read as in JavaScript" {
+    assert time(999.4) == "999ms" && time(999.6) == "1s" && time(1249.0) == "1.2s" && time(12000.0) == "12s"
+    assert tenths(0.25) == "0.3" && tenths(12.0) == "12.0"
+    assert at([1.0, 2.0, 3.0], 5) == 2.0 && at([1.0], 9) == 1.0 && at([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], 9) == 9.0
+}

@@ -1,0 +1,182 @@
+/// `server.prepareTriage` and the files `t3 triage` writes: machine facts, the playbook, and a clone of the
+/// source at this server's version.
+namespace t3.flows_triage
+
+priv const REPO: str = "https://github.com/pingdotgg/t3code"
+
+priv fn cache() -> str needs { t3.World } { "${t3.core.Cfg.get().base}/source" }
+priv fn staging() -> str needs { t3.World } { "${cache()}-staging" }
+
+/// Git without a terminal or a credential helper: it must fail rather than wait for an answer.
+priv fn git(op: str, cwd: str, args: Vec<str>, ms: i64) -> str needs { t3.World } fails { t3.git.Failed } {
+    t3.git.text(t3.git.run("TriageService.$op", cwd, args, t3.git.Options { timeout_ms: ms, env: [("GIT_TERMINAL_PROMPT", "0"), ("GIT_ASKPASS", "")] })?)
+}
+
+/// The commit of this version's release tag as (`v…`, commit), or of `main` for a build without one.
+fn pick(listed: str, version: str) -> Option<(str, str)> {
+    let found: [str; 3] = ["", "", ""]
+    for line in listed.split("\n") {
+        let halves = std.text.split_whitespace(line)
+        if halves.len() == 2 {
+            let commit = halves[0].clone(); let name = halves[1].clone()
+            if name == "refs/tags/v$version^{}" { found[0] = commit.clone() }
+            if name == "refs/tags/v$version" { found[1] = commit.clone() }
+            if name == "refs/heads/main" { found[2] = commit.clone() }
+        }
+    }
+    for i in 0..3 { if found[i].len > 0 { return .Some((if i == 2 { "main" } else { "v$version" }, found[i].clone())) } }
+    .None
+}
+
+/// The context file's section about the source: where it is or will be, or why it is not.
+priv fn source() -> str needs { t3.World } {
+    let version = t3.core.VERSION
+    let why = located(version) catch {
+        t3.git.Failed { detail, op, cwd, reason, .. } => .Err(t3.git.message(t3.git.Failed { op, cwd, detail, reason }))
+        std.sys.IoError { .. } => .Err("Could not write to ${cache()}.")
+    }
+    match why {
+        .Ok(text) => text
+        .Err(reason) => "\n## Source\n\nThe server could not clone the source for its version ($version): $reason\nClone it as step 4 describes.\n"
+    }
+}
+
+priv fn located(version: str) -> Result<str, str> needs { t3.World } fails { t3.git.Failed, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache())?
+    // Release tags never move, so one lookup serves every later session; `main` does move.
+    let known = if t3.memory.Memory.get("triage:release") is .Some(b) { std.bytes.Bytes.into_str_lossy(move b) } else { "" }
+    let (name, commit) = if known.len > 0 { ("v$version", known) } else {
+        let tag = "refs/tags/v$version"
+        let listed = git("resolveSourceRef", cache(), ["ls-remote", REPO, tag, "$tag^{}", "refs/heads/main"], 5_000)?
+        match pick(listed, version) { .Some(p) => p, .None => return .Err("the repository listed neither the release tag nor main.") }
+    }
+    if name != "main" { t3.memory.Memory.put("triage:release", std.bytes.of_str(commit)) }
+    t3.git.lock("triage")
+    defer { t3.git.unlock("triage") }
+    t3.memory.Memory.put("triage:keep", std.bytes.of_str(commit))
+    // Checking and deleting each old clone takes seconds; the session need not wait.
+    t3.jobs.Jobs.start("flows.prune", "")
+    let dir = "${cache()}/$commit"
+    let there = std.sys.Fs.exists(dir)?
+    if there {
+        let head = if std.sys.Fs.exists("$dir/.git")? { (try git("checkSource", dir, ["rev-parse", "HEAD"], 10_000)).ok() ?? "" } else { "" }
+        if head.trim() != commit { return .Err("$dir exists but is not a complete checkout of $commit. Remove it first.") }
+    } else { t3.jobs.Jobs.start("flows.clone", commit) }
+    let what = if name == "main" { "main, since its version ($version) has no release tag" } else { "the source for its own version ($version)" }
+    let wait = if there { "" } else { "\nThe folder appears only when the clone is complete. Wait for it instead of\ncloning again. If it has not appeared after a few minutes, clone as step 4\ndescribes.\n" }
+    .Ok("\n## Source\n\n${if there { "The server cloned" } else { "The server is cloning" }} $what:\n\n    $dir  ($name, commit $commit)\n$wait\nUse it when the bug happened on this server's build. When it happened on another\nbuild, clone that version as step 4 describes.\n")
+}
+
+/// Job `flows.clone`: fetches exactly `commit`, and moves the finished checkout into the cache.
+pub fn clone(commit: str) needs { t3.World } {
+    if !t3.memory.Memory.claim("triage:clone:$commit", []) { return }
+    defer { let _ = t3.memory.Memory.remove("triage:clone:$commit") }
+    let at = "${staging()}/clone-${t3.core.uuid()}"
+    let made: Option<()> = try std.sys.Fs.make_dir_all(at)
+    if made is .None { return }
+    defer { let _ = try std.sys.Fs.remove_tree(at) }
+    let done: Option<str> = try fetched(at, commit)
+    if done is .Some(_) { let _ = try std.sys.Fs.rename(at, "${cache()}/$commit") }
+}
+priv fn fetched(at: str, commit: str) -> str needs { t3.World } fails { t3.git.Failed } {
+    let _ = git("initSource", at, ["init", "--quiet"], 10_000)?
+    let _ = git("addSourceRemote", at, ["remote", "add", "origin", REPO], 10_000)?
+    let _ = git("fetchSource", at, ["fetch", "--depth", "1", "--filter=blob:none", "origin", commit.clone()], 600_000)?
+    git("checkoutSource", at, ["checkout", "--quiet", "FETCH_HEAD"], 600_000)?
+}
+
+/// Nothing uncommitted, nothing committed that is not the clone's own commit, and no worktree beside it.
+priv fn clean(dir: str, commit: str) -> bool needs { t3.World } fails { t3.git.Failed } {
+    if git("checkStaleSourceStatus", dir, ["status", "--porcelain", "--untracked-files=normal"], 10_000)?.trim().len > 0 { return false }
+    if git("checkStaleSourceCommits", dir, ["rev-list", "--all", "--reflog", "--not", "--remotes", commit.clone(), "--"], 10_000)?.trim().len > 0 { return false }
+    let trees: i64 = 0
+    for l in git("checkStaleSourceWorktrees", dir, ["worktree", "list", "--porcelain"], 10_000)?.split("\n") { if l.starts_with("worktree ") { trees += 1 } }
+    trees <= 1
+}
+fn is_commit(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f')) { return false } }
+    s.len >= 7 && s.len <= 40
+}
+
+/// Job `flows.prune`: takes away earlier builds' clones that hold nobody's work.
+pub fn prune() needs { t3.World } {
+    if !t3.memory.Memory.claim("triage:pruning", []) { return }
+    defer { let _ = t3.memory.Memory.remove("triage:pruning") }
+    for e in (try std.sys.Fs.list(cache())).ok() ?? [] {
+        let dir = "${cache()}/${e.name}"
+        if !is_commit(e.name) || !(std.sys.Fs.exists("$dir/.git") ?? false) || !(clean(dir, e.name) ?? false) { continue }
+        let bin = "${staging()}/prune-${t3.core.uuid()}"
+        t3.git.lock("triage")
+        let kept = if t3.memory.Memory.get("triage:keep") is .Some(b) { std.bytes.Bytes.into_str_lossy(move b) } else { "" }
+        if kept != e.name && (try std.sys.Fs.make_dir_all(bin)) is .Ok(_) { let _ = try std.sys.Fs.rename(dir, "$bin/${e.name}") }
+        t3.git.unlock("triage")
+        let _ = try std.sys.Fs.remove_tree(bin)
+    }
+}
+
+/// Clones an earlier server left half done.
+pub fn start() needs { t3.World } { let _ = try std.sys.Fs.remove_tree(staging()) }
+
+/// Writes a session's two files and returns the playbook's path. For `t3 triage`: `by` is "`t3 triage`",
+/// `before` its CLI version line, `after` its "CLI launched as" line, `app` false and `source` "".
+pub fn write(by: str, before: str, after: str, server: str, app: bool, source: str) -> str needs { t3.World } fails { std.sys.IoError } {
+    let c = t3.core.Cfg.get()
+    let now = t3.core.now_iso()
+    let dir = "${c.state}/triage/${now.replace(":", "-").replace(".", "-")}"
+    std.sys.Fs.make_dir_all(dir)?
+    let inside = if app { "\n## This session runs inside T3 Code\n\nYou are a thread inside the T3 Code server described above. Stopping,\nrestarting, or killing that server, its service, or the desktop app ends this\nsession. When a fix needs one of those, give the user the exact steps and let\nthem do it. The database is in use by that server: read it, never lock it.\n" } else { "" }
+    let logs = "${c.state}/logs"
+    let text = "# T3 Code triage context\n\nGenerated by $by at $now.\n\n$before\n- OS: ${t3.here.OS} ${t3.here.arch()} (${t3.procs.release()})\n- Node: none; this server is a native program\n$after- Server process: $server\n- Repo: $REPO\n$inside$source\n## Paths\n\n- State dir: ${c.state}\n- Database (SQLite; write only with the user's explicit permission): ${c.state}/statev2.sqlite\n- Settings: ${c.state}/settings.json\n- Logs dir: $logs\n- Service log (systemd/launchd service installs only): $logs/boot-service.log\n- Desktop backend logs (glob; one file per backend plus rotated copies; written only when a backend crashes or fails to start): $logs/server-child*.log*\n- T3 Connect tunnel log (ndjson; what the server logged about its cloudflared connector, with rotated copies `.1` and `.2`): $logs/relay-client.ndjson\n- Server trace (ndjson): $logs/server.trace.ndjson\n- Provider event log: $logs/provider/events.log\n- Terminal logs: $logs/terminals\n- Provider status cache: ${c.base}/caches\n- Secrets dir (NEVER read this): ${c.state}/secrets\n- Source cache dir (clone the repo here): ${c.base}/source\n"
+    std.sys.write_text("$dir/context.md", text)?
+    let playbook = "$dir/triage-playbook.md"
+    std.sys.write_text(playbook, "A T3 Code user is having a problem with their install and started this session ${if app { "from the T3 Code app" } else { "with `t3 triage`" }}.\n\nMachine facts (versions, OS, paths, server liveness) are in the triage context file:\n\n    $dir/context.md\n\n${if app { "Follow the playbook below. The message that sent you here may already describe what went wrong; if it does not, start by asking." } else { "Follow the playbook below, starting by asking the user what went wrong." }}\n\n---\n\n${t3.flows_playbook.TEXT}")?
+    playbook
+}
+
+/// The part of a composer link in brackets: JavaScript's `encodeURI`, and what Markdown reads as its own.
+fn destination(path: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for x in std.bytes.of_str(path) {
+        if std.text.is_ascii_alnum(x) || ";,/:@=+$$-_.!~*'".contains(std.text.from_utf8_lossy([x])) { b.push_str(std.text.from_utf8_lossy([x])) } else {
+            b.push_str("%")
+            b.push_hex(x.to_u64(), 2, .Upper)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// What the client says it is, in words.
+fn client(p: std.json.Cursor) -> str fails { std.json.Bad } {
+    let v: [str; 9] = ["", "", "", "", "", "", "", "", ""]
+    let names = ["label", "appVersion", "os", "browser", "webDeployment", "deviceModel", "deviceType", "surface"]
+    for i in 0..names.len {
+        if p.opt_field(names[i])? is .Some(x) { v[i] = x.as_str()?.trim().clone(); if v[i].len == 0 { fail t3.shape.bad("Expected a value with a length of at least 1") } }
+    }
+    if p.opt_field("osMajorVersion")? is .Some(x) { let _ = x.as_i64()? }
+    let known = (v[4] is "" | "hosted" | "server") && (v[6] is "" | "desktop" | "mobile" | "tablet" | "bot" | "unknown") && (v[7] is "" | "web" | "desktop" | "mobile" | "cli")
+    if !known { fail t3.shape.bad("Unknown client kind") }
+    let out = if v[0].len > 0 { v[0].clone() } else { "an unknown client" }
+    if v[1].len > 0 { out = "$out version ${v[1]}" }
+    if v[2].len > 0 { out = "$out on ${v[2]}" }
+    if v[3].len > 0 { out = "$out in ${v[3]}" }
+    if v[4] == "hosted" { "$out (app.t3.codes)" } else { out }
+}
+
+/// `server.prepareTriage`.
+pub fn prepare(p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad } {
+    let who = client(p.field("client")?)?
+    let path: Option<str> = try write("the T3 Code app", "- Started from: $who (the client the user pressed \"Triage an issue\" in; the bug may have happened on another device)", "", "running (pid ${std.sys.Process.pid()}, version ${t3.core.VERSION}); this session runs inside it", true, source())
+    match path {
+        .Some(f) => { let v = t3.js("{}"); v.sets("prompt", "Read [triage-playbook.md](${destination(f)}) and follow it. "); .Ok(v.bytes()) }
+        .None => .Fail(t3.js("{\"_tag\":\"ServerPrepareTriageError\"}").bytes())
+    }
+}
+
+test "triage: the source is the release tag, else main" {
+    let listed = "aa\trefs/heads/main\nbb\trefs/tags/v1.2\ncc\trefs/tags/v1.2^{}\n"
+    assert pick(listed, "1.2") == .Some(("v1.2", "cc"))
+    assert pick(listed, "1.3") == .Some(("main", "aa"))
+    assert pick("", "1.3") == .None
+    assert destination("/a b/(c)&é.md") == "/a%20b/%28c%29%26%C3%A9.md"
+    assert is_commit("0123abc") && !is_commit("main") && !is_commit("0123ab")
+}

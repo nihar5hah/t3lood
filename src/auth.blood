@@ -1,0 +1,378 @@
+/// Signed session tokens, who may do what, and the session behind a request. Tokens and rows match
+/// the original's, so either server accepts the other's sessions.
+namespace t3.auth
+
+priv const DAY: i64 = 86_400_000
+priv const HOUR: i64 = 3_600_000
+priv const MCP_SUBJECT: str = "mcp-client"
+pub const STANDARD: str = "[\"orchestration:read\",\"orchestration:operate\",\"settings:write\",\"providers:manage\",\"environment:maintain\",\"preview:operate\",\"diagnostics:read\",\"terminal:read\",\"terminal:operate\",\"source-control:write\",\"filesystem:read\",\"filesystem:write\",\"relay:read\",\"access:read\",\"access:write\",\"relay:write\"]"
+
+/// Why a request was turned away; `reason` is the wire value.
+pub struct Denied {
+    reason: str,
+    /// `session_expired` or `session_revoked`, when that was it.
+    session: Option<str> = .None,
+    /// What was wrong with a DPoP proof.
+    dpop: Option<str> = .None,
+}
+
+priv fn invalid() -> Denied { Denied { reason: "invalid_credential" } }
+priv fn ended(why: str) -> Denied { Denied { reason: "invalid_credential", session: .Some(why.clone()) } }
+priv fn unproved() -> Denied { Denied { reason: "invalid_credential", dpop: .Some("invalid_proof") } }
+
+pub shareable service Keys {
+    fn signing() -> Vec<u8>;
+}
+
+pub layer Keys.Live(signing_key: Vec<u8>): Keys {
+    fn signing() -> Vec<u8> { signing_key.clone() }
+}
+
+/// Reads a 32-byte secret, creating it with owner-only access the first time.
+pub fn secret(state: str, name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let path = "$state/secrets/$name.bin"
+    let have = try std.sys.Fs.read(path)
+    if move have is .Ok(bytes) { if bytes.len() >= 32 { return bytes } }
+    let fresh = std.sys.Random.bytes(32)?
+    std.sys.Fs.make_dir_all("$state/secrets")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, fresh.view_of())?
+    fresh
+}
+
+/// `payload.signature`, the form every token has.
+pub fn seal(key: [u8], text: [u8]) -> str {
+    let payload = std.enc.base64_str(text, .UrlNoPad)
+    "$payload.${mac(key, payload)}"
+}
+
+pub fn mac(key: [u8], text: str) -> str { std.enc.base64_str(std.crypto.hmac_sha256(key, text), .UrlNoPad) }
+
+/// What `seal` signed, or `None` for anything else.
+pub fn unseal(key: [u8], token: str) -> Option<str> {
+    let dot = token.find(".") ?? return .None
+    let payload = token[0..t3.cut.at(token, dot)].clone()
+    // Comparing the text refuses a signature spelled another way, and a token with a third part.
+    if !std.crypto.ct_eq(std.bytes.of_str(mac(key, payload)), std.bytes.of_str(token[t3.cut.at(token, dot + 1)..token.len].clone())) { return .None }
+    let raw = std.enc.base64_decode_vec(payload, .UrlNoPad) catch { std.Malformed { .. } => return .None }
+    let text = std.bytes.to_str(raw) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv struct Claims {
+    sid: str,
+    sub: str,
+    scopes: str,
+    method: str,
+    jkt: Option<str>,
+    /// The most an MCP client's runs may do without asking.
+    ceiling: Option<str>,
+    /// An MCP session of another T3 server; its row, not its token, says when it ends.
+    peer: bool,
+    renewable: bool,
+    /// What a WebSocket ticket is for: `rpc` or `media`.
+    audience: Option<str>,
+    exp: i64,
+}
+
+priv fn claims(token: str, kind: str) -> Claims needs { Keys } fails { Denied } {
+    let text = unseal(Keys.signing(), token) ?? fail invalid()
+    let c = std.json.Cursor.new(text)
+    try {
+        if c.str_or("kind", "")? != kind { fail invalid() }
+        Claims {
+            sid: c.field("sid")?.as_str()?, sub: c.str_or("sub", "")?,
+            scopes: (if c.get_field("scopes")? is .Some(s) { std.text.from_utf8_lossy(s.raw()?) } else { "[]" }),
+            method: c.str_or("method", "")?, jkt: c.opt_str("jkt")?, ceiling: c.opt_str("rtc")?, peer: c.i64_or("plk", 0)? == 1,
+            renewable: c.i64_or("rnw", 0)? == 1, audience: c.opt_str("aud")?, exp: c.field("exp")?.as_i64()?,
+        }
+    } catch {
+        std.json.Bad { .. } => fail invalid()
+        Denied { .. } => fail invalid()
+    }
+}
+
+priv fn mint(c: Claims, now: i64) -> str needs { Keys } {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kint(mut b, "v", 1)
+    t3.json.kstr(mut b, "kind", "session")
+    t3.json.kstr(mut b, "sid", c.sid)
+    t3.json.kstr(mut b, "sub", c.sub)
+    t3.json.kraw(mut b, "scopes", c.scopes)
+    t3.json.kstr(mut b, "method", c.method)
+    t3.json.kopt(mut b, "jkt", c.jkt)
+    t3.json.kopt(mut b, "rtc", c.ceiling)
+    if c.peer { t3.json.kint(mut b, "plk", 1) }
+    if c.renewable { t3.json.kint(mut b, "rnw", 1) }
+    t3.json.kint(mut b, "iat", now)
+    t3.json.kint(mut b, "exp", c.exp)
+    t3.json.end_obj(mut b)
+    seal(Keys.signing(), b.view_of())
+}
+
+/// A five-minute pass for a socket or media URL, which cannot carry an `Authorization` header.
+pub fn ticket(v: Verified, audience: Option<str>) -> (str, i64) needs { Keys, std.sys.Clock } {
+    let now = t3.core.now_ms()
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kint(mut b, "v", 1)
+    t3.json.kstr(mut b, "kind", "websocket")
+    t3.json.kstr(mut b, "sid", v.id)
+    t3.json.kopt(mut b, "aud", audience)
+    // One media ticket serves many requests, which could not each bring a single-use proof.
+    if (audience ?? "") == "rpc" { t3.json.kopt(mut b, "jkt", v.jkt) }
+    t3.json.kint(mut b, "iat", now)
+    t3.json.kint(mut b, "exp", now + 300_000)
+    t3.json.end_obj(mut b)
+    (seal(Keys.signing(), b.view_of()), now + 300_000)
+}
+
+pub struct Verified {
+    id: str,
+    subject: str,
+    /// JSON array of scope names.
+    scopes: str,
+    method: str,
+    /// When the credential ends, as an ISO time.
+    expires: str,
+    /// The key a proof must be signed with, for a session bound to one.
+    jkt: Option<str> = .None,
+    label: Option<str> = .None,
+    priv ceiling: Option<str> = .None,
+    priv peer: bool = false,
+    priv audience: Option<str> = .None,
+    /// The token, when it came in the cookie older servers set.
+    legacy: Option<str> = .None,
+}
+
+/// The live row of a session. Its scopes are the ones that count.
+priv fn row(sid: str, now: i64) -> Verified needs { t3.store.Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError, Denied } {
+    let db = t3.store.Store.reader()
+    let st = db.prepare("select subject, scopes, method, expires_at, client_label, revoked_at from auth_sessions where session_id = ?1")?
+    defer st.finish()
+    st.bind_all([t3.sqlite.Val.Text(sid.clone())])?
+    if !st.step()? { fail invalid() }
+    if !st.is_null(5) { fail ended("session_revoked") }
+    let expires = st.text(3)
+    if t3.core.parse_iso(expires) <= now { fail ended("session_expired") }
+    Verified { id: sid.clone(), subject: st.text(0), scopes: st.text(1), method: st.text(2), expires, label: column(st, 4) }
+}
+
+/// The session a signed token names, checked against its row.
+pub fn verify(token: str) -> Verified needs { t3.store.Store, t3.sqlite.Lib, std.sys.Clock, Keys, t3.core.Cfg } fails { t3.sqlite.SqlError, Denied } {
+    if fixed(token)? is .Some(v) { return v }
+    let c = claims(token, "session")?
+    if outdated(c.sid) { fail invalid() }
+    let now = t3.core.now_ms()
+    let v = row(c.sid, now)?
+    if !c.peer {
+        if c.exp <= now { fail ended("session_expired") }
+        v.expires = t3.core.iso(c.exp)
+    }
+    v.subject = c.sub
+    v.method = c.method
+    v.jkt = c.jkt
+    v.ceiling = c.ceiling
+    v.peer = c.peer
+    v
+}
+
+priv fn verify_ticket(token: str) -> Verified needs { t3.store.Store, t3.sqlite.Lib, std.sys.Clock, Keys, t3.core.Cfg } fails { t3.sqlite.SqlError, Denied } {
+    let c = claims(token, "websocket")?
+    if outdated(c.sid) { fail invalid() }
+    let now = t3.core.now_ms()
+    if c.exp <= now { fail invalid() }
+    let v = row(c.sid, now)?
+    v.jkt = c.jkt
+    v.audience = c.audience
+    v
+}
+
+/// What a session's row records about the browser or app behind it.
+pub struct Client {
+    label: Option<str> = .None,
+    ip: Option<str> = .None,
+    agent: Option<str> = .None,
+    device: str = "unknown",
+    os: Option<str> = .None,
+    browser: Option<str> = .None,
+}
+
+pub fn client_of(req: t3.server.Request) -> Client {
+    let agent = req.header("user-agent")
+    let low = std.text.ascii_lower_str(agent ?? "")
+    let device = if low.len == 0 { "unknown" }
+        else if any(low, ["bot", "crawler", "spider", "slurp", "curl", "wget"]) { "bot" }
+        else if any(low, ["ipad", "tablet"]) { "tablet" }
+        else if any(low, ["iphone", "mobile"]) { "mobile" }
+        else { "desktop" }
+    let os: Option<str> = if any(low, ["iphone", "ipad", "ipod"]) { Option.Some("iOS") }
+        else if low.contains("android") { Option.Some("Android") }
+        else if any(low, ["mac os x", "macintosh"]) { Option.Some("macOS") }
+        else if low.contains("windows nt") { Option.Some("Windows") }
+        else if low.contains("linux") { Option.Some("Linux") }
+        else { Option.None }
+    let browser: Option<str> = if any(low, ["edg/", "edge/", "edga/", "edgios/"]) { Option.Some("Edge") }
+        else if any(low, ["opr/", "opios/"]) { Option.Some("Opera") }
+        else if any(low, ["firefox/", "fxios/"]) { Option.Some("Firefox") }
+        else if low.contains("electron/") { Option.Some("Electron") }
+        else if any(low, ["chrome/", "crios/"]) { Option.Some("Chrome") }
+        else if low.contains("safari/") { Option.Some("Safari") }
+        else { Option.None }
+    let ip = address(req)
+    Client { ip: if ip.len > 0 { .Some(ip) } else { .None }, agent, device, os, browser }
+}
+
+/// Where a request came from. A proxy on this machine says so in `x-forwarded-for`; nobody else is believed.
+pub fn address(req: t3.server.Request) -> str {
+    let peer = if req.peer.starts_with("::ffff:") { req.peer[t3.cut.at(req.peer, 7)..req.peer.len].clone() } else { req.peer.clone() }
+    if t3.hosts.loopback(peer) is .None { return peer }
+    let forwarded = req.header("x-forwarded-for") ?? return peer
+    let parts = std.text.split(forwarded, ",")
+    let last = parts[parts.len() - 1].trim().clone()
+    if t3.hosts.is_ip(last) { last } else { peer }
+}
+
+/// Whether the client reached this machine over a private network, with no public relay in between.
+pub fn direct(req: t3.server.Request) -> bool {
+    if req.header("cf-ray") is .Some(_) { return false }
+    let ip = address(req)
+    if !t3.hosts.is_ip(ip) { return false }
+    if req.header("x-forwarded-for") is .Some(_) || req.header("forwarded") is .Some(_) { return t3.hosts.is_tailnet(ip) || t3.hosts.is_shared(ip) }
+    t3.hosts.is_private(ip)
+}
+
+priv fn any(text: str, needles: [str]) -> bool {
+    for n in needles { if text.contains(n) { return true } }
+    false
+}
+
+/// `remote-reachable` when other machines can reach this server, else `loopback-browser`.
+pub fn policy(cfg: t3.core.Config) -> str { if t3.hosts.loopback(cfg.host) is .Some(_) { if cfg.mode == "desktop" { "desktop-managed-local" } else { "loopback-browser" } } else { "remote-reachable" } }
+
+pub fn cookie_name(cfg: t3.core.Config) -> str {
+    if cfg.mode == "desktop" { return "t3_session_${cfg.port}" }
+    let remote = t3.hosts.loopback(cfg.host) is .None && cfg.dev_url.len == 0
+    let digest = std.crypto.sha256(if remote { cfg.environment_id } else { cfg.state })
+    let b = std.bytes.Bytes.new()
+    for i in 0..6 { b.push_hex(digest[i].to_u64(), 2, .Lower) }
+    let id = std.bytes.Bytes.into_str_lossy(move b)
+    if remote { "t3_session_$id" } else { "t3_session_${cfg.port}_$id" }
+}
+
+pub fn cookie(req: t3.server.Request, name: str) -> Option<str> {
+    let all = req.header("cookie") ?? return .None
+    let at: u64 = 0
+    while at < all.len {
+        let end = all.find_from(";", at) ?? all.len
+        let part = all[t3.cut.from(all, at, end)..t3.cut.at(all, end)].trim()
+        if part.starts_with(name) && part.len > name.len + 1 && part.byte(name.len) == 61 { return .Some(part[t3.cut.at(part, name.len + 1)..part.len].clone()) }
+        at = end + 1
+    }
+    .None
+}
+
+/// Cookies cross ports, so a cookie only counts on requests from this server's own pages and T3's desktop app.
+priv fn own_origin(req: t3.server.Request) -> bool needs { t3.core.Cfg } {
+    let origin = req.header("origin") ?? return true
+    if (req.header("sec-fetch-site") ?? "") == "same-origin" || trusted_origin(origin) { return true }
+    let at = origin.find("://") ?? return false
+    let host = std.text.ascii_lower_str(origin[t3.cut.at(origin, at + 3)..origin.len].clone())
+    host.len > 0 && (host == first(req.header("host")) || host == first(req.header("x-forwarded-host")))
+}
+
+/// The first entry of a comma-separated header, in lower case.
+priv fn first(value: Option<str>) -> str {
+    let v = value ?? return ""
+    std.text.ascii_lower_str(v[0..t3.cut.at(v, v.find(",") ?? v.len)].trim().clone())
+}
+
+/// The token after `scheme` in the `Authorization` header.
+pub fn bearer(req: t3.server.Request, scheme: str) -> Option<str> {
+    let header = req.header("authorization") ?? return .None
+    if header.len <= scheme.len || header.byte(scheme.len) != 32 || std.text.ascii_lower_str(header[0..t3.cut.at(header, scheme.len)].clone()) != scheme { return .None }
+    let token = header[t3.cut.at(header, scheme.len)..header.len].trim().clone()
+    if token.len > 0 { .Some(token) } else { .None }
+}
+
+/// The scheme and host the client used.
+pub fn origin_of(req: t3.server.Request) -> str {
+    let scheme = if (req.header("x-forwarded-proto") ?? "") == "https" { "https" } else { "http" }
+    let host = std.text.ascii_lower_str(req.header("host") ?? "localhost")
+    let default = if scheme == "https" { ":443" } else { ":80" }
+    if host.ends_with(default) { host = host[0..t3.cut.at(host, t3.cut.less(host.len, default.len))].clone() }
+    "$scheme://$host"
+}
+
+/// Checks a request's proof without spending it.
+pub fn proof_of(req: t3.server.Request, proof: str, thumbprint: Option<str>, token: Option<str>) -> t3.dpop.Proof needs { std.sys.Clock } fails { Denied } {
+    t3.dpop.check(proof, http.method_name(req.head.method), "${origin_of(req)}${http.path(req.raw.view_of(), req.head)}", thumbprint, token, t3.core.now_ms() / 1000)?
+}
+
+priv fn prove(req: t3.server.Request, proof: str, thumbprint: str, token: str) needs { t3.World } fails { Denied, std.sys.IoError } {
+    let p = proof_of(req, proof, .Some(thumbprint.clone()), .Some(token.clone()))?
+    t3.dpop.consume(t3.core.Cfg.get().state, p)?
+}
+
+/// The session behind a request: its cookie, its bearer token, or a DPoP token with its proof.
+pub fn authenticate(req: t3.server.Request) -> Verified needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
+    let cfg = t3.core.Cfg.get()
+    let dpop = bearer(req, "dpop")
+    let from_cookie = cookie(req, cookie_name(cfg))
+    if from_cookie is .None { from_cookie = dev_cookie(req) }
+    let token = from_cookie.clone() ?? bearer(req, "bearer") ?? dpop.clone() ?? ""
+    let legacy = false
+    if token.len == 0 && t3.hosts.loopback(cfg.host) is .None {
+        token = cookie(req, "t3_session") ?? ""
+        legacy = token.len > 0
+    }
+    if token.len == 0 { fail Denied { reason: "missing_credential" } }
+    if (legacy || from_cookie is .Some(_)) && !own_origin(req) { fail invalid() }
+    let v = verify(token)?
+    if v.subject == MCP_SUBJECT { fail invalid() }
+    if v.jkt is .Some(key) {
+        if (dpop ?? "") != token { fail unproved() }
+        prove(req, req.header("dpop") ?? "", key, token)?
+    } else if dpop is .Some(_) { fail unproved() }
+    if legacy { v.legacy = .Some(token) }
+    v
+}
+
+/// The session behind a socket upgrade (`rpc`) or a media URL (`media`): a `wsTicket` in the query,
+/// else as `authenticate`.
+pub fn authenticate_socket(req: t3.server.Request, audience: str) -> Verified needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
+    let given = t3.core.query(req.query, "wsTicket") ?? ""
+    if given.trim().len == 0 { return authenticate(req)? }
+    let v = verify_ticket(given)?
+    if v.subject == MCP_SUBJECT || (v.audience ?? audience) != audience { fail invalid() }
+    if v.jkt is .Some(key) {
+        // A browser's socket cannot set headers, so its proof is in the query.
+        let proof = req.header("dpop") ?? t3.core.query(req.query, "dpop") ?? ""
+        if proof.len == 0 { fail unproved() }
+        prove(req, proof, key, given)?
+    }
+    v
+}
+
+pub struct McpClient {
+    id: str,
+    label: str,
+    /// `read-only`, or the runtime mode its runs may not exceed.
+    access: str,
+    peer: bool,
+    /// When a peer's link ends, as an ISO time; "" for other clients.
+    link_expires: str,
+}
+
+/// The MCP client behind a request to `/mcp`. No other session is accepted there.
+pub fn authenticate_mcp(req: t3.server.Request) -> McpClient needs { t3.World } fails { t3.sqlite.SqlError, Denied } {
+    let v = verify(bearer(req, "bearer") ?? fail Denied { reason: "missing_credential" })?
+    if v.subject != MCP_SUBJECT || v.method != "bearer-access-token" { fail invalid() }
+    McpClient {
+        id: v.id.clone(), label: v.label.clone() ?? "MCP client",
+        access: if has(v.scopes, "orchestration:operate") { v.ceiling.clone() ?? "approval-required" } else { "read-only" },
+        peer: v.peer, link_expires: if v.peer { keep_link(v)? } else { "" },
+    }
+}

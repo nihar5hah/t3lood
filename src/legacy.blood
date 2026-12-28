@@ -1,0 +1,245 @@
+/// Shows the threads of T3 Code's first generation (V1) as today's: a line for the list before the server answers, and
+/// the messages in the background, or when somebody opens the thread. The original's `LegacyV1ThreadImporter.ts`.
+namespace t3.legacy
+
+priv const PREFIX: str = "migration:v1"
+priv const BATCH: u64 = 50
+/// Set while messages of some thread are still to be imported.
+priv const WAITING: str = "legacy:waiting"
+/// What clients are told about the import, when there is one.
+const STATUS: str = "legacy:status"
+
+priv const THREAD: str = """
+    select json_object('id', t.thread_id, 'project', t.project_id, 'title', t.title, 'model', t.model_selection_json, 'runtime', t.runtime_mode, 'mode', t.interaction_mode,
+      'branch', t.branch, 'worktree', t.worktree_path, 'createdAt', t.created_at, 'updatedAt', t.updated_at, 'archivedAt', t.archived_at, 'settledOverride', t.settled_override,
+      'settledAt', t.settled_at, 'unsettledAt', t.unsettled_at, 'snoozedUntil', t.snoozed_until, 'snoozedAt', t.snoozed_at, 'pinnedAt', t.pinned_at,
+      'autoSettleDisabledAt', t.auto_settle_disabled_at, 'pinOrderKey', t.pin_order_key, 'activeOrderKey', t.active_order_key, 'deletedAt', t.deleted_at,
+      'linked', t.linked_pull_request_json, 'own', t.branch_pull_request_json,
+      'pulls', (select json_group_array(json_object('host', pr.host, 'repository', pr.repository, 'number', pr.number, 'url', pr.url, 'source', pr.source, 'linkedAt', pr.linked_at,
+        'snapshot', json(pr.snapshot_json), 'stack', json(pr.stack_json))) from projection_thread_pull_requests pr where pr.thread_id = t.thread_id) || ''
+    """
+/// The threads without an event of today's.
+priv const NEW: str = """
+    from projection_threads t where not exists (select 1 from orchestration_events e indexed by orchestration_events_v2_created_threads_idx
+      where e.application_event_version = 2 and e.aggregate_kind = 'thread' and e.stream_id = t.thread_id and e.event_type = 'thread.created')
+    """
+/// What imports of earlier versions did not bring along yet.
+priv const LATER: [str; 9] = ["pinnedAt", "pinOrderKey", "snoozedUntil", "snoozedAt", "unsettledAt", "linkedPullRequest", "pullRequests", "branchPullRequest", "activeOrderKey"]
+priv const MESSAGE: str = """
+    select json_object('id', m.message_id, 'role', m.role, 'text', m.text, 'files', m.attachments_json, 'context', m.context_json, 'streaming', m.is_streaming, 'createdAt', m.created_at, 'updatedAt', m.updated_at,
+      'ordinal', (select count(*) from projection_thread_messages e where e.thread_id = m.thread_id and e.role in ('user', 'assistant') and (e.created_at, e.message_id) <= (m.created_at, m.message_id)))
+    from projection_thread_messages m where m.thread_id = ?1 and m.role in ('user', 'assistant')
+    """
+
+/// Before anything else looks at the threads: lists the V1 ones, and starts the import of their messages.
+pub fn start() needs { t3.World } {
+    try {
+        let n = t3.store.int(t3.store.Store.reader(), "select count(*) from (select t.thread_id $NEW union select thread_id from orchestration_v2_legacy_imports where transcript_imported_at is null)", [])?
+        if n > 0 { t3.memory.Memory.put(STATUS, std.bytes.of_str(status("running", n))) }
+        shells()?
+        if n > 0 { t3.memory.Memory.put(WAITING, []) }
+    } catch { t3.sqlite.SqlError { message, .. } => std.sys.Stdio.eprintln("threads of the first generation: $message") }
+    if t3.memory.Memory.get(WAITING) is .Some(_) { t3.jobs.Jobs.start("legacy.transcripts", "") }
+}
+
+priv fn status(s: str, n: i64) -> str { "{\"status\":\"$s\",\"totalThreadCount\":$n}" }
+
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    let _ = arg
+    if kind != "legacy.transcripts" { return false }
+    let failed = false
+    try {
+        for t in t3.orch.rows("select json_object('id', thread_id) from orchestration_v2_legacy_imports where transcript_imported_at is null order by shell_imported_at, thread_id", [])? {
+            let id = t.str("id")
+            ensure(id) catch { t3.sqlite.SqlError { message, .. } => {
+                failed = true
+                std.sys.Stdio.eprintln("thread $id of the first generation: $message")
+                t3.store.tx({ db => let _ = db.exec("update orchestration_v2_legacy_imports set last_error = 'Transcript hydration failed; retry on next open.' where thread_id = ?1", [.Text(id.clone())])? })?
+            } }
+        }
+    } catch { t3.sqlite.SqlError { message, .. } => { failed = true; std.sys.Stdio.eprintln("threads of the first generation: $message") } }
+    if !failed { let _ = t3.memory.Memory.remove(WAITING) }
+    if t3.memory.Memory.get(STATUS) is .Some(b) {
+        let done = status("complete", t3.js_bytes(b.view_of()).int("totalThreadCount"))
+        t3.memory.Memory.put(STATUS, std.bytes.of_str(done))
+        t3.hub.Hub.publish("lifecycle", 4, std.bytes.of_str(event(4, done)))
+    }
+    true
+}
+
+fn event(sequence: i64, payload: str) -> str { "{\"version\":1,\"sequence\":$sequence,\"type\":\"legacyThreadMigration\",\"payload\":$payload}" }
+
+/// Whoever asks with `text` for a V1 thread gets it whole.
+pub fn before(text: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for t in t3.orch.rows("select json_object('id', thread_id) from orchestration_v2_legacy_imports where transcript_imported_at is null and instr(?1, thread_id) > 0", [.Text(text.clone())])? { ensure(t.str("id"))? }
+}
+pub fn waiting() -> bool needs { t3.memory.Memory } { t3.memory.Memory.get(WAITING) is .Some(_) }
+
+priv fn event_of(kind: str, thread: str, id: str, at: str, payload: t3.V) -> t3.events.Event {
+    t3.events.Event { kind: kind.clone(), thread: thread.clone(), id: "$PREFIX:$id", at: at.clone(), payload: payload.bytes(),
+        instance: if kind.starts_with("thread.") { Option.Some(payload.str("providerInstanceId")) } else { .None } }
+}
+
+priv fn shells() needs { t3.World } fails { t3.sqlite.SqlError } {
+    let now = t3.core.now_iso()
+    let lacks = ""
+    for k in LATER { lacks = "$lacks${if lacks == "" { "" } else { " or " }}json_type(p.payload_json, '$$.$k') is null" }
+    for t in t3.orch.rows("$THREAD, 'now', json(p.payload_json)) from orchestration_v2_legacy_imports i not indexed cross join orchestration_v2_projection_threads p on p.thread_id = i.thread_id cross join projection_threads t on t.thread_id = i.thread_id where $lacks order by t.created_at, t.thread_id", [])? {
+        let id = t.str("id")
+        let n = repaired(t.get("now"), thread(t, now))
+        let _ = t3.events.commit(t3.events.Commit { thread: id.clone(), events: [event_of("thread.metadata-updated", id, "thread:$id:metadata-repair:${t3.core.uuid()}", now, n)] }, { _ => })?
+    }
+    for t in t3.orch.rows("$THREAD) $NEW order by t.created_at, t.thread_id", [])? {
+        let id = t.str("id")
+        let n = thread(t, now)
+        let shown = t3.orch.rows("$MESSAGE and m.role = 'user' order by m.created_at desc, m.message_id desc limit 1", [.Text(id.clone())])?
+        for m in t3.orch.rows("$MESSAGE order by m.created_at desc, m.message_id desc limit 1", [.Text(id.clone())])? { if shown.len() == 0 || shown[0].str("id") != m.str("id") { shown.push(m.clone()) } }
+        let events: Vec<t3.events.Event> = [event_of("thread.created", id, "thread:$id:created", n.str("createdAt"), n)]
+        for m in shown { said(mut events, id, m, now) }
+        events.push(event_of("thread.metadata-updated", id, "thread:$id:shell", n.str("updatedAt"), n))
+        let noted: Vec<t3.sqlite.Val> = [.Text(id.clone()), .Text(t.str("updatedAt")), .Text(now.clone()), .Int(shown.len().to_i64())]
+        let _ = t3.events.commit(t3.events.Commit { thread: id.clone(), events }, { db =>
+            place(db, id, shown)?
+            let _ = db.exec("insert into orchestration_v2_legacy_imports (thread_id, source_updated_at, shell_imported_at, imported_message_count) values (?1, ?2, ?3, ?4) on conflict (thread_id) do nothing", noted)?
+        })?
+    }
+}
+
+/// Keeps the messages' places in the thread, whichever of them are imported first.
+priv fn place(db: t3.sqlite.Db, thread: str, messages: Vec<t3.V>) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    for m in messages {
+        let _ = db.exec("insert into orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) values (?1, ?2, ?3) on conflict (thread_id, turn_item_id) do nothing",
+            [.Text(thread.clone()), .Text("$PREFIX:turn-item:${m.str("id")}"), .Int(m.int("ordinal"))])?
+    }
+}
+
+/// Imports the messages of one thread, unless that is done.
+priv fn ensure(id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let held = t3.orch.hold(["legacy:$id"])
+    defer t3.orch.release(held)
+    if t3.store.int(t3.store.Store.reader(), "select count(*) from orchestration_v2_legacy_imports where thread_id = ?1 and transcript_imported_at is null", [.Text(id.clone())])? == 0 { return }
+    let now = t3.core.now_iso()
+    let at = ""
+    let last = ""
+    // ponytail: the count behind each `ordinal` makes this quadratic in the thread's messages; count along when one of 100,000 is slow.
+    while true {
+        let part = t3.orch.rows("$MESSAGE and not exists (select 1 from orchestration_v2_projection_turn_items i where i.turn_item_id = '$PREFIX:turn-item:' || m.message_id and i.thread_id = m.thread_id) and (m.created_at, m.message_id) > (?2, ?3) order by m.created_at, m.message_id limit $BATCH", [.Text(id.clone()), .Text(at), .Text(last)])?
+        if part.len() == 0 { break }
+        at = part[part.len() - 1].str("createdAt")
+        last = part[part.len() - 1].str("id")
+        let events: Vec<t3.events.Event> = []
+        for m in part { said(mut events, id, m, now) }
+        let _ = t3.events.commit(t3.events.Commit { thread: id.clone(), events }, { db => place(db, id, part)? })?
+    }
+    t3.store.tx({ db => let _ = db.exec("update orchestration_v2_legacy_imports set transcript_imported_at = ?2, last_error = null, imported_message_count = (select count(*) from projection_thread_messages where thread_id = ?1 and role in ('user', 'assistant')) where thread_id = ?1", [.Text(id.clone()), .Text(t3.core.now_iso())])? })?
+}
+
+/// The time in `key`, or `other` when it cannot be read.
+priv fn time(v: t3.V, key: str, other: str) -> str { if t3.store_settled.time(v.str(key)) is .Some(ms) { t3.core.iso(ms) } else { other.clone() } }
+
+/// What the text in `key` holds, when that is a `ty`.
+priv fn held(v: t3.V, key: str, ty: str) -> t3.V {
+    let r: Option<std.json.Value> = try t3.shape.decode(ty, t3.js(v.str(key)).raw)
+    t3.V { raw: r ?? .Null }
+}
+
+/// A thread as today's, from its V1 row.
+priv fn thread(t: t3.V, now: str) -> t3.V {
+    let created = time(t, "createdAt", time(t, "updatedAt", now))
+    let updated = time(t, "updatedAt", created)
+    let model = held(t, "model", "model")
+    if model.is_null() { model = t3.js("{\"instanceId\":\"codex\",\"model\":\"gpt-6.3-astra\"}") }
+    let links = held(t, "pulls", "[(host:n,repository:n,number:#1..,url:n,source:csource,linkedAt:s,snapshot:csnapshot|null,stack:cstack|null)]")
+    if links.is_null() { links = t3.js("[]") }
+    let n = t3.js("{\"createdBy\":\"system\",\"creationSource\":\"server\"}")
+    n.sets("id", t.str("id"))
+    n.sets("projectId", t.str("project"))
+    n.sets("title", if t3.shape.trim(t.str("title")) == "" { "Untitled thread" } else { t.str("title") })
+    n.set("providerInstanceId", model.get("instanceId"))
+    n.set("modelSelection", model)
+    n.sets("runtimeMode", if t3.shape.fits("runtime", t.get("runtime").raw) { t.str("runtime") } else { "full-access" })
+    n.sets("interactionMode", if t.str("mode") == "plan" { "plan" } else { "default" })
+    n.setq("branch", t3.shape.trim(t.str("branch")))
+    n.setq("worktreePath", t3.shape.trim(t.str("worktree")))
+    n.set("linkedPullRequest", held(t, "linked", "cpull"))
+    let old = t3.links.of(n)
+    if old.len() > 0 {
+        let known = false
+        for i in 0..links.len() { if t3.links.key(links.item(i)) == t3.links.key(old.item(0)) { known = true } }
+        if !known { links.push(old.item(0)) }
+    }
+    n.set("pullRequests", links)
+    n.set("branchPullRequest", held(t, "own", "cpull"))
+    n.setn("activeProviderThreadId")
+    n.sets("historyOrigin", "v1_import")
+    let line = t3.js("{\"parentThreadId\":null,\"relationshipToParent\":null}")
+    line.sets("rootThreadId", t.str("id"))
+    n.set("lineage", line)
+    n.setn("forkedFrom")
+    n.sets("createdAt", created)
+    n.sets("updatedAt", updated)
+    for k in ["archivedAt", "settledOverride", "settledAt", "unsettledAt", "snoozedUntil", "snoozedAt", "pinnedAt", "autoSettleDisabledAt", "pinOrderKey", "activeOrderKey", "lastVisitedAt", "deletedAt"] {
+        n.setq(k, match k {
+            "settledOverride" => if t.str(k) == "settled" || t.str(k) == "active" { t.str(k) } else { "" }
+            "pinOrderKey" | "activeOrderKey" => t3.shape.trim(t.str(k))
+            // A mark that cannot be read stays a mark.
+            _ => if t.has(k) { time(t, k, updated) } else { "" }
+        })
+    }
+    n
+}
+
+/// `now` with what its import left out.
+priv fn repaired(now: t3.V, old: t3.V) -> t3.V {
+    let n = now.clone()
+    for k in ["pinnedAt", "autoSettleDisabledAt", "pinOrderKey", "snoozedUntil", "snoozedAt", "unsettledAt", "linkedPullRequest", "branchPullRequest", "activeOrderKey"] { if !n.defined(k) { n.set(k, old.get(k)) } }
+    if !n.defined("pullRequests") { n.set("pullRequests", if now.defined("linkedPullRequest") && !now.has("linkedPullRequest") { t3.js("[]") } else if old.get("pullRequests").len() > 0 { old.get("pullRequests") } else { t3.links.of(n) }) }
+    n
+}
+
+/// The two events of one message: itself, and its place in the history.
+priv fn said(mut out: Vec<t3.events.Event>, thread: str, m: t3.V, now: str) {
+    let id = m.str("id")
+    let user = m.str("role") == "user"
+    let created = time(m, "createdAt", time(m, "updatedAt", now))
+    let updated = time(m, "updatedAt", created)
+    let files = held(m, "files", "[cfile]")
+    if files.is_null() { files = t3.js("[]") }
+    let context = held(m, "context", "ccontext")
+    let by = "\"createdBy\":\"${if user { "user" } else { "agent" }}\",\"creationSource\":\"server\""
+    let a = t3.js("{$by,\"id\":${t3.q(id)},\"threadId\":${t3.q(thread)},\"runId\":null,\"nodeId\":null,\"role\":\"${m.str("role")}\"}")
+    a.set("text", m.get("text"))
+    if !context.is_null() { a.set("context", context) }
+    a.set("attachments", files)
+    a.setb("streaming", false)
+    a.sets("createdAt", created)
+    a.sets("updatedAt", updated)
+    out.push(event_of("message.updated", thread, "message:$id", updated, a))
+    let b = t3.js("{\"id\":${t3.q("$PREFIX:turn-item:$id")},\"threadId\":${t3.q(thread)},\"runId\":null,\"nodeId\":null,\"providerThreadId\":null,\"providerTurnId\":null,\"nativeItemRef\":null,\"parentItemId\":null,\"ordinal\":${m.int("ordinal")},\"status\":\"${if m.int("streaming") == 1 { "interrupted" } else { "completed" }}\",\"title\":null,\"startedAt\":\"$created\",\"completedAt\":\"$updated\",\"updatedAt\":\"$updated\"${if user { ",$by" } else { "" }},\"type\":\"${if user { "user_message" } else { "assistant_message" }}\",\"messageId\":${t3.q(id)}${if user { ",\"inputIntent\":\"turn_start\"" } else { "" }}}")
+    b.set("text", m.get("text"))
+    if !context.is_null() { b.set("context", context) }
+    if user { b.set("attachments", files) } else { b.setb("streaming", false) }
+    out.push(event_of("turn-item.updated", thread, "turn-item:$id", updated, b))
+}
+
+test "legacy: a V1 thread becomes one of today's" {
+    let pulls = r#"[{"host":"github.com","repository":"a/b","number":7,"url":"https://github.com/A/b/pull/7","source":"agent","linkedAt":"2026-01-01T00:00:00.000Z","snapshot":{"state":"open","title":"t","headBranch":"x","baseBranch":"main","isDraft":false,"updatedAt":null,"syncedAt":"2026-01-01T00:00:00.000Z"},"stack":null}]"#
+    let row = t3.js(r#"{"id":"t","project":"p","title":"  ","model":"{oops","runtime":"odd","mode":"plan","branch":" b ","worktree":" ","createdAt":"never","updatedAt":"2026-01-02 03:04:05","archivedAt":"once","settledOverride":"maybe","pinOrderKey":" a0 ","linked":"{\"projectId\":\"p\",\"repository\":\"A/b\",\"number\":7,\"url\":\"https://github.com/A/b/pull/7\"}"}"#)
+    row.sets("pulls", pulls)
+    let n = thread(row, "2027-01-01T00:00:00.000Z")
+    assert n.str("title") == "Untitled thread" && n.str("modelSelection.instanceId") == "codex" && n.str("runtimeMode") == "full-access" && n.str("interactionMode") == "plan"
+    assert n.str("branch") == "b" && !n.has("worktreePath") && n.defined("worktreePath") && n.str("pinOrderKey") == "a0" && !n.has("settledOverride")
+    // Times that cannot be read take another's, and a mark stays a mark.
+    assert n.str("createdAt") == "2026-01-02T03:04:05.000Z" && n.str("archivedAt") == n.str("updatedAt") && !n.has("deletedAt")
+    // The one link of old is in the list already.
+    assert n.get("pullRequests").json() == pulls
+    let now = t3.js(r#"{"id":"t","linkedPullRequest":null,"pinnedAt":"x"}"#)
+    let fixed = repaired(now, n)
+    assert fixed.get("pullRequests").json() == "[]" && fixed.str("pinnedAt") == "x" && fixed.str("pinOrderKey") == "a0"
+    now.del("linkedPullRequest")
+    assert repaired(now, n).get("pullRequests").len() == 1
+    let out: Vec<t3.events.Event> = []
+    said(mut out, "t", t3.js(r#"{"id":"m","role":"user","text":"hi","files":"{no","context":null,"streaming":1,"createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"","ordinal":3}"#), "")
+    let item = t3.js_bytes(out[1].payload.view_of())
+    assert out[0].id == "migration:v1:message:m" && item.str("status") == "interrupted" && item.int("ordinal") == 3 && item.get("attachments").json() == "[]" && out[1].at == "2026-01-01T00:00:00.000Z"
+}

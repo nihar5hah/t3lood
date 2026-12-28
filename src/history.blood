@@ -1,0 +1,604 @@
+/// A terminal's scrollback: what is kept, cut at safe places, and which control sequences stay out.
+/// Works on UTF-8 bytes; the reader hands over whole characters only.
+namespace t3.history
+
+pub const LINES: u64 = 5000
+pub const BYTES: u64 = 8 * 1024 * 1024
+/// What a client keeps, and the longest unfinished sequence worth holding.
+pub const CLIENT_BYTES: u64 = 512 * 1024
+priv const SNAPSHOT_SEQUENCE: u64 = 4096
+
+priv const ESC: u8 = 0x1b
+pub const GROUND: u32 = 0
+priv const ESCAPE: u32 = 1
+priv const INTERMEDIATE: u32 = 2
+priv const CSI: u32 = 3
+priv const DCS: u32 = 4
+priv const SOS: u32 = 5
+priv const OSC: u32 = 6
+
+/// The terminal parser's next state. Outside ground and OSC it reads bytes one at a time, so a
+/// continuation byte in 0x80-0x9F acts as a C1 control.
+priv fn step(state: u32, c: u8) -> u32 {
+    if c == ESC { return ESCAPE }
+    if state == GROUND || c == 0x18 || c == 0x1a { return GROUND }
+    if c < 0x80 {
+        return match state {
+            1 => {
+                if c < 0x20 || c == 0x7f { ESCAPE }
+                else if c < 0x30 { INTERMEDIATE }
+                else if c == 0x5b { CSI }
+                else if c == 0x5d { OSC }
+                else if c == 0x50 { DCS }
+                else if c == 0x58 || c == 0x5e || c == 0x5f { SOS }
+                else { GROUND }
+            }
+            2 => if c >= 0x30 && c != 0x7f { GROUND } else { state }
+            3 => if c >= 0x40 && c != 0x7f { GROUND } else { state }
+            6 => if c == 0x07 { GROUND } else { state }
+            _ => state
+        }
+    }
+    if state == OSC || c >= 0xa0 { return state }
+    if c == 0x9d { OSC } else if c == 0x90 { DCS } else if c == 0x9b { CSI } else if c == 0x98 || c >= 0x9e { SOS } else { GROUND }
+}
+
+/// The parser state after `text`, for a terminal that entered it in `state`.
+pub fn after(state: u32, text: [u8]) -> u32 {
+    let s = state
+    let i: u64 = 0
+    if std.bytes.rfind_byte(text, ESC) is .Some(at) { s = ESCAPE; i = at + 1 }
+    while i < text.len && s != GROUND { s = step(s, text[i]); i += 1 }
+    s
+}
+
+priv struct Rest {
+    state: u32,
+    end: u64,
+    /// What replays the controls that ran inside the skipped part.
+    control: str,
+    /// Bytes of the last character left over after it ended the sequence; each shows as U+FFFD.
+    stray: u64,
+}
+
+/// Skips the rest of a sequence entered in `state`, up to `limit`.
+priv fn skip(state: u32, d: [u8], limit: u64) -> Rest {
+    let r = Rest { state, end: 0, control: "", stray: 0 }
+    let ran = std.bytes.Bytes.new()
+    while r.state != GROUND && r.end < limit {
+        let c = d[r.end]
+        if r.state == CSI && c < 0x10 { ran.push_byte(c) }
+        let was = r.state
+        r.state = step(was, c)
+        r.end += 1
+        if r.state == GROUND && c >= 0x80 {
+            if c == 0x84 || c == 0x85 || c == 0x88 || c == 0x8d { ran.push_byte(ESC); ran.push_byte(c - 0x40) }
+            while r.end < d.len && d[r.end] & 0xc0 == 0x80 { r.end += 1; r.stray += 1 }
+        }
+    }
+    r.control = std.text.from_utf8_lossy(ran.view_of())
+    r
+}
+
+/// The last `most` bytes a client keeps, starting outside any sequence the cut went through.
+pub fn retained(d: [u8], most: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if most == 0 { return out }
+    if d.len <= most { out.push_bytes(d); return out }
+    let from = d.len - most
+    while from < d.len && d[from] & 0xc0 == 0x80 { from += 1 }
+    let state = after(GROUND, d[0..from])
+    let kept = d[from..d.len]
+    if state == GROUND { out.push_bytes(kept); return out }
+    let esc = find(kept, ESC, 0) ?? kept.len
+    let r = skip(state, kept, esc)
+    let tail = if r.state != GROUND && r.end + 1 < kept.len && kept[r.end + 1] == 0x5c { r.end + 2 } else { r.end }
+    out.push_str(r.control)
+    let room = (most.to_i64() - (kept.len - tail).to_i64() - r.control.len.to_i64()) / 3
+    for i in 0..r.stray { if i.to_i64() < room { out.push_str("\u{fffd}") } }
+    out.push_bytes(kept[tail..kept.len])
+    out
+}
+
+priv fn find(d: [u8], c: u8, from: u64) -> Option<u64> {
+    for i in from..d.len { if d[i] == c { return .Some(i) } }
+    .None
+}
+
+/// A sequence the terminal is still inside. `over` means it outgrew its limit: only its introducer is held.
+pub struct Held {
+    text: std.bytes.Bytes,
+    over: bool = false,
+    /// The whole queries `sanitize` left out of history; the caller takes them.
+    asked: std.bytes.Bytes,
+}
+
+pub fn Held.none() -> Held { Held { text: std.bytes.Bytes.new(), asked: std.bytes.Bytes.new() } }
+
+/// The sequence to replay after a snapshot, so the client does not print the rest of it as text.
+pub fn Held.replay(h: Held) -> str {
+    let d = h.text.view_of()
+    if h.over || d.len <= SNAPSHOT_SEQUENCE { return std.text.from_utf8_lossy(d) }
+    let tail = d[d.len - 1] == ESC
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(d[0..2])
+    if d[1] == 0x5b {
+        // Controls run as they arrive; parameters only matter at the end.
+        let params = std.bytes.Bytes.new()
+        let controls = std.bytes.Bytes.new()
+        for i in 2..(if tail { d.len - 1 } else { d.len }) {
+            let c = d[i]
+            if c >= 0x20 && c <= 0x3f { params.push_byte(c) }
+            if c >= 1 && c <= 0x0f && !(c == 13 && controls.len() > 0 && controls.byte(controls.len() - 1) == 13) { controls.push_byte(c) }
+        }
+        let room = SNAPSHOT_SEQUENCE - 2 - (if tail { 1u64 } else { 0 })
+        if params.len() > room { params.clear() }
+        room -= params.len()
+        out.push_bytes(params.view_of())
+        out.push_bytes(controls.view_of()[(if controls.len() > room { controls.len() - room } else { 0 })..controls.len()])
+    }
+    if tail { out.push_byte(ESC) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The history a snapshot carries, and the parser state of a prefix it leaves out (0 for none).
+pub fn Held.snapshot(h: Held, past: [u8], states: bool) -> (std.bytes.Bytes, u32) {
+    let b = std.bytes.Bytes.with_capacity(past.len + h.text.len())
+    b.push_bytes(past)
+    let d = h.text.view_of()
+    if !states || (!h.over && (d.len <= SNAPSHOT_SEQUENCE || d[1] == 0x5b)) {
+        b.push_str(h.replay())
+        return (b, 0)
+    }
+    if after(GROUND, past) != GROUND { b.push_str("\x1b\\") }
+    (b, after(GROUND, d))
+}
+
+/// What a client bounded to `most` bytes gets of a snapshot.
+pub fn bounded(past: [u8], state: u32, most: u64) -> (std.bytes.Bytes, u32) {
+    let kept = retained(past, most)
+    if state != 0 { return (kept, state) }
+    let from = std.bytes.rfind_byte(past, ESC) ?? return (kept, 0)
+    if std.bytes.rfind_byte(kept.view_of(), ESC) is .Some(_) { return (kept, 0) }
+    (kept, after(GROUND, past[from..past.len]))
+}
+
+/// Controls a CSI ran while it was read; they survive when the CSI itself is left out.
+priv fn executed(d: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in d { if c < 0x10 { b.push_byte(c) } }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn only(s: str, from: u64, to: u64, allowed: str) -> bool {
+    for i in from..to { if !(s.byte(i) >= 48 && s.byte(i) <= 57) && !t3.core.among(s.byte(i), allowed) { return false } }
+    true
+}
+
+/// Queries and replies: replaying them would make the client answer again.
+priv fn strips_csi(d: [u8], last: u8) -> bool {
+    let kept = std.bytes.Bytes.new()
+    for c in d { if c >= 0x20 && c <= 0x7e { kept.push_byte(c) } }
+    let s = std.text.from_utf8_lossy(kept.view_of())
+    match last {
+        0x6e => true
+        0x52 => only(s, 0, s.len, ";?")
+        0x63 => only(s, 0, s.len, ">=;?")
+        0x70 | 0x79 => s.ends_with("$") && only(s, 0, s.len - 1, ";?")
+        0x71 => s.starts_with(">") && only(s, 1, s.len, ";")
+        0x75 => s.starts_with("?")
+        _ => false
+    }
+}
+
+priv fn strips_dcs(s: str) -> bool {
+    let i: u64 = if s.starts_with("0") || s.starts_with("1") { 1 } else { 0 }
+    s.len > i + 1 && (s.byte(i) == 36 || s.byte(i) == 43) && (s.byte(i + 1) == 113 || s.byte(i + 1) == 114)
+}
+
+/// Colour queries and full `rgb:` reports; a lone shorter `rgb:` value sets a colour and stays.
+priv fn strips_osc(s: str) -> bool {
+    if !(s.starts_with("10;") || s.starts_with("11;") || s.starts_with("12;")) { return false }
+    let rest = s[t3.cut.at(s, 3)..s.len].clone()
+    if rest.starts_with("?") { return true }
+    if !rest.starts_with("rgb:") { return false }
+    let parts = std.text.split(rest[t3.cut.at(rest, 4)..rest.len].clone(), "/")
+    if parts.len() != 3 { return true }
+    let long = true
+    for p in parts {
+        if p.len == 0 || p.len > 4 { return true }
+        for i in 0..p.len { if !hex(p.byte(i)) { return true } }
+        if p.len != 4 { long = false }
+    }
+    long
+}
+
+priv fn hex(c: u8) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) }
+
+/// An OSC 4 whose every colour is `?` asks for the palette and sets nothing.
+priv fn asks_palette(d: [u8]) -> bool {
+    let kept = std.bytes.Bytes.new()
+    for c in d { if c >= 0x20 { kept.push_byte(c) } }
+    let fields: Vec<str> = []
+    for f in std.text.split(std.text.from_utf8_lossy(kept.view_of()), ";") { if f.len > 0 { fields.push(f.clone()) } }
+    if fields.len() < 3 || fields[0] != "4" { return false }
+    for i in 1..fields.len() { if i % 2 == 0 && fields[i] != "?" { return false } }
+    true
+}
+
+/// What a character does inside a sequence, read as bytes.
+priv struct C1 {
+    /// The sequence it starts, "" when it returns to ground.
+    next: str,
+    query: bool,
+    /// What replays its visible effect from ground.
+    safe: str,
+}
+
+priv fn c1(d: [u8]) -> Option<C1> {
+    let next: Option<str> = .None
+    let query = false
+    let safe = ""
+    for i in 1..d.len {
+        let c = d[i]
+        let now = next ?? "-"
+        if now == "" { safe = "$safe\u{fffd}" }
+        else if now.starts_with("\x1b]") { next = .Some("$now\u{fffd}") }
+        else if c == 0x9b { next = .Some("\x1b[") }
+        else if c == 0x9d { next = .Some("\x1b]") }
+        else if c == 0x90 { next = .Some("\x1bP") }
+        else if c == 0x98 || c == 0x9e || c == 0x9f { next = .Some("\x1b_") }
+        else if c < 0xa0 {
+            next = .Some("")
+            query = c == 0x9a
+            safe = if query || c == 0x9c { "" } else { "\x1b${std.text.from_utf8_lossy([c - 0x40])}" }
+        }
+    }
+    if next is .Some(n) { .Some(C1 { next: n.clone(), query, safe }) } else { .None }
+}
+
+priv fn width(c: u8) -> u64 { if c < 0xc0 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 } }
+
+priv fn char_end(d: [u8], i: u64) -> u64 { let e = i + width(d[i]); if e > d.len { d.len } else { e } }
+
+priv struct End {
+    end: u64,
+    /// Where the C1 character that ended the string starts.
+    at: u64,
+    c1: Option<C1>,
+}
+
+/// Where a string ends. BEL ends only OSC; a C1 byte in a character ends the others.
+priv fn string_end(d: [u8], from: u64, osc: bool) -> Option<End> {
+    let i = from
+    while i < d.len {
+        let c = d[i]
+        if (osc && c == 7) || c == 0x18 || c == 0x1a { return .Some(End { end: i + 1, at: i, c1: .None }) }
+        if c == ESC {
+            if i + 1 >= d.len { return .None }
+            return .Some(End { end: if d[i + 1] == 0x5c { i + 2 } else { i }, at: i, c1: .None })
+        }
+        if c >= 0x80 && !osc {
+            let e = char_end(d, i)
+            if c1(d[i..e]) is .Some(x) { return .Some(End { end: e, at: i, c1: .Some(C1 { next: x.next.clone(), query: x.query, safe: x.safe.clone() }) }) }
+            i = e
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whether every sequence in `d` is a whole CSI that history keeps, as in plain coloured output.
+priv fn plain(d: [u8]) -> bool {
+    let i: u64 = 0
+    while i < d.len {
+        if d[i] != ESC { i += 1; continue }
+        if i + 1 >= d.len || d[i + 1] != 0x5b { return false }
+        i += 2
+        while i < d.len && d[i] >= 0x20 && d[i] <= 0x3f { i += 1 }
+        if i >= d.len || d[i] < 0x40 || d[i] > 0x7e { return false }
+        match d[i] { 0x6e | 0x52 | 0x63 | 0x70 | 0x79 | 0x71 | 0x75 => return false, _ => {} }
+        i += 1
+    }
+    true
+}
+
+priv fn is_string(c: u8) -> bool { c == 0x5d || c == 0x50 || c == 0x5e || c == 0x5f }
+
+priv fn whole(d: [u8]) -> bool {
+    if d.len == 0 { return false }
+    let c = d[d.len - 1]
+    c == 7 || c == 0x18 || c == 0x1a || (c == 0x5c && d.len > 1 && d[d.len - 2] == ESC)
+}
+
+/// Appends to `out` what history keeps of `d`, holding back a sequence that has not ended yet.
+pub fn sanitize(mut held: Held, d: [u8], mut out: std.bytes.Bytes) {
+    if held.text.len() == 0 && plain(d) { out.push_bytes(d); return }
+    let was = held.text.len()
+    let over = held.over
+    held.text.push_bytes(d)
+    // A string that goes on past this piece is held without looking at all of it again.
+    if !over && was > 1 && is_string(held.text.byte(1)) && held.text.len() <= CLIENT_BYTES {
+        if string_end(held.text.view_of(), was - 1, held.text.byte(1) == 0x5d) is .None { return }
+    }
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(held.text.view_of())
+    held.text.clear()
+    held.over = false
+    let v = input.view_of()
+    let resume = if was > 0 { was - 1 } else { 0 }
+    let kept: u64 = 0
+    let i: u64 = 0
+    // The ESC form of a sequence a C1 character began at `i`.
+    let prefix = ""
+    while i < v.len {
+        if prefix.len == 0 && v[i] != ESC {
+            i += 1
+            while i < v.len && v[i] != ESC { i += 1 }
+            continue
+        }
+        let intro = prefix.clone()
+        prefix = ""
+        let big = over && i == 0
+        let start = if intro.len > 0 { i } else { i + 2 }
+        if intro.len == 0 && i + 1 >= v.len {
+            out.push_bytes(v[kept..i])
+            held.text.push_bytes(v[i..v.len])
+            return
+        }
+        let kind = if intro.len > 0 { intro.byte(1) } else { v[i + 1] }
+        if kind == 0x5b {
+            let k = if i == 0 && resume > start { resume } else { start }
+            let done = false
+            while k < v.len {
+                let c = v[k]
+                let cancelled = c == 0x18 || c == 0x1a
+                if cancelled || (c >= 0x40 && c <= 0x7e) {
+                    let strip = big || (!cancelled && strips_csi(v[start..k], c))
+                    if strip || intro.len > 0 {
+                        out.push_bytes(v[kept..i])
+                        if strip && !big { held.asked.push_str(intro); for c in v[i..k + 1] { if c > 15 { held.asked.push_byte(c) } } }
+                        if strip { out.push_str(executed(v[start..k])) } else { out.push_str(intro); out.push_bytes(v[i..k + 1]) }
+                        kept = k + 1
+                    }
+                    i = k + 1
+                    done = true
+                    break
+                }
+                if c >= 0x80 {
+                    let e = char_end(v, k)
+                    if c1(v[k..e]) is .Some(x) {
+                        if !big && x.next.len == 0 && !x.query {
+                            if intro.len > 0 { out.push_bytes(v[kept..i]); out.push_str(intro); out.push_bytes(v[i..e]); kept = e }
+                        } else {
+                            out.push_bytes(v[kept..i])
+                            out.push_str(executed(v[start..k]))
+                            out.push_str(x.safe)
+                            kept = e
+                        }
+                        prefix = x.next.clone()
+                        i = e
+                        done = true
+                        break
+                    }
+                    k = e
+                    continue
+                }
+                if c == ESC {
+                    out.push_bytes(v[kept..i])
+                    out.push_str(executed(v[start..k]))
+                    kept = k
+                    i = k
+                    done = true
+                    break
+                }
+                k += 1
+            }
+            if done { continue }
+            if big || intro.len + v.len - i > CLIENT_BYTES {
+                out.push_bytes(v[kept..i])
+                if !big { out.push_str("\x1b\\") }
+                out.push_str(executed(v[start..v.len]))
+                held.text.push_str("\x1b[")
+                held.over = true
+                return
+            }
+            out.push_bytes(v[kept..i])
+            held.text.push_str(intro)
+            held.text.push_bytes(v[i..v.len])
+            return
+        }
+        if is_string(kind) {
+            let osc = kind == 0x5d
+            let found = string_end(v, if resume > start { resume } else { start }, osc) ?? {
+                let ends = v[v.len - 1] == ESC
+                out.push_bytes(v[kept..i])
+                if big || intro.len + v.len - i > CLIENT_BYTES {
+                    if !big { out.push_str("\x1b\\") }
+                    held.text.push_byte(ESC)
+                    held.text.push_byte(kind)
+                    if ends && v.len - i > 1 { held.text.push_byte(ESC) }
+                    held.over = true
+                    return
+                }
+                held.text.push_str(intro)
+                held.text.push_bytes(v[i..v.len])
+                return
+            }
+            let body = std.bytes.Bytes.new()
+            if intro.len > 2 { body.push_str(intro[t3.cut.at(intro, 2)..intro.len]) }
+            let stop = if found.c1 is .Some(_) { found.at } else { found.end }
+            body.push_bytes(v[start..(if stop < start { start } else { stop })])
+            let b = body.len()
+            if b >= 2 && body.byte(b - 2) == ESC && body.byte(b - 1) == 0x5c { body.truncate(b - 2) }
+            else if b >= 1 && body.byte(b - 1) == 7 { body.truncate(b - 1) }
+            else if b >= 2 && body.byte(b - 2) == 0xc2 && body.byte(b - 1) == 0x9c { body.truncate(b - 2) }
+            if !big && osc && asks_palette(body.view_of()) && whole(v[i..found.end]) {
+                out.push_bytes(v[kept..i])
+                out.push_str("\x1b\\")
+                held.asked.push_str(intro)
+                held.asked.push_bytes(v[i..found.end])
+                kept = found.end
+                i = found.end
+                continue
+            }
+            let content = std.text.from_utf8_lossy(body.view_of())
+            let strip = big || (osc && strips_osc(content)) || (kind == 0x50 && strips_dcs(content))
+            match found.c1 {
+                .Some(x) => {
+                    if strip || x.next.len > 0 || x.query {
+                        out.push_bytes(v[kept..i])
+                        if !strip { out.push_str(intro); out.push_bytes(v[i..found.at]); out.push_str("\u{9c}") }
+                        out.push_str(x.safe)
+                        kept = found.end
+                        prefix = x.next.clone()
+                    } else if intro.len > 0 {
+                        out.push_bytes(v[kept..i]); out.push_str(intro); out.push_bytes(v[i..found.end])
+                        kept = found.end
+                    }
+                }
+                .None => {
+                    if strip || intro.len > 0 {
+                        out.push_bytes(v[kept..i])
+                        if !strip { out.push_str(intro); out.push_bytes(v[i..found.end]) }
+                        // A colour setter would repaint the viewer.
+                        else if !big && (kind == 0x50 || content.contains("?")) && whole(v[i..found.end]) { held.asked.push_str(intro); held.asked.push_bytes(v[i..found.end]) }
+                        kept = found.end
+                    }
+                }
+            }
+            i = found.end
+            continue
+        }
+        let k = i + 1
+        while k < v.len && v[k] >= 0x20 && v[k] <= 0x2f { k += 1 }
+        if k >= v.len {
+            out.push_bytes(v[kept..i])
+            held.text.push_bytes(v[i..(if i + 5 < v.len { i + 5 } else { v.len })])
+            return
+        }
+        let e = if v[k] == ESC { k } else if v[k] >= 0x30 && v[k] <= 0x7e { k + 1 } else { i + 2 }
+        // DECID, the old way to ask what the terminal is.
+        if kind == 0x5a { held.asked.push_bytes(v[i..e]); out.push_bytes(v[kept..i]); kept = e }
+        i = e
+    }
+    if kept < v.len { out.push_bytes(v[kept..v.len]) }
+    held.text.push_str(prefix)
+}
+
+/// Kept output, bounded by lines and bytes.
+pub struct History {
+    data: std.bytes.Bytes,
+    start: u64 = 0,
+    breaks: u64 = 0,
+    /// Bytes ever appended since the last clear.
+    appended: u64 = 0,
+    /// What the file on disk holds of it; `whole` asks for a full write.
+    saved: u64 = 0,
+    file: u64 = 0,
+    whole: bool = false,
+}
+
+pub fn History.new(text: [u8]) -> History {
+    let h = History { data: std.bytes.Bytes.new(), whole: true }
+    h.append(text)
+    h
+}
+
+pub fn History.view(h: History) -> [u8] { h.data.view_range(h.start, h.data.len()) }
+
+pub fn History.append(mut h: History, text: [u8]) {
+    if text.len == 0 { return }
+    h.data.push_bytes(text)
+    h.appended += text.len
+    h.breaks += std.bytes.count_byte(text, 10)
+    let from = h.start
+    let v = h.data.view_of()
+    let lines = h.breaks + (if v[v.len - 1] == 10 { 0u64 } else { 1 })
+    let drop = if lines > LINES { lines - LINES } else { 0 }
+    while drop > 0 { from = (find(v, 10, from) ?? v.len - 1) + 1; drop -= 1 }
+    if v.len - from > BYTES {
+        from = v.len - BYTES
+        while from < v.len && v[from] & 0xc0 == 0x80 { from += 1 }
+    }
+    if from == h.start { return }
+    // A cut inside a control sequence would replay the rest of it as text.
+    let state = after(GROUND, v[h.start..from])
+    while state != GROUND && from < v.len {
+        state = step(state, v[from])
+        from += 1
+        while state == GROUND && from < v.len && v[from] & 0xc0 == 0x80 { from += 1 }
+    }
+    h.breaks -= std.bytes.count_byte(v[h.start..from], 10)
+    h.start = from
+    if h.start > 1024 * 1024 && h.start * 2 > h.data.len() {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(h.data.view_range(h.start, h.data.len()))
+        h.data = rest
+        h.start = 0
+    }
+}
+
+pub fn History.clear(mut h: History) {
+    h.data.clear()
+    h.start = 0
+    h.breaks = 0
+    h.appended = 0
+    h.saved = 0
+    h.whole = true
+}
+
+pub fn History.dirty(h: History) -> bool { h.whole || h.saved != h.appended }
+
+/// The bytes to write, and whether they go at the end of the file. The file may grow to twice the
+/// limit before it is written afresh.
+pub fn History.unsaved(h: History) -> (std.bytes.Bytes, bool) {
+    let v = h.view()
+    let more = h.appended - h.saved
+    let b = std.bytes.Bytes.new()
+    let add = !h.whole && more <= v.len && h.file + more <= BYTES * 2
+    b.push_bytes(if add { v[v.len - more..v.len] } else { v })
+    (b, add)
+}
+
+/// Records that `n` bytes of `unsaved` reached the disk.
+pub fn History.wrote(mut h: History, n: u64, added: bool) {
+    h.file = if added { h.file + n } else { n }
+    h.saved = h.appended
+    h.whole = false
+}
+
+priv const RESET: str = "\x1b[?1049h\x1b[<100u\x1b[=0;1u\x1b[?1049l\x1b[?1;9;66;67;1000;1002;1003;1004;1005;1006;1015;2004l\x1b[?25;1035;1036h\x1b[<100u\x1b[=0;1u\x1b[>4m"
+
+/// History from an earlier run, followed by what undoes the modes it leaves the terminal in.
+pub fn inherited(past: [u8]) -> std.bytes.Bytes {
+    let has = find(past, ESC, 0) is .Some(_)
+    let most = CLIENT_BYTES - (if has { RESET.len + 10 } else { 0 })
+    let h = History.new(past)
+    let b = retained(h.view(), most)
+    if !has || find(b.view_of(), ESC, 0) is .None { return b }
+    let v = b.view_of()
+    // The exit must match how the alternate screen was entered.
+    let mode: u64 = 0
+    let i: u64 = 0
+    while i + 1 < v.len {
+        if v[i] != ESC { i += 1; continue }
+        if v[i + 1] == 99 { mode = 0; i += 2; continue }
+        if i + 2 >= v.len || v[i + 1] != 0x5b || v[i + 2] != 63 { i += 1; continue }
+        let k = i + 3
+        while k < v.len && ((v[k] >= 48 && v[k] <= 57) || v[k] == 59) { k += 1 }
+        if k < v.len && k > i + 3 && (v[k] == 104 || v[k] == 108) {
+            for p in std.text.split(std.text.from_utf8_lossy(v[i + 3..k]), ";") {
+                let n = std.text.parse_u64(p) ?? 0
+                if n == 47 || n == 1047 || n == 1049 { mode = if v[k] == 104 { if mode == 0 { n } else { mode } } else { 0 } }
+            }
+        }
+        i += 2
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(v)
+    if mode > 0 { out.push_str("\x1b7\x1b[?${mode}l") }
+    out.push_str(RESET)
+    out
+}

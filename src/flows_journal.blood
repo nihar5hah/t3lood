@@ -1,0 +1,216 @@
+/// What the engine remembers of a run between its steps, in the original's own `cluster_*` tables:
+/// the run itself, every step's result, every wake and every sleep, each a message with its reply.
+namespace t3.flows_journal
+
+priv const CLOCK: str = "Workflow/-/DurableClock"
+priv const INTERRUPT: str = "Workflow/InterruptSignal"
+/// 2025-01-01, where the original's message ids start counting.
+priv const EPOCH: i64 = 1_735_689_600_000
+
+priv const SCHEMA: str = r#"CREATE TABLE "cluster_migrations" (
+  migration_id integer PRIMARY KEY NOT NULL,
+  created_at datetime NOT NULL DEFAULT current_timestamp,
+  name VARCHAR(255) NOT NULL
+);
+CREATE TABLE "cluster_messages" (
+              id INTEGER PRIMARY KEY,
+              message_id TEXT,
+              shard_id TEXT NOT NULL,
+              entity_type TEXT NOT NULL,
+              entity_id TEXT NOT NULL,
+              kind INTEGER NOT NULL,
+              tag TEXT,
+              payload TEXT,
+              headers TEXT,
+              trace_id TEXT,
+              span_id TEXT,
+              sampled BOOLEAN,
+              processed BOOLEAN NOT NULL DEFAULT FALSE,
+              request_id INTEGER NOT NULL,
+              reply_id INTEGER,
+              last_reply_id INTEGER,
+              last_read TEXT,
+              deliver_at INTEGER,
+              UNIQUE (message_id)
+            );
+CREATE INDEX "cluster_messages_shard_idx"
+              ON "cluster_messages" (shard_id, processed, last_read, deliver_at)
+            ;
+CREATE INDEX "cluster_messages_request_id_idx"
+              ON "cluster_messages" (request_id)
+            ;
+CREATE TABLE "cluster_replies" (
+              id INTEGER PRIMARY KEY,
+              kind INTEGER,
+              request_id INTEGER NOT NULL,
+              payload TEXT NOT NULL,
+              sequence INTEGER,
+              acked BOOLEAN NOT NULL DEFAULT FALSE,
+              UNIQUE (request_id, kind),
+              UNIQUE (request_id, sequence)
+            );
+CREATE INDEX "cluster_replies_request_lookup_idx"
+            ON "cluster_replies" (request_id, kind, acked);
+CREATE INDEX "cluster_messages_retention_idx" ON "cluster_messages" (entity_type, processed, last_reply_id);
+CREATE INDEX "cluster_messages_address_idx" ON "cluster_messages" (entity_type, entity_id, tag);
+INSERT INTO cluster_migrations (migration_id, name) VALUES (1,'create_tables'),(2,'entity_type_size'),(3,'pg_messages_rowid_index'),(4,'mssql_lookup_indexes'),(5,'retention_index'),(6,'address_index');"#
+
+priv fn t(s: str) -> t3.sqlite.Val { .Text(s.clone()) }
+
+/// Makes the engine's tables on the first use of workflows, as the original does.
+pub fn ready() needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.tx({ db => if t3.store.int(db, "select count(*) from sqlite_master where name = 'cluster_messages'", [])? == 0 { db.script(SCHEMA)? } })?
+}
+
+/// A run's id: its workflow, version and key, however often it is started.
+pub fn run_id(tag: str, key: str) -> str {
+    std.enc.hex_32(std.crypto.sha256("${t3.shape.units(tag)}:$tag:$key"))[0..32].clone()
+}
+
+/// Where the original's cluster keeps a run: its text hash, one of 300.
+priv fn shard(id: str) -> str {
+    let h: i64 = 5381
+    let i = id.len
+    while i > 0 {
+        i -= 1
+        h = ((h * 33) & 0xFFFF_FFFF) ^ id.byte(i).to_i64()
+        if h >= 0x8000_0000 { h -= 0x1_0000_0000 }
+    }
+    let u = h & 0xFFFF_FFFF
+    let mixed = (u & 0xBFFF_FFFF) | ((u >> 1) & 0x4000_0000)
+    let n = if mixed >= 0x8000_0000 { 0x1_0000_0000 - mixed } else { mixed }
+    "default:${n % 300 + 1}"
+}
+
+priv fn fresh() -> i64 needs { t3.World } { ((t3.core.now_ms() - EPOCH) << 22) | (1 << 12) | (t3.memory.Memory.add("flows:message", 1) & 4095) }
+
+/// Writes one message, answered at once when `reply` is not "". `false` when it was there already.
+priv fn put(db: t3.sqlite.Db, kind: str, run: str, tag: str, name: str, payload: str, reply: str, move due: t3.sqlite.Val) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = fresh()
+    let n = db.exec("insert into cluster_messages (id, message_id, shard_id, entity_type, entity_id, kind, tag, payload, headers, processed, request_id, deliver_at) values (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, '{}', 0, ?1, ?8) on conflict (message_id) do nothing", [.Int(id), t("$kind/$run/$tag/$name"), t(shard(run)), t(kind), t(run), t(tag), t(payload), due])?
+    if n > 0 && reply.len > 0 { answer(db, id, reply)? }
+    n > 0
+}
+priv fn answer(db: t3.sqlite.Db, id: i64, reply: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let own = fresh()
+    let n = db.exec("insert into cluster_replies (id, kind, request_id, payload, acked) values (?, 0, ?, ?, 0) on conflict do nothing", [.Int(own), .Int(id), t("{\"_tag\":\"Success\",\"value\":$reply}")])?
+    if n > 0 { let _ = db.exec("update cluster_messages set processed = 1, last_reply_id = ? where id = ?", [.Int(own), .Int(id)])? }
+}
+priv fn asked(db: t3.sqlite.Db, id: str) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.int(db, "select id from cluster_messages where message_id = ?", [t(id)])? }
+
+/// Hands a run to the engine. `false` when it has it already.
+pub fn begin(run: str, tag: str, key: str, input: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.tx({ db => put(db, "Workflow/$tag", run, "run", "", "{\"idempotencyKey\":${t3.q(key)},\"input\":$input}", "", .Null)? })?
+}
+
+/// How a run stands: `none` until it first rests, `suspended`, `failed` (with its `cause`) or `complete`.
+pub fn poll(run: str, tag: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = t3.js(t3.store.text(t3.store.Store.reader(), "select r.payload from cluster_messages m join cluster_replies r on r.request_id = m.id where m.message_id = ?", [t("Workflow/$tag/$run/run/")])? ?? "")
+    let o = t3.js("{}")
+    o.sets("state", if r.is_null() { "none" } else if r.str("value._tag") != "Suspended" { "complete" } else if r.bool("value.failed") { "failed" } else { "suspended" })
+    o.set("cause", r.get("value.cause"))
+    o
+}
+
+/// A run about to go on: its payload and everything it has already done. `null` when it is over.
+pub fn open(run: str, tag: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let own = "Workflow/$tag/$run/run/"
+    let goes = t3.store.tx({ db =>
+        let id = asked(db, own)?
+        if id == 0 { false } else {
+            let _ = db.exec("delete from cluster_replies where request_id = ? and json_extract(payload, '$$.value._tag') = 'Suspended'", [.Int(id)])?
+            let over = t3.store.int(db, "select count(*) from cluster_replies where request_id = ?", [.Int(id)])? > 0
+            if !over { let _ = db.exec("update cluster_messages set processed = 0, last_reply_id = null, last_read = datetime('now') where id = ?", [.Int(id)])? }
+            !over
+        }
+    })?
+    if !goes { return t3.js_null() }
+    t3.js(t3.store.text(t3.store.Store.reader(), r#"select json_object('payload', json(m.payload),
+        'activities', (select json_group_object(json_extract(a.payload, '$.name') || '/' || json_extract(a.payload, '$.attempt'), json(json_extract(r.payload, '$.value.exit')))
+            from cluster_messages a join cluster_replies r on r.request_id = a.id where a.entity_type = m.entity_type and a.entity_id = m.entity_id and a.tag = 'activity' and json_extract(r.payload, '$.value._tag') = 'Complete'),
+        'deferreds', (select json_group_object(json_extract(d.payload, '$.name'), json(json_extract(d.payload, '$.exit')))
+            from cluster_messages d where d.entity_type = m.entity_type and d.entity_id = m.entity_id and d.tag = 'deferred'))
+        from cluster_messages m where m.message_id = ?"#, [t(own)])? ?? "")
+}
+
+/// What a step came to, once.
+pub fn activity(run: str, tag: str, name: str, attempt: i64, exit: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = t3.store.tx({ db => put(db, "Workflow/$tag", run, "activity", "$name/$attempt", "{\"name\":${t3.q(name)},\"attempt\":$attempt,\"withTransaction\":false}", "{\"_tag\":\"Complete\",\"exit\":${exit.json()}}", .Null)? })?
+}
+
+/// Where a run came to rest. The word of a run that is over stays the first one.
+pub fn settled(run: str, tag: str, result: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.tx({ db =>
+        let id = asked(db, "Workflow/$tag/$run/run/")?
+        if id != 0 { answer(db, id, result.json())? }
+    })?
+}
+
+/// Keeps a wake, then lets the run go on when it rests on it.
+pub fn done(run: str, tag: str, name: str, exit: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let body = exit.json()
+    if !t3.store.tx({ db => put(db, "Workflow/$tag", run, "deferred", name, "{\"name\":${t3.q(name)},\"exit\":$body}", body, .Null)? })? { return go(run, tag, false)? }
+    let _ = t3.flows_worker.send("woken", [("runId", t3.js_str(run)), ("name", t3.js_str(name)), ("exit", exit.clone())])
+    go(run, tag, false)?
+}
+
+/// Lets a resting run go on. One that failed only goes on when a person or the sweep says so.
+pub fn go(run: str, tag: str, asked: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let state = poll(run, tag)?.str("state")
+    if state == "complete" || (state == "failed" && !asked) { return }
+    let _ = t3.flows_worker.send("run", [("runId", t3.js_str(run)), ("tag", t3.js_str(tag))])
+}
+
+/// Ends a cancelled run in the engine: what its own body would answer when it found itself ended.
+pub fn interrupt(run: str, tag: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let own = "Workflow/$tag/$run/run/"
+    t3.store.tx({ db =>
+        let id = asked(db, own)?
+        if id != 0 {
+            let _ = db.exec("delete from cluster_replies where request_id = ? and json_extract(payload, '$$.value._tag') = 'Suspended'", [.Int(id)])?
+            if t3.store.int(db, "select count(*) from cluster_replies where request_id = ?", [.Int(id)])? == 0 {
+                let _ = put(db, "Workflow/$tag", run, "deferred", INTERRUPT, "{\"name\":\"$INTERRUPT\",\"exit\":{\"_tag\":\"Success\",\"value\":null}}", "{\"_tag\":\"Success\",\"value\":null}", .Null)?
+                answer(db, id, r#"{"_tag":"Complete","exit":{"_tag":"Success","value":{"outcome":"stopped","value":null}}}"#)?
+            }
+        }
+    })?
+    let _ = t3.flows_worker.send("interrupt", [("runId", t3.js_str(run))])
+}
+
+/// Sets a sleep's alarm. A replay sets it again, and the first one stays.
+pub fn clock(run: str, tag: str, name: str, at: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = t3.store.tx({ db => put(db, CLOCK, run, "run", name, "{\"name\":${t3.q(name)},\"workflowName\":${t3.q(tag)},\"wakeUp\":$at}", "", .Int(at))? })?
+}
+/// Whether a sleep is over.
+pub fn due(now: i64) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.int(t3.store.Store.reader(), "select count(*) from cluster_messages where entity_type = ? and processed = 0 and deliver_at <= ?", [t(CLOCK), .Int(now)])? > 0 }
+/// Wakes the runs whose sleeps are over.
+pub fn ring() needs { t3.World } fails { t3.sqlite.SqlError } {
+    for m in t3.orch.rows("select json_object('id', id, 'run', entity_id, 'payload', json(payload)) from cluster_messages where entity_type = ? and processed = 0 and deliver_at <= ? order by deliver_at limit 200", [t(CLOCK), .Int(t3.core.now_ms())])? {
+        done(m.str("run"), m.str("payload.workflowName"), "DurableClock/${m.str("payload.name")}", t3.js(r#"{"_tag":"Success","value":null}"#))?
+        t3.store.tx({ db => answer(db, m.int("id"), "null")? })?
+    }
+}
+
+/// The runs a server that stopped left going, of these versions.
+pub fn unfinished(tags: Vec<str>) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let kinds = t3.js("[]")
+    for g in tags { kinds.push(t3.js_str("Workflow/$g")) }
+    t3.orch.rows("select json_object('run', entity_id, 'tag', substr(entity_type, 10)) from cluster_messages where entity_type in (select value from json_each(?)) and tag = 'run' and processed = 0", [t(kinds.json())])?
+}
+
+/// Forgets an ended run's journal.
+pub fn prune(run: str, tag: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.tx({ db =>
+        for kind in ["Workflow/$tag", CLOCK.clone()] {
+            let _ = db.exec("delete from cluster_replies where request_id in (select id from cluster_messages where entity_type = ? and entity_id = ?)", [t(kind), t(run)])?
+            let _ = db.exec("delete from cluster_messages where entity_type = ? and entity_id = ?", [t(kind), t(run)])?
+        }
+        let _ = db.exec("update workflow_runs set engine_pruned_at = ? where run_id = ?", [t(t3.core.now_iso()), t(run)])?
+    })?
+}
+
+test "the journal names and places a run as the original does" {
+    assert run_id("hello@1", "k1") == "f7cf1ca8f8e26d1c14ff23c2d1f8bec1"
+    assert shard("f7cf1ca8f8e26d1c14ff23c2d1f8bec1") == "default:17"
+    assert shard("fa51d9d39d5ceec8aa6bf15e396c3444") == "default:142"
+}

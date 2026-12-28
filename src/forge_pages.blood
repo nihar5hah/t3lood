@@ -1,0 +1,493 @@
+/// One change request: its summary, details, checks, conversation, files and diff, read once for everybody who looks.
+/// The original's `PullRequestService`, without what writes (`reviews*.blood`) and lists (`forge_list.blood`).
+namespace t3.forge
+
+const ROOM: i64 = 33_554_432
+const MINUTE: i64 = 60_000
+const FOREVER: i64 = 31_536_000_000
+
+/// Finds the change request `ref` names and settles whose account reads it.
+pub fn open(ref: t3.V) -> Ctx needs { t3.World } fails { Refusal } {
+    if !ref.has("expectedAccountId") {
+        let place = require(ref)?
+        return Ctx { via: place.via(), place, number: ref.int("number") }
+    }
+    let rejected = no("routeIdentity", "The signed-in account could not be verified before starting the operation.")
+    let place = require(ref) catch { Refusal { .. } => fail rejected.clone() }
+    if std.text.lower(ref.str("host")) != place.host { fail rejected }
+    let c = Ctx { via: place.via(), place, number: ref.int("number") }.pinned() catch { Failed { .. } => fail rejected.clone() }
+    if c.expected != ref.str("expectedAccountId") { fail rejected }
+    c
+}
+
+/// The same with one account settled and asked who it is, so that nothing after it goes out as another. Only GitHub has more than one.
+pub fn Ctx.pinned(c: Ctx) -> Ctx needs { t3.World } fails { Failed } {
+    if c.place.kind != "github" { fail lacks() }
+    let o = c.clone()
+    o.via.held = .Some(credential_for(c.place.host, c.place.repository)?)
+    o.via.pinned = true
+    let who = perform(c.place.kind, o.via, "getRoutingIdentity", t3.js("{}"))?
+    o.expected = who.str("accountId")
+    o.viewer = who.str("viewer")
+    o
+}
+
+/// Somebody opened it, so its reads go out during a rate-limit pause.
+pub fn Ctx.opened(c: Ctx) -> Ctx { let o = c.clone(); o.via.interactive = true; o }
+
+pub fn Ctx.can(c: Ctx) -> t3.V { capabilities(c.place.kind) }
+
+/// The host's answer to `what` (forge_provider.blood), its failure told as the client's operation `op`. `i` gets the number.
+/// A host without `what` is asked for `whole` instead, which says at least as much.
+pub fn ask(c: Ctx, op: str, what: str, i: t3.V, whole: str = "") -> t3.V needs { t3.World } fails { Refusal } {
+    let o = i.clone()
+    o.seti("number", c.number)
+    let r = try perform(c.place.kind, c.via, what, o)
+    match r { .Ok(v) => v.clone(), .Err(e) => if e.kind == LACKS && whole != "" { ask(c, op, whole, i)? } else { fail told(op, e) } }
+}
+
+/// The login behind a place's credential. The first of `roots` that answers says it: one broken checkout does not sign a host out.
+pub fn viewer_of(p: Place, interactive: bool, roots: Vec<str> = []) -> str needs { t3.World } fails { Failed } {
+    // GitHub's own part remembers who a credential is.
+    let key = "forge:viewer\t${p.kind} ${p.host} ${p.scope}"
+    if t3.github.recall(key) is .Some(v) { return v.str("viewer") }
+    let via = Via { interactive, ..p.via() }
+    if p.scope == "" { via.repository = "" }
+    let tries: Vec<str> = if roots.len() > 0 { roots.clone() } else { [p.root.clone()] }
+    let last = Failed { detail: "" }
+    for root in tries {
+        via.cwd = root.clone()
+        let r = try perform(p.kind, via, "getViewer", t3.js("{}"))
+        match r {
+            .Ok(v) => { if p.kind != "github" { t3.github.note(key, 10 * MINUTE, v, 32) }; return v.str("viewer") }
+            .Err(e) => { last = e.clone(); if p.kind == "github" { break } }
+        }
+    }
+    fail last
+}
+
+priv fn picked(from: t3.V, names: str) -> t3.V {
+    let o = t3.js("{}")
+    for k in std.text.split(names, " ") { if from.defined(k) { o.set(k, from.get_key(k)) } }
+    o
+}
+
+priv fn lasts(state: str) -> i64 { if state == "merged" { 10 * MINUTE } else { MINUTE } }
+priv fn held_state(key: str) -> str needs { t3.World } { if peek("pulls:summary", key) is .Some(s) { s.str("state") } else { "" } }
+
+/// Whether `next` says more than `now`, which may be null: nothing un-merges, and otherwise the newer one does.
+priv fn supersedes(now: t3.V, next: t3.V) -> bool {
+    if now.is_null() { return true }
+    if now.str("state") == "merged" && next.str("state") != "merged" { return false }
+    if now.str("updatedAt") != next.str("updatedAt") { return std.text.cmp(next.str("updatedAt"), now.str("updatedAt")) is .Greater }
+    next.int("observedAt") >= now.int("observedAt")
+}
+
+priv fn hold_summary(key: str, s: t3.V) needs { t3.World } { if supersedes(peek("pulls:summary", key) ?? t3.js_null(), s) { t3.github.note("pulls:summary\t$key", FOREVER, s, 128) } }
+
+const SUMMARY: str = "number title url state headBranch baseBranch closedAt mergedAt updatedAt isDraft author additions deletions changedFiles reviewDecision checksState mergeability rebaseRequired stack headSha autoMergeEnabled autoMergeMethod mergeQueue"
+
+/// A host's summary or detail as the client's summary. `reply` leaves out times the host did not say.
+pub fn summary_of(p: Place, v: t3.V, observed: i64, reply: bool) -> t3.V {
+    let o = picked(v, SUMMARY)
+    o.sets("provider", p.kind)
+    o.sets("projectId", p.id)
+    o.sets("repository", p.repository)
+    if !reply { for k in ["closedAt", "mergedAt"] { if !o.defined(k) { o.setn(k) } } }
+    let sha = v.str("headSha").trim()
+    if sha.len > 0 { o.sets("headSha", sha) } else { o.del("headSha") }
+    o.seti("observedAt", observed)
+    o
+}
+
+/// The summary straight from the host.
+pub fn summary_now(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } { let at = t3.core.now_ms(); summary_of(c.place, ask(c, "summary", "getChangeRequestSummary", t3.js("{}"), "getChangeRequest")?, at, false) }
+
+/// `stale` takes the last known summary, however old, over a new read.
+// ponytail: the original also keeps summaries and stacks for their minute in a file, over a restart.
+pub fn summary(c: Ctx, stale: bool) -> t3.V needs { t3.World } fails { Refusal } {
+    let key = c.key()
+    if stale { if peek("pulls:summary", key) is .Some(s) { return s } }
+    let s = cached("pulls:summary-read", c.strict(), 512, { _ => MINUTE }, { _ => try summary_now(c) })?
+    hold_summary(key, s)
+    s
+}
+
+/// The stack a change request is part of, null for none; `detailed` asks for every layer's state and branch.
+pub fn stack(c: Ctx, detailed: bool) -> t3.V needs { t3.World } fails { Refusal } {
+    cached("pulls:stack", "$detailed ${c.strict()}", 512, { _ => MINUTE }, { _ => try stack_now(c, detailed) })?
+}
+pub fn stack_now(c: Ctx, detailed: bool) -> t3.V needs { t3.World } fails { Refusal } {
+    let r = try perform(c.place.kind, c.via, "getChangeRequestStack", t3.js("{\"includeDetails\":$detailed,\"number\":${c.number}}"))
+    let s = match r { .Ok(v) => v.clone(), .Err(e) => if e.kind == LACKS { t3.js_null() } else { fail told("stack", e) } }
+    stack_of(s)
+}
+pub fn stack_of(s: t3.V) -> t3.V {
+    if s.is_null() { s } else { picked(s, "id number url base layers") }
+}
+
+const DETAIL: str = "number title body url author state isDraft mergeability rebaseRequired additions deletions changedFiles headBranch headRepositoryNameWithOwner headSha baseBranch createdAt updatedAt mergedAt mergeCommitSha mergedBy closedAt reviewers labels mergeCapabilities viewerPermissions baseComparison behindBy autoMergeEnabled autoMergeMethod mergeQueue maintainerCanModify workflowApprovalsRequired mergeQueueRemoval reviewDecision visibility"
+
+priv fn without_ids(checks: t3.V) -> t3.V { let o = t3.js("[]"); for c in t3.github.items_of(checks) { let x = c.clone(); x.del("nativeId"); o.push(x) }; o }
+
+priv fn detail_now(c: Ctx, key: str) -> t3.V needs { t3.World } fails { Refusal } {
+    let at = t3.core.now_ms()
+    let who = c.viewer.clone()
+    let _: Option<t3.V> = try perform(c.place.kind, c.via, "forgetChangeRequestReads", t3.js("{\"number\":${c.number}}"))
+    let r: Result<t3.V, Refusal> = .Ok(t3.js_null())
+    scope {
+        let asked = fork { if c.expected.len > 0 { "" } else { try_viewer(c.place) } }
+        r = try ask(c, "detail", "getChangeRequest", t3.js("{}"))
+        let found = std.tasks.Task.join_ok(move asked)
+        if who.len == 0 { who = found }
+    }
+    let v = r?
+    let o = picked(v, DETAIL)
+    for k in ["headSha", "mergeCommitSha"] { if v.str(k).len == 0 { o.del(k) } }
+    if !v.has("mergedBy") { o.del("mergedBy") }
+    o.sets("provider", c.place.kind)
+    o.set("capabilities", c.can())
+    o.sets("projectId", c.place.id)
+    o.sets("projectTitle", c.place.title)
+    o.sets("workspaceRoot", c.place.root)
+    o.sets("repository", c.place.repository)
+    o.seti("observedAt", at)
+    o.set("checks", without_ids(v.get("checks")))
+    if who.trim().len > 0 { o.sets("viewer", who) }
+    learned(c, key, o, at)
+    o
+}
+priv fn try_viewer(p: Place) -> str needs { t3.World } { let v: Option<str> = try viewer_of(p, false); v ?? "" }
+
+/// What a detail tells the other reads.
+priv fn learned(c: Ctx, key: str, d: t3.V, at: i64) needs { t3.World } {
+    let left = at + 15_000 - t3.core.now_ms()
+    // Only these hosts' details hold the checks a read of them alone answers; Azure DevOps answers none when it could not read them.
+    if left > 0 && (c.place.kind == "github" || c.place.kind == "azure-devops" && d.get("checks").len() > 0) && peek("pulls:checks", key) is .None { let k = picked(d, "state checks observedAt workflowApprovalsRequired"); t3.github.note("pulls:checks\t$key", left, k, 128) }
+    let s = t3.js("{}")
+    for k in ["additions", "deletions"] { s.set(k, d.get_key(k)) }
+    t3.github.note("pulls:stats\t${listings()} $key", MINUTE, s, 2048)
+    if d.str("state") == "merged" { note_merged(c) }
+    let next = peek("pulls:summary", key) ?? t3.js("{}")
+    next.merge(picked(d, "provider projectId repository number title url state isDraft author additions deletions changedFiles mergeability rebaseRequired headBranch baseBranch closedAt mergedAt updatedAt observedAt"))
+    let known = "pulls:state\t${c.scope()}"
+    let before = t3.github.recall(known) ?? t3.js_null()
+    if supersedes(before, next) {
+        t3.github.note(known, FOREVER, picked(next, "state isDraft updatedAt observedAt"), 2048)
+        if before.str("state") != next.str("state") || before.bool("isDraft") != next.bool("isDraft") { tell_state(c.place.host, c.place.repository, c.number) }
+    }
+    hold_summary(key, next)
+}
+
+/// Everything a change request's page shows at first. `stale` answers with the last known at once and reads again behind it.
+pub fn detail(c: Ctx, stale: bool) -> t3.V needs { t3.World } fails { Refusal } {
+    let key = c.key()
+    if stale && peek("pulls:detail-held", key) is .Some(d) {
+        if peek("pulls:detail", key) is .None { later("detail", c, key, t3.js("{}")) }
+        return d
+    }
+    let d = cached("pulls:detail", key, 128, { d => lasts(d.str("state")) }, { _ => try detail_now(c, key) })?
+    t3.github.note("pulls:detail-held\t$key", FOREVER, d, 128)
+    d
+}
+
+/// Reads again in the background what was just answered from memory.
+priv fn later(what: str, c: Ctx, key: str, i: t3.V) needs { t3.World } {
+    if !t3.memory.Memory.claim("pulls:later:$what $key", []) { return }
+    let o = t3.js("{}")
+    o.sets("what", what)
+    o.sets("claim", "pulls:later:$what $key")
+    o.set("ref", c.ref())
+    o.setb("opened", c.via.interactive)
+    o.set("input", i)
+    t3.jobs.Jobs.start("pulls.later", o.json())
+}
+
+pub fn Ctx.ref(c: Ctx) -> t3.V {
+    let r = t3.js("{\"projectId\":${t3.q(c.place.id)},\"host\":${t3.q(c.place.host)},\"repository\":${t3.q(c.place.repository)},\"number\":${c.number}}")
+    if c.expected.len > 0 { r.sets("expectedAccountId", c.expected) }
+    r
+}
+
+pub fn read_later(arg: str) needs { t3.World } {
+    let a = t3.js(arg)
+    let _ = try {
+        let c = open(a.get("ref"))?
+        if a.bool("opened") { c = c.opened() }
+        if a.str("what") == "detail" { let _ = detail(c, false)?; } else { let _ = diff_read(c, a.get("input"))?; }
+    }
+    let _ = t3.memory.Memory.remove(a.str("claim"))
+}
+
+const PREVIEW: str = "projectId repository number title url author state isDraft createdAt"
+
+pub fn preview(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } {
+    let key = c.key()
+    if peek("pulls:detail", key) is .Some(d) { return picked(d, PREVIEW) }
+    cached("pulls:preview", key, 128, { p => lasts(p.str("state")) }, { _ => try preview_now(c) })?
+}
+priv fn preview_now(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } {
+    let v = ask(c, "preview", "getChangeRequestPreview", t3.js("{}"), "getChangeRequest")?
+    v.sets("projectId", c.place.id)
+    v.sets("repository", c.place.repository)
+    picked(v, PREVIEW)
+}
+/// A list's entry is a preview already.
+pub fn seed_preview(p: Place, number: i64, entry: t3.V) needs { t3.World } {
+    let key = Ctx { place: p.clone(), number, via: Via { host: p.host.clone() } }.key()
+    if peek("pulls:preview", key) is .None { t3.github.note("pulls:preview\t$key", lasts(entry.str("state")), picked(entry, PREVIEW), 128) }
+}
+
+pub fn checks(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } {
+    cached("pulls:checks", c.key(), 128, { v => v.int("observedAt") + 15_000 - t3.core.now_ms() }, { _ => try checks_now(c) })?
+}
+priv fn checks_now(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } {
+    let at = t3.core.now_ms()
+    let v = ask(c, "checks", "getChangeRequestChecks", t3.js("{}")) catch { Refusal { wire, failed } => { if failed is .Some(e) && e.kind == LACKS { return t3.js_null() }; fail Refusal { wire, failed } } }
+    let o = picked(v, "state workflowApprovalsRequired")
+    o.set("checks", without_ids(v.get("checks")))
+    o.seti("observedAt", at)
+    o
+}
+
+priv fn fingerprint_read(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } {
+    ask(c, "watchFingerprint", "getChangeRequestWatchFingerprint", t3.js("{}")) catch { Refusal { wire, failed } => { if failed is .Some(e) && e.kind == LACKS { return t3.js_null() }; fail Refusal { wire, failed } } }
+}
+/// `{status,remarks,coversDetail?}`: changes whenever something a watcher reports may have changed; null on a host without one.
+pub fn fingerprint_now(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } {
+    cached("pulls:fingerprint", c.key(), 128, { _ => 15_000 }, { _ => try fingerprint_read(c) })?
+}
+
+pub fn activity(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } {
+    let key = c.key()
+    cached("pulls:activity", key, 128, { _ => lasts(held_state(key)) }, { _ => try ask(c, "activity", "getChangeRequestActivity", t3.js("{}")) })?
+}
+/// The activity as agents read it, one page at a time.
+pub fn conversation(c: Ctx, cursor: t3.V) -> t3.V needs { t3.World } fails { Refusal } {
+    let i = t3.js("{}")
+    if !cursor.is_null() { i.set("cursor", cursor); return ask(c, "activity", "getChangeRequestConversation", i)? }
+    let key = c.key()
+    cached("pulls:conversation", key, 128, { _ => lasts(held_state(key)) }, { _ => try ask(c, "activity", "getChangeRequestConversation", i, "getChangeRequestActivity") })?
+}
+
+pub fn artifacts(c: Ctx, page: i64, sha: str) -> t3.V needs { t3.World } fails { Refusal } {
+    if !c.can().bool("artifacts") { fail no("artifacts", "This host does not support pull request artifacts.") }
+    let i = t3.js("{\"page\":$page}")
+    i.setq("headSha", sha)
+    if sha.len == 0 { i.del("headSha") }
+    cached("pulls:artifacts", "${c.key()} $page $sha", 16, { _ => MINUTE }, { _ => try ask(c, "artifacts", "getChangeRequestArtifacts", i) })?
+}
+
+pub fn thread_comments(c: Ctx, thread: str, cursor: str, plain: bool) -> t3.V needs { t3.World } fails { Refusal } {
+    had(c, "threadComments", "getReviewThreadComments", t3.js("{\"threadId\":${t3.q(thread)},\"cursor\":${t3.q(cursor)},\"plain\":$plain}"), "This host does not page review thread comments.")?
+}
+
+/// `ask` for what only some hosts have: `without` is said for one that does not.
+pub fn had(c: Ctx, op: str, what: str, i: t3.V, without: str) -> t3.V needs { t3.World } fails { Refusal } {
+    ask(c, op, what, i) catch { Refusal { wire, failed } => { if failed is .Some(e) && e.kind == LACKS { fail no(op, without) }; fail Refusal { wire, failed } } }
+}
+
+pub fn permissions(c: Ctx, op: str, update_branch: bool) -> t3.V needs { t3.World } fails { Refusal } { ask(c, op, "getViewerPermissions", t3.js("{\"includeUpdateBranch\":$update_branch}"))? }
+
+pub fn reviewers(c: Ctx, words: str) -> t3.V needs { t3.World } fails { Refusal } {
+    if !c.can().bool("reviewers.listCandidates") { fail no("reviewerCandidates", "This host cannot say who may review a change request.") }
+    if !permissions(c, "reviewerCandidates", false)?.bool("requestReviewers") { fail no("reviewerCandidates", "You need write access on this repository to ask for a review.") }
+    ask(c, "reviewerCandidates", "listReviewerCandidates", t3.js("{\"query\":${t3.q(words)}}"))?
+}
+
+pub fn labels(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } {
+    if !c.can().bool("labels") { fail no("labelCandidates", "This host cannot change the labels on a change request.") }
+    let may = permissions(c, "labelCandidates", false)?
+    if may.has("labels") && !may.bool("labels") { fail no("labelCandidates", "You need triage access on this repository to change its labels.") }
+    ask(c, "labelCandidates", "listLabelCandidates", t3.js("{}"))?
+}
+
+pub fn change_breakdown(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } {
+    let key = c.key()
+    cached("pulls:breakdown", key, 128, { _ => lasts(held_state(key)) }, { _ => try breakdown_now(c) })?
+}
+priv fn breakdown_now(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } {
+    let files = ask(c, "changeBreakdown", "getFileStats", t3.js("{}")) catch { Refusal { wire, failed } => { if failed is .Some(e) && e.kind == LACKS { return t3.js_null() }; fail Refusal { wire, failed } } }
+    if files.is_null() || files.bool("truncated") { t3.js_null() } else { t3.github.breakdown(files.get("files")) }
+}
+
+// Diffs.
+
+/// `i` with its commit written out, when it is one of the change request's own.
+priv fn listed(c: Ctx, op: str, i: t3.V) -> t3.V needs { t3.World } fails { Refusal } {
+    if !i.has("commit") { return i.clone() }
+    let wanted = std.text.lower(i.str("commit"))
+    let commits = activity(c)?.get("commits")
+    let full = ""
+    let n: i64 = 0
+    if t3.github.is_sha(wanted) { for x in t3.github.items_of(commits) { if std.text.lower(x.str("oid")).starts_with(wanted) { full = x.str("oid"); n += 1 } } }
+    if n != 1 { fail absent(op, "This commit is not part of the change request.") }
+    let o = i.clone()
+    o.sets("commit", full)
+    o
+}
+
+priv fn diff_key(c: Ctx, i: t3.V) -> str needs { t3.World } {
+    let key = c.key()
+    let changed = if i.has("commit") { "" } else if peek("pulls:summary", key) is .Some(s) { s.str("updatedAt") } else { "" }
+    "$key ${picked(i, "cursor commit path").json()} $changed"
+}
+
+/// One slice of the diff: `{at, value}`, not older than a minute, or ten for a commit's.
+priv fn diff_read(c: Ctx, i: t3.V) -> t3.V needs { t3.World } fails { Refusal } {
+    let key = diff_key(c, i)
+    if peek("pulls:diff", key) is .Some(d) { if diff_fresh(d, i) { return d.get("value") } }
+    let d = cached("pulls:diff-new", key, 128, { _ => 0 }, { _ => try diff_now(c, i) })?
+    keep_diff(key, d)
+    d.get("value")
+}
+priv fn diff_fresh(d: t3.V, i: t3.V) -> bool needs { t3.World } { t3.core.now_ms() - d.int("at") < if i.has("commit") { 10 * MINUTE } else { MINUTE } }
+priv fn diff_now(c: Ctx, i: t3.V) -> t3.V needs { t3.World } fails { Refusal } {
+    let o = t3.js("{}")
+    o.seti("at", t3.core.now_ms())
+    o.set("value", ask(c, "diff", "getDiff", picked(i, "path cursor commit"))?)
+    o
+}
+
+/// Keeps a slice for ten minutes, and all of them within 32 MiB as JavaScript counts text.
+priv fn keep_diff(key: str, d: t3.V) needs { t3.World } {
+    let size = t3.shape.units(d.str("value.patch")).to_i64() * 2
+    if size > ROOM { return }
+    t3.github.note("pulls:diff\t$key", 10 * MINUTE, d, 128)
+    t3.github.note("pulls:diff-size\t$key", 10 * MINUTE, t3.js("{\"at\":${d.int("at")},\"size\":$size}"), 128)
+    let all: Vec<(i64, i64, str)> = []
+    // One whose time is over goes at once: it could hold megabytes until 128 newer ones came.
+    for k in t3.memory.Memory.keys("pulls:diff-size\t") { all.push(if t3.github.recall(k) is .Some(s) { (s.int("at"), s.int("size"), k.clone()) } else { (0, ROOM + 1, k.clone()) }) }
+    all.sort_by({ a, b => b.0.cmp(a.0) })
+    let used: i64 = 0
+    for one in all {
+        let (_, n, k) = one
+        if used + n > ROOM { let _ = t3.memory.Memory.remove(k); let _ = t3.memory.Memory.remove("pulls:diff\t${k[t3.cut.at(k, "pulls:diff-size\t".len)..k.len]}") } else { used += n }
+    }
+}
+
+/// `{patch,truncated,nextCursor,…}` of the whole change request or `i.commit`, from `i.cursor`, or of `i.path` alone.
+pub fn diff(c: Ctx, i: t3.V) -> t3.V needs { t3.World } fails { Refusal } {
+    let o = listed(c, "diff", i)?
+    if o.has("path") && !c.can().bool("withheldFileDiff") { fail no("diff", "This host cannot read one file of a change request's diff.") }
+    if !c.can().bool("diff") { fail no("diff", "This host cannot provide a diff for a change request.") }
+    let key = diff_key(c, o)
+    if peek("pulls:diff", key) is .Some(d) {
+        if !diff_fresh(d, o) { later("diff", c, key, picked(o, "path cursor commit")) }
+        return d.get("value")
+    }
+    diff_read(c, o)?
+}
+
+/// The changed files as `{files:[{oldPath,newPath}],nextCursor}`: those of a diff at hand, a host's own list, or the diff read for it.
+priv fn names_read(c: Ctx, i: t3.V) -> t3.V needs { t3.World } fails { Refusal } {
+    let key = diff_key(c, i)
+    if !(peek("pulls:diff", key) is .Some(d) && diff_fresh(d, i)) {
+        let own = try cached("pulls:diff-names", key, 128, { _ => if i.has("commit") { 10 * MINUTE } else { MINUTE } }, { _ => try ask(c, "diffFileContents", "getDiffFilePaths", i) })
+        match own { .Ok(v) => return v.clone(), .Err(e) => if !(e.failed is .Some(f) && f.kind == LACKS) { fail e.clone() } }
+    }
+    let d = diff_read(c, i)?
+    let l = t3.js("[]")
+    for p in t3.github.parts_of(d.str("patch")) { l.push(t3.js("{\"oldPath\":${t3.q(if p.old.len > 0 { p.old } else { p.new })},\"newPath\":${t3.q(if p.new.len > 0 { p.new } else { p.old })}}")) }
+    let o = t3.js("{}")
+    o.set("files", l)
+    o.set("nextCursor", d.get("nextCursor"))
+    o
+}
+/// Both sides of one changed file, to show what a diff leaves out.
+pub fn file_contents(c: Ctx, i: t3.V) -> t3.V needs { t3.World } fails { Refusal } {
+    let o = listed(c, "diffFileContents", i)?
+    let slice = picked(o, "commit")
+    let there = false
+    while !there {
+        let d = names_read(c, slice)?
+        for f in t3.github.items_of(d.get("files")) { if f.str("oldPath") == o.str("oldPath") && f.str("newPath") == o.str("newPath") { there = true; break } }
+        if there || !d.has("nextCursor") { break }
+        slice.sets("cursor", d.str("nextCursor"))
+    }
+    if !there { fail absent("diffFileContents", "This file is not part of the change request.") }
+    let without = "This host cannot expand unchanged pull request lines."
+    if !c.can().bool("diff") { fail no("diffFileContents", without) }
+    had(c, "diffFileContents", "getDiffFileContents", picked(o, "commit changeType oldPath newPath"), without)?
+}
+
+// Everything else about one change request.
+
+/// Who the server is on the host of a repository, and where it is checked out.
+pub fn routing(ref: t3.V) -> t3.V needs { t3.World } fails { Refusal } {
+    let p = require(ref)?
+    let r = try perform(p.kind, p.via(), "getRoutingIdentity", t3.js("{}"))
+    let who = match r { .Ok(v) => v.clone(), .Err(e) => fail if e.kind == LACKS { unavailable("provider-unsupported") } else { told("routeIdentity", e) } }
+    if who.str("viewer").trim().len == 0 || who.str("accountId").trim().len == 0 { fail no("routeIdentity", "The signed-in account could not be verified.") }
+    who.sets("host", p.host)
+    who.sets("provider", p.kind)
+    who.sets("projectTitle", p.title)
+    who.sets("workspaceRoot", p.root)
+    who
+}
+
+pub fn routing_identity(host: str, repository: str) -> t3.V needs { t3.World } fails { Refusal } {
+    let at = std.text.lower(host)
+    let all = places(t3.js_null(), at)?.places
+    if all.len() == 0 { fail unavailable("provider-unsupported") }
+    let kind = all[0].kind.clone()
+    let r = try perform(kind, Via { repository: repository.trim().clone(), ..all[0].via() }, "getRoutingIdentity", t3.js("{}"))
+    let who = match r { .Ok(v) => v.clone(), .Err(e) => fail if e.kind == LACKS { unavailable("provider-unsupported") } else { told("routeIdentity", e) } }
+    who.sets("host", at)
+    who.sets("provider", kind)
+    who
+}
+
+/// A client saw another state than we know: tell whoever keeps links, once in five minutes.
+pub fn report_state(ref: t3.V, state: str, draft: t3.V) needs { t3.World } fails { Refusal } {
+    let p = require(ref)?
+    let key = "pulls:reported\t${ref_scope(p.id, p.host, p.repository, ref.int("number"))}"
+    let now = t3.js("{\"state\":${t3.q(state)},\"isDraft\":${draft.json()}}")
+    if t3.github.recall(key) is .Some(b) { if b.same(now) { return } }
+    t3.github.note(key, 5 * MINUTE, now, 2048)
+    tell_state(p.host, p.repository, ref.int("number"))
+}
+
+/// The refresh button, for one change request or, with null, for everything.
+pub fn refresh(ref: t3.V, viewed_only: bool, notify: bool) needs { t3.World } {
+    if ref.is_null() { if viewed_only { drop_group("pulls:viewed") } else { stale_all(notify) }; return }
+    let r = try require(ref)
+    match r {
+        .Ok(p) => {
+            let c = Ctx { via: Via { host: p.host.clone() }, place: p.clone(), number: ref.int("number") }
+            if !viewed_only { let _: Option<t3.V> = try perform(p.kind, Via { host: p.host.clone(), repository: p.repository.clone() }, "forgetChangeRequestReads", t3.js("{\"number\":${c.number}}")) }
+            if viewed_only { stale_viewed(c) } else { stale(c, if notify { "invalidate" } else { "" }, false) }
+        }
+        .Err(_) => if notify && !viewed_only {
+            let s = t3.js("{}")
+            s.sets("projectId", ref.str("projectId"))
+            s.set("reference", picked(ref, "projectId host repository number"))
+            emit(s, "invalidate")
+        }
+    }
+}
+
+/// The threads linked to a change request, `{threads:[{id,projectId,title,archivedAt,settled}]}`.
+pub fn linked_threads(ref: t3.V) -> t3.V needs { t3.World } fails { Refusal } {
+    let out = t3.js("{\"threads\":[]}")
+    let (host, repository) = t3.reviews_target.synced_ref(ref) ?? return out
+    let rows = t3.orch.rows("""
+        select json_object('id', t.thread_id, 'projectId', t.project_id, 'title', t.title, 'archivedAt', t.archived_at,
+          'settled', json(iif(json_extract(t.payload_json, '$$.settledAt') is not null or json_extract(t.payload_json, '$$.settledOverride') is 'settled', 'true', 'false')),
+          'links', (select json_group_array(json(l.value)) from json_each(t.payload_json, '$$.pullRequests') l where json_extract(l.value, '$$.number') = ?1 and json_extract(l.value, '$$.source') != 'stack-dismissed'))
+        from orchestration_v2_projection_threads t
+        where t.deleted_at is null and json_valid(t.payload_json) and json_extract(t.payload_json, '$$.lineage.sideChat') is not 1
+          and exists (select 1 from json_each(t.payload_json, '$$.pullRequests') l where json_extract(l.value, '$$.number') = ?1)
+        order by t.updated_at desc, t.thread_id
+        """, [.Int(ref.int("number"))]) catch { t3.sqlite.SqlError { .. } => fail no("linkedThreads", "Could not load linked threads.") }
+    let threads = t3.js("[]")
+    let key = "$host/$repository#${ref.int("number")}"
+    for r in mut rows {
+        // One repository has more than one spelling on some hosts.
+        if !t3.github.items_of(r.get("links")).any({ l => t3.links.key(l) == key }) { continue }
+        r.del("links")
+        threads.push(r.clone())
+    }
+    out.set("threads", threads)
+    out
+}

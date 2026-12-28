@@ -1,0 +1,506 @@
+/// How a Forgejo or Gitea server is asked: with the token `fj` keeps, else through `gt api`. Which server and account a
+/// repository belongs to follows from its remote and the sign-ins of both tools. The original's `ForgejoCli.ts`.
+namespace t3.forgejo
+
+/// A sign-in: `url` is the server's address with its path, `ssh` the host its SSH remotes name when that differs.
+pub struct Login { name: str, url: str, ssh: str = "", user: str = "", active: bool = false }
+pub struct Remote { host: str, hostname: str, ssh: bool, path: str }
+pub struct Target { tool: str, login: str, repository: str, base: str }
+/// What is asked about: a change request's address, a repository by name or address, a host, and the checkout's own remote.
+pub struct From { cwd: str, reference: str = "", repository: str = "", host: str = "", remote: str = "", base: str = "", asked: str = "" }
+/// `head` holds the answer's header lines.
+pub struct Answer { text: str, head: str }
+
+priv const INSTALL: str = "Install Forgejo CLI (`fj` 0.6 or later) or Gitea CLI (`gt` 2.0 or later) and retry."
+pub const NO_DEFAULT: str = "Several gt servers are signed in and gt's default server has no account. Choose one with `gt config set default_host <server-url>`."
+priv const FEW: str = "Specify a Forgejo repository as owner/repository or its full server URL."
+
+pub fn no(tool: str, detail: str, kind: str = "failed", status: i64 = 0) -> t3.forge.Failed {
+    t3.forge.Failed { tag: "ForgejoCliError", source: tool.clone(), detail: detail.clone(), within: detail.clone(), kind: kind.clone(), status }
+}
+priv fn closed(tool: str, detail: str) -> t3.forge.Failed { no(tool, detail, "unauthenticated") }
+pub fn invalid(tool: str) -> t3.forge.Failed { no(tool, "Forgejo returned an invalid response.") }
+
+/// `base/api/v1/` of the account to use as `gt`'s arguments; a sign-in from the environment names no user.
+pub fn account_args(t: Target) -> Vec<str> { if t.login == "" { ["--host", t.base.clone()] } else { ["--host", t.base.clone(), "--user", t.login.clone()] } }
+
+/// Any exit code is an answer.
+pub fn run(tool: str, args: Vec<str>, cwd: str, stdin: str = "", max: u64 = 1048576) -> t3.forge.Ran needs { t3.World } fails { t3.forge.Failed } {
+    let argv: Vec<str> = [tool.clone()]
+    for a in args { argv.push(a.clone()) }
+    t3.forge.cli(argv, cwd, [], stdin, 30, max) catch { e => fail if e.kind == "missing-tool" { no(tool, INSTALL, "missing-tool") } else { no(tool, "Forgejo CLI command failed.") } }
+}
+pub fn must(tool: str, args: Vec<str>, cwd: str) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let r = run(tool, args, cwd)?
+    if r.code == 0 { return r.out.clone() }
+    let said = std.text.lower(r.err)
+    if ["authentication failed", "not logged in", "no oauth token", "unauthorized"].any({ w => said.contains(w) }) { fail closed(tool, "Authenticate this server with `fj auth login`, `fj auth add-token`, or `gt auth login`.") }
+    fail no(tool, "Forgejo CLI command failed.")
+}
+
+// Remotes
+
+fn trimmed(s: str) -> str { let out = s.clone(); while out.starts_with("/") { out = out[t3.cut.at(out, 1)..out.len].clone() }; bare(out) }
+/// Without slashes at the end.
+pub fn bare(s: str) -> str { let n = s.len; while n > 0 && s.byte(n - 1) == '/' { n -= 1 }; s[0..t3.cut.at(s, n)].clone() }
+fn plain(s: str) -> str { if s.ends_with(".git") { s[0..t3.cut.at(s, t3.cut.less(s.len, 4))].clone() } else { s.clone() } }
+
+pub fn remote(value: str) -> Option<Remote> {
+    if t3.reviews_shell.has("(?i)^(?:https?|ssh)://", value) {
+        let u = std.url.parse(value) catch { std.Malformed { .. } => return .None }
+        let name = std.text.lower(u.host)
+        return .Some(Remote { host: if u.port is .Some(p) { "$name:$p" } else { name.clone() }, hostname: name, ssh: u.scheme == "ssh", path: plain(trimmed(u.path)) })
+    }
+    // The user may be left out: such a remote would read as an address with a scheme of its own.
+    let m = t3.reviews_shell.all("^(?:[^@/]+@)?([^:/]+):([^/].*)$", value)
+    if m.len() == 0 { return .None }
+    let host = std.text.lower(t3.reviews_shell.group(m[0], 1))
+    .Some(Remote { host: host.clone(), hostname: host, ssh: true, path: plain(t3.reviews_shell.group(m[0], 2)) })
+}
+
+priv fn mount(url: str) -> str { if remote(url) is .Some(r) { r.path.clone() } else { "" } }
+
+/// The one sign-in `at` belongs to. `asked` narrows an SSH remote to a server.
+pub fn matching(logins: Vec<Login>, at: Remote, asked: str = "", host_only: bool = false) -> Option<Login> {
+    let out: Vec<Login> = []
+    for l in logins {
+        let u = remote(l.url) ?? continue
+        if asked != "" && u.host != std.text.lower(asked) { continue }
+        let ssh = std.text.lower(l.ssh)
+        let ok = if at.ssh { ssh != "" && (ssh == at.host || ssh == at.hostname) || u.hostname == at.hostname }
+            else { u.host == at.host && (host_only && at.path == "" || u.path == "" || at.path == u.path || at.path.starts_with("${u.path}/")) }
+        if !ok { continue }
+        out.retain { o => o.url != l.url || o.name != l.name }
+        out.push(l.clone())
+    }
+    if !at.ssh && at.path != "" {
+        // A server at the root matches every path of its host; the one mounted deepest owns the remote.
+        let deepest: u64 = 0
+        for l in out { deepest = std.num.max(deepest, mount(l.url).len) }
+        out.retain { l => mount(l.url).len == deepest }
+    }
+    one(out, false)
+}
+/// The only sign-in, else the active one when all are of one server (or the first of them).
+fn one(logins: Vec<Login>, first: bool) -> Option<Login> {
+    if logins.len() == 0 || logins.any({ l => bare(std.text.lower(l.url)) != bare(std.text.lower(logins[0].url)) }) { return .None }
+    if logins.len() == 1 { return .Some(logins[0].clone()) }
+    for l in logins { if l.active { return .Some(l.clone()) } }
+    if first { .Some(logins[0].clone()) } else { .None }
+}
+
+/// gt's sign-in for a repository named without its server: on gt's default server, else on the only one.
+pub fn default_login(logins: Vec<Login>, host: str) -> Option<Login> {
+    let there: Vec<Login> = []
+    for l in logins { if bare(std.text.lower(l.url)) == bare(std.text.lower(host)) { there.push(l.clone()) } }
+    one(if there.len() > 0 { there } else { logins.clone() }, true)
+}
+
+// Sign-ins
+
+/// What `fj` stores: `{hosts: {HOST: {type, token}}, aliases?: {ALIAS: HOST}}`. Never print, log or store it.
+priv fn keys() -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let home = t3.environment.variable("HOME")
+    let data = t3.environment.variable("XDG_DATA_HOME")
+    let paths: Vec<str> = if std.os.linux() { ["${if data.starts_with("/") { data } else { "$home/.local/share" }}/forgejo-cli/keys.json"] } else { ["$home/Library/Application Support/forgejo-cli.forgejo-cli/keys.json", "$home/Library/Application Support/Cyborus.forgejo-cli/keys.json"] }
+    let unread = closed("fj", "Could not read fj authentication storage.")
+    for p in paths {
+        if !(std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => fail unread.clone() }) { continue }
+        let v = t3.js(std.sys.Fs.read_text(p) catch { _ => fail unread.clone() })
+        let hosts = v.get("hosts")
+        let aliases = v.get("aliases")
+        let ok = hosts.raw is .Object { .. } && (!v.defined("aliases") || aliases.raw is .Object { .. })
+        for h in hosts.keys() { let one = hosts.get_key(h); if one.str("type") != "Application" && one.str("type") != "OAuth" || one.get("token").raw.as_str() is .None { ok = false } }
+        for a in aliases.keys() { if aliases.get_key(a).raw.as_str() is .None { ok = false } }
+        if !ok { fail closed("fj", "fj authentication storage is invalid. Authenticate again with fj.") }
+        return v
+    }
+    t3.js("{\"hosts\":{}}")
+}
+priv fn token(login: str) -> str needs { t3.World } fails { t3.forge.Failed } { keys()?.get("hosts").get_key(login).str("token") }
+
+/// `fj` keeps no scheme: only a remote that says `http://` for the very host opts into it.
+fn of_keys(v: t3.V, remote_url: str) -> Vec<Login> {
+    let at = remote(remote_url)
+    let out: Vec<Login> = []
+    let aliases = v.get("aliases")
+    for host in v.get("hosts").keys() {
+        // fj drops a server's path when it renews a sign-in; gt keeps it.
+        let u = remote("https://$host") ?? continue
+        if u.path != "" { continue }
+        let clear = if at is .Some(r) { !r.ssh && r.host == u.host && std.text.lower(remote_url).starts_with("http://") } else { false }
+        let l = Login { name: host.clone(), url: "${if clear { "http" } else { "https" }}://$host" }
+        let n = out.len()
+        for a in aliases.keys() { if aliases.get_key(a).text() == host { out.push(Login { ssh: a.clone(), ..l.clone() }) } }
+        if out.len() == n { out.push(l) }
+    }
+    out
+}
+
+/// What `gt auth status --json host,user,active` prints; `None` for anything else.
+pub fn accounts(text: str) -> Option<Vec<Login>> {
+    let v = t3.js(text)
+    if !fits(v, "[{\"host\":\"s\",\"user\":\"s\",\"active\":\"b\",\"verified?~\":\"b\",\"error?~\":\"s\"}]") { return .None }
+    let out: Vec<Login> = []
+    for i in 0..v.len() { let a = v.item(i); out.push(Login { name: a.str("user"), url: a.str("host"), user: a.str("user"), active: a.bool("active") }) }
+    .Some(out)
+}
+
+/// A tool's sign-ins. `remote_url` tells `fj` the scheme, and has `gt` say which server an SSH alias is for.
+pub fn logins(tool: str, cwd: str, remote_url: str) -> Vec<Login> needs { t3.World } fails { t3.forge.Failed } {
+    if tool == "fj" {
+        let v = keys() catch { e => {
+            // What an fj that is gone left behind must not disable gt.
+            if (try must("fj", ["version"], cwd)) is .Err(gone) { if gone.kind == "missing-tool" { return [] } }
+            fail e
+        } }
+        return of_keys(v, remote_url)
+    }
+    let r = run("gt", ["auth", "status", "--json", "host,user,active"], cwd)?
+    if r.code != 0 {
+        // Signed out it still exits 0. One that rejects `version` too is another program of that name, such as Graphite's.
+        if run("gt", ["version"], cwd)?.code == 0 { fail no("gt", "`gt auth status` failed. Run it on the T3 Code server to see what gt reports.") }
+        fail no("gt", "The `gt` on this server's PATH is not the Gitea CLI. $INSTALL", "missing-tool")
+    }
+    let out = accounts(r.out) ?? []
+    let at = remote(remote_url) ?? return out
+    if !at.ssh { return out }
+    let asked: Vec<(str, str)> = []
+    for i in 0..out.len() {
+        let url = out[i].url.clone()
+        if remote(url) is .Some(u) { if u.hostname == at.hostname { continue } }
+        if !asked.any({ a => a.0 == url }) {
+            let s = run("gt", ["config", "get", "ssh_host", "--host", url.clone()], cwd)?
+            asked.push((url.clone(), if s.code == 0 { s.out.trim().clone() } else { "" }))
+        }
+        for a in asked { if a.0 == url { out[i].ssh = a.1.clone() } }
+    }
+    out
+}
+
+/// The token to use with `l`, after `fj` checked it and renewed what had run out. Asked again after 30 seconds.
+priv fn authenticate(cwd: str, l: Login) -> str needs { t3.World } fails { t3.forge.Failed } {
+    t3.github.hold("forgejo:auth")
+    let r = try checked(cwd, l)
+    t3.github.let_go("forgejo:auth")
+    r?
+}
+fn mark(l: Login, secret: str) -> str { "forgejo-auth\t${l.url}\t${t3.git.sha(std.bytes.of_str(secret))}" }
+priv fn checked(cwd: str, l: Login) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let have = token(l.name)?
+    if have != "" && t3.github.recall(mark(l, have)) is .Some(_) { return have }
+    // It reads the repository it runs in even with --host, and fails on a branch without commits.
+    let _ = must("fj", ["--host", l.url.clone(), "whoami"], t3.environment.variable("HOME"))?
+    let now = token(l.name)?
+    if now == "" { fail closed("fj", "fj has no credentials for this server. Authenticate again with fj.") }
+    t3.github.note(mark(l, now), 30000, t3.js_bool(true), 64)
+    now
+}
+
+/// Who `fj` is signed in as at `base`.
+pub fn account(cwd: str, base: str) -> str needs { t3.World } fails { t3.forge.Failed } {
+    for l in logins("fj", cwd, base)? {
+        if bare(l.url) != bare(base) { continue }
+        let v = t3.js(send(bare(l.url), authenticate(cwd, l)?, .Get, "user", "")?.text)
+        if v.str("login").trim() == "" { fail no("fj", "Forgejo returned an invalid account response.") }
+        return v.str("login")
+    }
+    fail closed("fj", "fj has no credentials for this server.")
+}
+
+// Which server and repository
+
+/// The address a remote of the checkout has on `host`, "" when none or several do.
+priv fn remote_on(cwd: str, host: str) -> str needs { t3.World } {
+    let urls: Vec<str> = []
+    for m in t3.reviews_shell.all("(?m)^\\S+\\s+(https?://\\S+)\\s+\\(fetch\\)(?:\\s+\\[[^\\]]+\\])?\\s*$", t3.git.ask(cwd, ["remote", "-v"])) {
+        let url = t3.reviews_shell.group(m, 1)
+        let r = remote(url) ?? continue
+        if r.host == std.text.lower(host) && !urls.contains(url) { urls.push(url) }
+    }
+    if urls.len() == 1 { return urls[0].clone() }
+    let origins: Vec<str> = []
+    for u in urls { let o = (std.url.parse(u) catch { std.Malformed { .. } => continue }).origin(); if !origins.contains(o) { origins.push(o) } }
+    if origins.len() == 1 { origins[0].clone() } else { "" }
+}
+
+/// `tool`'s sign-in for a remote, when it has one.
+pub fn serving(tool: str, cwd: str, url: str, asked: str) -> Option<Login> needs { t3.World } fails { t3.forge.Failed } {
+    let at = remote(url) ?? return .None
+    matching(logins(tool, cwd, url)?, at, asked)
+}
+
+priv fn pick(all: Vec<Login>, at: Option<Remote>, asked: str, host_only: bool) -> Option<Login> {
+    if at is .Some(r) { matching(all, r, if r.ssh { asked } else { "" }, host_only) } else { one(all, true) }
+}
+
+pub fn resolve(q: From, host_only: bool = false) -> Target needs { t3.World } fails { t3.forge.Failed } {
+    let referred = remote(q.reference)
+    let named = remote(q.repository)
+    let called = if referred is .Some(_) { referred.clone() } else { named.clone() }
+    let from = if referred is .Some(_) { q.reference.clone() } else if named is .Some(_) { q.repository.clone() } else if remote(q.remote) is .Some(_) { q.remote.clone() } else { "" }
+    let at = remote(from)
+    if at is .None && (q.repository == "" || q.host != "") {
+        from = if q.host != "" { remote_on(q.cwd, q.host) } else { t3.git.ask(q.cwd, ["remote", "get-url", "origin"]).trim().clone() }
+        at = remote(from)
+    }
+    if q.host != "" {
+        let host = std.text.lower(q.host)
+        let fine = if at is .Some(r) { r.ssh || r.host == host || r.hostname == host } else { false }
+        if !fine { at = .Some(Remote { host: host.clone(), hostname: q.host[0..t3.cut.at(q.host, q.host.find(":") ?? q.host.len)].clone(), ssh: false, path: if at is .Some(r) { r.path.clone() } else { "" } }) }
+    }
+    // Who asks may name the host; the checkout's own remote decides the scheme.
+    let scheme = if called is .Some(_) { q.remote.clone() } else { from.clone() }
+    if remote(scheme) is .Some(r) { if r.ssh { scheme = q.base.clone() } }
+    let asked = if q.host != "" { q.host.clone() } else { q.asked.clone() }
+    let only_host = host_only || q.host != "" && (if at is .Some(r) { r.path == "" } else { true })
+    let mine = logins("fj", q.cwd, scheme)?
+    let login = pick(mine, at, asked, only_host)
+    let tool = "fj"
+    if login is .None && mine.any({ l => pick([l.clone()], at, asked, only_host) is .Some(_) }) {
+        let there = try must("fj", ["version"], q.cwd)
+        if there is .Ok(_) { fail closed("fj", "Multiple fj logins match this repository. Specify its full server URL.") }
+        if there is .Err(e) { if e.kind != "missing-tool" { fail e.clone() } }
+    }
+    if login is .Some(l) { if (try authenticate(q.cwd, l)) is .Err(e) { if e.kind != "missing-tool" { fail e.clone() }; login = .None } }
+    if login is .None {
+        tool = "gt"
+        let theirs = logins("gt", q.cwd, if at is .Some(r) { if r.ssh { from.clone() } else { "" } } else { "" })?
+        login = pick(theirs, at, asked, only_host)
+        // Publishing a new repository names no server.
+        if login is .None && at is .None && theirs.len() > 0 {
+            let r = run("gt", ["config", "get", "default_host"], q.cwd)?
+            login = default_login(theirs, if r.code == 0 { r.out.trim().clone() } else { "" })
+            if login is .None { fail closed("gt", NO_DEFAULT) }
+        }
+    }
+    let l = login ?? fail closed("gt", "No matching Forgejo login. Use `fj auth login`, `fj auth add-token`, or `gt auth login` for this server. For a server under a URL subpath, use `gt auth login`. When several servers match, specify the repository's full server URL.")
+    let t = Target { tool, login: l.name.clone(), repository: "", base: bare(l.url) }
+    if host_only { return t }
+    let path = if referred is .Some(r) { r.path.clone() } else if q.repository != "" && named is .None { q.repository.clone() } else if at is .Some(r) { r.path.clone() } else { "" }
+    let base = mount(l.url)
+    if base != "" && t3.reviews_shell.has("/.*/", path) && path.starts_with("$base/") { path = path[t3.cut.at(path, base.len + 1)..path.len].clone() }
+    let cut = t3.reviews_shell.all("/pulls/\\d+", path)
+    if cut.len() > 0 { path = path[0..t3.cut.at(path, path.find(t3.reviews_shell.group(cut[0], 0)) ?? path.len)].clone() }
+    path = plain(path)
+    if !path.contains("/") { path = "${if t.tool == "fj" { account(q.cwd, l.url)? } else { l.user.clone() }}/$path" }
+    if !t3.reviews_shell.has("^[^/\\s]+/[^/\\s]+$", path) { fail no(t.tool, FEW) }
+    t.repository = path
+    t
+}
+
+// Requests
+
+/// `path` seen from `from` as a full address, when that stays below `base`; no other place may see a token.
+pub fn inside(base: str, from: str, path: str) -> Option<str> {
+    let u = std.url.resolve(from, path) catch { std.Malformed { .. } => return .None }
+    let b = std.url.parse(base) catch { std.Malformed { .. } => return .None }
+    if u.origin() == b.origin() && u.path.starts_with(b.path) && u.userinfo == "" { .Some(u.text.clone()) } else { .None }
+}
+
+priv fn once(method: http.Method, url: str, headers: Vec<(str, str)>, body: str) -> t3.web.Answer needs { t3.World } fails { t3.forge.Failed } {
+    t3.web.attempt(method, url, headers, body, 30, 8388608) catch { e => {
+        if e is .Response { kind: .BodyTooLarge { .. }, .. } { fail no("fj", "Forgejo returned an oversized or invalid response.") }
+        if e is .Request { kind: .Timeout { .. }, .. } { fail no("fj", "Forgejo API request timed out.") }
+        let code = t3.voice_models.code(e)
+        fail no("fj", if code == "UNABLE_TO_VERIFY_LEAF_SIGNATURE" { "Forgejo TLS certificate is not trusted ($code). If this server uses a private CA, add that CA to NODE_EXTRA_CA_CERTS." } else if code != "" { "Forgejo API request failed ($code)." } else { "Forgejo API request failed." })
+    } }
+}
+
+priv fn send(base: str, secret: str, method: http.Method, path: str, body: str) -> Answer needs { t3.World } fails { t3.forge.Failed } {
+    let root = "$base/api/v1/"
+    let url = inside(root, root, path) ?? fail no("fj", "Invalid Forgejo API path.")
+    let headers: Vec<(str, str)> = [("Authorization", "token $secret")]
+    if body != "" { headers.push(("Content-Type", "application/json")) }
+    let a = once(method, url, headers, body)?
+    // A renamed repository's paths are redirected before anything is done, so the same request is sent again. The token stays within the API.
+    for _ in 0..5 {
+        if a.status != 301 && a.status != 302 && a.status != 307 && a.status != 308 { break }
+        url = inside(root, url, a.headers.get("location") ?? break) ?? break
+        a = once(method, url, headers, body)?
+    }
+    let text = if a.status == 204 || a.status == 205 { "" } else { std.text.from_utf8_slice(a.body.view_of()) catch { std.Malformed { .. } => fail no("fj", "Forgejo returned an oversized or invalid response.") } }
+    let s = a.status.to_i64()
+    if s < 200 || s >= 300 {
+        let detail = if s == 404 { "Forgejo repository or pull request was not found." } else if text != "" { "Forgejo API request failed (HTTP $s): $text" } else { "Forgejo API request failed (HTTP $s). Check this server's fj credentials and permissions." }
+        fail no("fj", detail, kind_of(s), s)
+    }
+    let head = ""
+    for name in ["link", "x-total-count"] { if a.headers.get(name) is .Some(x) { head = "$head$name: $x\n" } }
+    Answer { text, head }
+}
+fn kind_of(status: i64) -> str { match status { 401 => "unauthenticated", 404 => "not-found", 429 => "rate-limited", _ => "failed" } }
+
+/// The API's path of a repository.
+pub fn repo_path(repository: str) -> str { "repos/${segments(repository)}" }
+/// A path with each part of it escaped.
+pub fn segments(path: str) -> str {
+    let out: Vec<str> = []
+    for p in std.text.split(path, "/") { out.push(t3.media.component(p)) }
+    std.text.join(out, "/")
+}
+
+/// Whether a page of `head`'s answer says there is another one; `None` when it says nothing of pages.
+pub fn next_page(head: str) -> Option<bool> {
+    let l = t3.reviews_shell.all("(?im)^link:[ \\t]*(\\S.*)$", head)
+    if l.len() == 0 { .None } else { .Some(t3.reviews_shell.has("(?i)rel=\"?next\"?", t3.reviews_shell.group(l[0], 1))) }
+}
+
+/// One request below `/api/v1/` of `t`'s server; `body` is JSON.
+pub fn call(t: Target, cwd: str, path: str, method: http.Method = .Get, body: str = "") -> Answer needs { t3.World } fails { t3.forge.Failed } {
+    asked(t, cwd, path, method, body) catch { e => { let f = e.clone(); f.op = path.clone(); fail f } }
+}
+priv fn asked(t: Target, cwd: str, path: str, method: http.Method, body: str) -> Answer needs { t3.World } fails { t3.forge.Failed } {
+    if t.tool == "fj" {
+        let secret = token(t.login)?
+        if secret == "" { fail closed("fj", "fj has no credentials for this server.") }
+        return send(t.base, secret, method, path, body)?
+    }
+    let args: Vec<str> = ["api", "--include"]
+    for a in account_args(t) { args.push(a.clone()) }
+    args.push("--method")
+    args.push(http.Method.name(method))
+    if body != "" { args.push("--input"); args.push("-") }
+    args.push("${t.base}/api/v1/$path")
+    let max: u64 = 16777216
+    let r = run("gt", args, cwd, body, max)?
+    let head = t3.reviews_shell.all("(?m)^HTTP/\\S+ (\\d{3})", r.err)
+    let s: i64 = if head.len() > 0 { (std.text.parse_u64(t3.reviews_shell.group(head[0], 1)) ?? 0).to_i64() } else { 0 }
+    // Exit code 4 without an answer: no usable sign-in. A failed exit after a 2xx: the answer did not arrive whole.
+    let out = s == 0 && r.code == 4
+    if s < 200 || s >= 300 || r.code != 0 {
+        let said = r.out.trim()
+        let detail = if s == 401 || s == 403 || out { "Forgejo denied access. Check this server's `gt auth status` credentials and permissions." }
+            else if s == 404 { "Forgejo repository or pull request was not found." }
+            else if s == 429 { "Forgejo API rate limit exceeded." }
+            else if s == 0 { "Forgejo API request failed without an HTTP status." }
+            else if s < 300 { "Forgejo CLI failed after the server answered (HTTP $s)." }
+            else if said != "" { "Forgejo API request failed (HTTP $s): $said" }
+            else { "Forgejo API request failed (HTTP $s)." }
+        fail no("gt", detail, if out { "unauthenticated" } else { kind_of(s) }, s)
+    }
+    if r.out.len >= max { fail no("gt", "Forgejo API response exceeded the output size limit.") }
+    Answer { text: r.out.clone(), head: r.err.clone() }
+}
+
+// Reading
+
+pub enum How { One, Rows, Pages }
+/// What to read: one thing, a whole list, or a list page by page up to `limit` rows and `pages` pages, which answers `{items, truncated}`. `spec` is the shape of one row.
+pub struct Ask { path: str, spec: str, how: How = .One, nulls: bool = false, limit: u64 = 500, pages: i64 = 1_000_000 }
+
+/// The rows of a list; the server says `null` for an empty one.
+pub fn rows(text: str, spec: str, nulls: bool = false) -> t3.V fails { t3.forge.Failed } {
+    let v = t3.js(text)
+    if text.trim() == "null" { return t3.js("[]") }
+    let ok = v.raw.is_array()
+    for i in 0..v.len() { let x = v.item(i); if !(nulls && x.is_null()) && !fits(x, spec) { ok = false } }
+    if ok { v } else { fail invalid("fj") }
+}
+
+pub fn read(t: Target, cwd: str, a: Ask) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    match a.how {
+        .One => { let v = t3.js(call(t, cwd, a.path)?.text); if fits(v, a.spec) { v } else { fail invalid(t.tool) } }
+        .Rows => rows(call(t, cwd, a.path)?.text, a.spec, a.nulls)?
+        .Pages => {
+            let items = t3.js("[]")
+            let more = true
+            let n = 1
+            while more && items.len() < a.limit && n <= a.pages { let (l, next) = page(t, cwd, a, n)?; for i in 0..l.len() { items.push(l.item(i)) }; more = next; n += 1 }
+            let v = t3.js("{}")
+            v.set("items", items)
+            v.setb("truncated", more)
+            v
+        }
+    }
+}
+/// Page `n` and whether there may be another: a server that says nothing of pages has one after every page with rows.
+pub fn page(t: Target, cwd: str, a: Ask, n: i64) -> (t3.V, bool) needs { t3.World } fails { t3.forge.Failed } {
+    let r = call(t, cwd, "${a.path}${if a.path.contains("?") { "&" } else { "?" }}limit=50&page=$n")?
+    let l = rows(r.text, a.spec, a.nulls)?
+    (l, l.len() > 0 && (next_page(r.head) ?? true))
+}
+
+/// Several at once, at most `width` of them; each fails for itself, and after a failure no more are started.
+pub fn read_all(t: Target, cwd: str, asks: Vec<Ask>, width: u64 = 6) -> Vec<Result<t3.V, t3.forge.Failed>> needs { t3.World } {
+    let out: Vec<Result<t3.V, t3.forge.Failed>> = []
+    let from: u64 = 0
+    while from < asks.len() && !out.any({ r => r is .Err(_) }) {
+        let to = std.num.min(from + width, asks.len())
+        scope {
+            let going = Vec.new_linear()
+            for i in from..to { going.push(fork { try read(t, cwd, asks[i]) }) }
+            std.Vec.drain_with(move going) { move g => out.push(std.tasks.Task.join_ok(move g)) }
+        }
+        from = to
+    }
+    out
+}
+
+// Shapes
+
+/// Whether `v` has the shape `spec` describes: "s" a string ("t" one that is not blank, "=a|b" one of these), "i" a whole number ("n" from 0, "p" from 1),
+/// "f" any number, "b" a boolean, "x" anything, `[T]` a list of `T`, `[T, U]` either of them, and `{key: T}` where a key's `?` allows its absence and `~` null.
+pub fn fits(v: t3.V, spec: str) -> bool { shaped(v.raw, t3.js(spec)) }
+priv fn shaped(v: std.json.Value, spec: t3.V) -> bool {
+    let want = spec.text()
+    match want {
+        "s" => return v.as_str() is .Some(_)
+        "t" => return (v.as_str() ?? "").trim() != ""
+        "i" => return v.as_i64() is .Some(_)
+        "n" => return (v.as_i64() ?? -1) >= 0
+        "p" => return (v.as_i64() ?? 0) > 0
+        "f" => return v.as_f64() is .Some(_)
+        "b" => return v.as_bool() is .Some(_)
+        "x" => return true
+        _ => ()
+    }
+    if want != "" { let s = v.as_str() ?? return false; return "${want.replace("=", "|")}|".contains("|$s|") }
+    if spec.len() > 1 { for i in 0..spec.len() { if shaped(v, spec.item(i)) { return true } }; return false }
+    if spec.raw.is_array() {
+        if !v.is_array() { return false }
+        let of = spec.item(0)
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { if !shaped(x.to_owned(), of) { return false } } }
+        return true
+    }
+    if !(v is .Object { .. }) { return false }
+    for key in spec.keys() {
+        let name = key.replace("?", "").replace("~", "")
+        match v.get_view(name) {
+            .Some(x) => { let own = x.to_owned(); if !(own.is_null() && key.contains("~")) && !shaped(own, spec.get_key(key)) { return false } }
+            .None => if !key.contains("?") { return false }
+        }
+    }
+    true
+}
+
+test "forgejo: remotes and the sign-in they belong to" {
+    let r = remote("ssh://git@Git.Example.invalid:2222/a/b.git") ?? return
+    assert r.host == "git.example.invalid:2222" && r.hostname == "git.example.invalid" && r.ssh && r.path == "a/b"
+    assert (remote("git@box:me/x.git") ?? return).path == "me/x" && remote("owner/name") is .None && remote("https://h.invalid:443/a/b/") is .Some(_)
+    assert bare("a/ü") == "a/ü" && bare("ü//") == "ü" && bare("//") == ""
+    let root = Login { name: "a", url: "https://h.invalid", active: true }
+    let deep = Login { name: "b", url: "https://h.invalid/git", active: true }
+    let at = remote("https://h.invalid/git/o/n") ?? return
+    assert (matching([root.clone(), deep.clone()], at) ?? return).name == "b"
+    assert (matching([root.clone(), deep], remote("https://h.invalid/o/n") ?? return) ?? return).name == "a"
+    let other = Login { name: "c", active: false, ..root.clone() }
+    assert (matching([other.clone(), root.clone()], remote("https://h.invalid/o/n") ?? return) ?? return).name == "a"
+    assert matching([Login { active: false, ..root.clone() }, other], remote("https://h.invalid/o/n") ?? return) is .None
+    let keys = t3.js(r#"{"hosts":{"h.invalid":{"type":"OAuth","token":"x"},"m.invalid/git":{"type":"OAuth","token":"x"}},"aliases":{"box":"h.invalid"}}"#)
+    let l = of_keys(keys, "http://h.invalid/o/n")
+    assert l.len() == 1 && l[0].url == "http://h.invalid" && l[0].ssh == "box"
+    assert matching(l, remote("git@box:o/n.git") ?? return) is .Some(_) && matching(l, remote("git@box:o/n.git") ?? return, "other.invalid") is .None
+}
+
+test "forgejo: gt's default server, and shapes" {
+    let all = accounts(r#"[{"host":"https://a.invalid","user":"x","active":false},{"host":"https://b.invalid/","user":"y","active":true},{"host":"https://b.invalid","user":"z","active":false}]"#) ?? return
+    assert (default_login(all, "https://B.invalid") ?? return).name == "y" && default_login(all, "") is .None
+    assert accounts("[]") is .Some(_) && accounts("Usage: gt") is .None
+    let spec = r#"{"n":"i","u?~":{"login":"s"},"l":["s"]}"#
+    assert fits(t3.js(r#"{"n":1,"u":null,"l":["a"]}"#), spec) && fits(t3.js(r#"{"n":1,"l":[]}"#), spec)
+    assert !fits(t3.js(r#"{"n":1,"u":{},"l":[]}"#), spec) && !fits(t3.js(r#"{"n":1,"l":[1]}"#), spec) && !fits(t3.js(r#"{"n":"1","l":[]}"#), spec)
+    let either = r#"[{"k":"=a|b","n":"p"},{"k":"=c","t":"t"}]"#
+    assert fits(t3.js(r#"{"k":"b","n":1}"#), either) && fits(t3.js(r#"{"k":"c","t":"x"}"#), either)
+    assert !fits(t3.js(r#"{"k":"b","n":0}"#), either) && !fits(t3.js(r#"{"k":"c","t":" "}"#), either) && !fits(t3.js(r#"{"k":"d","n":1}"#), either)
+}

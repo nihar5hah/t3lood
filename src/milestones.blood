@@ -1,0 +1,219 @@
+/// Coarse changes worth telling someone about: a turn ended, an agent waits on a person, a guest asked something,
+/// a watched pull request woke its thread, a workflow run moved on. Kept only in memory, newest 1,000.
+namespace t3.milestones
+
+const BOX: str = "milestones.feed"
+const KEPT: i64 = 1000
+/// Ids outlive the events they name, so a late repeat is still one.
+const IDS: i64 = 4000
+
+/// Takes note of a stored event. Called for every event, in order.
+pub fn stored(s: t3.events.Stored) needs { t3.events.Writing } {
+    let k = s.event.kind.clone()
+    let news = match k {
+        "run.updated" => s.payload.contains("\"completedAt\":\"")
+        "message.updated" => s.payload.contains("\"pullRequest\"")
+        "runtime-request.updated" | "thread.guest-share-updated" | "thread.archived" | "thread.deleted" => true
+        _ => false
+    }
+    if news { let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("$k\n${s.event.at}\n${s.event.thread}\n${s.payload}")) }
+}
+
+/// Publishes one milestone. Its `id` is stable for one transition: a repeat does nothing.
+pub fn publish(event: t3.V) needs { t3.jobs.Jobs } { let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("+\n\n\n${event.json()}")) }
+
+/// One job turns stored events into milestones and numbers them.
+pub fn run() needs { t3.World } {
+    if !t3.jobs.Jobs.open(BOX) { return }
+    defer t3.jobs.Jobs.close(BOX)
+    let since = t3.core.now_ms()
+    t3.memory.Memory.put("milestones:epoch", std.bytes.of_str(base36(since)))
+    // Each thread's waiting guest messages with their share, so a resolution is told once and a closed link is seen.
+    let waiting: std.Map<str, t3.V> = std.Map.new()
+    let seq: i64 = 0
+    loop {
+        let m = std.bytes.Bytes.into_str_lossy(t3.jobs.Jobs.take(BOX))
+        if m == "" { return }
+        let part: Vec<str> = []
+        for x in m.splitn("\n", 4) { part.push(x.clone()) }
+        let made: Option<Vec<t3.V>> = if part[0] == "+" { .Some([t3.js(part[3])]) } else { try derive(part[0], part[1], part[2], t3.js(part[3]), since, mut waiting) }
+        for e in made ?? [] {
+            if !t3.memory.Memory.claim("milestone-id:${e.str("id")}", []) { continue }
+            seq += 1
+            t3.memory.Memory.put("milestone:$seq", e.bytes())
+            t3.memory.Memory.put("milestone-name:$seq", std.bytes.of_str(e.str("id")))
+            let _ = t3.memory.Memory.add("milestones:seq", 1)
+            let _ = t3.memory.Memory.remove("milestone:${seq - KEPT}")
+            if t3.memory.Memory.get("milestone-name:${seq - IDS}") is .Some(b) {
+                let _ = t3.memory.Memory.remove("milestone-id:${std.text.from_utf8_lossy(b.view_of())}")
+                let _ = t3.memory.Memory.remove("milestone-name:${seq - IDS}")
+            }
+            t3.hub.Hub.publish("milestones", 0, std.bytes.of_str("$seq"))
+        }
+    }
+}
+
+fn base36(n: i64) -> str {
+    let out = ""
+    let v = n.to_u64()
+    while v > 0 { let d = v % 36; out = "${"0123456789abcdefghijklmnopqrstuvwxyz"[d..d + 1]}$out"; v /= 36 }
+    out
+}
+
+fn envelope(kind: str, id: str, t: t3.V, at: str, actor: t3.V) -> t3.V {
+    let e = t3.js("{}")
+    e.sets("id", "$kind:$id")
+    e.sets("occurredAt", at)
+    for (k, from) in [("projectId", "projectId"), ("threadId", "id"), ("parentThreadId", "lineage.parentThreadId")] { e.set(k, t.get(from)) }
+    e.set("actor", actor)
+    e.setb("isSubagentChild", t.str("lineage.relationshipToParent") == "subagent")
+    if t.has("workflowRun") { e.set("workflowRunId", t.get("workflowRun.runId")) }
+    e.sets("type", kind)
+    e
+}
+
+fn who(kind: str) -> t3.V { t3.js("{\"type\":\"$kind\"}") }
+
+fn derive(kind: str, at: str, thread: str, p: t3.V, since: i64, mut waiting: std.Map<str, t3.V>) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    // A record stored again after a restart is not news unless its change is from after it.
+    let fresh = match kind { "run.updated" => p.str("completedAt"), "runtime-request.updated" => if p.str("status") == "pending" { p.str("createdAt") } else if p.has("resolvedAt") { p.str("resolvedAt") } else { at.clone() }, "message.updated" => p.str("createdAt"), _ => at.clone() }
+    if t3.core.parse_iso(fresh) < since { return [] }
+    match kind {
+        "run.updated" => {
+            if !p.has("startedAt") || !(p.str("status") is "completed" | "failed" | "interrupted" | "cancelled") { return [] }
+            let a = who("agent")
+            a.set("id", p.get("providerInstanceId"))
+            let e = envelope("thread.run_settled", p.str("id"), t3.orch.thread(thread)?, fresh, a)
+            e.set("runId", p.get("id"))
+            e.set("outcome", p.get("status"))
+            [e]
+        }
+        "runtime-request.updated" => {
+            let ask = match p.str("kind") { "user_input" | "mcp-elicitation" => "user_input", "command" | "file-read" | "file-change" | "permission" => "approval", _ => return [] }
+            let open = p.str("status") == "pending"
+            let e = envelope(if open { "thread.needs_input" } else { "thread.input_resolved" }, p.str("id"), t3.orch.thread(thread)?, fresh, who(if open { "agent" } else if p.str("status") == "resolved" { "user" } else { "system" }))
+            e.set("requestId", p.get("id"))
+            e.sets("kind", ask)
+            if !open { e.set("resolution", p.get("status")) }
+            [e]
+        }
+        "message.updated" => {
+            let s = p.get("notification.source")
+            if s.str("kind") != "monitor" || !s.has("pullRequest") { return [] }
+            let a = who("system")
+            a.sets("label", "pull request watch")
+            let e = envelope("pr.watch_wake", p.str("id"), t3.orch.thread(thread)?, fresh, a)
+            let list = t3.js("[]")
+            let ended = false
+            let stamps = t3.js("[]")
+            stamps.push(s.get("pullRequest"))
+            let more = s.get("otherPullRequests")
+            for i in 0..more.len() { stamps.push(more.item(i)) }
+            for i in 0..stamps.len() {
+                let x = t3.js("{}")
+                for k in ["host", "repository", "number"] { x.set(k, stamps.item(i).get(k)) }
+                list.push(x)
+                if stamps.item(i).bool("watchEnded") { ended = true }
+            }
+            e.set("pullRequests", list)
+            e.set("outcome", p.get("notification.outcome"))
+            e.set("summary", p.get("notification.summary"))
+            e.setb("watchEnded", ended)
+            [e]
+        }
+        _ => guests(p, at, if kind == "thread.guest-share-updated" { p.get("guestShare") } else { t3.js_null() }, since, mut waiting)
+    }
+}
+
+/// `waiting` holds `{ message: share }` per thread.
+fn guests(t: t3.V, at: str, share: t3.V, since: i64, mut waiting: std.Map<str, t3.V>) -> Vec<t3.V> {
+    let before = waiting.lookup(t.str("id")) ?? t3.js("{}")
+    let now = t3.js("{}")
+    let out: Vec<t3.V> = []
+    let list = share.get("messages")
+    let seen: Vec<str> = []
+    for i in 0..list.len() {
+        let m = list.item(i)
+        let id = m.str("id")
+        seen.push(id.clone())
+        let had = before.defined(id)
+        if m.str("status") != "pending" { if had { out.push(resolved(t, at, share.get("id"), m.get("id"), m.str("status"))) }; continue }
+        now.set(id, share.get("id"))
+        if had || t3.core.parse_iso(m.str("submittedAt")) < since { continue }
+        let a = who("guest")
+        a.set("id", share.get("id"))
+        if share.has("guestName") { a.set("label", share.get("guestName")) }
+        let e = envelope("thread.guest_request", id, t, at, a)
+        e.set("shareId", share.get("id"))
+        e.set("guestMessageId", m.get("id"))
+        out.push(e)
+    }
+    // Gone from the share without an answer: the link was closed or replaced.
+    for id in before.keys() { if !t3.shell_rows.holds(seen, id) { out.push(resolved(t, at, before.get_key(id), t3.js(t3.q(id)), "closed")) } }
+    if now.keys().len() == 0 { let _ = waiting.remove(t.str("id")) } else { waiting.insert(t.str("id"), now) }
+    out
+}
+
+fn resolved(t: t3.V, at: str, share: t3.V, message: t3.V, how: str) -> t3.V {
+    let e = envelope("thread.guest_request_resolved", message.text(), t, at, who("user"))
+    e.set("shareId", share)
+    e.set("guestMessageId", message)
+    e.sets("resolution", how)
+    e
+}
+
+/// Whether `e` is one that `f` (`types`, `projectIds`, `threadIds`, `workflows`, `workflowRunIds`, `includeSubagentChildren`) asks for.
+pub fn matches(e: t3.V, f: t3.V) -> bool {
+    if e.bool("isSubagentChild") && !f.bool("includeSubagentChildren") { return false }
+    for (list, key) in [("types", "type"), ("projectIds", "projectId"), ("threadIds", "threadId"), ("workflows", "workflow"), ("workflowRunIds", "workflowRunId")] {
+        if f.has(list) && (!e.has(key) || !f.get(list).holds(e.str(key))) { return false }
+    }
+    true
+}
+
+/// Milestones and the cursor after each; `cursor` reads on from there, `truncated` says some were skipped.
+pub struct Page { events: Vec<(t3.V, str)>, cursor: str, truncated: bool, more: bool }
+
+priv fn epoch() -> str needs { t3.World } { std.text.from_utf8_lossy((t3.memory.Memory.get("milestones:epoch") ?? t3.json.bytes("0")).view_of()) }
+
+/// The cursor a reader that starts now gets.
+pub fn now() -> str needs { t3.World } { "${epoch()}.${t3.memory.Memory.add("milestones:seq", 0)}" }
+
+/// Matching milestones after `cursor`, at most `limit`; none without one. A cursor from before a restart, or no
+/// longer kept, starts at the oldest kept one. `max_age` (ms) leaves out older ones.
+pub fn read(cursor: Option<str>, max_age: Option<i64>, filter: t3.V, limit: u64) -> Page needs { t3.World } {
+    let epoch = epoch()
+    let seq = t3.memory.Memory.add("milestones:seq", 0)
+    let page = Page { events: [], cursor: "$epoch.$seq", truncated: false, more: false }
+    let c = cursor ?? return page
+    let oldest = std.num.max(seq - KEPT + 1, 1)
+    let part = std.text.split(c, ".")
+    let from: i64 = if part.len() == 2 && part[0] == epoch { std.text.parse_i64(part[1]) ?? -1 } else { -1 }
+    if from > seq { from = -1 }
+    page.truncated = from < oldest - 1
+    let now = t3.core.now_ms()
+    for n in std.num.max(from + 1, oldest)..seq + 1 {
+        let e = t3.js_bytes((t3.memory.Memory.get("milestone:$n") ?? continue).view_of())
+        if !matches(e, filter) { continue }
+        if max_age is .Some(ms) && t3.core.parse_iso(e.str("occurredAt")) < now - ms { page.truncated = true; continue }
+        if page.events.len() >= std.num.max(limit, 1) { page.more = true; continue }
+        page.events.push((e, "$epoch.$n"))
+    }
+    if page.more { page.cursor = page.events[page.events.len() - 1].1.clone() }
+    page
+}
+
+test "milestones: guest requests are told once, and closing a link resolves the waiting ones" {
+    let waiting: std.Map<str, t3.V> = std.Map.new()
+    let share = t3.js(r#"{"id":"s","guestName":"G","messages":[{"id":"a","status":"pending","submittedAt":"2026-01-02T00:00:00.000Z"},{"id":"b","status":"pending","submittedAt":"2026-01-02T00:00:00.000Z"}]}"#)
+    let t = t3.js(r#"{"id":"t","projectId":"p","lineage":{"parentThreadId":null,"relationshipToParent":null},"guestShare":null}"#)
+    let first = guests(t, "2026-01-02T00:00:00.000Z", share, 0, mut waiting)
+    assert first.len() == 2 && first[0].str("id") == "thread.guest_request:a" && first[0].str("actor.label") == "G"
+    assert guests(t, "2026-01-02T00:00:00.000Z", share, 0, mut waiting).len() == 0
+    let sent = t3.js(r#"{"id":"s","guestName":"G","messages":[{"id":"a","status":"sent","submittedAt":"2026-01-02T00:00:00.000Z"},{"id":"b","status":"pending","submittedAt":"2026-01-02T00:00:00.000Z"}]}"#)
+    let next = guests(t, "x", sent, 0, mut waiting)
+    assert next.len() == 1 && next[0].str("resolution") == "sent"
+    let end = guests(t, "x", t3.js_null(), 0, mut waiting)
+    assert end.len() == 1 && end[0].str("guestMessageId") == "b" && end[0].str("resolution") == "closed"
+    assert matches(end[0], t3.js(r#"{"types":["thread.guest_request_resolved"],"threadIds":["t"]}"#)) && !matches(end[0], t3.js(r#"{"workflows":["w"]}"#))
+}

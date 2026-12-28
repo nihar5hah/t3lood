@@ -1,0 +1,392 @@
+/// The sign-in endpoints and the check every other HTTP endpoint starts with.
+namespace t3.auth
+
+/// The scopes clients that predate split permissions know.
+priv const LEGACY: str = " orchestration:read orchestration:operate terminal:operate review:write access:read access:write relay:read relay:write "
+
+pub fn legacy_scopes(scopes: str) -> str {
+    let b = std.bytes.Bytes.new()
+    t3.json.arr(mut b)
+    let _ = try {
+        let c = std.json.Cursor.new(scopes)
+        while c.next_elem()? is .Some(e) {
+            let s = e.as_str()?
+            if LEGACY.contains(" $s ") { t3.json.str(mut b, s) }
+        }
+    }
+    t3.json.end_arr(mut b)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Whether the stored JSON array of scopes names `scope`.
+pub fn has(scopes: str, scope: str) -> bool { scopes.contains("\"$scope\"") }
+
+/// The older, broader scope an error also names.
+pub fn parent(scope: str) -> str {
+    match scope {
+        "settings:write" | "providers:manage" | "environment:maintain" | "preview:operate" | "source-control:write" | "filesystem:write" => "orchestration:operate"
+        "filesystem:read" | "diagnostics:read" => "orchestration:read"
+        "terminal:read" => "terminal:operate"
+        "relay:configure" => "relay:write"
+        _ => scope.clone()
+    }
+}
+
+pub fn trace_id() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return "unavailable" }
+    let b = std.bytes.Bytes.new()
+    for x in raw { b.push_hex(x.to_u64(), 2, .Lower) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// A tagged error as every endpoint sends it. `fields` are JSON members, each with its comma before it.
+pub fn problem(status: u16, tag: str, code: str, fields: str) -> t3.server.Response needs { std.sys.Random } {
+    t3.server.Response { status, body: t3.json.bytes("{\"_tag\":\"$tag\",\"code\":\"$code\"$fields,\"traceId\":\"${trace_id()}\"}") }
+}
+
+pub fn denied(reason: str) -> t3.server.Response needs { std.sys.Random } { problem(401, "EnvironmentAuthInvalidError", "auth_invalid", ",\"reason\":\"$reason\"") }
+
+/// The response for a refused credential.
+pub fn refused(d: Denied, req: t3.server.Request) -> t3.server.Response needs { std.sys.Random } {
+    match d.reason {
+        "invalid_scope" | "scope_not_granted" | "session_key_required" => return bad_request(d.reason)
+        "connect_approval_pending" => return problem(403, "EnvironmentConnectApprovalPendingError", "connect_approval_pending", "")
+        _ => {}
+    }
+    let more = ",\"reason\":\"${d.reason}\""
+    if d.session is .Some(why) { more = "$more,\"credentialFailureReason\":\"$why\"" }
+    if d.dpop is .Some(why) { more = "$more,\"dpopFailureReason\":\"$why\"" }
+    let r = problem(401, "EnvironmentAuthInvalidError", "auth_invalid", more)
+    if std.text.ascii_lower_str(req.header("authorization") ?? "").starts_with("dpop ") { r.headers = "www-authenticate: DPoP\r\n" }
+    r
+}
+
+pub fn bad_request(reason: str) -> t3.server.Response needs { std.sys.Random } { problem(400, "EnvironmentRequestInvalidError", "invalid_request", ",\"reason\":\"$reason\"") }
+
+pub fn forbidden(scope: str) -> t3.server.Response needs { std.sys.Random } {
+    problem(403, "EnvironmentScopeRequiredError", "insufficient_scope", ",\"requiredScope\":\"${parent(scope)}\",\"requiredPermission\":\"$scope\"")
+}
+
+pub fn internal(reason: str = "internal_error") -> t3.server.Response needs { std.sys.Random } { problem(500, "EnvironmentInternalError", "internal_error", ",\"reason\":\"$reason\"") }
+
+/// The original's answer to a payload it cannot decode, and to a path it does not have.
+pub fn empty(status: u16) -> t3.server.Response { t3.server.Response { status, content_type: "", body: std.bytes.Bytes.new() } }
+
+/// `None` when the body is of the type the endpoint takes, else the response that says it is not.
+pub fn wrong_type(req: t3.server.Request, want: str) -> Option<t3.server.Response> {
+    let kind = req.header("content-type") ?? "application/json"
+    let plain = std.text.ascii_lower_str(kind[0..t3.cut.at(kind, kind.find(";") ?? kind.len)].trim().clone())
+    if plain == want { .None } else { .Some(t3.assets.plain(415, "Unsupported content-type: $plain")) }
+}
+
+/// The session behind a request that holds `scope`, or the response that refuses it.
+pub fn require(req: t3.server.Request, scope: str) -> Result<Verified, t3.server.Response> needs { t3.World } { allowed(authenticated(req), scope) }
+
+/// As `require`, for media URLs, which carry a `wsTicket` instead of a header.
+pub fn require_media(req: t3.server.Request, scope: str) -> Result<Verified, t3.server.Response> needs { t3.World } {
+    let got: Result<Verified, t3.server.Response> = try { Result.Ok<Verified, t3.server.Response>(authenticate_socket(req, "media")?) } catch {
+        Denied { reason, session, dpop } => Result.Err(refused(Denied { reason, session, dpop }, req))
+        t3.sqlite.SqlError { .. } => Result.Err(internal())
+        std.sys.IoError { .. } => Result.Err(internal())
+    }
+    allowed(got, scope)
+}
+
+priv fn allowed(move got: Result<Verified, t3.server.Response>, scope: str) -> Result<Verified, t3.server.Response> needs { std.sys.Random } {
+    match move got {
+        .Ok(v) => if has(v.scopes, scope) { .Ok(v) } else { .Err(forbidden(scope)) }
+        .Err(r) => .Err(r)
+    }
+}
+
+pub fn authenticated(req: t3.server.Request) -> Result<Verified, t3.server.Response> needs { t3.World } {
+    let v = authenticate(req) catch {
+        Denied { reason, session, dpop } => return .Err(refused(Denied { reason, session, dpop }, req))
+        t3.sqlite.SqlError { .. } => return .Err(internal())
+        std.sys.IoError { .. } => return .Err(internal())
+    }
+    .Ok(v)
+}
+
+/// How to sign in here, as the fields of the `auth` object clients expect.
+pub fn describe(mut b: std.bytes.Bytes) needs { t3.core.Cfg } {
+    t3.json.kstr(mut b, "policy", policy(t3.core.Cfg.get()))
+    t3.json.kraw(mut b, "bootstrapMethods", if t3.core.Cfg.get().mode != "desktop" { "[\"one-time-token\"]" } else if policy(t3.core.Cfg.get()) == "remote-reachable" { "[\"desktop-bootstrap\",\"one-time-token\"]" } else { "[\"desktop-bootstrap\"]" })
+    t3.json.kraw(mut b, "sessionMethods", "[\"browser-session-cookie\",\"bearer-access-token\",\"dpop-access-token\"]")
+    t3.json.kstr(mut b, "sessionCookieName", cookie_name(t3.core.Cfg.get()))
+    t3.json.kstr(mut b, "serverUpdateScope", "environment:maintain")
+}
+
+priv const SECRET: str = "cache-control: no-store\r\npragma: no-cache\r\n"
+
+priv fn set_cookie(req: t3.server.Request, token: str, expires: i64) -> str needs { t3.core.Cfg } {
+    let until = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: expires * 1_000_000 }), "%a, %d %b %Y %H:%M:%S GMT")
+    let secure = if origin_of(req).starts_with("https") { "; Secure" } else { "" }
+    "set-cookie: ${cookie_name(t3.core.Cfg.get())}=$token; Path=/; Expires=$until; HttpOnly$secure; SameSite=Lax\r\n"
+}
+
+priv fn session(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    let who: Option<Verified> = authenticate_state(req) catch { t3.sqlite.SqlError { .. } => return internal(), std.sys.IoError { .. } => return internal() }
+    let b = std.bytes.Bytes.new()
+    let headers = ""
+    t3.json.obj(mut b)
+    t3.json.kbool(mut b, "authenticated", who is .Some(_))
+    t3.json.key(mut b, "auth")
+    t3.json.obj(mut b)
+    describe(mut b)
+    t3.json.end_obj(mut b)
+    if who is .Some(v) {
+        t3.json.kraw(mut b, "scopes", legacy_scopes(v.scopes))
+        t3.json.kraw(mut b, "permissions", v.scopes)
+        t3.json.kstr(mut b, "sessionMethod", v.method)
+        t3.json.kstr(mut b, "sessionId", v.id)
+        t3.json.kstr(mut b, "expiresAt", v.expires)
+        if v.legacy is .Some(token) { if v.method == "browser-session-cookie" { headers = "$SECRET${set_cookie(req, token, t3.core.parse_iso(v.expires))}" } }
+    }
+    t3.json.end_obj(mut b)
+    t3.server.Response { headers, body: b }
+}
+
+priv fn authenticate_state(req: t3.server.Request) -> Option<Verified> needs { t3.World } fails { t3.sqlite.SqlError, std.sys.IoError } {
+    let v = authenticate(req) catch { Denied { .. } => return .None, _ => ? }
+    .Some(v)
+}
+
+/// A string the original's schema calls trimmed and not empty, from a JSON body.
+priv fn field(req: t3.server.Request, name: str) -> Option<str> {
+    let v = try { std.json.Cursor.new(req.body()).field(name)?.as_str()?.trim().clone() } catch { std.json.Bad { .. } => return .None }
+    if v.len > 0 { .Some(v) } else { .None }
+}
+
+priv fn browser_session(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    if wrong_type(req, "application/json") is .Some(r) { return r }
+    let code = field(req, "credential") ?? return empty(400)
+    if dev_browser(req, code) is .Some(r) { return r }
+    let cfg = t3.core.Cfg.get()
+    let previous = cookie(req, cookie_name(cfg))
+    if previous is .None && t3.hosts.loopback(cfg.host) is .None && req.header("authorization") is .None { previous = cookie(req, "t3_session") }
+    let got = sign_in(code, client_of(req), previous) catch {
+        Denied { reason, session, dpop } => return refused(Denied { reason, session, dpop }, req)
+        t3.sqlite.SqlError { .. } => return internal("browser_session_issuance_failed")
+    }
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kbool(mut b, "authenticated", true)
+    t3.json.kraw(mut b, "scopes", legacy_scopes(got.scopes))
+    t3.json.kraw(mut b, "permissions", got.scopes)
+    t3.json.kstr(mut b, "sessionMethod", "browser-session-cookie")
+    t3.json.kstr(mut b, "expiresAt", t3.core.iso(got.expires))
+    t3.json.end_obj(mut b)
+    t3.server.Response { headers: "$SECRET${set_cookie(req, got.token, got.expires)}", body: b }
+}
+
+/// `POST /oauth/token`: a pairing code for an access token, or a bound token for a fresh one.
+priv fn token(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    if wrong_type(req, "application/x-www-form-urlencoded") is .Some(r) { return r }
+    let form = std.text.from_utf8_lossy(req.body())
+    let kind = t3.core.query(form, "subject_token_type") ?? ""
+    let subject = (t3.core.query(form, "subject_token") ?? "").trim().clone()
+    let device = t3.core.query(form, "client_device_type")
+    let known = device is .None || std.text.split("desktop mobile tablet bot unknown", " ").contains(device ?? "")
+    if (t3.core.query(form, "grant_type") ?? "") != "urn:ietf:params:oauth:grant-type:token-exchange" || subject.len == 0 || !known
+        || (kind != "urn:t3:params:oauth:token-type:environment-bootstrap" && kind != ACCESS_TOKEN) || (t3.core.query(form, "requested_token_type") ?? "") != ACCESS_TOKEN { return empty(400) }
+    let wanted: Option<str> = .None
+    if t3.core.query(form, "scope") is .Some(text) {
+        if text.trim().len == 0 { return empty(400) }
+        wanted = .Some(scope_list(text.trim()) ?? return bad_request("invalid_scope"))
+    }
+    let r = token_for(req, form, kind == ACCESS_TOKEN, subject, wanted, device) catch {
+        Denied { reason, session, dpop } => {
+            let no = refused(Denied { reason, session, dpop: dpop.clone() }, req)
+            // A proof that fails on its own is challenged; one that was used before is only refused.
+            no.headers = if (dpop ?? "replay") == "replay" { SECRET } else { "www-authenticate: DPoP\r\n" }
+            return no
+        }
+        t3.sqlite.SqlError { .. } => internal("access_token_issuance_failed")
+        std.sys.IoError { .. } => internal("access_token_issuance_failed")
+    }
+    if r.headers.len == 0 { r.headers = SECRET }
+    r
+}
+
+priv const ACCESS_TOKEN: str = "urn:ietf:params:oauth:token-type:access_token"
+
+priv fn token_for(req: t3.server.Request, form: str, renewing: bool, subject: str, wanted: Option<str>, device: Option<str>) -> t3.server.Response needs { t3.World } fails { Denied, t3.sqlite.SqlError, std.sys.IoError } {
+    let proof: Option<t3.dpop.Proof> = if req.header("dpop") is .Some(p) { Option.Some(proof_of(req, p, .None, .None)?) } else { Option.None }
+    let got = if renewing {
+        if wanted is .Some(_) { fail Denied { reason: "invalid_scope" } }
+        if proof is .None { return t3.server.Response { status: 401, headers: "${SECRET}www-authenticate: DPoP\r\n", body: denied("invalid_credential").body } }
+        renew(subject, proof ?? fail invalid())?
+    } else {
+        let client = client_of(req)
+        client.label = given(form, "client_label")
+        if device is .Some(d) { client.device = d.clone() }
+        if given(form, "client_os") is .Some(os) { client.os = .Some(os) }
+        exchange(subject, wanted, client, proof)?
+    }
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "access_token", got.token)
+    t3.json.kstr(mut b, "issued_token_type", ACCESS_TOKEN)
+    t3.json.kstr(mut b, "token_type", if got.bound { "DPoP" } else { "Bearer" })
+    let left = (got.expires - t3.core.now_ms()) / 1000
+    t3.json.kint(mut b, "expires_in", if left > 0 { left } else { 0 })
+    t3.json.kstr(mut b, "scope", words(got.scopes))
+    t3.json.end_obj(mut b)
+    t3.server.Response { body: b }
+}
+
+priv fn given(form: str, name: str) -> Option<str> {
+    let v = (t3.core.query(form, name) ?? "").trim().clone()
+    if v.len > 0 { .Some(v) } else { .None }
+}
+
+/// The scopes of a JSON array, with spaces between them.
+pub fn words(scopes: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..scopes.len {
+        let c = scopes.byte(i)
+        if c == 44 { b.push_byte(32) } else if c != 34 && c != 91 && c != 93 && c != 32 { b.push_byte(c) }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// The grantable scopes of an OAuth scope string as a JSON array, or `None` when it is malformed or names none.
+priv fn scope_list(text: str) -> Option<str> {
+    let b = std.bytes.Bytes.new()
+    t3.json.arr(mut b)
+    for s in std.text.split(text, " ") {
+        if s.len == 0 { return .None }
+        for i in 0..s.len { let c = s.byte(i); if c < 33 || c > 126 || c == 34 || c == 92 { return .None } }
+        if grantable(s) && !std.text.from_utf8_lossy(b.view_of()).contains("\"$s\"") { t3.json.str(mut b, s) }
+    }
+    if b.len() == 1 { return .None }
+    t3.json.end_arr(mut b)
+    .Some(std.bytes.Bytes.into_str_lossy(move b))
+}
+
+pub fn grantable(scope: str) -> bool { has(STANDARD, scope) || scope == "relay:configure" }
+
+priv fn issue_ticket(req: t3.server.Request, audience: Option<str>) -> t3.server.Response needs { t3.World } {
+    match authenticated(req) {
+        .Ok(v) => {
+            let (text, until) = ticket(v, audience)
+            t3.server.Response { headers: SECRET, body: t3.json.bytes("{\"ticket\":\"$text\",\"expiresAt\":\"${t3.core.iso(until)}\"}") }
+        }
+        .Err(r) => r
+    }
+}
+
+priv fn pairing_token(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    let v = match require(req, "access:write") { .Ok(v) => v, .Err(r) => return r }
+    if wrong_type(req, "application/json") is .Some(r) { return r }
+    let c = std.json.Cursor.new(req.body())
+    let (label, access, scopes, bind, peer) = try {
+        (c.opt_str("label")?, c.opt_str("access")?, c.opt_field("scopes")?, c.opt_bool("bindToSessionKey")?, c.opt_str("purpose")?)
+    } catch { std.json.Bad { .. } => return empty(400) }
+    if label is .Some(l) { if l.trim().len == 0 { return empty(400) } }
+    if access is .Some(a) { if !is_access(a) { return empty(400) } }
+    if (peer is .Some(_) && ((peer ?? "") != "peer-link" || access is .None)) || !(bind ?? true) { return empty(400) }
+    let list = if scopes is .Some(s) { checked_scopes(s) ?? return empty(400) } else { Vec.new<str>() }
+    if access is .Some(a) { list = checked_scopes(std.json.Cursor.new(mcp_scopes(a))) ?? return empty(400) }
+    else if scopes is .None { list = checked_scopes(std.json.Cursor.new(STANDARD)) ?? return empty(400) }
+    if list.len() == 0 { return bad_request("invalid_scope") }
+    let b = std.bytes.Bytes.new()
+    t3.json.arr(mut b)
+    for i in 0..list.len() {
+        for k in 0..i { if list[k] == list[i] { return bad_request("invalid_scope") } }
+        t3.json.str(mut b, list[i])
+    }
+    t3.json.end_arr(mut b)
+    for s in list { if !has(v.scopes, s) { return forbidden(s) } }
+    let bound = peer is .None && bind is .Some(_)
+    if bound && v.jkt is .None { return bad_request("session_key_required") }
+    let n = NewLink { scopes: std.bytes.Bytes.into_str_lossy(move b), label: if label is .Some(l) { Option.Some(l.trim().clone()) } else { Option.None } }
+    if peer is .Some(_) { n.subject = "mcp-approval:peer-link:${access ?? ""}" } else { n.access = access.clone() }
+    if bound { n.jkt = v.jkt.clone() }
+    if !t3.policy.allows_remote() { return t3.server.Response { status: 403, body: t3.json.bytes("{\"_tag\":\"EnvironmentHttpForbiddenError\",\"message\":${std.json.encode(t3.policy.remote_refusal(NO_LINKS))}}") } }
+    let link = pair(n, .Some(v.id.clone())) catch {
+        Denied { reason, session, dpop } => return refused(Denied { reason, session, dpop }, req)
+        t3.sqlite.SqlError { .. } => return internal("pairing_credential_issuance_failed")
+        std.os.Errno { .. } => return internal("pairing_credential_issuance_failed")
+    }
+    let out = std.bytes.Bytes.new()
+    t3.json.obj(mut out)
+    t3.json.kstr(mut out, "id", link.id)
+    t3.json.kstr(mut out, "credential", link.code)
+    t3.json.kopt(mut out, "label", link.label)
+    t3.json.kstr(mut out, "expiresAt", link.expires)
+    t3.json.kopt(mut out, "purpose", peer)
+    t3.json.kopt(mut out, "access", access)
+    t3.json.end_obj(mut out)
+    t3.server.Response { body: out }
+}
+
+/// The names in a JSON array of scopes, or `None` when one is not a scope that can be granted.
+pub fn checked_scopes(c: std.json.Cursor) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let c = c.clone()
+    try {
+        while c.next_elem()? is .Some(e) {
+            let s = e.as_str()?
+            if !grantable(s) { return .None }
+            out.push(s)
+        }
+    } catch { std.json.Bad { .. } => return .None }
+    .Some(out)
+}
+
+/// The endpoints that end or approve something: one JSON field in, one result out.
+priv fn change(req: t3.server.Request, what: str, name: str, result: str, failure: str) -> t3.server.Response needs { t3.World } {
+    let v = match require(req, "access:write") { .Ok(v) => v, .Err(r) => return r }
+    let target = ""
+    if name.len > 0 {
+        if wrong_type(req, "application/json") is .Some(r) { return r }
+        target = field(req, name) ?? return empty(400)
+    }
+    if what == "client" && target == v.id { return problem(403, "EnvironmentOperationForbiddenError", "operation_forbidden", ",\"reason\":\"current_session_revoke_not_allowed\"") }
+    let done = try {
+        match what {
+            "link" => "${revoke_link(target)?}"
+            "client" => "${revoke_client(target, v.id)?}"
+            "approve" => "${approve_device(target)?}"
+            "device" => "${revoke_device(target)?}"
+            _ => "${revoke_others(v.id)?}"
+        }
+    } catch { t3.sqlite.SqlError { .. } => return internal(failure) }
+    t3.server.Response { body: t3.json.bytes("{\"$result\":$done}") }
+}
+
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    if req.method is .Get || req.method is .Head {
+        return if req.path == "/api/auth/session" { .Some(session(req)) } else { t3.oauth.http(req) }
+    }
+    if !(req.method is .Post) { return .None }
+    if req.body().len > 1024 * 1024 && (req.path.starts_with("/api/auth/") || req.path.starts_with("/oauth/")) { return .Some(empty(413)) }
+    match req.path {
+        "/api/auth/browser-session" => .Some(browser_session(req))
+        "/oauth/token" => .Some(token(req))
+        "/api/auth/websocket-ticket" => .Some(issue_ticket(req, .None))
+        "/api/auth/websocket-ticket/rpc" => .Some(issue_ticket(req, .Some("rpc")))
+        "/api/auth/websocket-ticket/media" => .Some(issue_ticket(req, .Some("media")))
+        "/api/auth/pairing-token" => .Some(pairing_token(req))
+        "/api/auth/pairing-links/revoke" => .Some(change(req, "link", "id", "revoked", "pairing_link_revoke_failed"))
+        "/api/auth/clients/revoke" => .Some(change(req, "client", "sessionId", "revoked", "client_session_revoke_failed"))
+        "/api/auth/clients/revoke-others" => .Some(change(req, "others", "", "revokedCount", "client_session_revoke_failed"))
+        "/api/auth/connect-devices/approve" => .Some(change(req, "approve", "pairingLinkId", "approved", "connect_device_approve_failed"))
+        "/api/auth/connect-devices/revoke" => .Some(change(req, "device", "proofKeyThumbprint", "revoked", "connect_device_revoke_failed"))
+        _ => {
+            if req.path.starts_with("/api/auth/websocket-ticket/") { return .Some(if authenticated(req) is .Err(no) { no } else { empty(400) }) }
+            t3.oauth.http(req)
+        }
+    }
+}
+
+/// Answers the sign-in and access methods; `.Unknown` for any other.
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let _ = p
+    match c.tag {
+        "subscribeAuthAccess" => watch(c)?
+        _ => .Unknown
+    }
+}

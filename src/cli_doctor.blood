@@ -1,0 +1,228 @@
+/// `t3 doctor`: what is wrong with a data directory, and its repairs.
+namespace t3.cli_doctor
+
+priv const RECOMMENDED: i64 = 1_073_741_824
+
+/// What the database file and the one from before 0.1.0 hold.
+priv struct Look {
+    bytes: i64,
+    free: i64,
+    vacuum: i64,
+    /// Size of the old database; -1 without one.
+    old: i64 = -1,
+    /// What only the old one has; -1 when that could not be read.
+    projects: i64 = -1,
+    threads: i64 = -1,
+}
+
+priv fn count(db: t3.sqlite.Db, name: str) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } { t3.store.int(db, "pragma $name", [])? }
+
+priv fn look(path: str) -> Look needs { t3.sqlite.Lib, std.sys.Fs } fails { t3.sqlite.SqlError } {
+    let db = t3.sqlite.Db.open(path, true)?
+    defer db.close()
+    let page = count(db, "page_size")?
+    let l = Look { bytes: count(db, "page_count")? * page, free: count(db, "freelist_count")? * page, vacuum: count(db, "auto_vacuum")? }
+    let old: Option<std.sys.Stat> = try std.sys.Fs.stat(before(path))
+    if old is .Some(s) { l.old = s.len.to_i64(); let _ = try missing(path, mut l) }
+    l
+}
+
+/// The database from before 0.1.0, which sits beside the current one.
+priv fn before(path: str) -> str { "${std.path.parent(path) ?? "."}/state.sqlite" }
+
+/// Counts what is in the old database alone.
+priv fn missing(path: str, mut l: Look) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let db = t3.sqlite.Db.open(before(path), true)?
+    defer db.close()
+    let _ = db.exec("attach database ? as now", [.Text(path.clone())])?
+    let projects = t3.store.int(db, "select count(*) from main.projection_projects old where old.deleted_at is null and not exists (select 1 from now.projection_projects x where x.project_id = old.project_id)", [])?
+    l.threads = t3.store.int(db, "select count(*) from main.projection_threads old where old.deleted_at is null and not exists (select 1 from now.orchestration_v2_projection_threads x where x.thread_id = old.thread_id)", [])?
+    l.projects = projects
+}
+
+/// What the server only logs, while it runs on defaults and hides every custom provider.
+priv fn settings(p: t3.cli.Place) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    let _ = t3.cli_policy.installed()?
+    let path = "${p.state}/settings.json"
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let file = t3.shape.lenient(text ?? return)
+    let why = if file is .Some(v) {
+        if !(v is .Object { .. }) { "Expected object" } else {
+            let _ = t3.shape.decode("settings", t3.settings.modern(v)) catch { t3.shape.Mismatch { at } => return told(path, expected(at)) }
+            return
+        }
+    } else { "Expected a valid JSON string" }
+    told(path, why)
+}
+
+priv fn told(path: str, why: str) needs { std.sys.Stdio } {
+    t3.cli.say("Settings file rejected: $path\n  T3 Code is using default settings and cannot save changes until this file is fixed:\n  ${std.text.replace(why, "\n", "\n  ")}")
+}
+
+/// `agentFeedback.mode.'off|'auto` as `Expected "off" | "auto"` and the place.
+pub fn expected(at: str, optional: bool = true) -> str {
+    let parts = std.text.split(at, ".")
+    let place = ""
+    let depth: u64 = 0
+    while depth + 1 < parts.len() {
+        let part = parts[depth].clone()
+        if part.len == 0 || "'#~([{".contains(part[0..t3.cut.at(part, 1)]) || part.contains("|") { break }
+        place = "$place[${t3.wire.q(part)}]"
+        depth += 1
+    }
+    let ty = parts[depth].clone()
+    for i in depth + 1..parts.len() { ty = "$ty.${parts[i]}" }
+    let words: Vec<str> = []
+    // A field that is not there at all is named alone.
+    if place.len == 0 { return if optional { "Expected a value\n  at [${t3.wire.q(ty)}]" } else { "Missing key\n  at [${t3.wire.q(ty)}]" } }
+    for one in std.text.split(if "([{".contains(ty[0..t3.cut.at(ty, 1)]) { ty[0..t3.cut.at(ty, 1)].clone() } else { ty }, "|") {
+        let w = match one.byte(0) {
+            39 => t3.wire.q(one[t3.cut.at(one, 1)..one.len].clone())
+            35 | 126 => "number"
+            91 => "array"
+            123 | 40 => "object"
+            _ => match std.text.split(one, "<")[0] { "s" | "t" | "n" => "string", "bool" => "boolean", "num" => "number", "null" => "null", _ => "object" }
+        }
+        if !words.contains(w) { words.push(w) }
+    }
+    if optional && depth == 1 { words.push("undefined") }
+    "Expected ${std.text.join(words, " | ")}\n  at $place"
+}
+
+priv struct Repair { id: str, title: str, more: str, wanted: bool }
+
+priv fn repairs(l: Look) -> Vec<Repair> {
+    let all: Vec<Repair> = []
+    if l.vacuum != 2 || l.free > 0 {
+        all.push(Repair {
+            id: "database", title: "Reclaim database space", wanted: l.vacuum != 2 || l.free >= RECOMMENDED,
+            more: "${if l.vacuum == 2 { "Returns unused space to disk." } else { "Returns unused space to disk and turns on automatic shrinking." }}\n  Rewrites the whole ${t3.storage_db.size(l.bytes)} database, which can take more than an hour on a large database or slow disk.\n  Pauses the background service, if installed, while it runs and may need temporary disk space.",
+        })
+    }
+    if l.old >= 0 && l.projects == 0 && l.threads == 0 {
+        all.push(Repair {
+            id: "legacy", title: "Delete the database from before 0.1.0", wanted: false,
+            more: "Frees ${t3.storage_db.size(l.old)}.\n  Warning: after this, a T3 Code version before 0.1.0 starts with no threads or settings, so you can no longer roll back.",
+        })
+    }
+    all
+}
+
+pub fn run(a: t3.cli_parse.Args, p: t3.cli.Place) needs { t3.cli.Hands } fails { t3.cli.Mistake, t3.sqlite.SqlError, std.sys.IoError } {
+    if !a.on("dry-run") { t3.cli.folders(p.base, p.state)? }
+    settings(p)?
+    let path = "${p.state}/statev2.sqlite"
+    if !((try std.sys.Fs.exists(path)) is .Ok(true)) { fail t3.cli.no("DatabaseMissingError", "No existing T3 Code database was found in this data directory.") }
+    let l = look(path) catch { t3.sqlite.SqlError { .. } => fail t3.cli.no("DatabaseInspectError", "Could not read the database. Check that this user can open it.") }
+    t3.cli.say("Database: ${t3.storage_db.size(l.bytes)}, ${t3.storage_db.size(l.free)} reclaimable.")
+    if l.old >= 0 {
+        t3.cli.say("Database from before 0.1.0: ${t3.storage_db.size(l.old)}, kept for rolling back.")
+        if l.projects < 0 { t3.cli.say("  Could not check for missing projects or threads. Keep the old database.") }
+        else if l.projects > 0 || l.threads > 0 { t3.cli.say("  ${kept(l)}") }
+    }
+    let all = repairs(l)
+    if all.len() == 0 { return t3.cli.say("Nothing to repair.") }
+    for r in all { t3.cli.say("\n${named(r)}\n  ${r.more}") }
+    if a.on("dry-run") { return t3.cli.say("\nDry run: nothing changed.") }
+    let chosen: Vec<str> = []
+    if a.on("fix") { for r in all { if r.wanted { chosen.push(r.id.clone()) } } }
+    else if !t3.cli_prompt.possible() { return t3.cli.say("\nRun in a terminal to choose repairs, or pass --fix for the recommended ones.") }
+    else {
+        let options: Vec<t3.cli_prompt.Choice> = []
+        for r in all { options.push(t3.cli_prompt.Choice { title: named(r), value: r.id.clone(), on: r.wanted }) }
+        chosen = t3.cli_prompt.pick("Choose repairs to run", options) ?? []
+    }
+    if chosen.len() == 0 { return t3.cli.say(if a.on("fix") { "No recommended repairs; nothing changed." } else { "No repairs selected; nothing changed." }) }
+    if chosen.contains("database") { reclaim(p, path, l)? }
+    if chosen.contains("legacy") { forget(path)?; t3.cli.say("\nDeleted the database from before 0.1.0.") }
+}
+
+priv fn named(r: Repair) -> str { if r.wanted { "${r.title} (recommended)" } else { r.title.clone() } }
+priv fn kept(l: Look) -> str { "The current database is missing legacy records. Projects missing: ${l.projects}. Threads missing: ${l.threads}. Keep the old database for recovery." }
+
+/// Refuses a database whose tables this build does not know.
+priv fn ours(path: str) needs { t3.sqlite.Lib } fails { t3.cli.Mistake } { let why = t3.cli_helper.foreign(path); if why.len > 0 { fail t3.cli.no("MigrationError", why) } }
+
+/// Refuses while anything else has the file open, even without using it: in WAL mode an exclusive lock needs that.
+priv fn alone(path: str) needs { t3.sqlite.Lib } fails { t3.cli.Mistake } {
+    let busy = t3.cli.no("DatabaseInUseError", "Stop the T3 Code server and desktop app, including any version before 0.1.0, before repairing the database.")
+    let failed = t3.cli.no("DatabaseCompactError", "Database compaction failed. Check that no other process has the database open and enough disk space is available.")
+    let db = t3.sqlite.Db.open(path, false) catch { t3.sqlite.SqlError { .. } => fail failed }
+    defer db.close()
+    db.script("pragma busy_timeout = 0; pragma main.locking_mode = exclusive; begin exclusive; commit") catch { t3.sqlite.SqlError { code, .. } => fail if code == 5 { busy } else { failed } }
+}
+
+priv fn clock(since: u64) -> str needs { std.sys.Clock } {
+    let s = (std.sys.Clock.now() - since) / 1_000_000_000
+    "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}"
+}
+
+priv fn reclaim(p: t3.cli.Place, path: str, l: Look) needs { t3.cli.Hands } fails { t3.cli.Mistake, t3.sqlite.SqlError } {
+    // Before the background service stops for nothing.
+    room(path)?
+    t3.cli.say("\nReclaiming database space. Each step is shown as it starts.")
+    let since = std.sys.Clock.now()
+    let was = t3.service.pause() catch { t3.service.Trouble { message } => fail t3.cli.no("BootServiceError", message) }
+    let done: Result<u8, t3.cli.Mistake> = try { compact(p, path, since)?; 0 }
+    let back = try t3.service.resume(was)
+    let _ = done?
+    if back is .Err(e) { fail t3.cli.no("BootServiceError", e.message) }
+}
+
+priv fn room(path: str) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    // Opening it to write is a change already; `compact` says why it is refused.
+    if t3.cli_helper.foreign(path).len > 0 { return }
+    let conns = opened(path)?
+    defer conns.close()
+    provide { t3.store.Store.Live(conns) } {
+        let short = (try t3.storage_db.room()).ok() ?? .None
+        if short is .Some(r) { fail t3.cli.no("DatabaseInsufficientSpaceError", "Reclaiming needs ${t3.storage_db.size(r.need)} of free disk space in ${r.dir}. ${t3.storage_db.size(r.free)} is free.") }
+    }
+}
+
+priv fn opened(path: str) -> t3.store.Connections needs { t3.sqlite.Lib } fails { t3.cli.Mistake } {
+    t3.store.Connections.as_is(path) catch { t3.sqlite.SqlError { .. } => fail t3.cli.no("DatabaseCompactError", "Database compaction failed. Check that no other process has the database open and enough disk space is available.") }
+}
+
+priv fn compact(p: t3.cli.Place, path: str, since: u64) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    // Holding it refuses a server that starts meanwhile.
+    let held: Option<Option<t3.sqlite.Db>> = try t3.cli.own(p.state)
+    let lock = (held ?? .None) ?? {
+        let who = if t3.cli.running_record(p.state) is .Some(r) { "Stop T3 Code server process ${r.pid}${if r.managed { "" } else { ", which the background service did not start," }} before repairing the database." } else { "Stop the T3 Code server and desktop app, including any version before 0.1.0, before repairing the database." }
+        fail t3.cli.no("DatabaseInUseError", who)
+    }
+    defer lock.close()
+    ours(path)?
+    alone(path)?
+    let first = weight(path)
+    let conns = opened(path)?
+    let gone = provide { t3.store.Store.Live(conns) } {
+        try t3.storage_db.repair { step => t3.cli.say("  [${clock(since)}] $step") }
+    }
+    conns.close()
+    if gone is .Ok(g) { t3.cli.say("Done in ${clock(since)}: ${t3.storage_db.size(first)} -> ${t3.storage_db.size(weight(path))}, ${g.events} superseded ${if g.events == 1 { "event" } else { "events" }} removed.") }
+    else { fail t3.cli.no("DatabaseCompactError", "Database compaction failed. Check that no other process has the database open and enough disk space is available.") }
+}
+
+priv fn weight(path: str) -> i64 needs { std.sys.Fs } { let s: Option<std.sys.Stat> = try std.sys.Fs.stat(path); if s is .Some(x) { x.len.to_i64() } else { 0 } }
+
+/// Deletes the old database, once everything in it is known to be in the current one.
+priv fn forget(path: str) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    let old = before(path)
+    ours(path)?
+    ours(old)?
+    alone(old)?
+    let l = Look { bytes: 0, free: 0, vacuum: 0 }
+    let failed = t3.cli.no("LegacyDatabaseRemoveError", "Could not delete the database from before 0.1.0. Check that both databases are readable and the data directory is writable.")
+    missing(path, mut l) catch { t3.sqlite.SqlError { .. } => fail failed }
+    if l.projects > 0 || l.threads > 0 { fail t3.cli.no("LegacyDatabaseHasUnmigratedRecordsError", kept(l)) }
+    // The database goes before its log, so that a failure in between loses nothing that was committed.
+    std.sys.Fs.remove(old) catch { std.sys.IoError { .. } => fail failed }
+    for end in ["-wal", "-shm"] { let _ = try std.sys.Fs.remove("$old$end") }
+}
+
+test "a rejected setting is said with its place and what fits there" {
+    assert expected("agentFeedback.mode.'off|'on-request|'auto") == "Expected \"off\" | \"on-request\" | \"auto\"\n  at [\"agentFeedback\"][\"mode\"]"
+    assert expected("defaultTheme.s") == "Expected string | undefined\n  at [\"defaultTheme\"]"
+    assert expected("agentFeedback.(mode:'off|'auto)") == "Expected object | undefined\n  at [\"agentFeedback\"]"
+}

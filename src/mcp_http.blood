@@ -1,0 +1,531 @@
+/// The transport of the MCP server at `/mcp`: who may speak, sessions, the two protocol versions
+/// (2025-06-18 with sessions, 2026-07-28 without) and what every method answers.
+namespace t3.mcp_http
+
+priv const SESSIONS: str = "2025-06-18"
+priv const STATELESS: str = "2026-07-28"
+const M: str = "io.modelcontextprotocol/"
+priv const MOST_SESSIONS: i64 = 10_000
+
+/// One message with an id to answer.
+struct Ask {
+    who: t3.tools.Caller,
+    /// The id as JSON.
+    id: str,
+    method: str,
+    params: t3.V,
+    stateless: bool,
+    sid: str = "",
+}
+
+/// What a method answers, before the protocol's envelope.
+enum Out {
+    /// The result's members, without braces, and `kind`: `list` results also say how long they keep.
+    Good { members: str, kept: bool }
+    /// A tool's result; `fault` is the `toolError` that goes with it.
+    Tool { members: str, fault: str }
+    /// A JSON-RPC error object.
+    Bad(str)
+    /// The same, answered with 404 by the protocol without sessions.
+    Gone(str)
+    /// Messages that come before the result, for a stream.
+    Before { notes: Vec<str>, members: str }
+    /// A stream left open: the mailbox, and its first message.
+    Open { box: str, first: str }
+}
+
+pub fn handle(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    if req.header("origin") is .Some(_) { return t3.auth.empty(403) }
+    let who = match admit(req) { .Ok(w) => w, .Err(res) => return res }
+    let res = route(req, who)
+    if who.link_expires.len > 0 { res.headers = "${res.headers}t3-link-expires-at: ${who.link_expires}\r\n" }
+    res
+}
+
+// Who is calling
+
+priv fn plain(status: u16, body: str, headers: str) -> t3.server.Response { t3.server.Response { status, headers: headers.clone(), body: t3.json.bytes(body) } }
+
+priv fn admit(req: t3.server.Request) -> Result<t3.tools.Caller, t3.server.Response> needs { t3.World } {
+    let token = t3.auth.bearer(req, "bearer") ?? ""
+    let found: Option<t3.tools.Caller> = if token.len > 0 { t3.tools.holder(token) } else { .None }
+    if found is .None && token.len > 0 { found = outside(req) }
+    let who = found ?? return .Err(unauthorized(req, token))
+    if who.linked {
+        if req.header("t3-sender-thread") is .Some(h) { if sender(h.trim()) { who.sender = h.trim().clone() } }
+        if req.header("t3-link-label") is .Some(h) { let l = first_points((decoded(h) ?? "").trim(), 100); if l.len > 0 { who.label = l } }
+        who.question = req.header("t3-question-cursor") ?? ""
+    }
+    if who.client.len > 0 && req.header("t3-mode-limit") is .Some(h) {
+        let parts = std.text.split(h.trim(), "/")
+        if parts.len() != 2 || rank(parts[0]) < 0 || !(parts[1] == "default" || parts[1] == "plan") {
+            return .Err(plain(400, "{\"error\":\"invalid_mode_limit\",\"message\":\"T3-Mode-Limit must be <runtimeMode>/<interactionMode>, e.g. auto/default.\"}", "cache-control: no-store\r\n"))
+        }
+        who.runtime = parts[0].clone()
+        who.interaction = parts[1].clone()
+    }
+    who.ceiling = t3.policy.max_mode()
+    if who.ceiling.len > 0 && who.client.len > 0 {
+        if who.runtime == "" || rank(who.ceiling) < rank(who.runtime) { who.runtime = who.ceiling.clone() }
+        if who.interaction == "" { who.interaction = "default" }
+    }
+    let off = t3.policy.denial("linkedEnvironments") ?? ""
+    who.links = off == ""
+    if who.linked && off.len > 0 { return .Err(plain(403, "{\"error\":\"linked_environments_off\",\"message\":${t3.q(off)}}", "cache-control: no-store\r\n")) }
+    let mode = t3.shape.str_at(t3.dom.get(t3.settings.now(), "agentFeedback"), "mode")
+    who.feedback = if mode == "" { "off" } else { mode }
+    who.workflows = t3.settings.flag("workflowsEnabled")
+    who.widgets = t3.widgets.offered()
+    who.groups = t3.settings.flag("threadGroupsEnabled")
+    who.origin = t3.auth.origin_of(req)
+    if who.thread.len > 0 { who.forge = t3.mcp.on_forge(who.thread) }
+    let exposure = (req.header("t3-tool-exposure") ?? "").trim()
+    if exposure == "deferred" || exposure == "deferred-proxy" { who.exposure = exposure.clone() }
+    .Ok(who)
+}
+
+/// An MCP client that signed in with OAuth, or another environment's peer link.
+priv fn outside(req: t3.server.Request) -> Option<t3.tools.Caller> needs { t3.World } {
+    let c: Option<t3.auth.McpClient> = try t3.auth.authenticate_mcp(req)
+    let v = c ?? return .None
+    .Some(t3.tools.Caller {
+        session: "client:${v.id}", client: v.id.clone(), label: v.label.clone(), access: v.access.clone(), linked: v.peer, link_expires: v.link_expires.clone(),
+        capabilities: ["orchestration", "worktree", "pull-requests"], hosted: if v.peer { "" } else { t3.mcp.hosted_app() },
+    })
+}
+
+priv fn unauthorized(req: t3.server.Request, token: str) -> t3.server.Response {
+    let parts: Vec<str> = []
+    // An agent T3 started cannot open a browser to sign in, so only other tokens are told where to.
+    if token == "" || token.contains(".") { parts.push("resource_metadata=\"${t3.auth.origin_of(req)}/.well-known/oauth-protected-resource/mcp\"") }
+    if token.len > 0 { parts.push("error=\"invalid_token\"") }
+    plain(401, "{\"error\":\"invalid_mcp_credential\",\"message\":\"A valid T3 Code MCP credential is required.\"}", "cache-control: no-store\r\nwww-authenticate: Bearer ${std.text.join(parts, ", ")}\r\n")
+}
+
+pub fn rank(mode: str) -> i64 { match mode { "approval-required" => 0, "auto-accept-edits" => 1, "auto" => 2, "full-access" => 3, _ => -1 } }
+
+priv fn decoded(s: str) -> Option<str> {
+    let b = std.enc.percent_decode_bytes(s) catch { std.Malformed { .. } => return .None }
+    let t = std.bytes.to_str(b) catch { std.Malformed { .. } => return .None }
+    .Some(t.clone())
+}
+priv fn sender(h: str) -> bool {
+    let parts = std.text.split(h, "/")
+    if parts.len() != 3 { return false }
+    parts.all({ p => (decoded(p) ?? "").trim().len > 0 })
+}
+priv fn first_points(s: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() { if n < max { out.push_char(c) }; n += 1 }
+    out
+}
+
+// HTTP
+
+fn error(code: i64, message: str, rest: str) -> str { "{\"code\":$code,\"message\":${t3.q(message)}$rest}" }
+priv fn tagged(tag: str, code: i64, message: str) -> str { error(code, message, ",\"_tag\":\"$tag\"") }
+priv fn refuse(status: u16, id: str, e: str) -> t3.server.Response { plain(status, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":$e}", "") }
+priv fn unsupported(v: str) -> str { error(-32022, "Unsupported protocol version '$v'; supported versions: 2025-06-18, 2026-07-28", ",\"data\":{\"supported\":[\"2025-06-18\",\"2026-07-28\"],\"requested\":${t3.q(v)}}") }
+priv fn invalid(message: str) -> str { tagged("InvalidRequest", -32600, message) }
+
+/// The media types a header lists, but for those it refuses with `q=0`.
+priv fn media(header: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split(header, ",") {
+        let bits = std.text.split(part, ";")
+        let fine = true
+        for i in 1..bits.len() {
+            let b = std.text.ascii_lower_str(bits[i].trim().clone())
+            if b.starts_with("q=") { let q: f64 = std.num.parse_f64(b[t3.cut.at(b, 2)..b.len]) ?? 0.0; if q <= 0.0 || q > 1.0 { fine = false } }
+        }
+        if fine { out.push(std.text.ascii_lower_str(bits[0].trim().clone())) }
+    }
+    out
+}
+
+/// Why this session or protocol header cannot be used; `None` when it can.
+priv fn session_trouble(req: t3.server.Request, initialize: bool) -> Option<(u16, str)> needs { t3.memory.Memory } {
+    if req.header("mcp-session-id") is .Some(sid) {
+        if t3.memory.Memory.get("mcp-client:$sid") is .None { return .Some((404, error(-32600, "Unknown or expired MCP-Session-Id; send initialize without an MCP-Session-Id header to start a new session", ""))) }
+    }
+    if !initialize && req.header("mcp-protocol-version") is .Some(v) { if v != SESSIONS && v != STATELESS { return .Some((400, unsupported(v))) } }
+    .None
+}
+
+priv fn route(req: t3.server.Request, who: t3.tools.Caller) -> t3.server.Response needs { t3.World } {
+    let version = req.header("mcp-protocol-version") ?? ""
+    let named = req.header("mcp-method") ?? ""
+    if req.method is .Delete {
+        let sid = req.header("mcp-session-id") ?? return t3.auth.empty(400)
+        if session_trouble(req, false) is .Some((status, e)) { return refuse(status, "null", e) }
+        let _ = t3.memory.Memory.remove("mcp-client:$sid")
+        return t3.auth.empty(204)
+    }
+    if !(req.method is .Post) { return t3.server.Response { status: 405, content_type: "", headers: "allow: POST, DELETE\r\n", body: std.bytes.Bytes.new() } }
+    let parsed = try std.json.Value.parse_bytes(req.body())
+    // The Go SDK sends the protocol without sessions notifications it does not define, and gives up on an error.
+    if version == STATELESS && named.starts_with("notifications/") && named != "notifications/cancelled" && parsed is .Ok(v) {
+        let m = t3.V { raw: v.clone() }
+        if m.str("jsonrpc") == "2.0" && m.str("method") == named && !m.defined("id") { return t3.auth.empty(202) }
+    }
+    let types = media(req.header("content-type") ?? "")
+    if types.len() == 0 || types[0] != "application/json" { return refuse(415, "null", error(-32600, "Content-Type must be application/json", "")) }
+    let accepts = media(req.header("accept") ?? "")
+    if !accepts.any({ x => x == "application/json" }) || !accepts.any({ x => x == "text/event-stream" }) { return refuse(406, "null", error(-32600, "Accept header must include both application/json and text/event-stream", "")) }
+    let input = match parsed { .Ok(v) => v, .Err(_) => {
+        if version.len > 0 && version != SESSIONS && version != STATELESS { return refuse(400, "null", unsupported(version)) }
+        if version != STATELESS { if session_trouble(req, false) is .Some((status, e)) { return refuse(status, "null", e) } }
+        return refuse(200, "null", tagged("ParseError", -32700, "Parse error"))
+    } }
+    if input.is_array() {
+        if input.len() == 0 { return refuse(400, "null", invalid("Invalid Request")) }
+        if session_trouble(req, false) is .Some((status, e)) { return refuse(status, "null", e) }
+        return refuse(400, "null", invalid("JSON-RPC batches are not supported; send each message in its own POST request"))
+    }
+    message(req, who, t3.V { raw: input })
+}
+
+priv fn is_id(v: t3.V) -> bool { let j = v.json(); j.starts_with("\"") || (j.len > 0 && (j.byte(0) == 45 || (j.byte(0) >= 48 && j.byte(0) <= 57))) }
+
+priv fn message(req: t3.server.Request, who: t3.tools.Caller, m: t3.V) -> t3.server.Response needs { t3.World } {
+    let has_id = m.defined("id")
+    let id = if is_id(m.get_key("id")) { m.get_key("id").json() } else { "null" }
+    let rpc = m.str("jsonrpc") == "2.0"
+    let has_method = m.get_key("method").json().starts_with("\"")
+    let method = m.str("method")
+    let request = rpc && has_method && (!has_id || id != "null")
+    let response = rpc && has_id && (id != "null" || m.get_key("id").is_null()) && (m.defined("result") != m.defined("error"))
+    let initialize = rpc && method == "initialize" && id != "null"
+    let version = req.header("mcp-protocol-version")
+    let meta = m.get_key("params").get_key("_meta")
+    let claimed = meta.defined("${M}protocolVersion")
+    let stateless = claimed || (!initialize && (version ?? "") == STATELESS)
+    if stateless {
+        if stateless_trouble(req, m, version, meta, claimed, method, has_method) is .Some(e) { return refuse(400, id, e) }
+    } else if session_trouble(req, initialize) is .Some((status, e)) { return refuse(status, id, e) }
+    if !request && !response { return refuse(200, id, invalid("Invalid Request")) }
+    let sid = req.header("mcp-session-id") ?? ""
+    if method == "initialize" && sid.len > 0 { return refuse(400, id, invalid("initialize must not include an MCP-Session-Id header")) }
+    if method != "initialize" && sid == "" && !stateless { return refuse(400, id, invalid("MCP-Session-Id header is required; send initialize to start a session")) }
+    if stateless && request && !STATELESS_METHODS.contains(" $method ") { return refuse(404, id, tagged("MethodNotFound", -32601, "Method not found: $method")) }
+    let headers = if stateless { "" } else { "mcp-protocol-version: $SESSIONS\r\n" }
+    if !request {
+        // The answer to a question asked in the middle of a call.
+        let _ = t3.jobs.Jobs.post("mcp-asked:$sid:$id", m.bytes().view_of())
+        return plain(202, "", "")
+    }
+    if !has_id {
+        if stateless && !claimed { return t3.auth.empty(400) }
+        if method == "notifications/cancelled" && !stateless { t3.mcp.cancel("$sid:${m.get("params").get_key("requestId").json()}") }
+        if method == "initialize" { headers = "mcp-session-id: ${enrol(m.get_key("params"))}\r\n$headers" }
+        return plain(202, "", headers)
+    }
+    let ask = Ask { who: who.clone(), id: id.clone(), method: method.clone(), params: m.get_key("params"), stateless, sid: sid.clone() }
+    ask.who.request = if stateless { "call:${t3.core.uuid()}" } else { "$sid:$id" }
+    if !stateless { ask.who.sid = sid.clone() }
+    ask.who.socket = req.fd
+    t3.mcp.begin(ask.who)
+    if stateless {
+        let able = meta.get_key("${M}clientCapabilities")
+        if fills_forms(able) { ask.who.asks = "stateless" }
+        ask.who.responses = ask.params.get("inputResponses").json()
+        ask.who.state = ask.params.str("requestState")
+        if meta.defined("${M}clientInfo") && !is_client(meta.get_key("${M}clientInfo")) { return send(ask, .Bad(error(-32602, "Invalid request metadata", "")), "") }
+    } else if t3.memory.Memory.get("mcp-client:$sid") is .Some(kept) {
+        if t3.js_bytes(kept.view_of()).bool("asks") { ask.who.asks = "session" }
+    }
+    if method == "initialize" {
+        let p = ask.params
+        if p.is_null() || !is_text(p, "protocolVersion") || !p.get("capabilities").json().starts_with("{") || !is_client(p.get_key("clientInfo")) { return send(ask, .Bad(error(-32602, "Invalid method parameters", "")), "") }
+        let made = enrol(p)
+        return send(ask, .Good { members: "\"protocolVersion\":\"$SESSIONS\",\"capabilities\":{\"logging\":{},\"tools\":{\"listChanged\":true},\"completions\":{}},\"serverInfo\":${server()}", kept: false }, "mcp-session-id: $made\r\n$headers")
+    }
+    let out = attempt(req, ask)
+    if out is .Tool { members, .. } { if !stateless && t3.mcp_input.asking(members) { return hold(req, ask, members, headers) } }
+    send(ask, out, headers)
+}
+
+priv fn attempt(req: t3.server.Request, ask: Ask) -> Out needs { t3.World } {
+    try { answer(req, ask)? } catch {
+        std.json.Bad { .. } => .Bad(error(-32603, "Internal error", ""))
+        t3.sqlite.SqlError { .. } => .Bad(error(-32603, "Internal error", ""))
+    }
+}
+
+/// Leaves a session's call open while its client is asked something: the question goes out on the call's
+/// own stream, and `resume` runs the tool again with the reply.
+priv fn hold(req: t3.server.Request, a: Ask, members: str, headers: str) -> t3.server.Response needs { t3.World } {
+    let name = "mcp-call:${t3.core.uuid()}"
+    if !room() || !t3.jobs.Jobs.open(name) { return send(a, .Bad(error(-32603, "Internal error", "")), headers) }
+    let (said, at) = t3.mcp_input.put(a.sid, members)
+    t3.memory.Memory.put(name, req.raw.view_of())
+    t3.jobs.Jobs.start("mcp.asked", "{\"call\":\"$name\",\"body\":${req.body_at},\"peer\":${t3.q(req.peer)},\"asked\":${at.json()}}")
+    t3.server.Response { content_type: "text/event-stream", headers: headers.clone(), body: t3.json.bytes(said), stream: name }
+}
+
+/// Finishes a call that `hold` left open.
+pub fn resume(arg: str) needs { t3.World } {
+    let j = t3.js(arg)
+    let name = j.str("call")
+    let raw = t3.memory.Memory.get(name) ?? return
+    let _ = t3.memory.Memory.remove(name)
+    defer { let _ = t3.jobs.Jobs.post(name, []) }
+    let scan: u64 = 0
+    let .Whole { head, .. } = http.next_head(raw.view_of(), mut scan, http.ConnLimits { max_head: 64 * 1024, max_headers: 100 }) else { return }
+    let req = t3.server.Request { method: head.method, path: "/mcp", query: "", head, raw, body_at: j.int("body").to_u64(), peer: j.str("peer") }
+    let m = t3.js_bytes(req.body())
+    let sid = req.header("mcp-session-id") ?? ""
+    let asked = j.get("asked")
+    let id = m.get_key("id").json()
+    let who = match admit(req) { .Ok(w) => w, .Err(_) => return }
+    who.request = "$sid:$id"
+    who.sid = sid.clone()
+    let whole = who.clone()
+    defer t3.mcp.forget(whole)
+    loop {
+        let action = t3.mcp_input.reply(asked, name, sid, who) ?? {
+            if t3.mcp.cancelled(who) { let _ = t3.jobs.Jobs.post(name, std.bytes.of_str("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":${asked.int("id")}}}\n\n")) }
+            return
+        }
+        // The caller may have been signed out, or allowed less, while the person read.
+        who = match admit(req) { .Ok(w) => w, .Err(_) => return }
+        who.request = "$sid:$id"
+        who.sid = sid.clone()
+        who.asks = "session"
+        who.responses = "{${t3.q(asked.str("key"))}:{\"action\":\"$action\"}}"
+        who.state = asked.str("state")
+        let a = Ask { who: who.clone(), id: id.clone(), method: "tools/call", params: m.get_key("params"), stateless: false, sid: sid.clone() }
+        let out = attempt(req, a)
+        if out is .Tool { members, .. } { if t3.mcp_input.asking(members) {
+            let (said, at) = t3.mcp_input.put(sid, members)
+            asked = at
+            if !t3.jobs.Jobs.post(name, std.bytes.of_str(said)) { return }
+            continue
+        } }
+        let r = send(a, out, "")
+        let text = std.text.from_utf8_lossy(r.body.view_of())
+        let _ = t3.jobs.Jobs.post(name, std.bytes.of_str(if text.starts_with("{") { "data: ${text.trim()}\n\n" } else { text }))
+        return
+    }
+}
+
+fn is_text(v: t3.V, key: str) -> bool { v.get_key(key).json().starts_with("\"") }
+priv fn is_client(v: t3.V) -> bool { is_text(v, "name") && is_text(v, "version") }
+fn server() -> str { "{\"name\":\"T3 Code\",\"version\":\"${t3.core.VERSION}\"}" }
+
+/// Whether a client can put a form to its person: one that names no kind of question can, one that names only pages cannot.
+priv fn fills_forms(able: t3.V) -> bool { let e = able.get_key("elicitation"); e.json().starts_with("{") && (e.has("form") || !e.has("url")) }
+
+/// Starts a session and gives its id.
+priv fn enrol(p: t3.V) -> str needs { t3.World } {
+    let sid = t3.core.uuid()
+    t3.memory.Memory.put("mcp-client:$sid", std.bytes.of_str("{\"at\":${t3.core.now_ms()},\"asks\":${fills_forms(p.get("capabilities"))}}"))
+    if t3.memory.Memory.add("mcp:sessions", 1) > MOST_SESSIONS { forget_oldest() }
+    sid
+}
+
+/// ponytail: the session begun longest ago goes, where the original drops the one idle longest.
+priv fn forget_oldest() needs { t3.World } {
+    let all = t3.memory.Memory.keys("mcp-client:")
+    let _ = t3.memory.Memory.add("mcp:sessions", all.len().to_i64() - t3.memory.Memory.add("mcp:sessions", 0))
+    if all.len().to_i64() <= MOST_SESSIONS { return }
+    let oldest = ""
+    let at: i64 = 0
+    for k in all { let n = t3.js_bytes((t3.memory.Memory.get(k) ?? continue).view_of()).int("at"); if oldest == "" || n < at { oldest = k.clone(); at = n } }
+    if t3.memory.Memory.remove(oldest) { let _ = t3.memory.Memory.add("mcp:sessions", -1) }
+}
+
+priv fn stateless_trouble(req: t3.server.Request, m: t3.V, version: Option<str>, meta: t3.V, claimed: bool, method: str, has_method: bool) -> Option<str> {
+    let v = version ?? return .Some(error(-32020, "MCP-Protocol-Version header is required", ""))
+    let cancelling = m.str("jsonrpc") == "2.0" && method == "notifications/cancelled" && !m.defined("id")
+    if !cancelling && !is_text(meta, "${M}protocolVersion") { return .Some(error(-32602, "Required request metadata is missing", "")) }
+    if (!cancelling || claimed) && meta.get_key("${M}protocolVersion").text() != v { return .Some(error(-32020, "MCP-Protocol-Version header does not match request metadata", "")) }
+    let able = meta.get_key("${M}clientCapabilities").json()
+    if !cancelling && !(able.starts_with("{") || able.starts_with("[")) { return .Some(error(-32602, "${M}clientCapabilities request metadata is required", "")) }
+    if v != STATELESS { return .Some(unsupported(v)) }
+    if !has_method || (req.header("mcp-method") ?? "") != method { return .Some(error(-32020, "Mcp-Method header does not match request method", "")) }
+    let key = match method { "tools/call" | "prompts/get" | "events/poll" | "events/stream" | "events/subscribe" | "events/unsubscribe" => "name", "resources/read" => "uri", _ => "" }
+    // Older clients send no name with the last two.
+    if key.len > 0 && !(req.header("mcp-name") is .None && (method == "events/subscribe" || method == "events/unsubscribe")) {
+        let given = m.get_key("params")
+        if !is_text(given, key) || routing(req.header("mcp-name")) is .None || (routing(req.header("mcp-name")) ?? "") != given.str(key) { return .Some(error(-32020, "Mcp-Name header does not match request parameters", "")) }
+    }
+    .None
+}
+
+/// A header value, which carries what a header cannot as `=?base64?..?=`.
+priv fn routing(h: Option<str>) -> Option<str> {
+    let v = h ?? return .None
+    if !(v.starts_with("=?base64?") && v.ends_with("?=") && v.len >= 11) { return .Some(v.clone()) }
+    let b = std.enc.base64_decode_vec(std.bytes.of_str(v[t3.cut.from(v, 9, t3.cut.less(v.len, 2))..t3.cut.at(v, t3.cut.less(v.len, 2))]), .Standard) catch { std.Malformed { .. } => return .None }
+    let t = std.bytes.to_str(b) catch { std.Malformed { .. } => return .None }
+    .Some(t.clone())
+}
+
+/// Wraps an answer in its envelope.
+priv fn send(a: Ask, out: Out, headers: str) -> t3.server.Response needs { t3.World } {
+    let info = "\"${M}serverInfo\":${server()}"
+    let events = a.method == "subscriptions/listen" || a.method == "events/stream"
+    let status: u16 = 200
+    let notes: Vec<str> = []
+    let body = match out {
+        .Bad(e) => "\"error\":$e"
+        .Gone(e) => { status = if a.stateless { 404 } else { 200 }; "\"error\":$e" }
+        .Good { members, kept } => if a.stateless { "\"result\":{\"_meta\":{$info},\"resultType\":\"complete\"${if kept { ",\"ttlMs\":0,\"cacheScope\":\"private\"" } else { "" }}${if members == "" { "" } else { ",$members" }}}" } else { "\"result\":{$members}" }
+        .Before { notes: n, members } => { notes = n.clone(); if a.stateless { "\"result\":{\"_meta\":{$info},\"resultType\":\"complete\",$members}" } else { "\"result\":{$members}" } }
+        .Tool { members, fault } => {
+            let f = if fault == "" { "" } else { "\"website.effect/toolError\":$fault" }
+            if a.stateless { "\"result\":{\"_meta\":{$info${if f == "" { "" } else { ",$f" }}},${if members.starts_with("\"resultType\"") { "" } else { "\"resultType\":\"complete\"," }}$members}" }
+            else { "\"result\":{${if f == "" { "" } else { "\"_meta\":{$f}," }}$members}" }
+        }
+        .Open { box, first } => return t3.server.Response { content_type: "text/event-stream", headers: headers.clone(), body: t3.json.bytes(first), stream: box.clone() }
+    }
+    // Nothing is written for a call its client cancelled.
+    let unwanted = t3.mcp.cancelled(a.who)
+    t3.mcp.forget(a.who)
+    if t3.mcp.ended(a.who) { return t3.auth.empty(404) }
+    if unwanted { return t3.server.Response { content_type: "text/event-stream", headers: headers.clone(), body: std.bytes.Bytes.new() } }
+    let whole = "{\"jsonrpc\":\"2.0\",\"id\":${a.id},$body}"
+    if !events && notes.len() == 0 { return plain(status, "$whole\n", headers) }
+    let b = std.bytes.Bytes.new()
+    for n in notes { b.push_str("data: $n\n\n") }
+    b.push_str("data: $whole\n\n")
+    t3.server.Response { status, content_type: "text/event-stream", headers: headers.clone(), body: move b }
+}
+
+// Methods
+
+priv const STATELESS_METHODS: str = " notifications/cancelled server/discover tools/list tools/call resources/list resources/templates/list resources/read resources/directory/read prompts/list prompts/get completion/complete skills/list skills/get subscriptions/listen events/list events/poll events/stream events/subscribe events/unsubscribe "
+
+priv fn wrong() -> Out { .Bad(misshapen()) }
+fn misshapen() -> str { error(-32602, "Invalid method parameters", "") }
+
+priv fn answer(req: t3.server.Request, a: Ask) -> Out needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let p = a.params
+    if !p.is_null() && !p.json().starts_with("{") { return wrong() }
+    if p.defined("_meta") && !p.get_key("_meta").json().starts_with("{") { return wrong() }
+    let missing: Out = .Gone(error(-32601, "Method not found: ${a.method}", ""))
+    if a.method.ends_with("/list") && a.method != "skills/list" && a.method != "roots/list" && p.defined("cursor") {
+        if !is_text(p, "cursor") { return wrong() }
+        return .Bad(error(-32602, "Unknown cursor", ""))
+    }
+    match a.method {
+        "ping" => if a.stateless { missing } else { .Good { members: "", kept: false } }
+        "tools/list" => .Good { members: "\"tools\":[${std.text.join(t3.mcp.listed(a.who, a.stateless, (req.header("t3-direct-tools") ?? "").trim() == "1"), ",")}]", kept: true }
+        "tools/call" => {
+            if !is_text(p, "name") || (p.defined("arguments") && !p.get("arguments").json().starts_with("{")) { return wrong() }
+            call(a, p.str("name"), if p.defined("arguments") { p.get("arguments") } else { t3.js("{}") })?
+        }
+        "resources/list" => .Good { members: "\"resources\":[]", kept: true }
+        "resources/templates/list" => .Good { members: "\"resourceTemplates\":[]", kept: true }
+        "resources/read" => {
+            if !is_text(p, "uri") { return wrong() }
+            let uri = p.str("uri")
+            .Bad(if a.stateless { error(-32602, "Resource '$uri' not found", ",\"data\":{\"uri\":${t3.q(uri)}}") } else { error(-32002, "Resource '$uri' not found", "") })
+        }
+        "resources/subscribe" | "resources/unsubscribe" => if a.stateless { missing } else if is_text(p, "uri") { .Bad(error(-32601, "Resource subscriptions are not supported", "")) } else { wrong() }
+        "prompts/list" => if a.stateless { .Gone(error(-32601, "Method not found", "")) } else { .Good { members: "\"prompts\":[]", kept: true } }
+        "prompts/get" => if is_text(p, "name") { .Bad(error(-32602, "Prompt '${p.str("name")}' not found", "")) } else { wrong() }
+        "completion/complete" => {
+            let ref = p.str("ref.type")
+            let fine = is_text(p.get("argument"), "name") && is_text(p.get("argument"), "value") && ((ref == "ref/prompt" && is_text(p.get("ref"), "name")) || (ref == "ref/resource" && is_text(p.get("ref"), "uri")))
+            if fine { .Bad(error(-32602, "Unknown completion reference or argument", "")) } else { wrong() }
+        }
+        "logging/setLevel" => if a.stateless { missing } else if " debug info notice warning error critical alert emergency ".contains(" ${p.str("level")} ") && is_text(p, "level") { .Good { members: "", kept: false } } else { wrong() }
+        _ => if !a.stateless { missing } else {
+            match a.method {
+                "server/discover" => .Good { members: "\"supportedVersions\":[\"$SESSIONS\",\"$STATELESS\"],\"capabilities\":{\"logging\":{},\"completions\":{},\"tools\":{\"listChanged\":true},\"extensions\":{\"${M}events\":{}},\"events\":{}}", kept: true }
+                "subscriptions/listen" => listen(a)
+                "events/list" => .Good { members: "\"events\":[${std.text.join(t3.mcp_events.listed(a.who), ",")}]", kept: false }
+                "events/poll" | "events/subscribe" | "events/unsubscribe" => match (match a.method { "events/poll" => t3.mcp_events.poll(a.who, p), "events/subscribe" => t3.mcp_webhooks.subscribe(a.who, p), _ => t3.mcp_webhooks.unsubscribe(a.who, p) }) {
+                    .Ok(members) => .Good { members, kept: false }
+                    .Err(e) => .Bad(e)
+                }
+                "events/stream" => match t3.mcp_events.open(a.who, p, a.id) {
+                    .Ok((box, first)) => .Open { box, first }
+                    .Err(e) => .Bad(e)
+                }
+                _ => missing
+            }
+        }
+    }
+}
+
+/// Whether another stream may open: each holds a thread, and they get a quarter of the connections' share.
+fn room() -> bool needs { t3.World } { t3.jobs.Jobs.names("mcp-").len() < t3.jobs.share(t3.jobs.CONNECTIONS) / 4 }
+
+/// Keeps a stream open that tells the client when its tools change.
+priv fn listen(a: Ask) -> Out needs { t3.World } {
+    let n = a.params.get("notifications")
+    if !n.json().starts_with("{") { return wrong() }
+    let tools = n.bool("toolsListChanged")
+    let name = "mcp-listen:${t3.core.uuid()}"
+    if !room() || !t3.jobs.Jobs.open(name) { return .Bad(error(-32603, "Internal error", "")) }
+    t3.memory.Memory.put(name, std.bytes.of_str("{\"id\":${a.id},\"tools\":$tools,\"client\":${t3.q(a.who.client)}}"))
+    .Open { box: name, first: "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{\"_meta\":{\"${M}subscriptionId\":${a.id}},\"notifications\":${if tools { "{\"toolsListChanged\":true}" } else { "{}" }}}}\n\n" }
+}
+
+/// Tells every listening client that its tools changed.
+pub fn announce() needs { t3.World } {
+    for name in t3.jobs.Jobs.names("mcp-listen:") {
+        let k = t3.js_bytes((t3.memory.Memory.get(name) ?? continue).view_of())
+        if !k.bool("tools") { continue }
+        let _ = t3.jobs.Jobs.post(name, std.bytes.of_str("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{\"_meta\":{\"${M}subscriptionId\":${k.get("id").json()}}}}\n\n"))
+    }
+}
+
+/// Once a second: keeps idle streams alive, and ends those whose client was signed out.
+pub fn tick(now: i64) needs { t3.World } {
+    // Only a write finds out that a client which was asked something has gone.
+    if now / 1000 % 15 == 0 { for name in t3.jobs.Jobs.names("mcp-call:") { let _ = t3.jobs.Jobs.post(name, std.bytes.of_str(": keepalive\n\n")) } }
+    let names = t3.jobs.Jobs.names("mcp-listen:")
+    for key in t3.memory.Memory.keys("mcp-listen:") { if !names.any({ n => n == key }) { let _ = t3.memory.Memory.remove(key) } }
+    for name in names {
+        let client = t3.js_bytes((t3.memory.Memory.get(name) ?? continue).view_of()).str("client")
+        if client.len > 0 && !t3.mcp.signed_in(client) { let _ = t3.jobs.Jobs.post(name, std.bytes.of_str("")); continue }
+        if now / 1000 % 15 == 0 { let _ = t3.jobs.Jobs.post(name, std.bytes.of_str(": keepalive\n\n")) }
+    }
+}
+
+priv fn fault(kind: str, tag: str) -> str { "{\"kind\":\"$kind\"${if tag == "" { "" } else { ",\"tag\":${t3.q(tag)}" }}}" }
+
+/// The pull request, issue, browser and device tools raise what went wrong, so only its message is told; the others return the
+/// error itself (`failureMode`).
+priv fn raises(tool: str) -> bool {
+    !tool.starts_with("t3_") && (tool.contains("pull_request") || tool.contains("issue") || tool.starts_with("ci_") || tool.starts_with("preview_") || tool.starts_with("device_"))
+}
+
+priv fn call(a: Ask, name: str, args: t3.V) -> Out needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    match t3.mcp.run(a.who, name, args)? {
+        .Unknown => .Bad(error(-32602, "Tool '$name' not found", ""))
+        .Invalid(m) => .Bad(error(-32602, m, ""))
+        .Wrong(m) => {
+            let said = "Invalid parameters for tool '$name': $m"
+            if a.stateless { .Tool { members: "\"content\":[{\"type\":\"text\",\"text\":${t3.q(said)}}],\"isError\":true", fault: fault("invalidInput", "") } } else { .Bad(error(-32602, said, "")) }
+        }
+        .Done(r) => match r {
+            .Ok(b) => {
+                let t = std.text.from_utf8_lossy(b.view_of())
+                let members = "\"content\":[{\"type\":\"text\",\"text\":${t3.q(t)}}],\"structuredContent\":$t,\"isError\":false"
+                if name == "tool_search" && !a.stateless && a.who.exposure != "deferred-proxy" && t != "{\"tools\":[]}" { .Before { notes: ["{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{}}"], members } } else { .Tool { members, fault: "" } }
+            }
+            .Fail(b) => {
+                let t = std.text.from_utf8_lossy(b.view_of())
+                let e = t3.js(t)
+                let said = if raises(name) && e.str("message").len > 0 { e.str("message") } else { t }
+                .Tool { members: "\"content\":[{\"type\":\"text\",\"text\":${t3.q(said)}}],\"isError\":true", fault: fault("failure", e.str("_tag")) }
+            }
+            .Raw(b) => {
+                let t = std.text.from_utf8_lossy(b.view_of())
+                let v = t3.js(t)
+                if !v.defined("_meta") { return .Tool { members: t[t3.cut.from(t, 1, t3.cut.less(t.len, 1))..t3.cut.at(t, t3.cut.less(t.len, 1))].clone(), fault: "" } }
+                let f = v.get_key("_meta").get_key("website.effect/toolError")
+                v.del("_meta")
+                let rest = v.json()
+                .Tool { members: rest[t3.cut.from(rest, 1, t3.cut.less(rest.len, 1))..t3.cut.at(rest, t3.cut.less(rest.len, 1))].clone(), fault: if f.is_null() { "" } else { f.json() } }
+            }
+            .Unknown => .Bad(error(-32602, "Tool '$name' not found", ""))
+        }
+    }
+}

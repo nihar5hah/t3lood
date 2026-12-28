@@ -1,0 +1,251 @@
+/// What every command shares: reading entities, collecting the events of one decision, and committing them.
+namespace t3.orch
+
+/// Why a command was refused, as the original's error classes say it: `name` is the class, `message`
+/// its text, and `cause` the reason inside an `OrchestratorDispatchError`.
+pub struct Refused {
+    name: str,
+    message: str,
+    cause: str = "",
+    /// The name of the error `cause` is the message of, when it was one.
+    what: str = "",
+    /// The message of that error when `cause` is the reason inside it.
+    via: str = "",
+}
+
+/// What the person is told.
+pub fn Refused.text(r: Refused) -> str { if r.cause.len > 0 { r.cause.clone() } else { r.message.clone() } }
+
+/// One command's decision: the events and effects it will commit together.
+pub struct Plan {
+    cmd: t3.V,
+    /// The command id and type; both "" for the server's own changes.
+    id: str = "",
+    kind: str = "",
+    thread: str,
+    /// The time every entity in this plan is stamped with.
+    now: str,
+    events: Vec<t3.events.Event> = [],
+    effects: Vec<t3.events.Effect> = [],
+    cancel: Vec<t3.events.Cancel> = [],
+}
+
+pub fn plan(cmd: t3.V, thread: str) -> Plan needs { std.sys.Clock } {
+    Plan { cmd: cmd.clone(), id: cmd.str("commandId"), kind: cmd.str("type"), thread: thread.clone(), now: t3.core.now_iso() }
+}
+/// A change the server makes on its own, without a command.
+pub fn system(thread: str) -> Plan needs { std.sys.Clock } { Plan { cmd: t3.js_null(), thread: thread.clone(), now: t3.core.now_iso() } }
+
+/// Refuses to change or join work in broader modes than the caller of the agent tool behind this command may use, which
+/// the user can have raised since the tool looked (`DispatchModeLimit.ts`). `modes` is a thread, or an attempt's `startedModes`.
+pub fn Plan.limit(p: Plan, modes: t3.V) needs { t3.memory.Memory } fails { Refused } {
+    let l = p.cmd.get("modeLimit")
+    if l.is_null() { return }
+    let runtime = if modes.has("runtimeMode") { modes.str("runtimeMode") } else { "full-access" }
+    let interaction = if modes.has("interactionMode") { modes.str("interactionMode") } else { "default" }
+    let over = if t3.mcp_http.rank(runtime) > t3.mcp_http.rank(t3.policy.clamp(l.str("runtimeMode"))) { "runtime" } else if interaction != "plan" && l.str("interactionMode") == "plan" { "interaction" } else { return }
+    let said = "Thread ${if modes.has("id") { modes.str("id") } else { p.thread.clone() }} now runs in $runtime/$interaction mode, above this caller's. Its user changed it while this call ran."
+    t3.memory.Memory.put("mcp-above:${l.str("call")}", t3.json.bytes("{\"code\":\"${over}_mode_escalation_denied\",\"message\":${t3.q(said)}}").view_of())
+    fail Refused { name: "OrchestratorThreadAboveModeLimitError", message: said }
+}
+/// Refuses what the plan would do above the administrator's limit, judged by its events so that every command that creates
+/// a thread, switches its mode, or starts or steers a turn is covered (`runtimeModeCeilingRefusal`).
+pub fn Plan.within(p: Plan) needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    if t3.policy.max_mode() == "" { return }
+    let modes = t3.js("{}")
+    for e in p.events {
+        let sets = e.kind == "thread.created" || e.kind == "thread.runtime-mode-updated"
+        if !sets && e.kind != "run.created" && e.kind != "run-attempt.created" { continue }
+        if sets { modes.set(e.thread, t3.js_bytes(e.payload.view_of()).get("runtimeMode")) } else if !modes.has(e.thread) { modes.set(e.thread, t3.orch.thread(e.thread)?.get("runtimeMode")) }
+        if modes.has(e.thread) && t3.policy.mode_denial(modes.str(e.thread)) is .Some(why) {
+            fail Refused { name: "OrchestratorRuntimeModeAboveCeilingError", message: if sets { why } else { "$why$SWITCH" } }
+        }
+    }
+}
+pub const SWITCH: str = " Switch this thread's mode to continue."
+
+/// Whether the caller may not leave words for a turn whose modes are not known yet.
+pub fn Plan.limited(p: Plan) -> bool needs { t3.memory.Memory } { p.cmd.has("modeLimit") && (t3.policy.clamp(p.cmd.str("modeLimit.runtimeMode")) != "full-access" || p.cmd.str("modeLimit.interactionMode") == "plan") }
+
+pub fn Plan.no(p: Plan, cause: str) -> Refused { t3.orch.no(p.kind, p.id, cause) }
+pub fn no(kind: str, id: str, cause: str) -> Refused {
+    Refused { name: "OrchestratorDispatchError", message: "Failed to dispatch orchestration command $kind ($id).", cause: cause.clone() }
+}
+
+priv fn some(s: str) -> Option<str> { if s.len == 0 { .None } else { .Some(s.clone()) } }
+
+pub fn Plan.emit(mut p: Plan, kind: str, payload: t3.V, run: str = "", node: str = "", driver: str = "", instance: str = "") {
+    p.events.push(t3.events.Event { kind: kind.clone(), thread: p.thread.clone(), run: some(run), node: some(node), driver: some(driver), instance: some(instance), payload: payload.bytes() })
+}
+/// An event about the thread itself.
+pub fn Plan.thread_event(mut p: Plan, kind: str, thread: t3.V) { p.emit(kind, thread, "", "", "", thread.str("providerInstanceId")) }
+/// An event about a run, or something in it, that names the run's instance.
+pub fn Plan.run_event(mut p: Plan, kind: str, payload: t3.V, run: t3.V, node: str = "") {
+    p.emit(kind, payload, run.str("id"), node, "", run.str("providerInstanceId"))
+}
+/// Queues an effect. `key` tells apart effects of one kind in one command.
+pub fn Plan.effect(mut p: Plan, request: t3.V, key: str = "", id: str = "", after: i64 = 0) {
+    let kind = request.str("type")
+    let name = if id.len > 0 { id.clone() } else if key.len > 0 { "effect:${p.id}:$kind:$key" } else { "effect:${p.id}:$kind" }
+    p.effects.push(t3.events.Effect { kind, payload: request.bytes(), after, id: name, thread: p.thread.clone(), command: p.id.clone() })
+}
+/// The newest event of `kind` in the plan about entity `id`, or `null`: later steps of one command see earlier ones.
+pub fn Plan.latest(p: Plan, prefix: str, id: str) -> t3.V {
+    let i = p.events.len()
+    while i > 0 {
+        i -= 1
+        if p.events[i].kind.starts_with(prefix) {
+            let v = t3.js_bytes(p.events[i].payload.view_of())
+            if v.str("id") == id { return v }
+        }
+    }
+    t3.js_null()
+}
+
+pub fn Plan.commit(p: Plan) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let c = t3.events.Commit { thread: p.thread.clone(), command: p.id.clone(), command_type: p.kind.clone(), events: p.events.clone(), effects: p.effects.clone(), cancel: p.cancel.clone() }
+    let n = t3.events.commit(c, { _ => })?
+    t3.delegate.watch(p.events)
+    t3.background.watch(p.events)
+    t3.compaction.watch(p.events)
+    t3.metrics.watch(p.events)
+    t3.usage_report.watch(p.events)
+    t3.tasks_run.watch(p.events)
+    n
+}
+/// Commits a plan the server decided on itself; one without events or effects does nothing.
+pub fn Plan.settle(p: Plan) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if p.events.len() > 0 || p.effects.len() > 0 || p.cancel.len() > 0 { let _ = p.commit()? }
+}
+
+/// Waits until nothing else decides about these threads, then keeps others out until `release`.
+/// Never call an agent in between: its events take these locks too.
+pub fn hold(threads: Vec<str>) -> Vec<str> needs { t3.World } {
+    let keys = threads.clone()
+    keys.sort()
+    keys.dedup()
+    // ponytail: waits by polling every 2 ms; a real lock per thread when commands contend.
+    for k in keys { while !t3.memory.Memory.claim("orch:lock:$k", []) { std.sys.Clock.sleep(std.time.millis(2)) } }
+    keys
+}
+pub fn release(held: Vec<str>) needs { t3.World } { for k in held { let _ = t3.memory.Memory.remove("orch:lock:$k") } }
+
+pub fn rows(sql: str, args: [t3.sqlite.Val]) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.V> = []
+    let st = t3.store.Store.reader().prepare(sql)?
+    defer st.finish()
+    st.bind_all(args)?
+    let b = std.bytes.Bytes.new()
+    while st.step()? {
+        b.clear()
+        st.push_into(0, mut b)
+        out.push(t3.js_bytes(b.view_of()))
+    }
+    out
+}
+pub fn row(sql: str, args: [t3.sqlite.Val]) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let v = rows(sql, args)?
+    if v.len() > 0 { v[0].clone() } else { t3.js_null() }
+}
+pub fn count(sql: str, args: [t3.sqlite.Val]) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.int(t3.store.Store.reader(), sql, args)? }
+
+/// The stored thread, deleted ones included; `null` when the id was never used.
+pub fn thread(id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } { one("threads", "thread_id", id)? }
+/// One stored entity by its id.
+pub fn one(table: str, key: str, id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    row("select payload_json from orchestration_v2_projection_$table where $key = ?", [.Text(id.clone())])?
+}
+/// Everything of one kind in a thread, oldest first.
+pub fn all(table: str, thread: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let order = match table { "runs" | "turn_items" => "ordinal", "run_attempts" => "attempt_ordinal", "checkpoints" => "coalesce(app_run_ordinal,-1), ordinal_within_scope", "messages" => "created_at", _ => "rowid" }
+    rows("select payload_json from orchestration_v2_projection_$table where thread_id = ? order by $order", [.Text(thread.clone())])?
+}
+/// A command's thread, refused when it does not exist or was deleted.
+pub fn Plan.live(p: Plan) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let t = p.known()?
+    if t.has("deletedAt") { fail p.no("Thread ${p.thread} is deleted.") }
+    t
+}
+/// The plan's thread as the plan leaves it so far.
+pub fn Plan.known(p: Plan) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let t = p.latest("thread.", p.thread)
+    p.linked(if t.is_null() { t3.orch.known(p.thread)? } else { t })
+}
+/// `t` with the links the plan changed since its last event about the whole thread.
+priv fn Plan.linked(p: Plan, t: t3.V) -> t3.V {
+    let new: Map<str, t3.V> = Map.new()
+    for e in p.events {
+        if e.thread != p.thread { continue }
+        if e.kind == "thread.pull-request-link-updated" { let l = t3.js_bytes(e.payload.view_of()); let _ = new.insert(t3.links.key(l), l) } else if e.kind.starts_with("thread.") { new = Map.new() }
+    }
+    if new.len() == 0 { return t.clone() }
+    let out = t3.js("[]")
+    for l in t3.github.items_of(t3.links.of(t)) { out.push(if new.lookup(t3.links.key(l)) is .Some(n) { n.clone() } else { l.clone() }) }
+    let o = t.clone()
+    o.set("pullRequests", out)
+    o
+}
+pub fn known(id: str) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let t = thread(id)?
+    if t.is_null() { fail Refused { name: "OrchestratorProjectionError", message: "Failed to load orchestration projection for thread $id.", cause: "No orchestration projection exists for thread $id.", what: "ProjectionStoreThreadNotFoundError" } }
+    t
+}
+/// The settings as they hold now: the person's, the defaults and the policy. Outside a server, and before one read them, only the file.
+pub fn settings() -> t3.V needs { t3.World } { if t3.memory.Memory.get("settings:now") is .Some(b) { t3.js_bytes(b.view_of()) } else { settings_file() } }
+/// The person's settings as written, with nothing filled in.
+pub fn settings_file() -> t3.V needs { t3.World } {
+    t3.V { raw: t3.settings.file() }
+}
+
+/// Refuses an instance this server cannot run: neither a driver's own nor one from the settings.
+pub fn Plan.provider(p: Plan, instance: str) needs { t3.World } fails { Refused } {
+    match driver_of(instance) {
+        "codex" | "claudeAgent" | "cursor" | "fx" | "opencode" | "antigravity" | "kiro" | "pi" | "muse" | "acpRegistry" => {}
+        _ => {
+            let why = if instance == "grok" { "The legacy Grok Build ACP integration was retired. Choose another provider to continue." } else { "No orchestration provider adapter is registered for $instance." }
+            fail Refused { name: "OrchestratorProviderAdapterError", message: "Provider adapter failed while dispatching orchestration command ${p.id}.", cause: why, what: "ProviderAdapterRegistryLookupError" }
+        }
+    }
+}
+
+/// The driver behind a provider instance: its own name unless the settings define the instance.
+pub fn driver_of(instance: str) -> str needs { t3.World } {
+    let d = settings().get("providerInstances").get_key(instance).str("driver")
+    if d.len > 0 { d } else { instance.clone() }
+}
+/// The sessions bound to a thread.
+pub fn sessions(thread: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    rows("select s.payload_json from orchestration_v2_projection_provider_session_bindings b join orchestration_v2_projection_provider_sessions s using (provider_session_id) where b.thread_id = ?", [.Text(thread.clone())])?
+}
+
+pub fn active(status: str) -> bool { status == "preparing" || status == "starting" || status == "running" || status == "waiting" }
+/// Whether a node, item or task has not ended.
+pub fn unfinished(status: str) -> bool { status == "pending" || status == "running" || status == "waiting" }
+pub fn find(list: Vec<t3.V>, id: str) -> t3.V {
+    for x in list { if x.str("id") == id { return x.clone() } }
+    t3.js_null()
+}
+/// The newest run that is not still queued.
+pub fn latest_run(runs: Vec<t3.V>) -> t3.V {
+    let i = runs.len()
+    while i > 0 { i -= 1; if runs[i].str("status") != "queued" { return runs[i].clone() } }
+    t3.js_null()
+}
+pub fn next_ordinal(runs: Vec<t3.V>) -> i64 {
+    let n: i64 = 0
+    for r in runs { if r.int("ordinal") > n { n = r.int("ordinal") } }
+    n + 1
+}
+/// The ordinal after a thread's last turn item.
+pub fn next_item(thread: str) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } { count("select coalesce(max(ordinal),0)+1 from orchestration_v2_projection_turn_items where thread_id = ?", [.Text(thread.clone())])? }
+
+test "a later step of a command sees the link an earlier one changed" {
+    let old = t3.js(r#"{"id":"t","pullRequests":[{"host":"h","repository":"a/b","number":1,"watch":{"startedAt":"x"}},{"host":"h","repository":"a/b","number":2}]}"#)
+    let p = Plan { id: "c", kind: "k", thread: "t", now: "", cmd: t3.js("{}") }
+    assert p.linked(old).same(old)
+    p.emit("thread.pull-request-link-updated", t3.js(r#"{"host":"h","repository":"a/b","number":1,"endedWatch":{}}"#))
+    let l = p.linked(old).get("pullRequests")
+    assert l.len() == 2 && !l.item(0).has("watch") && l.item(0).defined("endedWatch") && l.item(1).int("number") == 2
+    p.thread_event("thread.metadata-updated", old)
+    assert p.linked(old).same(old)
+}

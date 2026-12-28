@@ -1,0 +1,279 @@
+/// What running commands print. It is not stored: each command's screen lives here, goes to whoever has the
+/// row open, and gives way to the stored output once the command has ended.
+namespace t3.output
+
+const BOX: str = "output.live"
+const FAILED: str = "OrchestrationV2CommandOutputError"
+/// How long a viewer waits between frames, and after it fell behind.
+const PACE: i64 = 100
+const SLOW_PACE: i64 = 500
+/// Text a viewer may miss before it gets the whole screen instead.
+const BEHIND: u64 = 16384
+const LIVE: u64 = 64
+const ENDED: u64 = 16
+
+struct Tail {
+    key: str,
+    screen: t3.screen.Screen,
+}
+
+struct Viewer {
+    slot: u64,
+    rid: str,
+    key: str,
+    /// What came since the last frame.
+    more: str = "",
+    size: u64 = 0,
+    whole: bool = true,
+    behind: bool = false,
+    /// Something to send, no sooner than `at`.
+    woken: bool = false,
+    at: i64 = 0,
+    /// The output of the stored row while it runs, for agents that only store it.
+    stored: Option<str> = .None,
+    /// The stored row once the command ended.
+    ended: str = "",
+    seen: bool = false,
+}
+
+struct State {
+    live: Vec<Tail> = [],
+    ended: Vec<Tail> = [],
+    viewers: Vec<Viewer> = [],
+}
+
+fn key(thread: str, item: str) -> str { std.json.encode("$thread\0$item") }
+
+/// Adds what a running command printed. `replace` starts its screen over.
+pub fn append(thread: str, item: str, chunk: str, replace: bool) needs { t3.jobs.Jobs } {
+    if chunk != "" { let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("${if replace { "r" } else { "a" }}${key(thread, item)}\n$chunk")) }
+}
+
+/// Takes note of a stored row: its command may have ended. Called for every event, in order.
+pub fn stored(s: t3.events.Stored) needs { t3.events.Writing } {
+    if s.event.kind != "turn-item.updated" { return }
+    let row = std.text.from_utf8_lossy(s.payload)
+    if t3.doc.text(row, "type") != "command_execution" { return }
+    let topic = "output:${key(s.event.thread, t3.doc.text(row, "id"))}"
+    if t3.doc.active(t3.doc.text(row, "status")) && t3.hub.Hub.subs(topic).len() == 0 { return }
+    let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("i${topic[t3.cut.at(topic, 7)..topic.len]}\n$row"))
+}
+
+/// A row as it is now: a running command's stored output is at best its first.
+pub fn overlay(row: str) -> str needs { t3.World } {
+    if t3.doc.text(row, "type") != "command_execution" || !t3.doc.active(t3.doc.text(row, "status")) { return row.clone() }
+    let box = "output:${t3.core.uuid()}"
+    if !t3.jobs.Jobs.open(box) { return row.clone() }
+    defer t3.jobs.Jobs.close(box)
+    if !t3.jobs.Jobs.post(BOX, std.bytes.of_str("q${key(t3.doc.text(row, "threadId"), t3.doc.text(row, "id"))}\n$box")) { return row.clone() }
+    let text = std.bytes.Bytes.into_str_lossy(t3.jobs.Jobs.take(box))
+    if text == "" { return row.clone() }
+    let v = t3.doc.fields(row)
+    t3.doc.set(mut v, "output", text)
+    t3.doc.encode(v)
+}
+
+fn failed(thread: str, message: str) -> t3.rpc.Reply {
+    .Fail(t3.json.bytes("{\"_tag\":\"$FAILED\",\"threadId\":${std.json.encode(thread)},\"message\":${std.json.encode(message)}}"))
+}
+
+pub fn subscribe(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad } {
+    let thread = p.field("threadId")?.as_str()?
+    let item = p.field("itemId")?.as_str()?
+    let k = key(thread, item)
+    // Join before reading, so that nothing printed or stored meanwhile is lost.
+    t3.hub.Hub.hold(c.slot, c.rid, "output:$k")
+    let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("w$k\n${c.slot}\n${c.rid}"))
+    let row: Option<str> = try { t3.store.text(t3.store.Store.reader(), "select payload_json from orchestration_v2_projection_turn_items where turn_item_id = ?1 and thread_id = ?2", [.Text(item), .Text(thread.clone())])? ?? "" }
+    let bad = if row is .Some(r) { if t3.doc.text(r, "type") == "command_execution" { "" } else { "No such command." } } else { "Failed to read command output." }
+    if bad != "" {
+        let _ = t3.hub.Hub.unsubscribe(c.slot, c.rid)
+        return failed(thread, bad)
+    }
+    t3.hub.Hub.release(c.slot, c.rid, [], 0)
+    if t3.jobs.Jobs.post(BOX, std.bytes.of_str("s$k\n${c.slot}\n${c.rid}\n${row ?? ""}")) { return .Stream }
+    let _ = t3.hub.Hub.unsubscribe(c.slot, c.rid)
+    failed(thread, "Failed to read command output.")
+}
+
+/// The output a stored row shows.
+fn settled(row: str) -> t3.screen.Shown {
+    let out = t3.doc.text(row, "output")
+    // Builds of early October 2026 stored Claude's raw result instead of what the command printed.
+    let at = if t3.doc.raw(row, "startedAt") is "" | "null" { t3.doc.text(row, "updatedAt") } else { t3.doc.text(row, "startedAt") }
+    if t3.doc.text(t3.doc.raw(row, "nativeItemRef"), "driver") == "claudeAgent" && at < "2026-10-08" && out.trim_start().starts_with("{\"stdout\"") && t3.doc.raw(out, "stderr").starts_with("\"") && (t3.doc.raw(out, "interrupted") is "true" | "false") {
+        let first = t3.doc.text(out, "stdout")
+        let second = t3.doc.text(out, "stderr")
+        if first.trim() == "" { first = "" }
+        if second.trim() == "" { second = "" }
+        out = if first != "" && second != "" && !first.ends_with("\n") { "$first\n$second" } else { "$first$second" }
+    }
+    stored_output(out)
+}
+
+fn stored_output(out: str) -> t3.screen.Shown {
+    let most = 4 * t3.screen.TAIL
+    let n = t3.screen.units(out)
+    if n <= most { return t3.screen.normalize(out) }
+    let at: u64 = 0
+    while n > most { let d = std.text.decode_char(out, at); n -= if d.c > 0xffff { 2 } else { 1 }; at += d.len }
+    // From a new line, so that no escape is cut in half.
+    let nl = out.find_from("\n", at) ?? out.len
+    if nl < out.len && t3.screen.units(out[t3.cut.at(out, nl + 1)..out.len]) >= t3.screen.TAIL { at = nl + 1 }
+    t3.screen.Shown { text: t3.screen.normalize(out[t3.cut.at(out, at)..out.len]).text, cut: true }
+}
+
+fn frame(kind: str, text: str, cut: bool, running: bool) -> str { "{\"kind\":\"$kind\",\"text\":${std.json.encode(text)},\"truncated\":$cut,\"running\":$running}" }
+
+fn find(v: Vec<Tail>, k: str) -> Option<u64> {
+    for i in 0..v.len() { if v[i].key == k { return .Some(i) } }
+    .None
+}
+
+/// The next frame for a viewer; "" when nothing changed.
+fn next(s: State, mut w: Viewer) -> str {
+    let now = shown(s, w.key)
+    if w.ended != "" {
+        let made = if t3.doc.raw(w.ended, "output") == "" && now is .Some(t) { t } else { settled(w.ended) }
+        return frame("replace", made.text, made.cut, false)
+    }
+    if w.whole || now is .None {
+        w.at += if w.behind { SLOW_PACE } else { PACE }
+        w.whole = false
+        w.behind = false
+        w.more = ""
+        w.size = 0
+        if find(s.live, w.key) is .Some(i) { return frame("replace", t3.screen.resume(s.live[i].screen), s.live[i].screen.cut, true) }
+        if find(s.ended, w.key) is .Some(i) { return frame("replace", t3.screen.resume(s.ended[i].screen), s.ended[i].screen.cut, true) }
+        let made = stored_output(w.stored ?? "")
+        return frame("replace", made.text, made.cut, true)
+    }
+    if w.more == "" { return "" }
+    w.at += PACE
+    let text = w.more.clone()
+    w.more = ""
+    w.size = 0
+    let cut = if find(s.live, w.key) is .Some(i) { s.live[i].screen.cut } else if find(s.ended, w.key) is .Some(i) { s.ended[i].screen.cut } else { false }
+    frame("append", text, cut, true)
+}
+
+fn shown(s: State, k: str) -> Option<t3.screen.Shown> {
+    if find(s.live, k) is .Some(i) { return .Some(t3.screen.shown(s.live[i].screen)) }
+    if find(s.ended, k) is .Some(i) { return .Some(t3.screen.shown(s.ended[i].screen)) }
+    .None
+}
+
+fn take(mut s: State, m: str) needs { t3.World } {
+    let end = m.find("\n") ?? return
+    let k = m[t3.cut.from(m, 1, end)..t3.cut.at(m, end)].clone()
+    let rest = m[t3.cut.at(m, end + 1)..m.len].clone()
+    match m[0..t3.cut.at(m, 1)] {
+        "a" | "r" => {
+            let replace = m.starts_with("r")
+            let t = Tail { key: k.clone(), screen: t3.screen.new() }
+            if find(s.live, k) is .Some(i) { t = s.live.remove(i) ?? return }
+            if replace { t.screen = t3.screen.new() }
+            t3.screen.append(mut t.screen, rest)
+            s.live.push(t)
+            if s.live.len() > LIVE {
+                let old = s.live.remove(0) ?? return
+                for i in 0..s.viewers.len() { if s.viewers[i].key == old.key { s.viewers[i].whole = true; s.viewers[i].more = "" } }
+            }
+            let size = t3.screen.units(rest)
+            for i in 0..s.viewers.len() {
+                if s.viewers[i].key != k { continue }
+                s.viewers[i].woken = true
+                if replace { s.viewers[i].whole = true; s.viewers[i].behind = false } else if !s.viewers[i].whole {
+                    s.viewers[i].more.push(rest)
+                    s.viewers[i].size += size
+                    if s.viewers[i].size > BEHIND { s.viewers[i].whole = true; s.viewers[i].behind = true }
+                }
+            }
+        }
+        "i" => {
+            for i in 0..s.viewers.len() { if s.viewers[i].key == k && note(mut s.viewers[i], rest) { s.viewers[i].seen = true } }
+            if t3.doc.active(t3.doc.text(rest, "status")) { return }
+            let i = find(s.live, k) ?? return
+            let t = s.live.remove(i) ?? return
+            if find(s.ended, k) is .Some(old) { let _ = try s.ended.remove(old) }
+            s.ended.push(t)
+            if s.ended.len() > ENDED { let _ = try s.ended.remove(0) }
+        }
+        "q" => { let _ = t3.jobs.Jobs.post(rest, std.bytes.of_str(if shown(s, k) is .Some(t) { std.json.encode(t.text) } else { "" })) }
+        "w" => {
+            // The place to forget clients that left: before one could take a former one's slot and id.
+            let open = t3.hub.Hub.subs("output:")
+            let p = rest.find("\n") ?? return
+            let mine = Viewer { slot: std.text.parse_u64(rest[0..t3.cut.at(rest, p)]) ?? 0, rid: rest[t3.cut.at(rest, p + 1)..rest.len].clone(), key: k }
+            let still: Vec<Viewer> = []
+            for w in s.viewers {
+                if w.slot == mine.slot && w.rid == mine.rid { continue }
+                for o in open { if o.slot == w.slot && o.rid == w.rid { still.push(w.clone()); break } }
+            }
+            still.push(mine)
+            s.viewers = still
+        }
+        _ => {
+            let p = rest.find("\n") ?? return
+            let q = rest.find_from("\n", p + 1) ?? return
+            let slot: u64 = std.text.parse_u64(rest[0..t3.cut.at(rest, p)]) ?? 0
+            for i in 0..s.viewers.len() {
+                if s.viewers[i].slot != slot || s.viewers[i].rid != rest[t3.cut.from(rest, p + 1, q)..t3.cut.at(rest, q)] { continue }
+                if !s.viewers[i].seen { let _ = note(mut s.viewers[i], rest[t3.cut.at(rest, q + 1)..rest.len].clone()) }
+                s.viewers[i].woken = true
+            }
+        }
+    }
+}
+
+/// Whether the row tells this viewer something new.
+fn note(mut w: Viewer, row: str) -> bool {
+    if !t3.doc.active(t3.doc.text(row, "status")) { w.ended = row.clone() } else {
+        if t3.doc.raw(row, "output") == "" { return false }
+        let out = t3.doc.text(row, "output")
+        if w.stored is .Some(old) && old == out { return false }
+        w.stored = .Some(out)
+    }
+    w.whole = true
+    w.woken = true
+    true
+}
+
+fn ready(s: State) -> bool {
+    for w in s.viewers { if w.woken { return true } }
+    false
+}
+
+fn flush(mut s: State) needs { t3.World } {
+    let now = t3.core.now_ms()
+    let gone: Vec<u64> = []
+    for i in 0..s.viewers.len() {
+        if !s.viewers[i].woken || s.viewers[i].at > now { continue }
+        let w = s.viewers[i].clone()
+        w.woken = false
+        w.at = now
+        let f = next(s, mut w)
+        if f != "" { t3.hub.Hub.push(w.slot, w.rid, std.bytes.of_str(f)) }
+        if w.ended != "" {
+            if t3.hub.Hub.unsubscribe(w.slot, w.rid) { t3.rpc.answer(w.slot, w.rid, t3.rpc.Reply.Done) }
+            gone.push(i)
+        }
+        s.viewers[i] = w
+    }
+    while gone.try_pop() is .Some(i) { let _ = try s.viewers.remove(i) }
+}
+
+pub fn run() needs { t3.World } {
+    if !t3.jobs.Jobs.open(BOX) { return }
+    defer t3.jobs.Jobs.close(BOX)
+    let s = State {}
+    while !t3.jobs.Jobs.stopped() {
+        // ponytail: looks every 10 ms while a viewer waits for its next frame; a mailbox that waits with a time limit would not.
+        let m: Option<std.bytes.Bytes> = if ready(s) { t3.jobs.Jobs.try_take(BOX) } else { .Some(t3.jobs.Jobs.take(BOX)) }
+        if move m is .Some(b) {
+            if b.len() == 0 { return }
+            take(mut s, std.bytes.Bytes.into_str_lossy(move b))
+        } else { std.sys.Clock.sleep(std.time.millis(10)) }
+        flush(mut s)
+    }
+}

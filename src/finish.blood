@@ -1,0 +1,445 @@
+/// The end of a run: its last events, the files kept as a point to return to, and what may start next.
+namespace t3.finish
+
+/// An error in a run's timeline.
+pub fn failure_item(id: str, driver: str, run: t3.V, node: str, home: str, turn: str, failure: t3.V, retry: t3.V, since: t3.V, now: str) -> t3.V {
+    let i = t3.js("{}")
+    i.sets("id", if id.len > 0 { id.clone() } else { native_item(driver, "terminal-failure:$turn") })
+    i.set("threadId", run.get("threadId"))
+    i.set("runId", run.get("id"))
+    i.setq("nodeId", node)
+    i.sets("providerThreadId", home)
+    i.sets("providerTurnId", turn)
+    i.setn("nativeItemRef")
+    i.setn("parentItemId")
+    i.seti("ordinal", 0)
+    i.sets("status", "failed")
+    i.sets("title", if failure.str("class") == "usage_limit" { "Usage limit reached" } else { "Provider error" })
+    if since.is_null() { i.sets("startedAt", now) } else { i.set("startedAt", since) }
+    i.sets("completedAt", now)
+    i.sets("updatedAt", now)
+    i.sets("type", "error")
+    i.set("failure", failure)
+    if !retry.is_null() { i.set("retry", retry) }
+    i
+}
+pub fn native_item(driver: str, native: str) -> str { "turn-item:provider:${t3.ids.enc(driver)}:native-item:${t3.ids.enc(native)}" }
+
+/// A failure as the timeline stores it, with anything that looks like a secret left out.
+pub fn failure(class: str, message: str, code: str = "") -> t3.V { t3.js(t3.wire.failure(message, if code.len > 0 { .Some(code.clone()) } else { .None }, class, "", "")) }
+
+/// Whether the thread went to another worktree during this run.
+pub fn moved(thread: str, id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let .Some(at) = t3.memory.Memory.get("run:tree:$id") else { return false }
+    std.text.from_utf8_lossy(at.view_of()) != t3.orch.thread(thread)?.str("worktreePath")
+}
+
+/// Writes the end of a run from its `turn.terminal` event. `stored` says the failure is in the timeline already.
+/// The thread is held by the caller. `false` when the run had been settled by something else.
+pub fn terminal(thread: str, run0: t3.V, e: t3.V, stored: bool) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let run = t3.orch.one("runs", "run_id", run0.str("id"))?
+    let root = t3.orch.one("nodes", "node_id", run.str("rootNodeId"))?
+    let home = t3.orch.one("provider_threads", "provider_thread_id", run.str("providerThreadId"))?
+    let a = t3.orch.one("run_attempts", "attempt_id", run.str("activeAttemptId"))?
+    let id = run.str("id")
+    let node = root.str("id")
+    let status = e.str("status")
+    let p = t3.orch.system(thread)
+    let asked = t3.stop.reason(id)?
+    let told = !t3.orch.one("turn_items", "turn_item_id", t3.ids.signal_item(id, "interrupt-result"))?.is_null()
+    let why = if asked.len > 0 { asked } else { e.str("reason") }
+    let shown = if why.len > 0 { why } else { "Stopped by the provider" }
+    if run.str("status") != "running" {
+        if status == "interrupted" && !told && t3.send.stopping(id)? { p.run_event("turn-item.updated", t3.stop.result(run, node, home.str("id"), root.str("providerTurnId"), run.int("ordinal") * 100 + 98, shown, p.now), run, node) }
+        restore(mut p, e, run)?
+        p.settle()?
+        return false
+    }
+    if status != "completed" && !e.bool("childTurnsContinue") { agents(mut p, run, status)? }
+    // A worktree handoff ends the turn that asked for it.
+    if status == "interrupted" && moved(thread, id)? && !t3.send.stopping(id)? { status = "completed" }
+    let _ = t3.memory.Memory.remove("run:tree:$id")
+    done(mut p, "run-attempt.updated", a, run, node, status)
+    if status == "interrupted" { p.run_event("turn-item.updated", t3.stop.result(run, node, home.str("id"), root.str("providerTurnId"), run.int("ordinal") * 100 + 98, shown, p.now), run, node) }
+    if status == "completed" && e.has("reason") {
+        let i = signal(run, node, home.str("id"), "provider-stop-reason", "completed", "Stopped by the provider", p.now)
+        i.set("providerTurnId", root.get("providerTurnId"))
+        i.sets("type", "system_notice")
+        i.sets("level", "warning")
+        i.set("message", e.get("reason"))
+        p.run_event("turn-item.updated", i, run, node)
+    }
+    if status == "failed" && !stored { p.run_event("turn-item.updated", failure_item(e.str("failureItemId"), e.str("driver"), run, node, e.str("providerThreadId"), e.str("providerTurnId"), e.get("failure"), t3.js_null(), t3.js_null(), p.now), run, node) }
+    let r = run.clone()
+    r.del("delegatedCompletion")
+    done(mut p, "run.updated", r, run, node, status)
+    root.sets("checkpointScopeId", t3.ids.scope(thread))
+    done(mut p, "node.updated", root, run, node, status)
+    if t3.memory.Memory.get("run:bare:$id") is .Some(b) {
+        let bare = t3.js_bytes(b.view_of())
+        for i in 0..bare.len() { home.del(bare.item(i).text()) }
+        let _ = t3.memory.Memory.remove("run:bare:$id")
+    }
+    home.sets("status", if e.str("threadDisposition") == "broken" { "error" } else { "idle" })
+    home.sets("updatedAt", p.now)
+    p.emit("provider-thread.updated", home, "", "", "", run.str("providerInstanceId"))
+    restore(mut p, e, run)?
+    capture(mut p, id, t3.ids.scope(thread))
+    if status == "failed" { p.cancel.push(t3.events.Cancel { threads: [thread.clone()], kinds: ["provider-turn.steer"], reason: "Run $id failed during steer delivery." }) }
+    p.settle()?
+    true
+}
+priv fn capture(mut p: t3.orch.Plan, run: str, scope: str) {
+    let was = p.id.clone()
+    p.id = "command:effect:checkpoint.capture:$run"
+    t3.stop.capture(mut p, run, scope)
+    p.id = was
+}
+
+/// Handoffs a dropped prompt carried must be carried by the next one.
+priv fn restore(mut p: t3.orch.Plan, e: t3.V, run: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if !e.bool("promptDropped") { return }
+    for h in move t3.orch.rows("select payload_json from orchestration_v2_projection_context_handoffs where thread_id = ? and json_extract(payload_json,'$.delivery.runId') = ?", [.Text(p.thread.clone()), .Text(run.str("id"))])? {
+        h.del("delivery")
+        // What repeated unread prompts is made anew by the next run.
+        if h.str("strategy") == "delta_since_target_last_seen" && !h.has("transferId") { h.sets("status", "superseded") }
+        h.sets("updatedAt", p.now)
+        p.run_event("context-handoff.updated", h, run)
+    }
+}
+
+/// A run's own line in the timeline that no agent reported.
+pub fn signal(run: t3.V, node: str, home: str, name: str, status: str, title: str, now: str) -> t3.V {
+    let i = t3.js("{}")
+    i.sets("id", t3.ids.signal_item(run.str("id"), name))
+    i.set("threadId", run.get("threadId"))
+    i.set("runId", run.get("id"))
+    i.sets("nodeId", node)
+    i.setq("providerThreadId", home)
+    i.setn("providerTurnId")
+    i.setn("nativeItemRef")
+    i.setn("parentItemId")
+    i.seti("ordinal", run.int("ordinal") * 100 + 98)
+    i.sets("status", status)
+    i.sets("title", title)
+    i.sets("startedAt", now)
+    i.sets("completedAt", now)
+    i.sets("updatedAt", now)
+    i
+}
+
+priv fn done(mut p: t3.orch.Plan, kind: str, e: t3.V, run: t3.V, node: str, status: str) {
+    let x = e.clone()
+    x.sets("status", status)
+    x.sets("completedAt", p.now)
+    if x.defined("updatedAt") { x.sets("updatedAt", p.now) }
+    p.run_event(kind, x, run, node)
+}
+
+/// Ends the provider's own agents of a run that did not complete (`cascadeTerminalizeRunOwnedSubagents`).
+priv fn agents(mut p: t3.orch.Plan, run: t3.V, status: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = run.str("id")
+    let kids: Vec<str> = []
+    for s in move t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where run_id = ? and json_extract(payload_json,'$.origin') = 'provider_native' order by rowid", [.Text(id.clone())])? {
+        if s.has("childThreadId") { kids.push(s.str("childThreadId")) }
+        if !t3.orch.unfinished(s.str("status")) { continue }
+        s.sets("status", status)
+        s.sets("completedAt", p.now)
+        s.sets("updatedAt", p.now)
+        p.emit("subagent.updated", s, id, s.str("id"), s.str("driver"), s.str("providerInstanceId"))
+        let n = t3.orch.one("nodes", "node_id", s.str("id"))?
+        if t3.orch.unfinished(n.str("status")) { done(mut p, "node.updated", n, run, n.str("id"), status) }
+        for i in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and status in ('pending','running','waiting') and json_extract(payload_json,'$.subagentId') = ?", [.Text(id.clone()), .Text(s.str("id"))])? { done(mut p, "turn-item.updated", i, run, i.str("nodeId"), status) }
+    }
+    for k in kids {
+        for (table, kind) in [("nodes", "node.updated"), ("turn_items", "turn-item.updated")] {
+            for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_$table where thread_id = ? and status in ('pending','running','waiting') order by rowid", [.Text(k.clone())])? {
+                x.sets("status", status)
+                x.sets("completedAt", p.now)
+                if x.defined("updatedAt") { x.sets("updatedAt", p.now) }
+                if x.defined("streaming") { x.setb("streaming", false) }
+                let own = if x.has("runId") { x.str("runId") } else { id.clone() }
+                let at = if table == "nodes" { x.str("id") } else { x.str("nodeId") }
+                p.events.push(t3.events.Event { kind: kind.clone(), thread: k.clone(), run: .Some(own), node: if at.len > 0 { .Some(at) } else { .None }, instance: .Some(run.str("providerInstanceId")), payload: x.bytes() })
+            }
+        }
+    }
+}
+
+/// Starts keeping the files a run finds, for the diff of what it changes, while its session opens.
+/// The prompt waits for it with `kept`; "" when there is nothing to wait for.
+pub fn early(t: t3.V, run: t3.V, cwd: str) -> str needs { t3.World } {
+    if run.has("startedAt") || t.bool("lineage.sideChat") { return "" }
+    let a = t3.js("{}")
+    for k in ["id", "ordinal", "threadId"] { a.set(k, run.get(k)) }
+    a.sets("cwd", cwd)
+    let box = "runs:before:${t3.core.uuid()}"
+    if !t3.jobs.Jobs.open(box) { return "" }
+    a.sets("box", box)
+    t3.jobs.Jobs.start("runs.before", a.json())
+    box
+}
+/// The background job `runs.before`.
+pub fn before(arg: str) needs { t3.World } {
+    let a = t3.js(arg)
+    let thread = a.str("threadId")
+    let n = if a.int("ordinal") > 0 { a.int("ordinal") - 1 } else { 0 }
+    // A run without its first files only lacks a diff.
+    try {
+        let root = t3.turn_files.Scope { id: t3.ids.scope(thread), thread: thread.clone(), cwd: a.str("cwd") }
+        let from = same(thread, a.int("ordinal"))?
+        let t = t3.orch.thread(thread)?
+        let (repos, skip) = t3.turn_files.inner(root, t.str("projectId"), t.str("worktreePath"))? ?? ([], [])
+        root.exclude = skip.clone()
+        let r: Result<(), t3.git.Failed> = .Ok(())
+        // Side by side, so the repositories add no wait of their own.
+        scope(max_concurrency = 6) {
+            let own = fork { let x: Result<(), t3.git.Failed> = try t3.turn_files.before(root, n, from); x }
+            if repos.len() > 0 { std.tasks.par_for(repos, { x => t3.turn_files.before_inner(x.scope, n) }) }
+            r = std.tasks.Task.join_ok(move own)
+        }
+        r?
+    } catch {
+        t3.git.Failed { detail, .. } => std.sys.Stdio.eprintln("files before run ${a.str("id")}: $detail")
+        t3.sqlite.SqlError { message, .. } => std.sys.Stdio.eprintln("files before run ${a.str("id")}: $message")
+    }
+    let _ = t3.jobs.Jobs.post(a.str("box"), [])
+}
+/// Waits until the files are kept. Asking again does not wait.
+pub fn kept(box: str) needs { t3.World } {
+    if box.len == 0 { return }
+    let _ = t3.jobs.Jobs.take_for(box, 60_000)
+    t3.jobs.Jobs.close(box)
+}
+/// The checkpoint that still shows the files as run `n` finds them, when every run between was only a
+/// message that joined an earlier turn (`findBaselineSourceOrdinal`); -1 for none.
+priv fn same(thread: str, n: i64) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let owners: Vec<str> = []
+    let runs = t3.orch.all("runs", thread)?
+    let at = n - 1
+    let i = runs.len()
+    while i > 0 {
+        i -= 1
+        let r = runs[i]
+        if r.int("ordinal") > at { continue }
+        if r.int("ordinal") < at { return -1 }
+        if r.str("status") == "cancelled" && !r.has("checkpointId") {
+            let q = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') = 'user_message' and json_extract(payload_json,'$.messageId') = ? limit 1", [.Text(thread.clone()), .Text(r.str("userMessageId"))])?
+            if q.str("inputIntent") == "promoted_queued_to_steer" { owners.push(q.str("runId")); at -= 1; continue }
+        }
+        if owners.len() == 0 || !(r.str("status") == "completed" || r.str("status") == "interrupted" || r.str("status") == "cancelled") { return -1 }
+        for o in owners { if o != r.str("id") { return -1 } }
+        let c = t3.orch.one("checkpoints", "checkpoint_id", r.str("checkpointId"))?
+        return if c.str("status") == "ready" && c.str("runId") == r.str("id") && c.int("appRunOrdinal") == at { at } else { -1 }
+    }
+    -1
+}
+
+/// `checkpoint.capture`: keeps the files an ended run left.
+pub fn keep(thread: str, id: str, scope: str) needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let run = t3.orch.one("runs", "run_id", id)?
+    let s = run.str("status")
+    if s == "rolled_back" { return }
+    let over = s == "completed" || s == "interrupted" || s == "cancelled" || s == "failed"
+    if over && run.has("checkpointId") { return }
+    let root = t3.orch.one("nodes", "node_id", run.str("rootNodeId"))?
+    let at = t3.orch.one("checkpoint_scopes", "scope_id", scope)?
+    let home = t3.orch.one("provider_threads", "provider_thread_id", run.str("providerThreadId"))?
+    if run.is_null() || (s != "waiting" && !over) || root.str("checkpointScopeId") != scope || at.is_null() || home.is_null() { fail t3.effects.Failed { message: "The persisted checkpoint capture target is incomplete or was discarded." } }
+    let n = run.int("ordinal")
+    let node = root.str("id")
+    let points: Vec<t3.V> = []
+    let t = t3.orch.thread(thread)?
+    let whole = t3.turn_files.Scope { id: scope.clone(), thread: thread.clone(), cwd: at.str("cwd") }
+    let list = t3.turn_files.inner(whole, t.str("projectId"), t.str("worktreePath"))?
+    if t.bool("lineage.sideChat") { list = .None }
+    let (repos, skip) = list ?? ([], [])
+    let found: Vec<Vec<t3.V>> = []
+    if repos.len() == 0 { for b in move t3.turn_files.settle(thread, id, scope)? { points.push(t3.js_bytes(b.view_of())) } }
+    else {
+        let own: Result<Vec<std.bytes.Bytes>, t3.sqlite.SqlError> = .Ok([])
+        scope {
+            let a = fork { let x: Result<Vec<std.bytes.Bytes>, t3.sqlite.SqlError> = try t3.turn_files.settle(thread, id, scope, skip); x }
+            for x in std.tasks.par_map(repos, { x => repository(x, at, run, node) }) { found.push(x.clone()) }
+            own = std.tasks.Task.join_ok(move a)
+        }
+        for b in own? { points.push(t3.js_bytes(b.view_of())) }
+    }
+    if points.len() == 0 { return }
+    let mine = points[points.len() - 1].clone()
+    let held = t3.orch.hold([thread.clone()])
+    defer t3.orch.release(held)
+    let r = t3.orch.one("runs", "run_id", id)?
+    let q = r.str("status")
+    if r.str("activeAttemptId") != run.str("activeAttemptId") || !(q == "waiting" || q == "completed" || q == "interrupted" || q == "cancelled" || q == "failed") { return }
+    let p = t3.orch.system(thread)
+    p.now = mine.str("capturedAt")
+    p.id = "command:effect:checkpoint.capture:$id"
+    p.kind = "checkpoint.capture"
+    let inst = r.str("providerInstanceId")
+    // The thread's own come last: a client that takes the latest first baseline gets the thread's.
+    for list in found { for x in list {
+        if x.has("scopeId") { p.emit("checkpoint.captured", x, x.str("runId"), node, home.str("driver"), inst) } else { p.emit("checkpoint-scope.created", x, id, node, "", inst) }
+    } }
+    for x in points { p.emit("checkpoint.captured", x, x.str("runId"), node, home.str("driver"), inst) }
+    let i = signal(r, node, home.str("id"), "", "completed", "", p.now)
+    i.sets("id", native_item(home.str("driver"), "checkpoint:${mine.str("id")}"))
+    i.set("providerTurnId", root.get("providerTurnId"))
+    i.seti("ordinal", n * 100 + 99)
+    i.setn("title")
+    i.sets("type", "checkpoint")
+    i.set("checkpointId", mine.get("id"))
+    i.sets("scopeId", scope)
+    i.set("files", mine.get("files"))
+    p.emit("turn-item.updated", i, id, node, home.str("driver"), inst)
+    let stop = (q == "waiting" || q == "completed") && t3.send.stopping(id)? && t3.orch.one("turn_items", "turn_item_id", t3.ids.signal_item(id, "interrupt-result"))?.is_null()
+    if stop { p.run_event("turn-item.updated", t3.stop.result(r, node, home.str("id"), root.str("providerTurnId"), n * 100 + 98, t3.stop.reason(id)?, p.now), r, node) }
+    r.del("delegatedCompletion")
+    r.set("checkpointId", mine.get("id"))
+    if stop || q == "waiting" {
+        r.sets("status", if stop { "interrupted" } else { "completed" })
+        r.sets("completedAt", p.now)
+        root.set("status", r.get("status"))
+        root.sets("completedAt", p.now)
+        root.sets("checkpointScopeId", scope)
+    }
+    p.run_event("run.updated", r, r, node)
+    if stop || q == "waiting" { p.run_event("node.updated", root, r, node) }
+    let _ = p.commit()?
+}
+
+/// What a run did to one repository of its workspace: its scope when that is new or was renamed, then
+/// its checkpoints. Only one with something to show is recorded.
+priv fn repository(x: t3.turn_files.Inner, root: t3.V, run: t3.V, node: str) -> Vec<t3.V> needs { t3.World } {
+    let out: Vec<t3.V> = []
+    let _ = try {
+        let n = run.int("ordinal")
+        let was = t3.orch.one("checkpoint_scopes", "scope_id", x.scope.id)?
+        let known = t3.orch.count("select count(*) from orchestration_v2_projection_checkpoints where scope_id = ? and ordinal_within_scope = ? and (status = 'ready' or (status in ('missing','error') and run_id is not null))", [.Text(x.scope.id.clone()), .Int(n - 1)])? > 0
+        let made = t3.turn_files.after_inner(x.scope, run.str("id"), node, n, run.str("requestedAt"), t3.core.now_iso(), known)
+        if made.len() == 0 { return out }
+        if was.is_null() || was.str("cwd") != x.place.path || was.str("label") != x.place.name {
+            let s = root.clone()
+            s.sets("id", x.scope.id)
+            s.set("parentScopeId", root.get("id"))
+            s.sets("kind", "manual")
+            s.seti("ordinalWithinParent", 1)
+            s.setb("advancesAppRunCount", false)
+            s.sets("cwd", x.place.path)
+            s.sets("label", x.place.name)
+            s.sets("repositoryPath", x.place.from)
+            // One that was recorded keeps the run that first used it.
+            if !was.is_null() { for k in ["runId", "nodeId", "createdAt"] { s.set(k, was.get(k)) } }
+            out.push(s)
+        }
+        for b in made { out.push(t3.js_bytes(b.view_of())) }
+    }
+    out
+}
+
+/// What a run's end sets off right away. A completed run lets its successor wait until its files are kept.
+/// The caller holds no lock.
+pub fn after(thread: str, id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let run = t3.orch.one("runs", "run_id", id)?
+    if run.is_null() || t3.orch.active(run.str("status")) { return }
+    if run.str("status") == "completed" { t3.delegate.child_ended(thread)? } else { ended(thread, id)? }
+}
+
+/// Once a run's files are kept: undelivered steers go again, and the next queued run starts.
+pub fn ended(thread: str, id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let run = t3.orch.one("runs", "run_id", id)?
+    if run.is_null() || t3.orch.active(run.str("status")) { return }
+    t3.delegate.delivered(thread, run)?
+    t3.delegate.reopen(thread, id)?
+    if run.str("status") == "completed" { t3.titles.voice(thread, run)?; t3.queue.released(thread, id)? }
+    unread(thread)?
+    let _ = t3.queue.start_next(thread, id)?
+    dropped(thread, id)?
+    t3.recover.report(thread, run)?
+    t3.jobs.Jobs.start("runs.refresh", thread)
+}
+/// What an agent may have changed is looked at again: the file list, the branch status and the project's repository.
+pub fn refresh(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t3.orch.thread(thread)?
+    let p = t3.orch.row("select json_quote(workspace_root) from projection_projects where project_id = ?", [.Text(t.str("projectId"))])?.text()
+    let cwd = if t.has("worktreePath") { t.str("worktreePath") } else { p.clone() }
+    if cwd.len > 0 { t3.file_index.stale(cwd); t3.vcs_status.turned(cwd, t.str("branch")) }
+    for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_checkpoint_scopes where thread_id = ? and kind = 'manual'", [.Text(thread.clone())])? { t3.vcs_status.turned(x.str("cwd"), "") }
+    if p.len > 0 { t3.shell_repo.again(p) }
+    t3.forge.after_turn(t.str("projectId"), false)
+}
+
+/// Sends again what no agent read before its turn ended (`requeueUnreadSteers`).
+pub fn unread(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let again: Vec<t3.V> = []
+    for i in move t3.orch.rows("""
+        select i.payload_json from orchestration_v2_projection_turn_items i join orchestration_v2_projection_runs r on r.run_id = i.run_id
+        where i.thread_id = ? and i.status = 'pending' and r.status in ('completed','failed','interrupted','cancelled')
+        and (json_extract(i.payload_json,'$.type') = 'notification' or (json_extract(i.payload_json,'$.type') = 'user_message' and json_extract(i.payload_json,'$.inputIntent') in ('steer','promoted_queued_to_steer')))
+        order by i.ordinal
+        """, [.Text(thread.clone())])? {
+        if i.str("type") == "notification" && !i.has("source.launchedThreadId") { continue }
+        let run = i.str("runId")
+        // A notification names its message only by the item's own id.
+        let m = if i.has("messageId") { t3.orch.one("messages", "message_id", i.str("messageId"))? } else { t3.js_null() }
+        if m.is_null() { for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_messages where run_id = ? and role = 'user'", [.Text(run.clone())])? { if t3.ids.message_item(x.str("id")) == i.str("id") { m = x } } }
+        if m.is_null() || t3.orch.count("select count(*) from orchestration_v2_effect_outbox where thread_id = ? and effect_type = 'provider-turn.steer' and status in ('pending','running') and json_extract(payload_json,'$.messageId') = ?", [.Text(thread.clone()), .Text(m.str("id"))])? > 0 { continue }
+        if i.str("type") == "user_message" && t3.send.stopping(run)? { lost(thread, i, m, run)?; continue }
+        // Its first steer says what was queued before it was sent; one promoted from the queue also keeps its place there.
+        let sent = t3.orch.row("select payload_json from orchestration_v2_effect_outbox where thread_id = ? and effect_type = 'provider-turn.steer' and json_extract(payload_json,'$.messageId') = ? order by rowid limit 1", [.Text(thread.clone()), .Text(m.str("id"))])?
+        let runs = t3.orch.all("runs", thread)?
+        let after = if sent.has("steerFollowUpAfterRunOrdinal") { sent.int("steerFollowUpAfterRunOrdinal") } else { t3.orch.next_ordinal(runs) - 1 }
+        for r in runs { if r.str("userMessageId") == m.str("id") && r.int("ordinal") - 1 < after { after = r.int("ordinal") - 1 } }
+        let model = if m.bool("followsThreadSelection") || m.has("notification.source.launchedThreadId") { t3.js_null() } else if sent.has("modelSelection") { sent.get("modelSelection") } else { t3.orch.find(runs, run).get("modelSelection") }
+        let at = again.len()
+        while at > 0 && again[at - 1].int("steerFollowUpAfterRunOrdinal") > after { at -= 1 }
+        let _ = try again.insert(at, t3.effects.follow_up(m, run, thread, "command:unread-steer:$run:${m.str("id")}", after, model))
+    }
+    // Each one starts the queue once it is stored, so earlier places go first.
+    for c in again { if t3.commands.dispatch(c)? is .Err(r) { std.sys.Stdio.eprintln("steer not sent again: ${r.text()}") } }
+}
+
+/// A steer the person's own Stop overtook is not sent again behind their back; they are told instead.
+priv fn lost(thread: str, i0: t3.V, m: t3.V, id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let held = t3.orch.hold([thread.clone()])
+    defer t3.orch.release(held)
+    let run = t3.orch.one("runs", "run_id", id)?
+    let p = t3.orch.system(thread)
+    let i = i0.clone()
+    i.sets("status", "cancelled")
+    i.sets("completedAt", p.now)
+    i.sets("updatedAt", p.now)
+    p.run_event("turn-item.updated", i, run, i.str("nodeId"))
+    let n = signal(run, i.str("nodeId"), i.str("providerThreadId"), "unread-steer:${m.str("id")}", "completed", "Steer delivery not confirmed", p.now)
+    n.sets("type", "system_notice")
+    n.set("providerTurnId", i.get("providerTurnId"))
+    n.sets("message", "The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: \"${m.str("text")}\"")
+    p.run_event("turn-item.updated", n, run, i.str("nodeId"))
+    p.settle()?
+}
+
+/// The thread that sent a steer was told "steered" and moved on, so it hears when no agent confirmed reading it.
+priv fn dropped(thread: str, run: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for m in move t3.orch.rows("""
+        select m.payload_json from orchestration_v2_projection_turn_items i join orchestration_v2_projection_messages m on m.message_id = json_extract(i.payload_json,'$.messageId')
+        where i.thread_id = ? and i.run_id = ? and i.type = 'user_message' and i.status = 'cancelled' and json_extract(i.payload_json,'$.inputIntent') in ('steer','promoted_queued_to_steer')
+        """, [.Text(thread.clone()), .Text(run.clone())])? {
+        let to = m.str("senderThreadId")
+        if to.len == 0 || to == thread { continue }
+        let t = t3.orch.thread(to)?
+        if t.is_null() || t.has("deletedAt") || t.has("archivedAt") { continue }
+        let c = t3.js(r#"{"type":"message.dispatch","notification":{"source":{"kind":"system"},"outcome":"unknown","summary":"Steer delivery not confirmed"},"attachments":[],"dispatchMode":{"type":"queue_after_active"},"createdBy":"agent","creationSource":"server"}"#)
+        // The ids come from the message, so that the sender hears it once.
+        c.sets("commandId", "server:dropped-steer:$thread:${m.str("id")}")
+        c.sets("messageId", "message:dropped-steer:$thread:${m.str("id")}")
+        c.sets("threadId", to)
+        c.sets("text", "Your steer to thread $thread may not have been delivered: Stop ended its turn before the agent confirmed reading it, though the agent may already have acted on it. Read that thread with t3_thread_read before you send it again with t3_thread_send: \"${m.str("text")}\"")
+        if t3.commands.dispatch(c)? is .Err(r) { std.sys.Stdio.eprintln("sender not told of its steer: ${r.text()}") }
+    }
+}
+
+test "finish: secrets stay out of the timeline" {
+    assert failure("provider_error", "bad token=abc with Bearer xyz").str("message") == "bad token=[REDACTED] with Bearer [REDACTED]"
+    assert failure("provider_error", "cloning https://u:p@h.invalid/r?token=k {\"api_key\":\"abc\"} Authorization: Basic eA==").str("message") == "cloning https://h.invalid/r {\"api_key\":\"[REDACTED]\"} Authorization: [REDACTED] [REDACTED]"
+    assert failure("", "").json() == "{\"class\":\"unknown\",\"message\":\"Provider turn failed.\",\"code\":null,\"retryable\":null}"
+}

@@ -1,0 +1,272 @@
+/// Brings a database an older T3 Code wrote up to date, with the original's own migrations: `t3.schema_steps` has their SQL,
+/// and what they do in JavaScript, row by row, is here.
+namespace t3.store_upgrade
+
+/// A step on its way: how many are done, of how many, and whether this one looks at the whole history.
+@derive(Copy)
+pub struct Step { at: u64, of: u64, long: bool }
+
+/// What `run` tells while it works, packed into one number so that another task can look at it.
+pub fn Step.of(packed: u64) -> Option<Step> { if packed == 0 { .None } else { .Some(Step { at: packed & 0xffff, of: (packed >> 16) & 0xffff, long: packed >> 32 != 0 }) } }
+
+priv const LONG: [i64; 25] = [60, 62, 64, 66, 68, 69, 72, 73, 81, 82, 85, 86, 88, 92, 94, 95, 99, 130, 133, 134, 139, 149, 153, 161, 163]
+priv fn long(id: i64) -> bool { for x in LONG { if x == id { return true } }; id == 165 || id == 168 }
+
+/// The database of the first generation of T3 Code, beside the one at `path`.
+pub fn first(path: str) -> str { std.path.join(std.path.parent(path) ?? ".", "state.sqlite") }
+
+/// Makes the database at `path` from the first generation's, when there is none yet. That one stays as it is.
+pub fn take_over(path: str) needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process, std.sys.Random } fails { t3.sqlite.SqlError } {
+    let dir = std.path.parent(path) ?? "."
+    let old = first(path)
+    abandoned(dir)
+    if (std.sys.Fs.exists(path) ?? false) || !(std.sys.Fs.exists(old) ?? false) { return }
+    let work = "$dir/.v2-import-${std.sys.Process.pid()}-${t3.core.uuid()[0..6]}"
+    try {
+        std.sys.Fs.make_dir_all(work)?
+        defer { let _ = try std.sys.Fs.remove_tree(work) }
+        let db = t3.sqlite.Db.open(old, true)?
+        defer db.close()
+        // Written anew, so that the server can give back pages it no longer needs; the first generation's files could not.
+        if t3.store.int(db, "PRAGMA auto_vacuum", [])? == 0 { db.script("PRAGMA auto_vacuum = INCREMENTAL")? }
+        let _ = db.exec("VACUUM INTO ?1", [.Text("$work/snapshot.sqlite")])?
+        // Whoever else made it meanwhile was first.
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$work/snapshot.sqlite"), std.path.OsPath.from_str(path)) catch { std.sys.IoError { path: at, kind } => if !(std.sys.Fs.exists(path) ?? false) { fail std.sys.IoError { path: at, kind } } }
+    } catch {
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message: "Could not copy the V1 database at $old to $path. The V1 database has not been migrated. ($message)" }
+        std.sys.IoError { kind, .. } => fail t3.sqlite.SqlError { code: 1, message: "Could not copy the V1 database at $old to $path. The V1 database has not been migrated. ($kind)" }
+    }
+}
+
+/// Removes copies whose process ended before they were done; the oldest do not name theirs.
+priv fn abandoned(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let rest = e.name.strip_prefix(".v2-import-") ?? continue
+        let parts = std.text.split(rest, "-")
+        if parts[parts.len() - 1].len != 6 || parts.len() > 2 { continue }
+        if parts.len() == 2 { if t3.cli.alive(std.text.parse_i64(parts[0]) ?? continue) { continue } }
+        let _ = try std.sys.Fs.remove_tree("$dir/${e.name}")
+    }
+}
+
+/// Whether the database at `path` is older than this build.
+pub fn due(path: str) -> bool needs { t3.sqlite.Lib, std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let db = t3.sqlite.Db.open(path, true) catch { t3.sqlite.SqlError { .. } => return false }
+    defer db.close()
+    (level(db) catch { t3.sqlite.SqlError { .. } => t3.schema.LEVEL }) < t3.schema.LEVEL
+}
+
+priv fn level(db: t3.sqlite.Db) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } { t3.store.int(db, "select max(migration_id) from effect_sql_migrations", [])? }
+
+/// Runs every migration that is missing, each in its own transaction: a restart goes on after the last one that ended.
+pub fn run(db: t3.sqlite.Db, told: Atomic<u64>) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let have = level(db)?
+    if have == t3.schema.LEVEL { return }
+    if have > t3.schema.LEVEL { fail t3.sqlite.SqlError { code: 1, message: "database is at migration $have, this server needs ${t3.schema.LEVEL}" } }
+    db.script("PRAGMA temp_store = FILE")?
+    let steps = std.text.split(t3.schema_steps.SQL, "--@")
+    if preview(db, steps)? { have = level(db)? }
+    let names = t3.cli_helper.known()
+    let total = (t3.schema.LEVEL - have).to_u64()
+    let done: u64 = 0
+    for part in steps {
+        let (id, sql) = step(part) ?? continue
+        if id <= have { continue }
+        done += 1
+        told.store(done | total << 16 | (if long(id) { 1u64 } else { 0u64 }) << 32, .Release)
+        let name = ""
+        for (n, x) in names { if n == id { name = x.clone() } }
+        db.script("BEGIN IMMEDIATE")?
+        errdefer { let _ = try db.script("ROLLBACK") }
+        let _ = db.exec("insert into effect_sql_migrations (migration_id, name) values (?, ?)", [.Int(id), .Text(name.clone())])?
+        try { statements(db, sql)?; by_hand(db, id)? } catch { t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message: "migration ${id}_$name: $message" } }
+        db.script("COMMIT")?
+    }
+    db.script("PRAGMA temp_store = MEMORY")?
+}
+
+/// The number and the SQL of one part of `t3.schema_steps.SQL`.
+priv fn step(part: str) -> Option<(i64, str)> {
+    let line = part.find("\n") ?? return .None
+    let id = std.text.parse_i64(part[0..t3.cut.at(part, line)]) ?? return .None
+    .Some((id, part[t3.cut.at(part, line + 1)..part.len].clone()))
+}
+
+priv fn statements(db: t3.sqlite.Db, all: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    for sql in std.text.split(all, "\n--;\n") {
+        if sql.trim().len == 0 { continue }
+        db.script(sql) catch { t3.sqlite.SqlError { code, message } => {
+            // The original looks first whether a column is there already.
+            if !message.starts_with("duplicate column name") { fail t3.sqlite.SqlError { code, message } }
+        } }
+    }
+}
+
+/// Previews of version 0.1 gave `OrchestrationV2` the number 53 or 54: it gets its own, and what has those numbers now is
+/// made up for. Whether there was anything to do; `t3.cli_helper` has checked the history.
+priv fn preview(db: t3.sqlite.Db, steps: Vec<str>) -> bool needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let was = t3.store.int(db, "select migration_id from effect_sql_migrations where name = 'OrchestrationV2' and migration_id in (53, 54)", [])?
+    if was == 0 { return false }
+    db.script("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.script("ROLLBACK") }
+    for part in steps { if step(part) is .Some((id, sql)) { if id == 54 || id == was { statements(db, sql)? } } }
+    // The later one first: two cannot have one number.
+    db.script("update effect_sql_migrations set migration_id = 56 where migration_id = 55 and name = 'RemoveRedundantProjectionIndexes'; update effect_sql_migrations set migration_id = 55 where name = 'OrchestrationV2'; insert or ignore into effect_sql_migrations (migration_id, name) values (53, 'PullRequestFilesViewed'), (54, 'ProjectionThreadsAutoSettleDisabledAt')")?
+    db.script("COMMIT")?
+    true
+}
+
+priv const MESSAGES: str = "orchestration_v2_projection_messages"
+
+/// The part of a migration that is not SQL.
+priv fn by_hand(db: t3.sqlite.Db, id: i64) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    match id {
+        50 => {
+            for r in triples(db, "select thread_id, linked_pull_request_json, updated_at from projection_threads where linked_pull_request_json is not null")? {
+                let l = t3.js(r.b)
+                // What cannot be read stays behind.
+                if l.str("repository").trim().len == 0 || l.str("url").trim().len == 0 || !t3.shape.fits("#1..", l.get("number").raw) { continue }
+                let k = t3.store_links.key(l)
+                let _ = db.exec("insert or ignore into projection_thread_pull_requests (thread_id, host, repository, number, url, source, linked_at) values (?1, ?2, ?3, ?4, ?5, 'manual', ?6)", [.Text(r.a.clone()), .Text(k.str("host")), .Text(k.str("repository")), .Int(k.int("number")), .Text(l.str("url")), .Text(r.c.clone())])?
+            }
+        }
+        55 => projects(db)?
+        64 => {
+            links(db, "select thread_id, json_extract(payload_json, '$$.linkedPullRequest'), updated_at from orchestration_v2_projection_threads where $UNLISTED", "update orchestration_v2_projection_threads set payload_json = json_set(payload_json, '$$.pullRequests', json(?2)) where thread_id = ?1")?
+            // The events too: projections made again from them must not bring the old shape back.
+            links(db, "select sequence, json_extract(payload_json, '$$.linkedPullRequest'), json_extract(payload_json, '$$.updatedAt') from orchestration_events where application_event_version = 2 and aggregate_kind = 'thread' and event_type like 'thread.%' and $UNLISTED", "update orchestration_events set payload_json = json_set(payload_json, '$$.pullRequests', json(?2)) where sequence = cast(?1 as integer)")?
+        }
+        66 => t3.store_settled.repair(db)?
+        81 => rows(db, "select rowid as x, json_extract(payload_json, '$$.text') from $MESSAGES where payload_json like '%t3-citation://%' and json_type(payload_json, '$$.text') = 'text'",
+            "update $MESSAGES set search_text = ?2 where rowid = ?1", t3.plain.readable)?
+        133 => {
+            rows(db, "select rowid as x, payload_json from orchestration_v2_projection_turn_items where type = 'dynamic_tool' and instr(payload_json, 'image') > 0 and json_valid(payload_json)",
+                "update orchestration_v2_projection_turn_items set payload_json = ?2 where rowid = ?1", slim)?
+            rows(db, "select sequence as x, payload_json from orchestration_events where application_event_version = 2 and aggregate_kind = 'thread' and event_type = 'turn-item.updated' and instr(payload_json, 'image') > 0 and json_valid(payload_json) and json_extract(payload_json, '$$.type') = 'dynamic_tool'",
+                "update orchestration_events set payload_json = ?2 where sequence = ?1", slim)?
+        }
+        134 => {
+            // A text that reads as it is written loses what was stored for it.
+            rows(db, "select rowid as x, json_extract(payload_json, '$$.text') from $MESSAGES where streaming = 0 and payload_json like '%](%' and json_valid(payload_json) and json_type(payload_json, '$$.text') = 'text'",
+                "update $MESSAGES set search_text = nullif(?2, char(0)) where rowid = ?1 and search_text is not nullif(?2, char(0))", as_read)?
+        }
+        163 => rows(db, "select rowid as x, coalesce(search_text, json_extract(payload_json, '$$.text')) from $MESSAGES where streaming = 0 and length(cast(coalesce(search_text, payload_json) as blob)) > length(coalesce(search_text, payload_json)) and json_valid(payload_json) and json_type(payload_json, '$$.text') = 'text'",
+            "update $MESSAGES set cjk_bigrams = ?2 where rowid = ?1", t3.plain.cjk_pairs)?
+        _ => {}
+    }
+}
+
+priv const UNLISTED: str = "json_valid(payload_json) and json_type(payload_json, '$.pullRequests') is null and json_type(payload_json, '$.linkedPullRequest') = 'object'"
+
+/// Three texts of a row.
+priv struct Triple { a: str, b: str, c: str }
+
+priv fn triples(db: t3.sqlite.Db, sql: str) -> Vec<Triple> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let out: Vec<Triple> = []
+    let st = db.prepare(sql)?
+    defer st.finish()
+    while st.step()? { out.push(Triple { a: st.text(0), b: st.text(1), c: st.text(2) }) }
+    out
+}
+
+/// Gives every payload `read` finds the list that takes the place of its one pull request.
+priv fn links(db: t3.sqlite.Db, read: str, write: str) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    for r in triples(db, read)? {
+        let l = t3.V { raw: t3.shape.decode("cpull", t3.js(r.b).raw) catch { t3.shape.Mismatch { at } => fail t3.sqlite.SqlError { code: 1, message: "the pull request linked to ${r.a} cannot be read ($at)" } } }
+        // The original cannot write a link without a time either.
+        if r.c.len == 0 { fail t3.sqlite.SqlError { code: 1, message: "the pull request linked to ${r.a} has no time" } }
+        let k = t3.store_links.key(l)
+        k.set("url", l.get("url")); k.sets("source", "manual"); k.sets("linkedAt", r.c); k.setn("snapshot"); k.setn("stack")
+        let _ = db.exec(write, [.Text(r.a.clone()), .Text("[${k.json()}]")])?
+    }
+}
+
+/// The projects as they are now begin the history all events share from here on.
+priv fn projects(db: t3.sqlite.Db) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let ids = triples(db, "select project_id, '', '' from projection_projects order by created_at, project_id")?
+    for p in ids {
+        let one: [t3.sqlite.Val; 1] = [.Text(p.a.clone())]
+        let row = t3.js(t3.store.text(db, "select json_object('projectId', project_id, 'title', title, 'workspaceRoot', workspace_root, 'defaultModelSelection', default_model_selection_json, 'scripts', scripts_json, 'createdAt', created_at, 'updatedAt', updated_at) from projection_projects where project_id = ?1", one)? ?? "")
+        for k in ["defaultModelSelection", "scripts"] {
+            if !row.has(k) { continue }
+            row.set(k, t3.V { raw: std.json.Value.parse(row.str(k)) catch { std.json.Bad { .. } => fail t3.sqlite.SqlError { code: 1, message: "$k of project ${p.a} is not JSON" } } })
+        }
+        let _ = db.exec("$BASELINE select 'migration:39:project:' || project_id || ':baseline', 'project', project_id, $NEXT, 'project.created', updated_at, null, 'server', ?2, '{\"applicationEventVersion\":2,\"migration\":39}', 2 from projection_projects where project_id = ?1", [one[0].clone(), .Text(row.json())])?
+        let _ = db.exec("$BASELINE select 'migration:39:project:' || project_id || ':deleted', 'project', project_id, $NEXT, 'project.deleted', deleted_at, 'migration:39:project:' || project_id || ':baseline', 'server', json_object('projectId', project_id, 'deletedAt', deleted_at), '{\"applicationEventVersion\":2,\"migration\":39}', 2 from projection_projects where project_id = ?1 and deleted_at is not null", one)?
+    }
+}
+
+priv const BASELINE: str = "insert into orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, causation_event_id, actor_kind, payload_json, metadata_json, application_event_version)"
+priv const NEXT: str = "coalesce((select max(stream_version) + 1 from orchestration_events where aggregate_kind = 'project' and stream_id = project_id), 0)"
+
+priv fn as_read(text: str) -> Option<str> { .Some(t3.plain.readable(text) ?? "\0") }
+
+priv fn slim(payload: str) -> Option<str> {
+    let item = t3.js(payload)
+    let less = t3.image_bytes.stripped(item)
+    if less.json() == item.json() { .None } else { .Some(less.json()) }
+}
+
+/// Runs `write` with the row's number and what `f` makes of its text, for every row `read` finds. Only the numbers are held:
+/// a row can be many megabytes.
+priv fn rows(db: t3.sqlite.Db, read: str, write: str, f: (str) -> Option<str>) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let ids: Vec<i64> = []
+    let all = db.prepare("select x from ($read) order by x")?
+    defer all.finish()
+    while all.step()? { ids.push(all.i64(0)) }
+    let key = if read.starts_with("select sequence") { "sequence" } else { "rowid" }
+    let one = db.prepare("$read and $key = ?1")?
+    defer one.finish()
+    for id in ids {
+        one.reset()
+        one.bind(1, .Int(id))?
+        if !one.step()? { continue }
+        if f(one.text(1)) is .Some(made) { let _ = db.exec(write, [.Int(id), .Text(made)])? }
+    }
+}
+
+test "every migration is there, with its name" {
+    let next: i64 = 1
+    let names = t3.cli_helper.known()
+    for part in std.text.split(t3.schema_steps.SQL, "--@") {
+        let id = std.text.parse_i64(part[0..part.find("\n") ?? continue]) ?? continue
+        assert id == next
+        let named = false
+        for (n, _) in names { if n == id { named = true } }
+        assert named
+        next += 1
+    }
+    assert next == t3.schema.LEVEL + 1
+}
+
+test "a first-generation database becomes one of today's, and stays as it was itself" {
+    provide { std.sys.Host, t3.sqlite.Lib } {
+        let dir = t3.core.scratch("upgrade-test")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "$dir/statev2.sqlite"
+        {
+            let db = t3.sqlite.Db.open(first(path), false)?
+            defer db.close()
+            db.script("create table effect_sql_migrations (migration_id integer primary key not null, created_at datetime not null default current_timestamp, name varchar(255) not null)")?
+            for part in std.text.split(t3.schema_steps.SQL, "--@") { if step(part) is .Some((id, sql)) { if id < 50 { statements(db, sql)?; let _ = db.exec("insert into effect_sql_migrations (migration_id, name) values (?1, 'x')", [t3.sqlite.Val.Int(id)])? } } }
+            db.script("insert into projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) values ('p', 'P', '/p', '[]', '2026-08-01T00:00:00.000Z', '2026-08-02T00:00:00.000Z')")?
+            // Ten threads settled at once: when the last was said counts, not when that was.
+            db.script("with recursive n(i) as (select 0 union all select i + 1 from n where i < 9) insert into projection_threads (thread_id, project_id, title, model_selection_json, created_at, updated_at, settled_override, settled_at, linked_pull_request_json) select 't' || i, 'p', 'T', '{\"instanceId\":\"codex\",\"model\":\"m\"}', '2026-08-01T00:00:00.000Z', '2026-08-02T00:00:00.000Z', 'settled', '2026-08-20T00:00:00.000Z', iif(i = 0, '{\"repository\":\"A/B\",\"number\":3,\"title\":\"x\",\"url\":\"https://github.com/a/b/pull/3\"}', null) from n")?
+            db.script("insert into orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json) select 'e' || thread_id, 'thread', thread_id, 0, 'thread.settled', settled_at, 'client', json_object('settledAt', settled_at), '{\"origin\":{\"appVersion\":\"0.0.36\"}}' from projection_threads")?
+            db.script("insert into projection_thread_messages (message_id, thread_id, role, text, is_streaming, created_at, updated_at) values ('m', 't1', 'user', 'hi', 0, '2026-08-05T00:00:00.000Z', '2026-08-05T00:00:00.000Z')")?
+        }
+        take_over(path)?
+        assert due(path) && (std.sys.Fs.list(dir)?).len() == 2
+        let db = t3.sqlite.Db.open(path, false)?
+        defer db.close()
+        run(db, Atomic.new(0u64))?
+        assert level(db)? == t3.schema.LEVEL
+        assert t3.store.text(db, "select group_concat(settled_at) from (select settled_at from projection_threads order by thread_id limit 2)", [])? == .Some("2026-08-01T00:00:00.000Z,2026-08-05T00:00:00.000Z")
+        assert t3.store.text(db, "select host || '/' || repository || '#' || number from projection_thread_pull_requests", [])? == .Some("github.com/a/b#3")
+        assert t3.store.text(db, "select group_concat(event_id) from orchestration_events where event_type like 'project.%'", [])? == .Some("migration:39:project:p:baseline")
+        let old = t3.sqlite.Db.open(first(path), true)?
+        defer old.close()
+        assert level(old)? == 49
+    }
+}

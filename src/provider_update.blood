@@ -1,0 +1,318 @@
+/// Updates an agent's program with the package manager that installed it. One command per package manager at a time.
+namespace t3.provider_update
+
+const OUTPUT: u64 = 10_000
+
+/// The work that uses an instance's program, so an update can wait for it. A run calls `begin`
+/// before it starts the agent and `end` once the agent stopped; `false` means an update is running.
+pub fn begin(id: str) -> bool needs { t3.World } {
+    let _ = t3.memory.Memory.add("providers:work:$id", 1)
+    if t3.memory.Memory.get("providers:replacing:$id") is .None { return true }
+    end(id)
+    false
+}
+
+pub fn end(id: str) needs { t3.World } { let _ = t3.memory.Memory.add("providers:work:$id", -1) }
+
+priv fn refused(provider: str, reason: str) -> t3.rpc.Reply {
+    .Fail(t3.dom.bytes(t3.dom.of([("_tag", .Some(t3.dom.of_str("ServerProviderUpdateError"))), ("provider", .Some(t3.dom.of_str(provider))), ("reason", .Some(t3.dom.of_str(reason)))])))
+}
+
+/// What makes two instances the same installation.
+priv fn target(driver: str, p: t3.maintenance.Plan) -> str { "$driver\n${p.lock}\n${p.command}" }
+
+/// Progress every instance of one installation shows.
+struct Board { ids: Vec<str>, started: str = "", version: str = "" }
+
+priv fn show(b: Board, status: str, message: str, output: str) needs { t3.World } {
+    let over = status == "succeeded" || status == "failed" || status == "unchanged"
+    let v = t3.dom.of([
+        ("status", .Some(t3.dom.of_str(status))), ("startedAt", .Some(if b.started.len > 0 { t3.dom.of_str(b.started) } else { std.json.Value.Null })),
+        ("finishedAt", .Some(if over { t3.dom.of_str(t3.core.now_iso()) } else { std.json.Value.Null })), ("message", .Some(t3.dom.of_str(message))),
+        ("output", .Some(if output.len > 0 { t3.dom.of_str(output) } else { std.json.Value.Null })), ("target", if b.version.len > 0 { .Some(t3.dom.of_str(b.version)) } else { .None }),
+    ])
+    for id in b.ids { t3.provider_store.put_update(id, v) }
+}
+
+/// Runs the update and answers with every provider once it is over, whether or not it worked.
+// ponytail: holds one of the request workers for as long as the installer runs; answer from a job if updates ever crowd them.
+pub fn update(provider: str, id: str, version: str) -> t3.rpc.Reply needs { t3.World } {
+    let none = "This provider does not support one-click updates."
+    let i = t3.instances.find(id) ?? return refused(provider, none)
+    if i.driver != provider { return refused(provider, none) }
+    let p = t3.maintenance.plan(i, false)
+    if p.lock.len == 0 { return refused(provider, none) }
+    let mine = "providers:updating:${target(i.driver, p)}"
+    if !t3.memory.Memory.claim(mine, []) { return refused(provider, "An update is already running for this provider.") }
+    defer { let _ = t3.memory.Memory.remove(mine) }
+    let b = Board { ids: [id.clone()], version: version.clone() }
+    let sharing: Vec<str> = [id.clone()]
+    for x in t3.instances.all() {
+        if x.id == id || x.driver != i.driver { continue }
+        let q = t3.maintenance.plan(x, false)
+        if q.lock == p.lock { sharing.push(x.id.clone()) }
+        if x.enabled && target(x.driver, q) == target(i.driver, p) { b.ids.push(x.id.clone()) }
+    }
+    let line = "providers:updating-with:${p.lock}"
+    let queued = false
+    while !t3.memory.Memory.claim(line, []) {
+        if !queued { queued = true; show(b, "queued", "Waiting for another provider update to finish.", "") }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+    defer { let _ = t3.memory.Memory.remove(line) }
+    b.started = t3.core.now_iso()
+    let (status, message, output) = run(i, p, mut b, sharing)
+    show(b, status, message, output)
+    .Ok(t3.dom.bytes(t3.dom.of([("providers", .Some(t3.dom.of_list(t3.provider_store.all())))])))
+}
+
+const CHANGED: str = "Provider installation changed. Refresh and try again."
+
+priv fn run(i: t3.instances.Instance, p: t3.maintenance.Plan, mut b: Board, sharing: Vec<str>) -> (str, str, str) needs { t3.World } {
+    show(b, "running", "Checking for the latest version", "")
+    let now = t3.maintenance.plan(i, true)
+    if now.lock != p.lock { return ("failed", CHANGED, "") }
+    let candidate = if b.version.len > 0 { b.version.clone() } else { t3.maintenance.latest(i, now, true) }
+    let known = t3.manifest.compatibility(t3.manifest.current(), i.driver, if candidate.len > 0 { .Some(candidate.clone()) } else { .None }) ?? std.json.Value.Null
+    let verdict = t3.dom.text(known, "status")
+    let command: Option<t3.maintenance.Plan> = if b.version.len > 0 { t3.maintenance.targeted(now, b.version) } else { .Some(t3.maintenance.to_latest(now, candidate)) }
+    if b.version.len > 0 && (command is .None || t3.dom.text(known, "recommendedVersion") != b.version || verdict != "supported") {
+        return ("failed", "This version is no longer recommended or this installer cannot install a specific version. Refresh provider settings.", "")
+    }
+    if verdict == "broken" || verdict == "unsupported" { return ("failed", "The latest provider version is incompatible with this T3 Code release. Review provider settings.", "") }
+    let c = command ?? return ("failed", CHANGED, "")
+    if b.version.len == 0 {
+        t3.provider_store.refresh(i.id, true)
+        let v = t3.provider_store.one(i.id)
+        if t3.dom.flag(v, "installed") && t3.dom.text(v, "status") != "error" && news(i, v) == "current" { return ("succeeded", if stale(v) { RESTART } else { "Already up to date." }, "") }
+    }
+    let google = now.lock == t3.antigravity_install.MANAGED
+    let own = google || now.lock == t3.provider_codex.SLOT
+    let said = if own {
+        // It lands beside the copy open sessions run, so nobody has to wait.
+        show(b, "running", "Installing the latest version", "")
+        let bad = if google { t3.antigravity_install.renew(|m| show(b, "running", m, "")) } else { t3.provider_codex.renew(|m| show(b, "running", m, "")) }
+        if bad is .Some(why) { return ("failed", why, "") }
+        ""
+    } else { match replaced(i, now, c, b, sharing) { .Ok(x) => x, .Err(end) => return end } }
+    show(b, "running", "Verifying the installed version", "")
+    let _ = t3.maintenance.plan(i, true)
+    t3.manifest.refresh(0)
+    if i.driver == "opencode" { t3.provider_opencode.replace(i) }
+    let ids: Vec<str> = []
+    for x in t3.instances.all() { if x.driver == i.driver && (x.enabled || x.id == i.id) { t3.provider_status.forget(x.id); ids.push(x.id.clone()) } }
+    t3.provider_store.refresh_many(ids, true)
+    let v = t3.provider_store.one(i.id)
+    let broken = t3.dom.text(v, "status") == "error"
+    let have = t3.dom.text(v, if t3.dom.has(v, "installedVersion") { "installedVersion" } else { "version" })
+    if have.starts_with("v") { have = have[t3.cut.at(have, 1)..have.len].clone() }
+    if !t3.dom.flag(v, "installed") || (broken && (t3.dom.text(t3.dom.get(v, "auth"), "status") != "unauthenticated" || have.len == 0)) || (b.version.len > 0 && have != b.version) {
+        let why = if broken { t3.dom.text(v, "message").trim().clone() } else { "" }
+        return ("unchanged", if why.len > 0 { "Update command completed, but the provider cannot start: $why" } else { "Update command completed, but T3 Code could not verify the provider version." }, said)
+    }
+    if b.version.len == 0 && news(i, v) == "behind_latest" { return ("unchanged", "Update command completed, but T3 Code still detects an outdated provider version.", said) }
+    ("succeeded", if stale(v) { RESTART } else { "Provider updated." }, said)
+}
+
+const RESTART: str = "OpenCode CLI updated. Restart the configured local OpenCode server to use the new version."
+
+/// Whether the user's own OpenCode server still runs another version than the program installed.
+priv fn stale(v: std.json.Value) -> bool {
+    let (a, b) = (t3.dom.text(v, "installedVersion"), t3.dom.text(v, "version"))
+    t3.dom.text(v, "driver") == "opencode" && a.len > 0 && b.len > 0 && a != b
+}
+
+/// How the version an agent says it is compares with the newest one.
+priv fn news(i: t3.instances.Instance, v: std.json.Value) -> str needs { t3.World } {
+    if !t3.chatgpt.managed(i) { return t3.dom.text(t3.dom.get(v, "versionAdvisory"), "status") }
+    t3.dom.text(t3.maintenance.advisory(t3.dom.text(v, "version"), t3.maintenance.latest(i, t3.maintenance.Plan {}, false), t3.maintenance.Plan {}, ""), "status")
+}
+
+/// Runs the package manager once nothing uses the program any more: what it printed, or how the update ends instead.
+priv fn replaced(i: t3.instances.Instance, now: t3.maintenance.Plan, c: t3.maintenance.Plan, b: Board, sharing: Vec<str>) -> Result<str, (str, str, str)> needs { t3.World } {
+    show(b, "running", "Waiting for running provider work to finish.", "")
+    for id in sharing { t3.memory.Memory.put("providers:replacing:$id", []) }
+    defer { for id in sharing { let _ = t3.memory.Memory.remove("providers:replacing:$id") } }
+    for id in sharing { t3.opencode.retire(id) }
+    let until = t3.core.now_ms() + 5000
+    loop {
+        let work: i64 = 0
+        for id in sharing { work += t3.memory.Memory.add("providers:work:$id", 0) }
+        if work <= 0 { break }
+        if t3.core.now_ms() > until { return .Err(("failed", "Active turns or a running server are using this provider. Finish or stop them, then try updating again.", "")) }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    if target(i.driver, t3.maintenance.plan(i, true)) != target(i.driver, now) { return .Err(("failed", CHANGED, "")) }
+    let words = c.program.clone()
+    words = t3.maintenance.name_of(words)
+    for a in c.args { words.push(" "); words.push(a) }
+    show(b, "running", "Running $words", "")
+    let (code, out, err) = match install(b, i, c) { .Ok(x) => x, .Err(why) => return .Err(("failed", why, "")) }
+    let said = output_of(out, err)
+    if code != 0 { .Err(("failed", failure(code, out, err), said)) } else { .Ok(said) }
+}
+
+/// Runs the installer, showing its newest line once a second. Its exit code, stdout and stderr, each cut at 10 KB.
+priv fn install(b: Board, i: t3.instances.Instance, c: t3.maintenance.Plan) -> Result<(i32, str, str), str> needs { t3.World } {
+    let env = t3.core.Cfg.get().env.clone()
+    for e in c.env { if (try e.find("=")) is .Ok(at) { t3.instances.put(mut env, e[0..t3.cut.at(e, at)].clone(), e[t3.cut.at(e, at + 1)..e.len].clone()) } }
+    let rules = ""
+    if c.program.ends_with("brew") && t3.instances.get(env, "HOMEBREW_CURLRC") is .None {
+        rules = "${t3.core.Cfg.get().state}/homebrew-curl-${t3.core.uuid()}"
+        if (try std.sys.Fs.write(rules, std.bytes.of_str("connect-timeout = 30\nspeed-limit = 1\nspeed-time = 120\n"))) is .Err(_) { return .Err("Could not configure Homebrew download timeouts.") }
+        t3.instances.put(mut env, "HOMEBREW_CURLRC", rules)
+    }
+    defer { if rules.len > 0 { let _ = try std.sys.Fs.remove(rules) } }
+    let program = t3.instances.which(c.program, env) ?? return .Err("Failed to run update command ${c.program}: not found")
+    let argv: Vec<str> = [program]
+    for a in c.args { argv.push(a.clone()) }
+    let child = t3.child.spawn(argv, t3.core.Cfg.get().cwd, env) catch { std.os.Errno { .. } => return .Err("Failed to run update command ${c.program}: it could not be started") }
+    t3.child.close(child.stdin)
+    let (out, err) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (a, z) = (child.stdout, child.stderr)
+    let shown: str = ""
+    let line: str = ""
+    let next = t3.core.now_ms()
+    let asks: u64 = 0
+    while a >= 0 || z >= 0 {
+        if t3.jobs.Jobs.stopped() { asks += 1; t3.child.signal(child.pid, if asks < 5 { t3.child.TERM } else { t3.child.KILL }) }
+        let which: Option<u64> = if a >= 0 { t3.talk.wait(a, z, 1000) } else { if t3.talk.wait(z, -1, 1000) is .Some(_) { .Some(2u64) } else { .None } }
+        if which is .Some(n) {
+            let got = std.bytes.Bytes.new()
+            if t3.child.read(if n == 1 { a } else { z }, mut got) == 0 {
+                if n == 1 { t3.child.close(a); a = -1 } else { t3.child.close(z); z = -1 }
+                continue
+            }
+            if progress(std.text.from_utf8_lossy(got.view_of())) is .Some(l) { line = l }
+            if n == 1 { keep(mut out, got) } else { keep(mut err, got) }
+        }
+        if line != shown && t3.core.now_ms() >= next { shown = line.clone(); next = t3.core.now_ms() + 1000; show(b, "running", line, "") }
+    }
+    let code = t3.child.wait(child.pid)
+    .Ok((code, std.text.from_utf8_lossy(out.view_of()), std.text.from_utf8_lossy(err.view_of())))
+}
+
+priv fn keep(mut all: std.bytes.Bytes, more: std.bytes.Bytes) {
+    let room = OUTPUT - all.len()
+    all.push_bytes(more.view_of()[0..std.num.min(room, more.len())])
+}
+
+/// `s` without terminal control sequences.
+pub fn plain(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < s.len {
+        if s.byte(k) == 27 {
+            k += 1
+            if k < s.len && s.byte(k) == 91 { k += 1; while k < s.len && (s.byte(k) < 64 || s.byte(k) > 126) { k += 1 }; k += 1 }
+            else if k < s.len && s.byte(k) == 93 { while k < s.len && s.byte(k) != 7 && s.byte(k) != 27 { k += 1 }; if k < s.len && s.byte(k) == 27 { k += 1 }; k += 1 }
+            else { k += 1 }
+            continue
+        }
+        out.push_byte(s.byte(k))
+        k += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Every line of the output that says something, on one line each, at most 200 bytes.
+priv fn lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = plain(text).replace("\r", "\n")
+    for l in std.text.split(all, "\n") {
+        let s: str = ""
+        for w in std.text.split(l.replace("\t", " "), " ") { if w.len > 0 { if s.len > 0 { s.push(" ") }; s.push(w) } }
+        if s.len == 0 { continue }
+        if s.len > 200 { let at: u64 = 197; while at > 0 && (s.byte(at) & 192u8) == 128u8 { at -= 1 }; s = "${s[0..t3.cut.at(s, at)]}…" }
+        out.push(s)
+    }
+    out
+}
+
+priv fn progress(text: str) -> Option<str> { let l = lines(text); if l.len() > 0 { .Some(l[l.len() - 1].clone()) } else { .None } }
+
+priv fn output_of(out: str, err: str) -> str {
+    let all = if err.len > 0 && out.len > 0 { "$err\n\n$out" } else { "$err$out" }
+    let s = all.trim()
+    if s.len <= OUTPUT { return s.clone() }
+    let at = OUTPUT
+    while (s.byte(at) & 192u8) == 128u8 { at -= 1 }
+    s[0..t3.cut.at(s, at)].clone()
+}
+
+/// The line of the output that best says why it failed.
+pub fn failure(code: i32, out: str, err: str) -> str {
+    let (e, o) = (lines(err), lines(out))
+    let why: str = ""
+    let npm = false
+    for l in e {
+        let is_npm = l.starts_with("npm error ") || l.starts_with("npm ERR! ")
+        if l.starts_with("npm error code E") || l.starts_with("npm ERR! code E") { npm = true; continue }
+        if !npm || why.len > 0 { continue }
+        let rest = if is_npm { l[t3.cut.at(l, (l.find_from(" ", 4) ?? 3) + 1)..l.len].clone() } else { "x" }
+        let detail = l == "npm error" || l == "npm ERR!" || rest.starts_with("A complete log of this run")
+        for w in ["code ", "syscall ", "path ", "dest ", "errno ", "file "] { if is_npm && rest.starts_with(w) { detail = true } }
+        if !detail { why = l.clone() }
+    }
+    if why.len == 0 { why = last(e, o) { l => coded(l) } }
+    if why.len == 0 { why = last(e, o) { l => { let s = std.text.ascii_lower_str(l); (s.contains("error") || s.contains("fail")) && !l.contains("A complete log of this run can be found") } } }
+    if why.len == 0 { why = last(e, o) { _ => true } }
+    if why.len > 0 { "Update command exited with code $code: $why" } else { "Update command exited with code $code." }
+}
+
+priv fn last(e: Vec<str>, o: Vec<str>, good: |str| -> bool) -> str {
+    let found: str = ""
+    for l in e { if good(l) { found = l.clone() } }
+    if found.len > 0 { return found }
+    for l in o { if good(l) { found = l.clone() } }
+    found
+}
+
+/// Whether a line names a system error such as `EACCES: `.
+priv fn coded(l: str) -> bool {
+    for w in std.text.split(l, " ") {
+        if w.len < 4 || !w.starts_with("E") || !w.ends_with(":") || w == "ERROR:" { continue }
+        let all = true
+        for k in 1..w.len - 1 { if w.byte(k) < 65 || w.byte(k) > 90 { all = false } }
+        if all { return true }
+    }
+    false
+}
+
+/// Installs updates by itself when the settings ask for it: a day after a release was first seen, twice at most, and only while no agent works.
+// ponytail: looks only at this server's work; the original also asks other T3 Code servers on the machine through a lease file.
+pub fn sweep() needs { t3.World } {
+    let s = t3.instances.settings()
+    if !t3.dom.flag(s, "autoUpdateProviders") || !t3.manifest.checks_on() || working() { return }
+    t3.provider_store.refresh_all(false)
+    let done: Vec<str> = []
+    for i in t3.instances.all() {
+        let p = t3.provider_store.one(i.id)
+        let news = t3.dom.get(p, "versionAdvisory")
+        let latest = t3.dom.text(news, "latestVersion")
+        if !i.enabled || t3.dom.text(news, "status") != "behind_latest" || !t3.dom.flag(news, "canUpdate") || latest.len == 0 { continue }
+        let where = target(i.driver, t3.maintenance.plan(i, false))
+        let key = "providers:release:$where"
+        let verdict = t3.dom.text(t3.dom.get(p, "compatibilityAdvisory"), "latestVersionStatus")
+        if verdict == "broken" || verdict == "unsupported" { let _ = t3.memory.Memory.remove(key); continue }
+        if done.contains(where) { continue }
+        done.push(where.clone())
+        let now = t3.core.now_ms()
+        let v = t3.dom.parse(std.text.from_utf8_lossy((t3.memory.Memory.get(key) ?? std.bytes.Bytes.new()).view_of()))
+        let same = t3.dom.text(v, "version") == latest
+        let at = if same { (t3.dom.num(v, "at") ?? 0.0).to_i64() } else { now + 86_400_000 }
+        let tries = if same { (t3.dom.num(v, "tries") ?? 0.0).to_i64() } else { 0i64 }
+        if now >= at && tries < 2 {
+            if working() { return }
+            let _ = update(i.driver, i.id, "")
+            tries += 1
+            at = now + 86_400_000
+        }
+        t3.memory.Memory.put(key, t3.dom.bytes(t3.dom.of([("version", .Some(t3.dom.of_str(latest))), ("at", .Some(t3.dom.of_int(at))), ("tries", .Some(t3.dom.of_int(tries)))])).view_of())
+    }
+}
+
+priv fn working() -> bool needs { t3.World } {
+    for i in t3.instances.all() { if t3.memory.Memory.add("providers:work:${i.id}", 0) > 0 { return true } }
+    false
+}

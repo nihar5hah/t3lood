@@ -1,0 +1,245 @@
+/// Work that outlives a request. `start` runs `t3.app.background(kind, arg)` on its own task;
+/// a mailbox lets requests talk to it by name.
+namespace t3.jobs
+
+pub const BOXES: u64 = 1024
+
+/// Threads that are always taken: the server's own, and the jobs that `t3.app.begin` starts and that never end.
+priv const FIXED: u64 = 90
+/// How the others are shared out, in percent. A task that waits keeps its thread, and the runtime has only so many: 1022 with
+/// `threads.c`, 254 without. With none left nothing would ever move again, so whoever holds threads for long stays
+/// within its own share, and what is left over is for tasks of tasks.
+pub const AGENTS: u64 = 30
+pub const CONNECTIONS: u64 = 28
+pub const REQUESTS: u64 = 10
+priv const OTHERS: u64 = 18
+
+pub fn share(percent: u64) -> u64 needs { std.tasks.Tasks } { (std.num.max(std.tasks.Tasks.carrier_limit(), 200) - FIXED) * percent / 100 }
+
+/// Whether a job counts as an agent's (`t3.effects.room` sees to those) and so never waits for other jobs.
+priv fn of_agents(kind: str) -> bool { (kind.starts_with("runs.") && kind != "runs.refresh") || kind.ends_with(".session") || kind.ends_with(".reader") || kind == "opencode.events" }
+
+/// The jobs that share `OTHERS`: how many are at work, and those that wait for one of them to end.
+priv struct Crowd {
+    priv busy: u64,
+    priv waiting: Vec<Job>,
+}
+
+/// Whether `j` may start now; else it waits its turn.
+priv fn admit(m: Mutex<Crowd>, j: Job, most: u64) -> bool {
+    m.with { mut c =>
+        if c.busy >= most { c.waiting.push(j.clone()); return false }
+        c.busy += 1
+        true
+    }
+}
+
+/// The job that takes the place of one that ended.
+priv fn relieve(m: Mutex<Crowd>) -> Option<Job> {
+    m.with { mut c =>
+        if c.waiting.len() == 0 { c.busy -= 1; return Option<Job>.None }
+        let next = c.waiting.remove(0) ?? return .None
+        .Some(next)
+    }
+}
+
+pub struct Job {
+    kind: str,
+    arg: str,
+}
+
+pub shareable service Jobs {
+    fn start(kind: str, arg: str);
+    /// `start` for a job that somebody waits for: `false` when the server is stopping and it will never run. Who holds a mailbox
+    /// has the empty message about the stop by then.
+    fn offer(kind: str, arg: str) -> bool;
+    /// The supervisor's queue; `None` once stopped.
+    fn next() -> Option<Job>;
+    fn stop();
+    fn stopped() -> bool;
+    /// Claims the mailbox `name`; `false` when it is taken or none are free.
+    fn open(name: str) -> bool;
+    /// `false` when nobody holds that mailbox.
+    fn post(name: str, message: [u8]) -> bool;
+    /// Blocks for the next message; an empty one means the server is stopping. Only the task that
+    /// opened the box may take from it.
+    fn take(name: str) -> std.bytes.Bytes;
+    fn try_take(name: str) -> Option<std.bytes.Bytes>;
+    /// How many messages nobody took yet.
+    fn waiting(name: str) -> u64;
+    /// `take`, giving up after `ms` milliseconds.
+    fn take_for(name: str, ms: u64) -> Option<std.bytes.Bytes>;
+    fn close(name: str);
+    /// The names of open mailboxes that start with `prefix`.
+    fn names(prefix: str) -> Vec<str>;
+}
+
+pub layer Jobs.Live: Jobs {
+    let over: Atomic<u64> = Atomic.new<u64>(0)
+    let queue: std.sync.Channel<Job> = std.sync.Channel.unbounded<Job>()
+    defer drop_queue(move queue)
+    let boxes: Vec<std.sync.Channel<std.bytes.Bytes>> = new_boxes()
+    defer drop_boxes(move boxes)
+    // The name of each box, "" while it is free.
+    let owners: Mutex<Vec<str>> = Mutex.new(new_owners())
+
+    fn start(kind: str, arg: str) { let _ = queue.send(Job { kind: kind.clone(), arg: arg.clone() }) }
+    fn offer(kind: str, arg: str) -> bool { queue.send(Job { kind: kind.clone(), arg: arg.clone() }) is .Ok(_) }
+    fn next() -> Option<Job> { if (try queue.recv()) is .Ok(j) { .Some(j) } else { .None } }
+    fn stop() {
+        over.store(1, .Release)
+        // Wakes every job that waits on a mailbox. The boxes stay open: a job still hears how its programs end.
+        for i in 0..boxes.len_linear() { let _ = boxes[i].send(std.bytes.Bytes.new()) }
+        queue.close()
+    }
+    fn stopped() -> bool { over.load(.Acquire) == 1 }
+    fn open(name: str) -> bool {
+        owners.with { mut v =>
+            if find(v, name) is .Some(_) { return false }
+            let i = find(v, "") ?? return false
+            v[i] = name.clone()
+            true
+        }
+    }
+    fn post(name: str, message: [u8]) -> bool {
+        owners.with { mut v =>
+            let i = find(v, name) ?? return false
+            let b = std.bytes.Bytes.with_capacity(message.len)
+            b.push_bytes(message)
+            let _ = boxes[i].send(move b)
+            true
+        }
+    }
+    fn take(name: str) -> std.bytes.Bytes {
+        let i = owners.with { mut v => find(v, name) } ?? return std.bytes.Bytes.new()
+        // While stopping, nobody waits for an answer that may never come.
+        if over.load(.Acquire) == 1 { return match move boxes[i].recv_timeout(2_000_000_000) { .Ok(b) => move b, .Err(_) => std.bytes.Bytes.new() } }
+        boxes[i].recv() ?? std.bytes.Bytes.new()
+    }
+    fn try_take(name: str) -> Option<std.bytes.Bytes> {
+        let i = owners.with { mut v => find(v, name) } ?? return .None
+        match move boxes[i].try_recv() { .Ok(b) => .Some(move b), .Err(_) => .None }
+    }
+    fn waiting(name: str) -> u64 { owners.with { mut v => boxes[find(v, name) ?? return 0].len() } }
+    fn take_for(name: str, ms: u64) -> Option<std.bytes.Bytes> {
+        let i = owners.with { mut v => find(v, name) } ?? return .None
+        // A box used again after `stop` holds no message about it any more.
+        let most = if over.load(.Acquire) == 1 && ms > 1000 { 1000u64 } else { ms }
+        match move boxes[i].recv_timeout(most * 1_000_000) { .Ok(b) => .Some(move b), .Err(_) => .None }
+    }
+    fn close(name: str) {
+        owners.with { mut v =>
+            let i = find(v, name) ?? return
+            while boxes[i].try_recv() is .Ok(_) {}
+            v[i] = ""
+        }
+    }
+    fn names(prefix: str) -> Vec<str> {
+        owners.with { mut v =>
+            let out: Vec<str> = []
+            for n in v { if n.len > 0 && n.starts_with(prefix) { out.push(n.clone()) } }
+            out
+        }
+    }
+}
+
+priv fn find(v: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..v.len() { if v[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn new_owners() -> Vec<str> {
+    let v: Vec<str> = []
+    for _ in 0..BOXES { v.push("") }
+    v
+}
+
+priv fn new_boxes() -> Vec<std.sync.Channel<std.bytes.Bytes>> {
+    let v = Vec.new_linear<std.sync.Channel<std.bytes.Bytes>>()
+    for _ in 0..BOXES { v.push_linear(std.sync.Channel.unbounded<std.bytes.Bytes>()) }
+    v
+}
+
+priv fn drop_queue(move c: std.sync.Channel<Job>) { std.sync.Channel.release(move c) }
+priv fn drop_boxes(move v: Vec<std.sync.Channel<std.bytes.Bytes>>) { std.Vec.drain_with(move v) { move c => std.sync.Channel.release(move c) } }
+
+priv linear struct Running {
+    priv id: u64,
+    priv task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+/// Runs jobs until `Jobs.stop`, then waits for the ones still going.
+pub fn supervise() needs { t3.World } {
+    let done = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release(move done)
+    let handed = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move handed)
+    let crowd: Mutex<Crowd> = Mutex.new(Crowd { busy: 0, waiting: [] })
+    defer { let _ = Mutex.into_inner(move crowd) }
+    // The first ones are those of `FIXED`.
+    let most = 32 + share(OTHERS)
+    scope {
+        let running = Vec.new_linear<Running>()
+        let next: u64 = 0
+        while Jobs.next() is .Some(j) {
+            while done.try_recv() is .Ok(id) {
+                for i in 0..running.len_linear() {
+                    if running.view_linear()[i].id == id {
+                        if move (try running.swap_remove(i)) is .Ok(r) { join(move r) }
+                        break
+                    }
+                }
+            }
+            if !of_agents(j.kind) && !admit(crowd, j, most) { continue }
+            let _ = handed.send(j)
+            let id = next
+            next += 1
+            running.push_linear(Running { id, task: fork { run(id, handed, done, crowd) } })
+        }
+        std.Vec.drain_with(move running) { move r => join(move r) }
+    }
+}
+
+priv fn run(id: u64, handed: std.sync.Channel<Job>, done: std.sync.Channel<u64>, crowd: Mutex<Crowd>) needs { t3.World } {
+    let next: Option<Job> = try handed.recv()
+    while next is .Some(j) {
+        t3.app.background(j.kind, j.arg)
+        next = if of_agents(j.kind) { .None } else { relieve(crowd) }
+    }
+    let _ = done.send(id)
+}
+
+priv fn join(move r: Running) needs { std.tasks.Tasks } {
+    let Running { id: _, task } = move r
+    std.tasks.Task.join_ok(move task)
+}
+
+priv fn job(kind: str) -> Job { Job { kind: kind.clone(), arg: "" } }
+
+test "jobs beyond their share wait for one to end, and agents' never do" {
+    let crowd: Mutex<Crowd> = Mutex.new(Crowd { busy: 0, waiting: [] })
+    defer { let _ = Mutex.into_inner(move crowd) }
+    assert admit(crowd, job("clones.run"), 2) && admit(crowd, job("files:watch"), 2)
+    assert !admit(crowd, job("clones.run"), 2) && !admit(crowd, job("vcs.head"), 2)
+    assert (relieve(crowd) ?? job("")).kind == "clones.run" && (relieve(crowd) ?? job("")).kind == "vcs.head"
+    assert relieve(crowd) is .None && admit(crowd, job("vcs.poll"), 2) && !admit(crowd, job("vcs.poll"), 2)
+    assert of_agents("codex.session") && of_agents("claudeAgent.reader") && of_agents("runs.effect") && !of_agents("clones.run")
+    assert AGENTS + CONNECTIONS + REQUESTS + OTHERS <= 86
+}
+
+test "a box used again after the end began is not waited for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Jobs.Live } {
+            Jobs.stop()
+            assert Jobs.open("early")
+            Jobs.close("early")
+            assert Jobs.open("late")
+            scope {
+                let late = fork { std.sys.Clock.sleep(std.time.millis(5000)); Jobs.post("late", []) }
+                assert Jobs.take_for("late", 600_000) is .None
+                let _ = std.tasks.Task.join_ok(move late)
+            }
+            Jobs.close("late")
+        }
+    }
+}

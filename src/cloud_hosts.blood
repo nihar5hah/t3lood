@@ -1,0 +1,226 @@
+/// Asking someone to link this machine to their account (`t3 connect --for EMAIL`): the request, its
+/// polling, and the link once it is approved.
+namespace t3.cloud
+
+const REQUEST: str = "cloud-host-request"
+const AGAIN: str = "Run `t3 connect --for <email>` to ask again."
+const VIEW: str = "(requestId:n,status:'pending|'approved|'linked|'rejected|'cancelled|'expired,expiresAt:n,challenge:null|n)"
+
+/// Why the relay did not do what was asked. `status` is the request's own on a conflict, else "".
+pub struct HostRefused { code: str, reason: str, status: str, message: str }
+
+/// This machine's request, `.Null` when it has none it can read.
+pub fn host_request() -> std.json.Value needs { t3.World } {
+    stored("(requestId:s,relayUrl:s,hostKeyThumbprint:s,maskedAddress:s,status:'pending|'approved|'linked|'rejected|'cancelled|'expired|'failed,expiresAt:s,lastError:null|s)", secret(REQUEST) ?? "")
+}
+
+pub fn is_open(r: std.json.Value) -> bool { text_of(r, "status") == "pending" || text_of(r, "status") == "approved" }
+
+/// The open request when it is still `id`, else `.Null`.
+priv fn open_request(id: str) -> std.json.Value needs { t3.World } { let r = host_request(); if is_open(r) && text_of(r, "requestId") == id { r } else { .Null } }
+
+/// Takes the lock the CLI and the server share around the request.
+priv fn hold_request() -> str needs { t3.World } fails { Refused } { t3.service.hold("${t3.core.Cfg.get().state}/secrets/$REQUEST") catch { std.sys.IoError { .. } => fail no("store", "Could not lock the host request.") } }
+
+priv fn remove_host_request() -> std.json.Value needs { t3.World } fails { Refused } {
+    let lock = hold_request()?
+    defer t3.service.release(lock)
+    let r = host_request()
+    drop(REQUEST)?
+    r
+}
+
+/// Changes the request `id` while it is open.
+priv fn note_request(id: str, status: Option<str>, expires: Option<str>, error: Option<str>) needs { t3.World } fails { Refused } {
+    let lock = hold_request()?
+    defer t3.service.release(lock)
+    let r = open_request(id)
+    if r is .Null { return }
+    let next = r.clone()
+    if status is .Some(s) { t3.dom.set(mut next, "status", words(s)) }
+    if expires is .Some(s) { t3.dom.set(mut next, "expiresAt", words(s)) }
+    t3.dom.set(mut next, "lastError", if error is .Some(s) { words(s) } else { .Null })
+    if next.encode() != r.encode() { set(REQUEST, next.encode())? }
+}
+
+/// base64url SHA-256 of a public key's DER bytes.
+pub fn key_thumbprint(pem: str) -> str {
+    let key = public_key(pem) ?? return ""
+    let der = std.bytes.Bytes.new()
+    der.push_bytes(PUBLIC_HEAD[0..12])
+    der.push_bytes(key.view_of())
+    std.enc.base64_str(std.crypto.sha256(der.view_of()), .UrlNoPad)
+}
+
+/// `t***@example.com`.
+pub fn masked(address: str) -> str {
+    let at = address.rfind("@") ?? return "***"
+    if at == 0 { return "***" }
+    let first = ""
+    for c in address.chars() { first.push_char(c); break }
+    "$first***${address[t3.cut.at(address, at)..address.len]}"
+}
+
+/// The code both sides show, so a person can tell the request is theirs: `7KQ2-M9XD`.
+pub fn request_code(id: str, thumbprint: str) -> str {
+    let d = std.crypto.sha256(std.bytes.of_str("t3-host-request-code-v1:$id:$thumbprint"))
+    let bits: u64 = 0
+    for i in 0..5u64 { bits = bits * 256 + d[i].to_u64() }
+    let letters = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    let out = ""
+    for i in 0..8u64 {
+        if i == 4 { out.push("-") }
+        let at = (bits >> (35 - i * 5)) & 31
+        out.push(letters[t3.cut.from(letters, at, at + 1)..t3.cut.at(letters, at + 1)])
+    }
+    out
+}
+
+priv fn down(why: str) -> HostRefused { HostRefused { code: "", reason: "", status: "", message: why.clone() } }
+
+/// Sends a signed request; `more` are the claims that say what for.
+priv fn post_host(url: str, base: str, more: std.json.Value, seconds: u64) -> std.json.Value needs { t3.World } fails { HostRefused } {
+    let p = own_pair() catch { BadNote { .. } => fail down("Failed to sign the host request.") }
+    let claims = t3.dom.merge(t3.dom.of([("environmentId", .Some(words(environment_id()))), ("environmentPublicKey", .Some(words(p.public.trim())))]), more)
+    let proof = note(p, "t3-env-host-request+jwt", 300, claims, base, now_s())
+    let a = t3.web.ask(.Post, url, [("content-type", "application/json"), ("accept", "application/json")], "{\"proof\":${std.json.encode(proof)}}", seconds, 1 << 20) ?? fail down("Could not reach T3 Connect. Check this machine's network connection.")
+    let text = std.text.from_utf8_lossy(a.body.view_of())
+    if a.status >= 200 && a.status < 300 {
+        let v = stored(VIEW, text)
+        if v is .Null { fail down("T3 Connect returned an unexpected response.") }
+        return v
+    }
+    let known = trouble(text)
+    if known is .Some((e, sentence)) && a.status < 500 && a.status != 408 {
+        fail HostRefused { code: text_of(e, "code"), reason: text_of(e, "reason"), status: if text_of(e, "_tag") == "RelayHostRequestConflictError" { text_of(e, "status") } else { "" }, message: sentence.clone() }
+    }
+    fail down("T3 Connect is unavailable (HTTP ${a.status}). Retry later.")
+}
+
+priv fn post_action(r: std.json.Value, action: str, seconds: u64 = 15) -> std.json.Value needs { t3.World } fails { HostRefused } {
+    let base = text_of(r, "relayUrl")
+    let id = text_of(r, "requestId")
+    post_host("$base/v1/host-requests/${t3.ids.enc(id)}/$action", base, t3.dom.of([("action", .Some(words(action))), ("requestId", .Some(words(id)))]), seconds)?
+}
+
+/// Withdraws a request at the relay, if it is open, and gives it as it is now. One the relay already linked stays the server's to finish.
+pub fn cancel_request(r: std.json.Value) -> std.json.Value needs { t3.World } fails { HostRefused, Refused } {
+    let now = r.clone()
+    if !is_open(r) { return now }
+    let v = post_action(r, "cancel") catch {
+        HostRefused { code, reason, status, message } => {
+            if status.len == 0 && code != "host_request_not_found" { fail HostRefused { code, reason, status, message } }
+            t3.dom.of([("status", .Some(words(if status.len > 0 { status } else { "expired" })))])
+        }
+    }
+    t3.dom.set(mut now, "status", t3.shape.at(v, "status"))
+    if text_of(v, "status") == "linked" { return now }
+    let lock = hold_request()?
+    defer t3.service.release(lock)
+    let kept = open_request(text_of(r, "requestId"))
+    if kept is .Null { return r.clone() }
+    t3.dom.set(mut kept, "status", t3.shape.at(v, "status"))
+    set(REQUEST, kept.encode())?
+    kept
+}
+
+/// Asks `address` to link this machine, in place of any earlier request. Gives what is stored about it.
+pub fn ask_host(address: str) -> std.json.Value needs { t3.World } fails { HostRefused, Refused } {
+    let base = relay_url()?
+    let (made, before) = asking(base, address)?
+    if is_open(before) && text_of(before, "requestId") != text_of(made, "requestId") { let _ = try post_action(before, "cancel") }
+    made
+}
+
+priv fn asking(base: str, address: str) -> (std.json.Value, std.json.Value) needs { t3.World } fails { HostRefused, Refused } {
+    let lock = hold_request()?
+    defer t3.service.release(lock)
+    let before = host_request()
+    let host = t3.pressure.hostname().trim().clone()
+    let reported = t3.dom.of([("hostName", .Some(words(if host.len == 0 { "unknown" } else { host[0..t3.cut.at(host, host.floor_char_boundary(128))].clone() }))), ("platform", .Some(words(t3.here.OS))), ("arch", .Some(words(t3.here.arch()))), ("version", .Some(words(t3.core.VERSION)))])
+    let v = post_host("$base/v1/host-requests", base, t3.dom.of([("action", .Some(words("create"))), ("address", .Some(words(address))), ("managedTunnelsEnabled", .Some(t3.dom.of_bool(true))), ("reported", .Some(reported))]), 15)?
+    let made = t3.dom.of([
+        ("requestId", .Some(t3.shape.at(v, "requestId"))), ("relayUrl", .Some(words(base))), ("hostKeyThumbprint", .Some(words(key_thumbprint(signer("Failed to sign the host request.")?.public)))),
+        ("maskedAddress", .Some(words(masked(address)))), ("status", .Some(t3.shape.at(v, "status"))), ("expiresAt", .Some(t3.shape.at(v, "expiresAt"))), ("lastError", .Some(.Null)),
+    ])
+    set(REQUEST, made.encode())?
+    (made, before)
+}
+
+pub fn linked_here() -> bool needs { t3.World } { secret(USER) is .Some(_) && secret(REVOKED) is .None }
+
+/// One look at the open request. Gives its id while there is more to wait for, "" when not.
+pub fn step_host_request() -> str needs { t3.World } fails { HostRefused, Refused } {
+    let r = host_request()
+    if !is_open(r) { return "" }
+    let id = text_of(r, "requestId")
+    let v = post_action(r, "poll") catch {
+        HostRefused { code, reason, status, message } => {
+            if code.len == 0 { fail HostRefused { code, reason, status, message } }
+            // Rate limits and a wrong clock leave the request open.
+            let end = if status == "pending" || status == "approved" { "" } else if status.len > 0 { status.clone() } else if code == "host_request_not_found" || reason == "key_mismatch" { "expired" } else { "" }
+            if end.len == 0 { note_request(id, .None, .None, .Some(message.clone()))?; return id }
+            note_request(id, .Some(end), .None, .Some("$message. $AGAIN"))?
+            return ""
+        }
+    }
+    let status = text_of(v, "status")
+    if status == "linked" {
+        if linked_here() { note_request(id, .Some("linked"), .None, .None)?; return "" }
+        let why = text_of(r, "lastError")
+        note_request(id, .Some("failed"), .None, .Some("${if why.len > 0 { why } else { "The approval was used, but this machine did not finish linking." }} $AGAIN"))?
+        return ""
+    }
+    // Linked some other way meanwhile: a later approval must not link it again.
+    if linked_here() {
+        let _ = try post_action(r, "cancel")
+        note_request(id, .Some("cancelled"), .None, .Some("This machine is already linked."))?
+        return ""
+    }
+    note_request(id, .Some(status.clone()), .Some(text_of(v, "expiresAt")), .None)?
+    if t3.shape.at(v, "challenge") is .Null { return if status == "pending" || status == "approved" { id } else { "" } }
+    let r = try link_approved(text_of(r, "relayUrl"), id, text_of(v, "challenge"))
+    // Also after a failure: the link itself can be there already.
+    if r is .Ok(true) { say("T3 Connect host request linked") }
+    if !(r is .Ok(false)) { register_after_link() }
+    if r is .Ok(_) { return "" }
+    let why = if r is .Err(e) { named(e, "Could not persist desired T3 Connect link state.").message } else { "" }
+    note_request(id, .None, .None, .Some(why.clone()))?
+    std.sys.Stdio.eprintln("T3 Connect host enrollment could not link yet: $why")
+    id
+}
+
+/// Links with the challenge an approval gave. An unlink or cancel that came first wins, and gives `false`.
+priv fn link_approved(base: str, id: str, challenge: str) -> bool needs { t3.World } fails { Refused } {
+    allowed()?
+    locked("link")
+    defer unlocked("link")
+    if open_request(id) is .Null { return false }
+    let proof = own_link_proof(base, challenge, true)?
+    let link = relay(.Post, "$base/v1/host-requests/${t3.ids.enc(id)}/link", "", "{\"proof\":${std.json.encode(proof)}}", LINKED, 120)?
+    let lock = hold_request()?
+    defer t3.service.release(lock)
+    let r = open_request(id)
+    if r is .Null { return false }
+    let _ = install_link(t3.dom.merge(link, t3.dom.of([("relayUrl", .Some(words(base)))])), true, true)?
+    t3.dom.set(mut r, "status", words("linked"))
+    t3.dom.set(mut r, "lastError", .Null)
+    set(REQUEST, r.encode())?
+    true
+}
+
+/// Looks at the open request every ten seconds for half an hour, then every minute; `t3 connect` can make one at any time.
+priv fn watch_host_requests() needs { t3.World } {
+    let (id, since) = ("", 0i64)
+    loop {
+        let r: Option<str> = try step_host_request()
+        let now = t3.core.now_ms()
+        match r {
+            .Some(next) => {
+                if next.len == 0 { id = ""; since = 0 } else if next != id { id = next.clone(); since = now } else if since == 0 { since = now }
+            }
+            .None => if since == 0 { since = now }
+        }
+        if !pause(if since > 0 && now - since < 1_800_000 { 10_000 } else { 60_000 }) { return }
+    }
+}

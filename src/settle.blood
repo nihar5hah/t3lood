@@ -1,0 +1,376 @@
+/// Settles threads whose work is over: finished tasks at once, others after days of quiet or a merge
+/// (`ThreadSettlementService.ts`).
+// ponytail: pull requests are looked up one after another; group and fan out when a sweep takes too long.
+namespace t3.settle
+
+const DAY: i64 = 86400000
+/// A message this new may still be starting its turn.
+const GRACE: i64 = 120000
+/// A pull request nobody touched for half an hour is read every five minutes.
+const QUIET_AFTER: i64 = 1800000
+const QUIET_READ: i64 = 300000
+
+/// `isIdleCompactionMessage`: a `/compact` this server sent by itself, which servers before `idleCompaction` marked as an agent's.
+priv fn idle(m: str) -> str {
+    "($m.role = 'user' and lower(trim(json_extract($m.payload_json,'$.text'), char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279))) = '/compact' and coalesce(json_array_length($m.payload_json,'$.attachments'),0) = 0 and (json_extract($m.payload_json,'$.idleCompaction') is not null or (json_extract($m.payload_json,'$.createdBy') = 'agent' and json_extract($m.payload_json,'$.creationSource') = 'server')))"
+}
+/// `isSilentShellRun`: the run of such a message, unless compacting failed.
+priv fn silent(r: str) -> str {
+    "($r.status <> 'failed' and exists (select 1 from orchestration_v2_projection_messages p where p.message_id = json_extract($r.payload_json,'$.userMessageId') and ${idle("p")}) and not exists (select 1 from orchestration_v2_projection_turn_items c where c.thread_id = $r.thread_id and c.run_id = $r.run_id and c.type = 'compaction' and c.status = 'failed'))"
+}
+
+/// The threads that could settle now, oldest first, each with the times that decide it.
+priv fn query() -> str {
+    """
+    select json_object('thread', json(t.payload_json), 'run', json(r.payload_json),
+        'said', (select max(m.updated_at) from orchestration_v2_projection_messages m where m.thread_id = t.thread_id and m.role = 'user' and not ${idle("m")}),
+        'resumed', (select max(m.updated_at) from orchestration_v2_projection_messages m where m.thread_id = t.thread_id and m.role = 'user' and not ${idle("m")}
+            and (json_extract(m.payload_json,'$.createdBy') = 'user' or (json_extract(m.payload_json,'$.createdBy') = 'agent' and json_extract(m.payload_json,'$.creationSource') = 'mcp'))))
+    from orchestration_v2_projection_threads t
+    left join orchestration_v2_projection_runs r on r.run_id = (select l.run_id from orchestration_v2_projection_runs l where l.thread_id = t.thread_id
+        and not ${silent("l")}
+        order by l.ordinal desc limit 1)
+    where t.deleted_at is null and t.archived_at is null and (?1 = '' or t.thread_id = ?1)
+        and (json_extract(t.payload_json,'$.settledOverride') is null or (json_extract(t.payload_json,'$.settledOverride') = 'active' and json_extract(t.payload_json,'$.snoozedUntil') is not null))
+        and json_extract(t.payload_json,'$.pinnedAt') is null and json_extract(t.payload_json,'$.autoSettleDisabledAt') is null
+        and (json_extract(t.payload_json,'$.lineage.relationshipToParent') is not 'subagent'
+            or not exists (select 1 from orchestration_v2_projection_threads p where p.thread_id = json_extract(t.payload_json,'$.lineage.parentThreadId') and p.deleted_at is null and p.archived_at is null and json_extract(p.payload_json,'$.settledOverride') is not 'settled')
+            or ((r.status in ('completed','interrupted','failed','cancelled','rolled_back') or (r.run_id is null and exists (select 1 from orchestration_v2_projection_subagents a where json_extract(a.payload_json,'$.childThreadId') = t.thread_id)))
+                and not exists (select 1 from orchestration_v2_projection_subagents a where json_extract(a.payload_json,'$.childThreadId') = t.thread_id
+                    and ((a.status not in ('completed','failed','cancelled','interrupted') and not (json_extract(a.payload_json,'$.origin') = 'provider_native' and a.status = 'idle' and json_extract(a.payload_json,'$.completedAt') is not null))
+                        or coalesce(json_extract(a.payload_json,'$.completionDelivery.state'),'') in ('pending','claimed')))))
+        and not exists (select 1 from orchestration_v2_projection_runs a where a.thread_id = t.thread_id and a.status in ('preparing','starting','running','waiting'))
+        and not exists (select 1 from orchestration_v2_projection_runtime_requests q where q.thread_id = t.thread_id and q.status = 'pending')
+        and not exists (select 1 from orchestration_v2_projection_turn_items i where i.thread_id = t.thread_id and i.status = 'waiting' and json_extract(i.payload_json,'$.type') = 'link_request'
+            and not exists (select 1 from orchestration_v2_projection_runs l where l.thread_id = t.thread_id and l.status = 'completed' and l.requested_at > coalesce(json_extract(i.payload_json,'$.startedAt'), i.updated_at) and not ${silent("l")})
+            and not exists (select 1 from orchestration_v2_projection_messages m where m.thread_id = t.thread_id and m.role = 'user' and json_extract(m.payload_json,'$.createdBy') = 'user' and json_extract(m.payload_json,'$.scheduledTaskId') is null and not ${idle("m")} and m.updated_at > coalesce(json_extract(i.payload_json,'$.startedAt'), i.updated_at)))
+    order by t.updated_at, t.thread_id
+    """
+}
+
+priv fn ms(v: t3.V, path: str) -> i64 { if v.has(path) { t3.core.parse_iso(v.str(path)) } else { 0 } }
+priv fn most(list: [i64]) -> i64 { let m: i64 = 0; for x in list { if x > m { m = x } }; m }
+
+/// Takes note of a stored event: its thread's work may have ended. Called for every event, in order.
+pub fn stored(s: t3.events.Stored) needs { t3.events.Writing } {
+    let status = if s.event.kind.starts_with("thread.") { "" } else { t3.doc.text(s.payload, "status") }
+    match s.event.kind {
+        "thread.settled" => { t3.jobs.Jobs.start("runs.settled", s.event.thread); soon("") }
+        "thread.archived" | "thread.deleted" => { t3.settle_scripts.soon(); soon("") }
+        "thread.metadata-updated" => t3.settle_scripts.soon()
+        "thread.pull-request-link-updated" | "thread.pull-request-synced" | "thread.issue-synced" | "provider-session.detached" | "run.background-work-cancelled" => soon(s.event.thread)
+        "subagent.updated" => if !t3.doc.active(status) { soon(s.event.thread) }
+        "turn-item.updated" => if !t3.doc.active(status) && t3.doc.text(s.payload, "type") is "command_execution" | "subagent" {
+            // A merge or close in a shell sends no event, so the next look asks the host itself.
+            if t3.reviews_shell.closes(t3.doc.text(s.payload, "input")) { t3.memory.Memory.put("settle:closed:${s.event.thread}", []) }
+            soon(s.event.thread)
+        }
+        "provider-thread.updated" => soon(s.event.thread)
+        "provider-session.updated" => if status != "starting" && status != "running" { soon(s.event.thread) }
+        "run.updated" => {
+            if !(status is "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back") { return }
+            if status == "completed" { t3.memory.Memory.put("settle:completed:${s.event.thread}", std.bytes.of_str(t3.doc.text(s.payload, "id"))) }
+            soon(s.event.thread)
+        }
+        _ => ()
+    }
+}
+
+/// Checks a thread ("" for all) on a job of its own; one that waits already covers it.
+pub fn soon(thread: str) needs { t3.memory.Memory, t3.jobs.Jobs } {
+    if t3.memory.Memory.claim("settle:soon:$thread", []) { t3.jobs.Jobs.start("runs.settle", thread) }
+}
+
+/// The job behind `soon`: one check per thread at a time.
+pub fn job(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.git.lock("settle:$thread")
+    let _ = t3.memory.Memory.remove("settle:soon:$thread")
+    let r: Result<(), t3.sqlite.SqlError> = try check(thread)
+    t3.git.unlock("settle:$thread")
+    r?
+}
+
+/// Whether some project settles threads by itself; finished tasks settle in any case.
+priv fn configured(all: t3.V) -> bool {
+    if (pick(t3.js_null(), all, "sidebarAutoSettleOnMerge").raw.as_bool() ?? true) || !all.defined("sidebarAutoSettleAfterDays") || all.has("sidebarAutoSettleAfterDays") { return true }
+    let own = all.get("projectSettingsOverrides")
+    for k in own.keys() {
+        let o = own.get_key(k)
+        if o.bool("sidebarAutoSettleOnMerge") || o.has("sidebarAutoSettleAfterDays") { return true }
+    }
+    false
+}
+
+/// A finished scheduled check that had nothing to say.
+priv fn quiet(run: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    if run.str("status") != "completed" || run.has("output") { return false }
+    let said = t3.orch.count("select (select count(*) from orchestration_v2_projection_messages p where p.message_id = ?2 and json_extract(p.payload_json,'$.scheduledTaskId') is not null) * not exists (select 1 from orchestration_v2_projection_messages s where s.run_id = ?1 and s.message_id <> ?2 and (trim(json_extract(s.payload_json,'$.text'), char(9,10,11,12,13,32,160)) <> '' or coalesce(json_array_length(s.payload_json,'$.attachments'),0) > 0))", [.Text(run.str("id")), .Text(run.str("userMessageId"))])?
+    // ponytail: any completed tool that shows a message or a page counts as an answer, by the original's own markers.
+    said > 0 && t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where run_id = ? and inline_work_output = 1 and type = 'dynamic_tool' and status = 'completed' and (payload_json like '%sentMessage%' or payload_json like '%htmlRender%')", [.Text(run.str("id"))])? == 0
+}
+
+/// Whether the thread sleeps: a failure since then wakes it.
+priv fn sleeps(x: t3.V, now: i64) -> bool {
+    let t = x.get("thread")
+    ms(t, "snoozedUntil") > now && !(x.str("run.status") == "failed" && (!t.has("snoozedAt") || ms(x, "run.completedAt") > ms(t, "snoozedAt")))
+}
+
+/// Settles what is due: one thread, or every thread when `thread` is "". Takes each thread's lock.
+pub fn check(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let now = t3.core.now_ms()
+    let settings = t3.orch.settings()
+    let on = configured(settings)
+    let done = ""
+    if thread.len > 0 {
+        if t3.memory.Memory.get("settle:completed:$thread") is .Some(b) { done = std.text.from_utf8_lossy(b.view_of()) }
+        let _ = t3.memory.Memory.remove("settle:completed:$thread")
+    }
+    // Only a scheduled look at every thread leaves branches without a pull request for later.
+    let merged = thread.len == 0 && t3.memory.Memory.remove("settle:merged")
+    let later: Vec<(t3.V, str)> = []
+    let turns: Vec<(i64, i64, str)> = []
+    for x in move t3.orch.rows(query(), [.Text(thread.clone())])? {
+        let t = x.get("thread")
+        let task = t.str("lineage.relationshipToParent") == "subagent" || t.has("delegatedFrom") || (done.len > 0 && x.str("run.id") == done && quiet(x.get("run"))?)
+        let asleep = sleeps(x, now)
+        if (!task && !on) || (t.str("settledOverride") == "active" && !(t.has("snoozedAt") && asleep)) || starting(x, now) || guests(t) { continue }
+        // Settling would end a watch, and a reviewer's later comments would be missed.
+        let watched = false
+        let links = t.get("pullRequests")
+        for i in 0..links.len() { if links.item(i).has("watch") { watched = true } }
+        if watched || (task && asleep) || t3.background.waits(t3.background.tasks(t, t3.orch.all("runs", t.str("id"))?)?) { continue }
+        let at = if task { 0 } else { due(x, settings, now, asleep, t3.js_null()) }
+        if !task && (at == 0 || keeps(t, settings)) && unknown(t) {
+            let cwd = folder(t)?
+            if thread.len == 0 && !merged && at == 0 && cwd.len > 0 && !t.has("linkedPullRequest") && !t.has("branchPullRequest") && !(t3.memory.Memory.get("settle:closed:${t.str("id")}") is .Some(_)) {
+                let k = "$cwd\n${t.str("branch")}"
+                let note = t3.js("{}")
+                if t3.memory.Memory.get("$READ$k") is .Some(b) { note = t3.js_bytes(b.view_of()) }
+                if !note.bool("found") {
+                    if t3.branch_pulls.due(note.int("at"), now, active(x)) { turns.push((note.int("at"), 0 - active(x), k.clone())) }
+                    later.push((x.clone(), k))
+                    continue
+                }
+            }
+            let pull = look(x, cwd, settings, now)?
+            // One due by its quiet days stays only for an open pull request.
+            if !pull.is_null() && (at == 0 || pull.str("state") == "open") { at = due(x, settings, now, asleep, pull) }
+        }
+        if task || at > 0 { end(t, at)? }
+    }
+    if thread.len > 0 { return }
+    let chosen = t3.branch_pulls.choose(move turns)
+    // Noted before the look, so that one which keeps failing does not take a place every time.
+    for k in chosen { t3.memory.Memory.put("$READ$k", std.bytes.of_str("{\"at\":$now}")) }
+    for (x, k) in later {
+        if !chosen.contains(k) { continue }
+        let at = due(x, settings, now, sleeps(x, now), look(x, std.text.split(k, "\n")[0], settings, now)?)
+        if at > 0 { end(x.get("thread"), at)? }
+    }
+}
+/// Holds, by folder and branch, when a branch was last asked for its pull request and whether it had one.
+priv const READ: str = "settle:read:"
+
+/// Settles a thread as of `at`, or as of now when that is 0. A program still running in a terminal keeps it open; a later sweep settles it.
+priv fn end(t: t3.V, at: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if t3.terminal.busy(t.str("id")) { return }
+    let c = t3.js(r#"{"type":"thread.auto-settle"}"#)
+    c.sets("commandId", "server:auto-settle:${t.str("id")}:${t3.core.uuid()}")
+    c.set("threadId", t.get("id"))
+    c.set("snapshotAt", t.get("updatedAt"))
+    if at > 0 { c.sets("settledAt", t3.core.iso(at)) }
+    if t3.commands.dispatch(c)? is .Err(e) { std.sys.Stdio.eprintln("automatic thread settlement skipped: ${e.text()}") }
+}
+
+/// Whether an open pull request of the branch would keep this thread.
+priv fn keeps(t: t3.V, all: t3.V) -> bool {
+    let own = all.get("projectSettingsOverrides").get_key(t.str("projectId"))
+    t.has("branch") && visible(t).len() == 0 && (pick(own, all, "sidebarAutoSettleKeepPullRequests").raw.as_bool() ?? false)
+}
+priv fn visible(t: t3.V) -> Vec<t3.V> {
+    let out: Vec<t3.V> = []
+    let l = t.get("pullRequests")
+    for i in 0..l.len() { if l.item(i).str("source") != "stack-dismissed" { out.push(l.item(i)) } }
+    out
+}
+priv fn owns(t: t3.V, l: t3.V) -> bool {
+    l.str("source") == "created" || l.str("source") == "manual" || l.bool("reviewTarget") || (t.has("branchPullRequest") && t3.links.key(l) == t3.links.key(t3.links.legacy(t.get("branchPullRequest"))))
+}
+
+/// Whether the thread's links do not say how its work ended (`needsPullRequestLookup`).
+priv fn unknown(t: t3.V) -> bool {
+    if !t.has("branch") && !t.has("linkedPullRequest") && !t.has("branchPullRequest") { return false }
+    let l = visible(t)
+    if l.len() == 0 { return true }
+    if t.has("linkedPullRequest") { return false }
+    for x in l { if !x.has("snapshot") || x.str("snapshot.state") == "open" || owns(t, x) { return false } }
+    true
+}
+
+/// Where the thread's branch is looked up; "" when its project is gone.
+priv fn folder(t: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let project = t3.orch.row("select json_object('root', workspace_root) from projection_projects where project_id = ? and deleted_at is null", [.Text(t.str("projectId"))])?
+    let tree = t.str("worktreePath")
+    if !project.is_null() && tree.len > 0 && (std.sys.Fs.exists("$tree/.git") ?? true) { tree } else { project.str("root") }
+}
+
+/// The pull request of a thread that has none linked, as `{state, closedAt, mergedAt}`; null when
+/// there is none, another thread owns it, or it could not be read.
+priv fn look(x: t3.V, cwd: str, settings: t3.V, now: i64) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let none = t3.js_null()
+    let t = x.get("thread")
+    if cwd.len == 0 { return none }
+    let linked = t.has("linkedPullRequest")
+    let ref = if linked { t.get("linkedPullRequest") } else { t.get("branchPullRequest") }
+    let branch = t.str("branch")
+    let closed = t3.memory.Memory.remove("settle:closed:${t.str("id")}")
+    if ref.is_null() {
+        let (pull, read) = t3.vcs_status.branch_look(cwd, branch, closed)
+        if !read { return none }
+        let note = t3.js("{}")
+        note.seti("at", now)
+        note.setb("found", pull is .Some(_))
+        t3.memory.Memory.put("$READ$cwd\n$branch", std.bytes.of_str(note.json()))
+        let .Some(p) = pull else { return none }
+        if p.state == "open" { return t3.js(r#"{"state":"open"}"#) }
+        return if taken(t3.forge.target(p.url))? { none } else { ending(p.url, now, true) }
+    }
+    if !linked && taken(t3.links.legacy(ref))? { return none }
+    let had = ending(ref.str("url"), now, closed)
+    // A branch used again can have a newer pull request of this repository that is still open.
+    if had.str("state") != "open" && !had.is_null() && branch.len > 0 {
+        if due(x, settings, now, sleeps(x, now), had) == 0 { return none }
+        let (pull, read) = t3.vcs_status.branch_look(cwd, branch, true)
+        if !read { return none }
+        if pull is .Some(p) {
+            if p.state == "open" {
+                let who = t3.forge.identity(t3.projects.row(t.str("projectId"))?.str("workspaceRoot"), true)
+                if who.is_null() { return none }
+                let at = t3.forge.target(p.url)
+                if "${at.str("host")}/${at.str("repository")}" == std.text.lower(who.str("canonicalKey")) { return t3.js(r#"{"state":"open"}"#) }
+            }
+        }
+    }
+    had
+}
+
+/// Whether a thread, this one included, links this pull request itself.
+priv fn taken(l: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let rows = t3.orch.rows("select l.value from orchestration_v2_projection_threads t, json_each(t.payload_json, '$.pullRequests') l where t.deleted_at is null and json_extract(l.value,'$.source') <> 'stack-dismissed' and json_extract(l.value,'$.number') = ?", [.Int(l.int("number"))])?
+    rows.any({ x => t3.links.key(x) == t3.links.key(l) })
+}
+
+/// After a refresh or a merge: a host can finish a merge minutes later, so quiet pull requests are read every sweep for a while (`pauseQuietReads`).
+pub fn loud() needs { t3.World } {
+    t3.memory.Memory.put("settle:loud", std.bytes.of_str("${t3.core.now_ms()}"))
+    for k in t3.memory.Memory.keys("settle:open:") { let _ = t3.memory.Memory.remove(k) }
+}
+
+/// How a pull request stands on its host.
+priv fn ending(url: str, now: i64, fresh: bool) -> t3.V needs { t3.World } {
+    let k = "settle:open:$url"
+    if !fresh { if t3.memory.Memory.get(k) is .Some(b) { if t3.js_bytes(b.view_of()).int("until") > now { return t3.js(r#"{"state":"open"}"#) } } }
+    let at = t3.forge.target(url)
+    if at.is_null() { return at }
+    let r: Option<t3.V> = try t3.github.state("${at.str("host")}/${at.str("repository")}", at.int("number"), fresh)
+    let v = r ?? return t3.js_null()
+    let loud: i64 = 0
+    if t3.memory.Memory.get("settle:loud") is .Some(b) { loud = t3.js_bytes(b.view_of()).raw.as_i64() ?? 0 }
+    if v.str("state") == "open" && now - loud >= QUIET_READ && now - ms(v, "updatedAt") >= QUIET_AFTER { t3.memory.Memory.put(k, std.bytes.of_str("{\"until\":${now + QUIET_READ}}")) }
+    v
+}
+
+/// What a settled thread leaves behind: its terminals close, then the project's settle script runs.
+pub fn settled(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t3.orch.thread(thread)?
+    if t.is_null() || t.has("deletedAt") || t.str("settledOverride") != "settled" { return }
+    t3.terminal.settle(thread)
+    t3.settle_scripts.soon()
+}
+
+/// Whether a message just arrived that no run has taken yet.
+priv fn starting(x: t3.V, now: i64) -> bool {
+    let said = ms(x, "said")
+    let age = now - said
+    if said == 0 || x.str("run.status") == "failed" || age > GRACE || age < 0 - GRACE { return false }
+    most([ms(x, "run.requestedAt"), ms(x, "run.startedAt"), ms(x, "run.completedAt")]) < said
+}
+/// Whether a guest waits for the owner to answer.
+priv fn guests(t: t3.V) -> bool {
+    let l = t.get("guestShare.messages")
+    for i in 0..l.len() { if l.item(i).str("status") == "pending" { return true } }
+    false
+}
+
+/// When the thread was last busy (`threadActivityAtMs`).
+priv fn active(x: t3.V) -> i64 {
+    let run = most([ms(x, "said"), ms(x, "run.requestedAt"), ms(x, "run.startedAt"), ms(x, "run.completedAt")])
+    if run > 0 { run } else { ms(x, "thread.createdAt") }
+}
+
+/// When the thread was last busy if it may settle now, else 0 (`resolveAutoSettlementAt`).
+priv fn due(x: t3.V, all: t3.V, now: i64, asleep: bool, pull: t3.V) -> i64 {
+    let t = x.get("thread")
+    let own = all.get("projectSettingsOverrides").get_key(t.str("projectId"))
+    let active = active(x)
+    let merges = pick(own, all, "sidebarAutoSettleOnMerge")
+    let open = false
+    let any = t.has("linkedPullRequest") || t.has("branchPullRequest")
+    let last = t3.js_null()
+    let links = t3.js("[]")
+    for l in visible(t) {
+        let s = l.str("snapshot.state")
+        if s.len == 0 || s == "open" || ended(l) >= ms(l, "linkedAt") { links.push(l) }
+    }
+    // Owning one layer of a stack is waiting for all of it.
+    let mine: Vec<str> = []
+    for c in t3.reviews_target.chains(links) { if c.layers.any({ l => owns(t, l) }) { for l in c.layers { mine.push(t3.links.key(l)) } } }
+    for i in 0..links.len() {
+        let l = links.item(i)
+        let s = l.str("snapshot.state")
+        any = true
+        if s.len == 0 || s == "open" { open = true; continue }
+        if mine.contains(t3.links.key(l)) && (last.is_null() || ended(l) > ended(last)) { last = l }
+    }
+    if last.is_null() && !pull.is_null() {
+        any = true
+        if pull.str("state") != "open" { last = t3.js("{}"); last.set("snapshot", pull) }
+    }
+    if !open && !last.is_null() && (last.str("snapshot.state") == "closed" || merges.is_null() || (merges.raw.as_bool() ?? true)) {
+        let since = most([ms(t, "createdAt"), ms(x, "resumed"), if t.str("settledOverride") == "active" { ms(t, "snoozedAt") } else { 0 }])
+        if ended(last) > 0 && ended(last) >= since { return active }
+    }
+    let days = pick(own, all, "sidebarAutoSettleAfterDays")
+    let off = days.is_null() && (own.defined("sidebarAutoSettleAfterDays") || all.defined("sidebarAutoSettleAfterDays"))
+    if asleep || off || (any && (pick(own, all, "sidebarAutoSettleKeepPullRequests").raw.as_bool() ?? false)) { return 0 }
+    let quiet = most([active, ms(t, "lastSnoozeWakeAt"), if ms(t, "snoozedUntil") <= now { ms(t, "snoozedUntil") } else { 0 }])
+    if quiet < now - (std.num.clamp(days.raw.as_f64() ?? 7.0, 0.0, 100_000.0) * DAY.to_f64()).to_i64() { quiet } else { 0 }
+}
+priv fn pick(own: t3.V, all: t3.V, k: str) -> t3.V { if own.defined(k) { own.get(k) } else { all.get(k) } }
+/// When a linked pull request merged or closed; 0 when it did neither.
+priv fn ended(l: t3.V) -> i64 { ms(l, if l.str("snapshot.state") == "merged" { "snapshot.mergedAt" } else { "snapshot.closedAt" }) }
+
+test "settle: quiet days, snoozes, settings and merges decide when a thread settles" {
+    let now: i64 = t3.core.parse_iso("2027-03-20T00:00:00.000Z")
+    let x = t3.js(r#"{"thread":{"createdAt":"2027-03-01T00:00:00.000Z","projectId":"p"},"run":{"status":"completed","completedAt":"2027-03-02T00:00:00.000Z"},"said":"2027-03-02T00:00:00.000Z"}"#)
+    let quiet = t3.core.parse_iso("2027-03-02T00:00:00.000Z")
+    assert due(x, t3.js("{}"), now, false, t3.js_null()) == quiet
+    assert due(x, t3.js(r#"{"sidebarAutoSettleAfterDays":9000000000000000000}"#), now, false, t3.js_null()) == 0
+    assert due(x, t3.js("{}"), now, true, t3.js_null()) == 0
+    assert due(x, t3.js(r#"{"sidebarAutoSettleAfterDays":17.5}"#), now, false, t3.js_null()) == quiet && due(x, t3.js(r#"{"sidebarAutoSettleAfterDays":18.5}"#), now, false, t3.js_null()) == 0
+    assert due(x, t3.js(r#"{"sidebarAutoSettleAfterDays":null}"#), now, false, t3.js_null()) == 0
+    assert due(x, t3.js(r#"{"sidebarAutoSettleAfterDays":1,"projectSettingsOverrides":{"p":{"sidebarAutoSettleAfterDays":30}}}"#), now, false, t3.js_null()) == 0
+    let y = t3.js(r#"{"thread":{"createdAt":"2027-03-18T00:00:00.000Z","projectId":"p","pullRequests":[{"source":"created","linkedAt":"2027-03-18T01:00:00.000Z","snapshot":{"state":"merged","mergedAt":"2027-03-19T00:00:00.000Z"}}]},"run":{"completedAt":"2027-03-18T02:00:00.000Z"}}"#)
+    assert due(y, t3.js("{}"), now, false, t3.js_null()) == t3.core.parse_iso("2027-03-18T02:00:00.000Z")
+    assert due(y, t3.js(r#"{"sidebarAutoSettleOnMerge":false}"#), now, false, t3.js_null()) == 0
+    let z = t3.js(r#"{"thread":{"createdAt":"2027-03-18T00:00:00.000Z","projectId":"p","branch":"b"},"run":{"completedAt":"2027-03-18T02:00:00.000Z"}}"#)
+    assert unknown(z.get("thread")) && !unknown(y.get("thread"))
+    assert due(z, t3.js("{}"), now, false, t3.js(r#"{"state":"merged","mergedAt":"2027-03-19T00:00:00Z"}"#)) == t3.core.parse_iso("2027-03-18T02:00:00.000Z")
+    assert due(z, t3.js("{}"), now, false, t3.js(r#"{"state":"merged","mergedAt":"2027-03-17T00:00:00Z"}"#)) == 0
+    // The thread's own layer merged before the last message, the one above it after.
+    let stack = t3.js(r#"{"thread":{"createdAt":"2027-03-18T00:00:00.000Z","projectId":"p","pullRequests":[{"host":"h","repository":"o/n","number":1,"source":"created","linkedAt":"2027-03-18T01:00:00.000Z","snapshot":{"state":"merged","mergedAt":"2027-03-18T02:00:00.000Z","headBranch":"a","baseBranch":"main"}},{"host":"h","repository":"o/n","number":2,"source":"mentioned","linkedAt":"2027-03-18T01:00:00.000Z","snapshot":{"state":"merged","mergedAt":"2027-03-19T00:00:00.000Z","headBranch":"b","baseBranch":"a"}}]},"resumed":"2027-03-18T05:00:00.000Z","said":"2027-03-18T05:00:00.000Z"}"#)
+    assert due(stack, t3.js("{}"), now, false, t3.js_null()) == t3.core.parse_iso("2027-03-18T05:00:00.000Z")
+    assert configured(t3.js("{}")) && !configured(t3.js(r#"{"sidebarAutoSettleOnMerge":false,"sidebarAutoSettleAfterDays":null}"#))
+    let v = t3.js(r#"{"thread":{"createdAt":"2027-03-01T00:00:00.000Z","projectId":"p","pullRequests":[{"host":"h","repository":"o/r","number":1,"source":"created","linkedAt":"2027-03-01T00:00:00.000Z","snapshot":{"state":"merged","baseBranch":"main","headBranch":"a","mergedAt":"2027-03-01T12:00:00.000Z"}},{"host":"h","repository":"o/r","number":2,"source":"agent","linkedAt":"2027-03-01T00:00:00.000Z","snapshot":{"state":"merged","baseBranch":"a","headBranch":"b","mergedAt":"2027-03-03T00:00:00.000Z"}}]},"run":{"completedAt":"2027-03-02T00:00:00.000Z"},"resumed":"2027-03-02T00:00:00.000Z"}"#)
+    assert due(v, t3.js("{}"), quiet + 1, false, t3.js_null()) == quiet
+}

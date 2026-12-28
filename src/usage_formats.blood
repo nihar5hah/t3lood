@@ -1,0 +1,205 @@
+/// How each agent writes what a request used into its session files, one JSON value a line: `claudeUsage.ts`,
+/// `grokTranscriptUsage.ts`, and the readers of Pi and Muse. Codex is in `t3.usage_codex`.
+namespace t3.usage_formats
+
+/// What earlier lines of a file say about later ones.
+pub struct State { session: str = "", codex: t3.usage_codex.State }
+pub fn State.new() -> State { State { codex: t3.usage_codex.State.new() } }
+/// The state as text, to go on from when the file has grown.
+pub fn State.pack(s: State, kind: str) -> str { if kind == "codex" { s.codex.pack() } else { s.session.clone() } }
+pub fn State.unpack(kind: str, text: str) -> State {
+    if kind == "codex" { State { codex: t3.usage_codex.State.unpack(std.bytes.of_str(text)) } } else { State { session: text.clone(), codex: t3.usage_codex.State.new() } }
+}
+
+/// Adds what one line of a `kind` session says was used.
+pub fn line(kind: str, text: [u8], mut s: State, mut out: Vec<t3.usage_records.Rec>) needs { std.sys.Clock } {
+    if !marked(kind, text) { return }
+    // Bytes that are no text are replaced, as the original reads them.
+    let v = std.json.Value.parse_bytes(text) catch { std.json.Bad { .. } => std.json.Value.parse(std.text.from_utf8_lossy(text)) catch { std.json.Bad { .. } => return } }
+    match kind {
+        "claude" => claude(v, mut out)
+        "codex" => t3.usage_codex.line(v, mut s.codex, mut out)
+        "grok" => grok(v, mut out)
+        "pi" => pi(v, mut s, mut out)
+        "muse" => muse(v, mut out)
+        _ => {}
+    }
+}
+
+/// Reading only the lines that can matter is most of what makes a scan fast.
+priv fn marked(kind: str, text: [u8]) -> bool {
+    match kind {
+        "claude" => holds(text, "\"usage\"")
+        "codex" => holds(text, "\"token_count\"") || holds(text, "\"token_usage_record\"") || holds(text, "\"turn_context\"") || holds(text, "\"thread_settings_applied\"") || holds(text, "\"session_meta\"")
+        "grok" => holds(text, "\"turn_completed\"")
+        "pi" => holds(text, "\"usage\"") || holds(text, "\"session\"")
+        _ => holds(text, "\"model_completed\"") || holds(text, "\"automated_review_completed\"")
+    }
+}
+priv fn holds(text: [u8], word: str) -> bool { std.bytes.find(text, 0, text.len, std.bytes.of_str(word)) < text.len }
+
+/// A field's string, "" when it is something else.
+pub fn str_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn number(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(x) { if x.as_f64() is .Some(n) { if n > -1.0e308 && n < 1.0e308 { return .Some(n) } } }
+    .None
+}
+priv fn part(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) { if x.is_object() || x.is_array() { return .Some(x.to_owned()) } }
+    .None
+}
+priv fn claude(v: std.json.Value, mut out: Vec<t3.usage_records.Rec>) needs { std.sys.Clock } {
+    if str_of(v, "type") != "assistant" { return }
+    if v.get_view("message") is .Some(m) {
+        let u = part(m, "usage") ?? return
+        let at = t3.usage_records.stamp(v, "timestamp") ?? return
+        let model = str_of(m, "model")
+        if model.len == 0 || model == "<synthetic>" { return }
+        let id = m.get_view("id") is .Some(x) && x.is_str()
+        let request = v.get_view("requestId") is .Some(x) && x.is_str()
+        let key = if id || request { "${str_of(m, "id")}:${str_of(v, "requestId")}" } else { "" }
+        let session = str_of(v, "sessionId")
+        let speed: u8 = if str_of(u, "speed") == "fast" { 1 } else { 0 }
+        out.push(claude_part(u, at, model, session, number(v, "costUSD"), speed, key))
+        // The advisor runs on another model at its own price, and is only told of here.
+        let steps = part(u, "iterations") ?? return
+        for i in 0..(if steps.is_array() { steps.len() } else { 0 }) {
+            let a = if steps.at_view(i) is .Some(x) { x.to_owned() } else { continue }
+            let other = str_of(a, "model")
+            if str_of(a, "type") != "advisor_message" || other.len == 0 || other == "<synthetic>" { continue }
+            out.push(claude_part(a, at, other, session, .None, speed, if key.len > 0 { "$key:advisor:$i" } else { "" }))
+        }
+    }
+}
+priv fn claude_part(u: std.json.Value, at: f64, model: str, session: str, cost: Option<f64>, speed: u8, key: str) -> t3.usage_records.Rec {
+    let output = t3.usage_records.count(u, "output_tokens")
+    let thinking = if part(u, "output_tokens_details") is .Some(d) { t3.usage_records.count(d, "thinking_tokens") } else { 0.0 }
+    t3.usage_records.Rec {
+        at, model: model.clone(), session: session.clone(), cost, speed, key: key.clone(),
+        t: t3.usage_records.Totals {
+            input: t3.usage_records.count(u, "input_tokens"), cached: t3.usage_records.count(u, "cache_read_input_tokens"),
+            written: t3.usage_records.count(u, "cache_creation_input_tokens"), output, reasoning: std.num.min(output, thinking),
+        },
+        hour: if part(u, "cache_creation") is .Some(c) { t3.usage_records.count(c, "ephemeral_1h_input_tokens") } else { 0.0 },
+    }
+}
+
+priv struct Turn { t: t3.usage_records.Totals, calls: f64, cost: Option<f64>, model: str }
+priv fn grok_turn(v: std.json.Value, model: str) -> Turn {
+    let cached = t3.usage_records.count(v, "cachedReadTokens")
+    let written = t3.usage_records.count(v, "cacheCreationTokens")
+    let output = t3.usage_records.count(v, "outputTokens")
+    let ticks = number(v, "costUsdTicks")
+    Turn {
+        t: t3.usage_records.Totals {
+            input: std.num.max(0.0, t3.usage_records.count(v, "inputTokens") - cached - written), cached, written, output,
+            reasoning: std.num.min(output, t3.usage_records.count(v, "reasoningTokens")),
+        },
+        calls: t3.usage_records.count(v, "modelCalls"), model: model.clone(),
+        cost: if ticks is .Some(n) { if n >= 0.0 { .Some(n / 10000000000.0) } else { .None } } else { .None },
+    }
+}
+priv fn grok(v: std.json.Value, mut out: Vec<t3.usage_records.Rec>) {
+    let params = part(v, "params") ?? return
+    let update = part(params, "update") ?? return
+    if str_of(update, "sessionUpdate") != "turn_completed" { return }
+    let u = part(update, "usage") ?? return
+    let session = str_of(params, "sessionId")
+    let told: Option<f64> = if part(params, "_meta") is .Some(m) { number(m, "agentTimestampMs") } else { .None }
+    let at = told ?? (if number(v, "timestamp") is .Some(n) { if n > 1.0e12 { n } else { n * 1000.0 } } else { return })
+    let prompt = update.get_view("prompt_id") is .Some(p) && p.is_str()
+    let key = "$session:${str_of(update, "prompt_id")}:${t3.tasks_template.float(at)}"
+    let all = grok_turn(u, "grok")
+    let each: Vec<Turn> = []
+    if u.get_view("modelUsage") is .Some(m) {
+        if m.to_owned() is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys[i].len == 0 || !(values[i].is_object() || values[i].is_array()) { continue }
+                let t = grok_turn(values[i], keys[i])
+                if t.t.sum() > 0.0 { each.push(t) }
+            }
+        }
+    }
+    if each.len() == 0 {
+        if all.t.sum() == 0.0 { return }
+        out.push(t3.usage_records.Rec { at, model: "grok", session, t: all.t, cost: all.cost, calls: if all.calls > 1.0 { all.calls } else { 0.0 }, key: if prompt { "$key:grok" } else { "" } })
+        return
+    }
+    // A model without a price of its own gets its share of what the turn cost beyond the others.
+    let spent = 0.0
+    let open = 0.0
+    for t in each { if t.cost is .Some(c) { spent += c } else { open += t.t.sum() } }
+    for t in each {
+        let cost = t.cost
+        if cost is .None { if all.cost is .Some(c) { if open > 0.0 { cost = .Some(std.num.max(0.0, c - spent) * (t.t.sum() / open)) } } }
+        let calls = if t.calls > 0.0 { t.calls } else if each.len() == 1 { all.calls } else { 1.0 }
+        out.push(t3.usage_records.Rec { at, model: t.model.clone(), session: session.clone(), t: t.t, cost, calls: if calls > 1.0 { calls } else { 0.0 }, key: if prompt { "$key:${t.model}" } else { "" } })
+    }
+}
+
+priv fn pi(v: std.json.Value, mut s: State, mut out: Vec<t3.usage_records.Rec>) needs { std.sys.Clock } {
+    let kind = str_of(v, "type")
+    let id = str_of(v, "id")
+    if id.len == 0 { return }
+    if kind == "session" { s.session = id; return }
+    let from = v.clone()
+    if kind == "message" { from = part(v, "message") ?? return }
+    let named = kind == "usage"
+    if kind == "message" {
+        let role = str_of(from, "role")
+        if role == "assistant" { named = true } else if role != "toolResult" { return }
+    } else if kind != "usage" && kind != "compaction" && kind != "branch_summary" { return }
+    let u = part(from, "usage") ?? return
+    let at = t3.usage_records.stamp(v, "timestamp") ?? return
+    let model = "Tools/summaries"
+    let rate = ""
+    if named {
+        rate = str_of(from, "model")
+        let maker = str_of(from, "provider")
+        if rate.len == 0 || maker.len == 0 { return }
+        if kind == "message" { if from.get_view("responseModel") is .Some(x) { rate = x.as_str() ?? ""; if rate.len == 0 { return } } }
+        model = "$maker/$rate"
+    }
+    let cost: Option<f64> = .None
+    if u.get_view("cost") is .Some(c) {
+        if !c.is_object() || !(c.get_view("total") is .Some(_)) { return }
+        if number(c, "total") is .Some(n) { if n > 0.0 { cost = .Some(n) } }
+    }
+    let output = t3.usage_records.count(u, "output")
+    let t = t3.usage_records.Totals {
+        input: t3.usage_records.count(u, "input"), cached: t3.usage_records.count(u, "cacheRead"), written: t3.usage_records.count(u, "cacheWrite"),
+        output, reasoning: std.num.min(output, t3.usage_records.count(u, "reasoning")),
+    }
+    if t.sum() == 0.0 && cost is .None { return }
+    // A fork keeps ids and times; the short random ids alone could meet by chance.
+    let key = "[\"pi\",${t3.q(id)},${t3.q(str_of(v, "timestamp"))},${t3.q(model)}]"
+    out.push(t3.usage_records.Rec { at, model, rate, session: s.session.clone(), t, cost, key })
+}
+
+priv fn muse(v: std.json.Value, mut out: Vec<t3.usage_records.Rec>) {
+    let version = number(v, "payload_schema_version") ?? 0.0
+    if number(v, "schema_version") != .Some(1.0) || str_of(v, "record_type") != "event" || str_of(v, "payload_type") != "runtime.session" || !(version == 1.0 || version == 3.0) { return }
+    let id = str_of(v, "id")
+    let at = number(v, "recorded_at") ?? return
+    let stream = part(v, "stream") ?? return
+    let payload = part(v, "payload") ?? return
+    let e = part(payload, "event") ?? return
+    let u = part(e, "usage") ?? return
+    let source = id.clone()
+    if payload.get_view("source_run_record_id") is .Some(x) { source = x.as_str() ?? "" }
+    let model = str_of(e, "model")
+    if part(e, "model") is .Some(m) { model = str_of(m, "model_id") }
+    let kind = str_of(e, "kind")
+    if id.len == 0 || source.len == 0 || model.len == 0 || str_of(stream, "kind") != "session" || str_of(stream, "id").len == 0 { return }
+    if !(kind == "model_completed" || kind == "automated_review_completed") || at < 0.0 || at != at.trunc() || at > 9007199254740991.0 { return }
+    let input = t3.usage_records.count(u, "input_tokens")
+    let cached = 0.0
+    for name in ["cache_read_tokens", "cached_input_tokens", "cached_tokens"] {
+        if u.get_view(name) is .Some(x) { if !x.is_null() { cached = std.num.min(input, t3.usage_records.count(u, name)); break } }
+    }
+    let written = std.num.min(input - cached, t3.usage_records.count(u, "cache_write_tokens"))
+    let output = t3.usage_records.count(u, "output_tokens")
+    let t = t3.usage_records.Totals { input: input - cached - written, cached, written, output, reasoning: std.num.min(output, t3.usage_records.count(u, "reasoning_tokens")) }
+    if t.sum() == 0.0 { return }
+    out.push(t3.usage_records.Rec { at: (at / 1000.0).trunc(), model, session: str_of(stream, "id"), t, key: "[\"muse\",${t3.q(source)}]" })
+}

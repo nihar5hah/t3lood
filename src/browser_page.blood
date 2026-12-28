@@ -1,0 +1,1105 @@
+/// What agents and viewers do to a page: look at it, click, type and wait. The waiting and the order of
+/// steps follow Playwright, which the original drives; the parts that run inside the page are in `t3.browser_script`.
+namespace t3.browser_page
+
+priv const WORLD: str = "t3-preview-tools"
+priv const STEPS: [u64; 6] = [0, 20, 50, 100, 100, 500]
+priv const RETRIES: [u64; 5] = [0, 20, 100, 100, 500]
+priv const DEFAULT_MS: i64 = 15000
+priv const SNAPSHOT_MS: i64 = 10000
+priv const TEXT_LIMIT: u64 = 20000
+priv const SHOT_WIDTH: f64 = 1280.0
+
+/// One action on one tab, with the time it may take.
+pub struct Op {
+    key: str,
+    t: t3.V,
+    end: i64,
+    ms: i64,
+    /// What errors call it, as in `locator.click`.
+    api: str,
+    /// The last thing seen of the element, for the timeout's message.
+    saw: str,
+}
+
+/// A frame's isolated world, where the page cannot reach what runs.
+priv struct World {
+    session: str,
+    frame: str,
+    context: i64,
+}
+
+priv struct Frame {
+    id: str,
+    parent: str,
+    session: str,
+}
+
+/// An element, kept in its world under a number.
+priv struct Found {
+    w: World,
+    id: i64,
+    visible: bool,
+}
+
+priv struct Point {
+    x: f64,
+    y: f64,
+}
+
+pub fn op(key: str, api: str, ms: i64) -> Op needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let t = t3.browser.get(key) ?? fail t3.browser.interrupted("This browser tab is closed.", "closed")
+    Op { key: key.clone(), t: move t, end: t3.core.now_ms() + ms, ms, api: api.clone(), saw: "" }
+}
+
+priv fn wrong(tag: str, message: str, detail: str = "") -> t3.browser_cdp.Failed { t3.browser_cdp.Failed { tag: "PreviewAutomation$tag", message: message.clone(), detail: detail.clone() } }
+priv fn plain(message: str) -> t3.browser_cdp.Failed { t3.browser_cdp.Failed { tag: "", message: message.clone() } }
+priv fn left(o: Op) -> u64 needs { t3.World } { let n = o.end - t3.core.now_ms(); if n < 1 { 1 } else { n.to_u64() } }
+priv fn late(o: Op) -> t3.browser_cdp.Failed { t3.browser_cdp.Failed { tag: "TimeoutError", message: "${o.api}: Timeout ${o.ms}ms exceeded.", detail: o.saw.clone() } }
+priv fn num(n: f64) -> str { t3.dom.of_num(n).encode() }
+
+priv fn first_line(s: str) -> str { s[0..t3.cut.at(s, s.find("\n") ?? s.len)].clone() }
+
+priv fn same(f: t3.browser_cdp.Failed) -> t3.browser_cdp.Failed { t3.browser_cdp.Failed { tag: f.tag.clone(), message: f.message.clone(), detail: f.detail.clone() } }
+
+/// The error agents get for a failure. `ms` is the time a page operation had, 0 when the message says enough.
+pub fn agent_error(f: t3.browser_cdp.Failed, ms: i64 = 0) -> t3.browser_cdp.Failed {
+    if f.tag.starts_with("Preview") { return t3.browser_cdp.Failed { tag: f.tag.clone(), message: f.message.clone(), detail: f.detail.clone() } }
+    let line = first_line(f.message)
+    if f.tag == "TimeoutError" { return wrong("TimeoutError", if f.detail == "" { line } else { "$line Playwright last saw: ${f.detail}." }, if ms == 0 { "" } else { "{\"timeoutMs\":$ms}" }) }
+    let low = std.text.ascii_lower_str(f.message.clone())
+    for w in ["while parsing selector", "unknown engine", "unexpected token"] { if low.contains(w) { return wrong("InvalidSelectorError", line) } }
+    for w in ["not an <input>", "not editable", "not an editable"] { if low.contains(w) { return wrong("TargetNotEditableError", line) } }
+    wrong("ExecutionError", line)
+}
+
+// ---- running code in frames
+
+/// Evaluates in a context (0 is the page's own) and answers with the value.
+priv fn eval(o: Op, session: str, context: i64, code: str, ms: u64 = 0) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let within = if context == 0 { "" } else { ",\"contextId\":$context" }
+    let r = t3.browser_cdp.call(o.t.str("browser"), session, "Runtime.evaluate", "{\"expression\":${t3.q(code)},\"awaitPromise\":true,\"returnByValue\":true$within}", if ms == 0 { left(o) } else { ms }) catch {
+        t3.browser_cdp.Failed { tag, message, .. } => {
+            if tag == "TimeoutError" { fail late(o) }
+            if message == t3.browser_cdp.CLOSED && session == o.t.str("session") { fail plain("${o.api}: $message") }
+            fail t3.browser_cdp.Failed { tag: "moved", message: "${o.api}: $message" }
+        }
+    }
+    if r.has("exceptionDetails") {
+        let said = r.str("exceptionDetails.exception.description")
+        if said.starts_with("Error: ") { said = said[t3.cut.at(said, 7)..said.len].clone() }
+        fail plain("${o.api}: ${if said == "" { r.str("exceptionDetails.text") } else { said }}")
+    }
+    r.get("result.value")
+}
+
+/// A frame's isolated world, with this module's helpers in it as `__t3`.
+priv fn world(o: Op, session: str, frame: str) -> World needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let r = t3.browser_cdp.call(o.t.str("browser"), session, "Page.createIsolatedWorld", "{\"frameId\":${t3.q(frame)},\"worldName\":\"$WORLD\",\"grantUniveralAccess\":true}", left(o)) catch {
+        t3.browser_cdp.Failed { tag, message, .. } => { if tag == "TimeoutError" { fail late(o) }; fail t3.browser_cdp.Failed { tag: "moved", message } }
+    }
+    let w = World { session: session.clone(), frame: frame.clone(), context: r.int("executionContextId") }
+    if !(eval(o, session, w.context, "typeof __t3 === 'object'")?.raw.as_bool() ?? false) { let _ = eval(o, session, w.context, "globalThis.__t3 = (${t3.browser_script.PAGE})(${number_of(o.key, o.t, frame)}); 0")? }
+    w
+}
+priv fn main_world(o: Op) -> World needs { t3.World } fails { t3.browser_cdp.Failed } { world(o, o.t.str("session"), o.t.str("target"))? }
+
+/// The number a frame's refs start with; 0 leaves it out.
+priv fn number_of(key: str, t: t3.V, frame: str) -> i64 needs { t3.World } {
+    let n: i64 = 0
+    let _ = t3.browser.edit(key) { mut x =>
+        if !x.get("seqs").has(frame) && frame != t.str("target") { t3.browser.numbered(mut x, frame) }
+        n = x.get("seqs").int(frame)
+    }
+    n
+}
+
+/// Runs `code` in the frame's tools world.
+priv fn run(o: Op, w: World, code: str, ms: u64 = 0) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } { eval(o, w.session, w.context, code, ms)? }
+
+/// Evaluates in an isolated world of a frame, for a caller with no action under way.
+pub fn world_eval(t: t3.V, session: str, frame: str, code: str, ms: u64) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let o = Op { key: t.str("key"), t: t.clone(), end: t3.core.now_ms() + ms.to_i64(), ms: ms.to_i64(), api: "page.evaluate", saw: "" }
+    let r = t3.browser_cdp.call(t.str("browser"), session, "Page.createIsolatedWorld", "{\"frameId\":${t3.q(frame)},\"worldName\":\"t3-preview\"}", ms)?
+    eval(o, session, r.int("executionContextId"), code)?
+}
+
+/// The page's frames, the main one first; those in other processes answer in sessions of their own.
+priv fn frames(o: Op) -> Vec<Frame> needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let out: Vec<Frame> = []
+    let children = t3.browser.get(o.key) ?? fail plain(t3.browser_cdp.CLOSED)
+    tree(o, o.t.str("session"), "", mut out)?
+    for s in children.get("children").keys() { tree(o, s, children.get("children").get_key(s).str("parent"), mut out) catch { t3.browser_cdp.Failed { .. } => {} } }
+    out
+}
+priv fn tree(o: Op, session: str, parent: str, mut out: Vec<Frame>) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let r = t3.browser_cdp.call(o.t.str("browser"), session, "Page.getFrameTree", "", left(o))?
+    let todo: Vec<(t3.V, str)> = [(r.get("frameTree"), parent.clone())]
+    let i: u64 = 0
+    while i < todo.len() {
+        let (node, above) = todo[i].clone()
+        out.push(Frame { id: node.str("frame.id"), parent: above, session: session.clone() })
+        for c in 0..node.get("childFrames").len() { todo.push((node.get("childFrames").item(c), node.str("frame.id"))) }
+        i += 1
+    }
+}
+
+/// An element as Chromium's own object, for the calls that need one.
+priv fn object(o: Op, f: Found) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let r = t3.browser_cdp.call(o.t.str("browser"), f.w.session, "Runtime.evaluate", "{\"expression\":\"__t3.el(${f.id})\",\"contextId\":${f.w.context}}", left(o)) catch { t3.browser_cdp.Failed { message, .. } => fail t3.browser_cdp.Failed { tag: "moved", message } }
+    r.str("result.objectId")
+}
+
+priv fn on_object(o: Op, f: Found, method: str, extra: str = "") -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    t3.browser_cdp.call(o.t.str("browser"), f.w.session, method, "{\"objectId\":${t3.q(object(o, f)?)}$extra}", left(o))?
+}
+
+/// The frame an `<iframe>` shows.
+priv fn inside(o: Op, f: Found) -> Option<World> needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let id = on_object(o, f, "DOM.describeNode")?.str("node.frameId")
+    for x in frames(o)? { if x.id == id { return .Some(world(o, x.session, id)?) } }
+    .None
+}
+
+/// The `<iframe>` element that shows `frame`, in its parent's world.
+priv fn holder(o: Op, frame: Frame, all: Vec<Frame>) -> Found needs { t3.World } fails { t3.browser_cdp.Failed } {
+    for p in all {
+        if p.id != frame.parent { continue }
+        let w = world(o, p.session, p.id)?
+        let owner = t3.browser_cdp.call(o.t.str("browser"), p.session, "DOM.getFrameOwner", "{\"frameId\":${t3.q(frame.id)}}", left(o))?
+        let node = t3.browser_cdp.call(o.t.str("browser"), p.session, "DOM.resolveNode", "{\"backendNodeId\":${owner.int("backendNodeId")},\"executionContextId\":${w.context}}", left(o))?
+        let id = t3.browser_cdp.call(o.t.str("browser"), p.session, "Runtime.callFunctionOn", "{\"objectId\":${t3.q(node.str("object.objectId"))},\"functionDeclaration\":\"function () { return __t3.keep(this); }\",\"returnByValue\":true}", left(o))?.int("result.value")
+        return Found { w: move w, id, visible: true }
+    }
+    fail t3.browser_cdp.Failed { tag: "moved", message: "Frame is detached" }
+}
+
+// ---- finding elements
+
+/// The selector of a request, checked: a ref must come from the tab's last snapshot. "" when it names none.
+pub fn selector(t: t3.V, i: t3.V, field: str = "") -> str fails { t3.browser_cdp.Failed } {
+    let s = if field != "" { i.str(field) } else if i.has("locator") { i.str("locator") } else { i.str("selector") }
+    if !names_ref(s) { return s }
+    let v = s.trim()
+    let ref = if v.starts_with("aria-ref") { v[t3.cut.at(v, 8)..v.len].trim() } else { "" }
+    if ref.starts_with("=") { ref = ref[t3.cut.at(ref, 1)..ref.len].trim() }
+    let start = "t3-${t.str("refgen")}-"
+    if ref.contains(" ") || !ref.starts_with(start) || t.int("refat") != t.int("refs") || !t.str("reflist").contains(" ${ref[t3.cut.at(ref, start.len)..ref.len]} ") {
+        fail wrong("InvalidSelectorError", "This element ref is stale or belongs to another tab. Take a fresh snapshot and use its locator.", "{\"staleRef\":true}")
+    }
+    "aria-ref=${ref[t3.cut.at(ref, start.len)..ref.len]}"
+}
+
+/// Whether a selector uses the `aria-ref` engine outside of quotes.
+priv fn names_ref(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    let start = true
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' { i += 2; start = false; continue }
+        if c == '"' || c == '\'' || c == '`' {
+            let j = i + 1
+            while j < b.len() && b[j] != c { j += if b[j] == '\\' { 2 } else { 1 } }
+            if j < b.len() { i = j + 1; start = false; continue }
+        }
+        if c == '>' && i + 1 < b.len() && b[i + 1] == '>' { start = true; i += 2; continue }
+        if start && c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+            let at = if c == '*' { i + 1 } else { i }
+            if at + 8 <= b.len() && std.text.from_utf8_lossy(b[at..at + 8]) == "aria-ref" {
+                let j = at + 8
+                while j < b.len() && (b[j] == ' ' || b[j] == '\t') { j += 1 }
+                if j < b.len() && b[j] == '=' { return true }
+            }
+            start = false
+        }
+        i += 1
+    }
+    false
+}
+
+/// One look for an element. `None` when it is not there yet.
+priv fn look(o: Op, sel: str) -> Option<Found> needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let w = main_world(o)?
+    // A ref names its frame: f2e7 is in the second.
+    if sel.starts_with("aria-ref=f") {
+        let digits = ""
+        for c in std.bytes.of_str(sel[t3.cut.at(sel, 10)..sel.len]) { if c < '0' || c > '9' { break }; digits = "$digits${c - '0'}" }
+        let n = std.text.parse_i64(digits) catch { _ => 0 }
+        let seqs = (t3.browser.get(o.key) ?? fail plain(t3.browser_cdp.CLOSED)).get("seqs")
+        for x in frames(o)? { if seqs.int(x.id) == n { w = world(o, x.session, x.id)? } }
+    }
+    let visible = true
+    let parts = run(o, w, "__t3.chunks(${t3.q(sel)})")?
+    let chunks = parts.get("chunks")
+    if parts.bool("anyFrame") {
+        for x in frames(o)? {
+            let at = world(o, x.session, x.id)?
+            let r = run(o, at, "__t3.find(${chunks.item(chunks.len() - 1).json()})")?
+            if r.has("id") { return .Some(Found { w: move at, id: r.int("id"), visible }) }
+        }
+        return .None
+    }
+    for i in 0..chunks.len() {
+        if i + 1 == chunks.len() {
+            let r = run(o, w, "__t3.find(${chunks.item(i).json()})")?
+            return if r.has("id") { .Some(Found { w: move w, id: r.int("id"), visible }) } else { .None }
+        }
+        let r = run(o, w, "__t3.frame(${chunks.item(i).json()})")?
+        if !r.has("id") { return .None }
+        visible = visible && r.bool("visible")
+        w = inside(o, Found { w: move w, id: r.int("id"), visible: true })? ?? return .None
+    }
+    .None
+}
+
+/// Waits for the element a selector names. `n` counts the looks; call it again when the element went away.
+priv fn locate(o: Op, sel: str, shown: bool, mut n: u64) -> Found needs { t3.World } fails { t3.browser_cdp.Failed } {
+    loop {
+        let wait = STEPS[if n < 6 { n } else { 5 }].to_i64()
+        if n > 0 && t3.core.now_ms() + wait >= o.end { std.sys.Clock.sleep(std.time.millis(left(o).to_i64())); fail late(o) }
+        if wait > 0 { std.sys.Clock.sleep(std.time.millis(wait)) }
+        n += 1
+        let got = try look(o, sel)
+        match got {
+            .Ok(.Some(e)) => { if (e.visible || !shown) { return e } }
+            .Ok(.None) => {}
+            .Err(bad) => { if bad.tag != "moved" { fail same(bad) } }
+        }
+        if t3.browser.get(o.key) is .None { fail plain("${o.api}: ${t3.browser_cdp.CLOSED}") }
+    }
+}
+
+/// Whether a step on an element is done; `false` when the element went away, so it must be found again.
+priv fn done(r: Result<str, t3.browser_cdp.Failed>) -> bool fails { t3.browser_cdp.Failed } {
+    match r {
+        .Ok(w) => w == "done"
+        .Err(bad) => { if bad.tag != "moved" { fail same(bad) }; false }
+    }
+}
+
+/// Before each try of a step: waits longer from try to try.
+priv fn pause(o: Op, n: u64) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    if n == 0 { return }
+    let wait = RETRIES[if n - 1 < 5 { n - 1 } else { 4 }].to_i64()
+    if t3.core.now_ms() + wait >= o.end { std.sys.Clock.sleep(std.time.millis(left(o).to_i64())); fail late(o) }
+    if wait > 0 { std.sys.Clock.sleep(std.time.millis(wait)) }
+}
+
+/// Whether a step's answer means the element is not ready yet, which `o` then remembers.
+priv fn unready(mut o: Op, r: str) -> bool {
+    match r {
+        "error:notvisible" => o.saw = "element is not visible"
+        "error:notinviewport" => o.saw = "element is outside of the viewport"
+        "error:optionsnotfound" | "error:optionnotenabled" | "covered" => {}
+        _ => { if !r.starts_with("missing:") { return false }; o.saw = "element is not ${r[t3.cut.at(r, 8)..r.len]}" }
+    }
+    true
+}
+
+/// What a page helper answered, in one word: "done", an `error:`, `missing:STATE` or "covered".
+priv fn word(v: t3.V) -> str {
+    if v.raw.as_str() is .Some(s) { return s }
+    if v.has("missingState") { return "missing:${v.str("missingState")}" }
+    if v.has("hitTargetDescription") { return "covered" }
+    "done"
+}
+
+priv fn scroll_to(o: Op, f: Found) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let _ = on_object(o, f, "DOM.scrollIntoViewIfNeeded") catch {
+        t3.browser_cdp.Failed { tag, message, .. } => {
+            if tag == "TimeoutError" { fail late(o) }
+            if message.contains("Node does not have a layout object") { return "error:notvisible" }
+            if message.contains("Node is detached from document") { return "error:notconnected" }
+            fail t3.browser_cdp.Failed { tag: "moved", message }
+        }
+    }
+    "done"
+}
+
+priv fn scroll_how(o: Op, e: Found, force: str) -> str needs { t3.World } fails { t3.browser_cdp.Failed } { if force == "" { scroll_to(o, e)? } else { run(o, e.w, "__t3.scrollTo(${e.id}, $force)")?.text() } }
+
+/// Where a frame's process draws, in the page: Chromium measures from there.
+priv fn offset(o: Op, session: str) -> Point needs { t3.World } fails { t3.browser_cdp.Failed } {
+    if session == o.t.str("session") { return Point { x: 0.0, y: 0.0 } }
+    let all = frames(o)?
+    for x in all { if x.session == session { let b = box_of(o, holder(o, x, all)?)? ?? break; return Point { x: b[0], y: b[1] } } }
+    Point { x: 0.0, y: 0.0 }
+}
+
+priv fn f(v: t3.V) -> f64 { v.raw.as_f64() ?? 0.0 }
+
+/// An element's x, y, width and height in the page; `None` when it is not drawn.
+priv fn box_of(o: Op, e: Found) -> Option<[f64; 4]> needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let r = on_object(o, e, "DOM.getBoxModel") catch { t3.browser_cdp.Failed { .. } => return .None }
+    let q = r.get("model.border")
+    if q.len() < 8 { return .None }
+    let at = offset(o, e.w.session)?
+    let (l, t, r, b) = (f(q.item(0)), f(q.item(1)), f(q.item(0)), f(q.item(1)))
+    for i in 0..4u64 {
+        let (x, y) = (f(q.item(i * 2)), f(q.item(i * 2 + 1)))
+        if x < l { l = x }
+        if x > r { r = x }
+        if y < t { t = y }
+        if y > b { b = y }
+    }
+    .Some([l + at.x, t + at.y, r - l, b - t])
+}
+
+priv fn clamp(n: f64, top: f64) -> f64 { if n < 0.0 { 0.0 } else if n > top { top } else { n } }
+priv fn cents(n: f64) -> f64 { (n * 100.0 + 0.5).floor() / 100.0 }
+
+/// Where to click an element: the middle of its first part that is in view, or the reason there is none.
+priv fn click_point(o: Op, e: Found) -> Result<Point, str> needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let r = on_object(o, e, "DOM.getContentQuads") catch { t3.browser_cdp.Failed { tag, .. } => { if tag == "TimeoutError" { fail late(o) }; return .Err("error:notvisible") } }
+    let size = run(o, main_world(o)?, "__t3.size()")?
+    let quads = r.get("quads")
+    if quads.len() == 0 { return .Err("error:notvisible") }
+    let at = offset(o, e.w.session)?
+    for i in 0..quads.len() {
+        let (xs, ys): (Vec<f64>, Vec<f64>) = ([], [])
+        for j in 0..4u64 { xs.push(clamp(f(quads.item(i).item(j * 2)) + at.x, f(size.get("width")))); ys.push(clamp(f(quads.item(i).item(j * 2 + 1)) + at.y, f(size.get("height")))) }
+        let (area, x, y) = (0.0f64, 0.0f64, 0.0f64)
+        for j in 0..4u64 { let k = (j + 1) % 4; area += (xs[j] * ys[k] - xs[k] * ys[j]) / 2.0; x += xs[j]; y += ys[j] }
+        if area > 0.99 || area < -0.99 { return .Ok(Point { x: cents(x / 4.0), y: cents(y / 4.0) }) }
+    }
+    .Err("error:notinviewport")
+}
+
+/// Whether a click at `p` lands on the element's frame, and where in it. The point is `None` in a transformed frame.
+priv fn frame_point(o: Op, e: Found, p: Point) -> Result<Option<Point>, str> needs { t3.World } fails { t3.browser_cdp.Failed } {
+    if e.w.frame == o.t.str("target") { return .Ok(.Some(Point { x: p.x, y: p.y })) }
+    let all = frames(o)?
+    let id = e.w.frame.clone()
+    let inner: Option<Point> = .None
+    let checks: Vec<(Found, Point)> = []
+    // From the element's frame outwards.
+    while id != o.t.str("target") {
+        let up = ""
+        for x in all {
+            if x.id != id { continue }
+            let h = holder(o, x, all)?
+            let b = box_of(o, h)? ?? return .Err("error:notconnected")
+            let style = run(o, h.w, "__t3.frameStyle(${h.id})")?
+            if style.text() == "transformed" { return .Ok(.None) }
+            let q = Point { x: p.x - b[0] - f(style.get("left")), y: p.y - b[1] - f(style.get("top")) }
+            if inner is .None { inner = .Some(Point { x: q.x, y: q.y }) }
+            // The point that must hit this frame's element is in its parent's own coordinates.
+            if checks.len() > 0 { let last = checks.len() - 1; checks[last].1 = Point { x: q.x, y: q.y } }
+            checks.push((move h, Point { x: p.x, y: p.y }))
+            up = x.parent.clone()
+        }
+        if up == "" { return .Err("error:notconnected") }
+        id = up
+    }
+    for (h, at) in checks {
+        let r = word(run(o, h.w, "__t3.hits(${h.id}, {x:${num(at.x)},y:${num(at.y)}})")?)
+        if r != "done" { return .Err(r) }
+    }
+    .Ok(inner)
+}
+
+// ---- the mouse
+
+priv fn mouse(o: Op, kind: str, p: Point, button: str, buttons: i64, count: i64 = 0) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let more = if count > 0 { ",\"clickCount\":$count" } else { "" }
+    let _ = t3.browser_cdp.call(o.t.str("browser"), o.t.str("session"), "Input.dispatchMouseEvent", "{\"type\":\"$kind\",\"button\":\"$button\",\"buttons\":$buttons,\"x\":${num(p.x)},\"y\":${num(p.y)},\"modifiers\":0,\"force\":${if buttons > 0 { "0.5" } else { "0" }}$more}", left(o), o.key) catch {
+        t3.browser_cdp.Failed { tag, message, detail } => { if tag == "TimeoutError" { fail late(o) }; fail t3.browser_cdp.Failed { tag, message: "${o.api}: $message", detail } }
+    }
+}
+
+priv fn mouse_click(o: Op, p: Point, button: str, count: i64) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let bit = match button { "right" => 2, "middle" => 4, _ => 1 }
+    mouse(o, "mouseMoved", p, "none", 0)?
+    let n: i64 = 1
+    while n <= count {
+        mouse(o, "mousePressed", p, button, bit, n)?
+        if t3.browser.asking(o.key) { return }
+        mouse(o, "mouseReleased", p, button, 0, n)?
+        if t3.browser.asking(o.key) { return }
+        n += 1
+    }
+}
+
+/// What to do at an element's point.
+priv enum Act {
+    Click(str, i64),
+    Hover,
+    /// Moves there and holds the button down.
+    Take,
+    /// Drags from this point to there and lets go.
+    Drop(f64, f64),
+}
+
+priv fn perform(o: Op, act: Act, p: Point) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    match act {
+        .Click(button, count) => mouse_click(o, p, button, count)?
+        .Hover => mouse(o, "mouseMoved", p, "none", 0)?
+        .Take => { mouse(o, "mouseMoved", p, "none", 0)?; mouse(o, "mousePressed", p, "left", 1, 1)? }
+        .Drop(x, y) => {
+            let data = t3.js("null")
+            for n in 1..6i64 {
+                let q = Point { x: x + (p.x - x) * n.to_f64() / 5.0, y: y + (p.y - y) * n.to_f64() / 5.0 }
+                if data.json() == "null" { data = drag_move(o, q)? } else { drag_event(o, "dragOver", q, data)? }
+            }
+            if data.json() == "null" { mouse(o, "mouseReleased", p, "left", 0, 1)? } else { drag_event(o, "drop", p, data)? }
+        }
+    }
+}
+
+/// Acts at the element's point once it is ready for a pointer: seen, still, in view and not covered.
+priv fn pointer(mut o: Op, e: Found, act: Act) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let n: u64 = 0
+    loop {
+        pause(o, n)?
+        let r = point_once(mut o, e, act, n)?
+        if !unready(mut o, r) { return r }
+        n += 1
+    }
+}
+
+priv fn point_once(mut o: Op, e: Found, act: Act, n: u64) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let force = match n % 4 { 0 => "", 1 => "{block:'end',inline:'end'}", 2 => "{block:'center',inline:'center'}", _ => "{block:'start',inline:'start'}" }
+    let (enabled, kind) = match act { .Click(_, _) => (true, "mouse"), .Hover => (false, "hover"), .Take => (false, "mouse"), .Drop(_, _) => (false, "drag") }
+    if e.w.frame != o.t.str("target") { let _ = try scroll_how(o, e, force) }
+    let ready = word(run(o, e.w, "__t3.states(${e.id}, ${if enabled { "['visible','enabled','stable']" } else { "['visible','stable']" }}, ${e.visible})")?)
+    if ready != "done" { return ready }
+    o.saw = if enabled { "element is visible, enabled and stable" } else { "element is visible and stable" }
+    let scrolled = scroll_how(o, e, force)?
+    if scrolled != "done" { return scrolled }
+    let p = match click_point(o, e)? { .Ok(p) => p, .Err(why) => return why }
+    let inner = match frame_point(o, e, p)? { .Ok(q) => q, .Err(why) => return why }
+    let at = match inner { .Some(q) => "{x:${num(q.x)},y:${num(q.y)}}", .None => "undefined" }
+    let set = run(o, e.w, "__t3.intercept(${e.id}, '$kind', $at)")?
+    if set.has("error") { return if set.str("error") == "error:notconnected" { "error:notconnected" } else { "covered" } }
+    perform(o, act, p)?
+    if t3.browser.asking(o.key) { return "done" }
+    // The page may have gone with the click, and then there is nothing left to ask.
+    let got = try t3.browser_cdp.call(o.t.str("browser"), e.w.session, "Runtime.evaluate", "{\"expression\":\"__t3.release()\",\"contextId\":${e.w.context},\"returnByValue\":true}", left(o), o.key)
+    match got {
+        .Ok(end) => if end.has("result.value") { word(end.get("result.value")) } else { "done" }
+        .Err(_) => "done"
+    }
+}
+
+/// Finds the element and acts on it, again when it goes away meanwhile.
+priv fn point_at(mut o: Op, sel: str, act: Act) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let n: u64 = 0
+    loop {
+        let e = locate(o, sel, true, mut n)?
+        if done(try pointer(mut o, e, act))? { return }
+    }
+}
+
+priv fn into_view(mut o: Op, e: Found) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let n: u64 = 0
+    loop {
+        pause(o, n)?
+        let ready = word(run(o, e.w, "__t3.states(${e.id}, ['stable'], true)")?)
+        let r = if ready != "done" { ready } else { scroll_to(o, e)? }
+        if !unready(mut o, r) { return r }
+        n += 1
+    }
+}
+
+/// Where agents' cursor goes for an element, or for the request's own point.
+priv fn target_point(mut o: Op, sel: str, i: t3.V) -> Point needs { t3.World } fails { t3.browser_cdp.Failed } {
+    if sel == "" { return Point { x: f(i.get("x")), y: f(i.get("y")) } }
+    let api = o.api.clone()
+    o.api = "locator.scrollIntoViewIfNeeded"
+    let n: u64 = 0
+    loop { let e = locate(o, sel, false, mut n)?; if done(try into_view(mut o, e))? { break } }
+    o.api = "locator.boundingBox"
+    n = 0
+    let box = box_of(o, locate(o, sel, false, mut n)?)?
+    o.api = api
+    let (w, h) = t3.browser.layout(o.t)
+    match box { .Some(b) => Point { x: b[0] + b[2] / 2.0, y: b[1] + b[3] / 2.0 }, .None => Point { x: w.to_f64() / 2.0, y: h.to_f64() / 2.0 } }
+}
+
+priv fn cursor(o: Op, p: Point, phase: str) needs { t3.World } {
+    if o.t.bool("desktop") { let _ = t3.desktop.hand("pointer", o.t.str("threadId"), o.t.str("tabId"), ",\"phase\":\"$phase\",\"x\":${num(p.x)},\"y\":${num(p.y)}") }
+    t3.browser.push(o.key, "{\"type\":\"pointer\",\"phase\":\"$phase\",\"x\":${num(p.x)},\"y\":${num(p.y)},\"sequence\":${t3.memory.Memory.add("browser:pointer", 1)}}")
+}
+
+/// Shows viewers and recordings where the agent's cursor goes, and gives it time to get there.
+priv fn show(o: Op, p: Point, click: bool) needs { t3.World } {
+    let glide = t3.browser_record.cursor(o.key, p.x, p.y, false)
+    let watched = false
+    for v in t3.browser.viewers(o.key) { if !v.bool("paused") { watched = true } }
+    if !watched && glide == 0 && !o.t.bool("desktop") { return }
+    cursor(o, p, "move")
+    std.sys.Clock.sleep(std.time.millis(if glide > 0 { glide } else { 160 }))
+    if !click { return }
+    cursor(o, p, "click")
+    let _ = t3.browser_record.cursor(o.key, p.x, p.y, true)
+    std.sys.Clock.sleep(std.time.millis(40))
+}
+
+/// Waits for a page that an action began to load, as far as its first answer.
+priv fn settle(o: Op, before: t3.V) needs { t3.World } {
+    let _ = eval(o, o.t.str("session"), 0, "0", 500) catch { t3.browser_cdp.Failed { .. } => t3.js("0") }
+    while t3.core.now_ms() < o.end {
+        let t = t3.browser.get(o.key) ?? return
+        if t.int("navigation") == before.int("navigation") || !t.bool("loading") || t.str("loader") != before.str("loader") || t.has("dialog") { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+// ---- what agents ask for
+
+pub fn click(key: str, i: t3.V, ms: i64) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let o = op(key, "locator.click", ms)?
+    let sel = selector(o.t, i)?
+    let button = if i.has("button") { i.str("button") } else { "left" }
+    let count = if i.has("clickCount") { i.int("clickCount") } else { 1 }
+    try {
+        let p = target_point(mut o, sel, i)?
+        show(o, p, true)
+        if sel == "" { o.api = "mouse.click"; mouse_click(o, p, button, count)?; return }
+        let before = t3.browser.get(key) ?? o.t.clone()
+        o.ms = left(o).to_i64()
+        o.saw = ""
+        point_at(mut o, sel, .Click(button, count))?
+        if !t3.browser.asking(key) { settle(o, before) }
+    } catch {
+        t3.browser_cdp.Failed { tag, message, detail } => {
+            if tag != "TimeoutError" || sel == "" { fail t3.browser_cdp.Failed { tag, message, detail } }
+            let named = t3.q(if i.has("locator") { i.str("locator") } else { i.str("selector") })
+            if t3.wire.units(named) > 200 { named = "${t3.wire.head_units(named, 200)}..." }
+            let c = op(key, "locator.count", 250)?
+            let n = matches(c, sel) catch { t3.browser_cdp.Failed { .. } => -1 }
+            let why = if n < 0 { "The click may have happened; check the page before retrying. Whether $named still matches an element is unknown." } else if n == 0 { "The click may have happened and removed its target or navigated; check the page before retrying. No element matches $named after the timeout; take a fresh snapshot and use its locator." } else { "The click may have happened; check the page before retrying. $named still matches an element after the timeout." }
+            if detail != "" { why = "$why Playwright last saw: $detail." }
+            fail wrong("TimeoutError", why, "{\"reason\":${t3.q(why)}}")
+        }
+    }
+}
+
+/// How many elements a selector names now.
+priv fn matches(o: Op, sel: str) -> i64 needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let w = main_world(o)?
+    let chunks = run(o, w, "__t3.chunks(${t3.q(sel)})")?.get("chunks")
+    if sel.starts_with("aria-ref=f") { return if look(o, sel)? is .Some(_) { 1 } else { 0 } }
+    for i in 0..chunks.len() {
+        if i + 1 == chunks.len() { return run(o, w, "__t3.count(${chunks.item(i).json()})")?.raw.as_i64() ?? 0 }
+        let r = run(o, w, "__t3.frame(${chunks.item(i).json()})")?
+        if !r.has("id") { return 0 }
+        w = inside(o, Found { w: move w, id: r.int("id"), visible: true })? ?? return 0
+    }
+    0
+}
+
+pub fn hover(key: str, i: t3.V) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let o = op(key, "locator.hover", if i.has("timeoutMs") { i.int("timeoutMs") } else { DEFAULT_MS })?
+    let sel = selector(o.t, i)?
+    let p = target_point(mut o, sel, i)?
+    show(o, p, false)
+    if sel == "" { o.api = "mouse.move"; mouse(o, "mouseMoved", p, "none", 0)?; return }
+    o.ms = left(o).to_i64()
+    point_at(mut o, sel, .Hover)?
+}
+
+/// Finds an element and runs `code` with it, `ID` being its number.
+priv fn on(o: Op, sel: str, code: str) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let n: u64 = 0
+    loop {
+        let e = locate(o, sel, false, mut n)?
+        let got = try run(o, e.w, code.replace("ID", "${e.id}"))
+        match got { .Ok(v) => return v, .Err(bad) => { if bad.tag != "moved" { fail same(bad) } } }
+    }
+}
+
+/// Chooses options and answers `{"selected":[...]}`.
+pub fn select(key: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let ms = if i.has("timeoutMs") { i.int("timeoutMs") } else { DEFAULT_MS }
+    let o = op(key, "locator.evaluate", ms)?
+    let sel = selector(o.t, i)?
+    let options = on(o, sel, "__t3.options(ID)")?
+    if options.json() == "null" { fail wrong("TargetNotEditableError", "This element is not a <select>. Click a custom dropdown, then click its option.") }
+    let (all, plain_ones): (Vec<str>, Vec<str>) = ([], [])
+    let whole = true
+    for n in 0..i.get("values").len() {
+        let want = i.get("values").item(n).text()
+        let (by_value, label, loose) = (false, -1i64, -1i64)
+        for k in 0..options.len() {
+            let x = options.item(k)
+            if x.str("value") == want { by_value = true }
+            if label < 0 && x.str("label") == want { label = k.to_i64() }
+            if loose < 0 && x.str("label").trim() == want.trim() { loose = k.to_i64() }
+        }
+        let k = if label >= 0 { label } else { loose }
+        if by_value { all.push("{\"value\":${t3.q(want)}}"); plain_ones.push(want) } else if k >= 0 {
+            let x = options.item(k.to_u64())
+            all.push("{\"value\":${t3.q(x.str("value"))},\"label\":${t3.q(x.str("label"))}}")
+            plain_ones.push(x.str("value"))
+        } else { whole = false; plain_ones.push(want) }
+    }
+    let wanted: Vec<str> = []
+    if whole { wanted = all } else { for p in plain_ones { wanted.push("{\"valueOrLabel\":${t3.q(p)}}") } }
+    let o = op(key, "locator.selectOption", ms)?
+    let out = t3.js("{}")
+    let n: u64 = 0
+    loop {
+        let e = locate(o, sel, true, mut n)?
+        if done(try choose(mut o, e, std.text.join(wanted, ","), mut out))? { return out }
+    }
+}
+priv fn choose(mut o: Op, e: Found, wanted: str, mut out: t3.V) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let n: u64 = 0
+    loop {
+        pause(o, n)?
+        let r = run(o, e.w, "__t3.select(${e.id}, [$wanted], ${e.visible})")?
+        if r.json().starts_with("[") { out.set("selected", r); return "done" }
+        let w = word(r)
+        if !unready(mut o, w) { return w }
+        n += 1
+    }
+}
+
+pub fn drag(key: str, i: t3.V) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let o = op(key, "locator.dragTo", if i.has("timeoutMs") { i.int("timeoutMs") } else { DEFAULT_MS })?
+    let (from, to) = (selector(o.t, i, "source")?, selector(o.t, i, "target")?)
+    let start = target_point(mut o, from, i)?
+    show(o, start, false)
+    o.ms = left(o).to_i64()
+    point_at(mut o, from, .Take)?
+    try { point_at(mut o, to, .Drop(start.x, start.y))? } catch {
+        // The button is still down and must come up again.
+        t3.browser_cdp.Failed { tag, message, detail } => { let _ = try mouse(op(key, o.api, 1000)?, "mouseReleased", start, "left", 0, 1); fail t3.browser_cdp.Failed { tag, message, detail } }
+    }
+    let c: u64 = 0
+    if (try locate(o, to, false, mut c)) is .Ok(e) { if box_of(o, e)? is .Some(b) { show(o, Point { x: b[0] + b[2] / 2.0, y: b[1] + b[3] / 2.0 }, false) } }
+}
+
+priv fn drag_event(o: Op, kind: str, p: Point, data: t3.V) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let _ = t3.browser_cdp.call(o.t.str("browser"), o.t.str("session"), "Input.dispatchDragEvent", "{\"type\":\"$kind\",\"x\":${num(p.x)},\"y\":${num(p.y)},\"data\":${data.json()},\"modifiers\":0}", left(o))?
+}
+
+/// Moves with the button down; when that starts a native drag, answers with what is dragged.
+priv fn drag_move(o: Op, p: Point) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let worlds: Vec<World> = []
+    for x in frames(o)? { worlds.push(world(o, x.session, x.id)?) }
+    for w in worlds { let _ = run(o, w, "__t3.dragWatch()")? }
+    let _ = t3.browser.edit(o.key) { mut t => t.del("drag") }
+    let _ = t3.browser_cdp.call(o.t.str("browser"), o.t.str("session"), "Input.setInterceptDrags", "{\"enabled\":true}", left(o))?
+    defer t3.browser.tell(o.t, "Input.setInterceptDrags", "{\"enabled\":false}")
+    mouse(o, "mouseMoved", p, "left", 1)?
+    let began = false
+    for w in worlds { if run(o, w, "__t3.dragged()")?.raw.as_bool() ?? false { began = true } }
+    if !began { return t3.js("null") }
+    while t3.core.now_ms() < o.end {
+        let t = t3.browser.get(o.key) ?? break
+        if t.has("drag") { drag_event(o, "dragEnter", p, t.get("drag"))?; return t.get("drag") }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    fail late(o)
+}
+
+/// Gives files to a file input, or to the picker that is open.
+pub fn upload(key: str, i: t3.V) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let o = op(key, "locator.setInputFiles", if i.has("timeoutMs") { i.int("timeoutMs") } else { DEFAULT_MS })?
+    let paths: Vec<str> = []
+    for n in 0..i.get("paths").len() { paths.push(i.get("paths").item(n).text()) }
+    for p in paths { if !p.starts_with("/") { fail wrong("ExecutionError", "Upload paths must be absolute: $p") } }
+    let sel = selector(o.t, i)?
+    if sel == "" {
+        if !o.t.has("chooser") { fail wrong("ExecutionError", "No file picker is open. Click the page's upload control first, or pass the file input's locator.") }
+        if paths.len() > 1 && !o.t.bool("chooser.multiple") { fail wrong("ExecutionError", "This file picker accepts one file.") }
+        for p in paths { if !(std.sys.Fs.exists(p) ?? false) { fail plain("ENOENT: no such file or directory, stat '$p'") } }
+        if paths.len() > 0 { t3.browser.choose(o.t, paths)? }
+        t3.browser.close_chooser(key, o.t.str("chooser.id"))
+        return
+    }
+    for p in paths { if !(std.sys.Fs.exists(p) ?? false) { fail plain("ENOENT: no such file or directory, stat '$p'") } }
+    let n: u64 = 0
+    loop { let e = locate(o, sel, false, mut n)?; if done(try give(o, e, paths))? { return } }
+}
+priv fn give(o: Op, e: Found, paths: Vec<str>) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let r = run(o, e.w, "__t3.fileInput(${e.id})")?
+    if !r.has("id") { return "error:notconnected" }
+    if paths.len() > 1 && !r.bool("multiple") && !r.bool("folder") { fail plain("${o.api}: Error: Non-multiple file input can only accept single file") }
+    let list: Vec<str> = []
+    for p in paths { list.push(t3.q(p)) }
+    let input = Found { w: e.w.clone(), id: r.int("id"), visible: true }
+    let _ = on_object(o, input, "DOM.setFileInputFiles", ",\"files\":[${std.text.join(list, ",")}]")?
+    "done"
+}
+
+pub fn scroll(key: str, i: t3.V) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let (dx, dy) = (num(f(i.get("deltaX"))), num(f(i.get("deltaY"))))
+    let o = op(key, "page.evaluate", 30000)?
+    let sel = selector(o.t, i)?
+    if sel == "" { let _ = eval(o, o.t.str("session"), 0, "scrollBy($dx, $dy)")?; return }
+    o.api = "locator.evaluate"
+    let _ = on(o, sel, "__t3.el(ID).scrollBy($dx, $dy)")?
+}
+
+// ---- the keyboard
+
+priv fn keys(o: Op, list: t3.V) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    for n in 0..list.len() {
+        let _ = t3.browser_cdp.call(o.t.str("browser"), o.t.str("session"), "Input.dispatchKeyEvent", list.item(n).json(), left(o), o.key) catch {
+            t3.browser_cdp.Failed { tag, message, detail } => { if tag == "TimeoutError" { fail late(o) }; fail t3.browser_cdp.Failed { tag, message: "${o.api}: $message", detail } }
+        }
+    }
+}
+
+/// Presses a key such as `Shift+a` in whatever has the focus.
+pub fn press_combo(o: Op, combo: str) needs { t3.World } fails { t3.browser_cdp.Failed } { keys(o, run(o, main_world(o)?, "__t3.press(${t3.q(combo)})")?)? }
+
+pub fn insert(o: Op, text: str) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let _ = t3.browser_cdp.call(o.t.str("browser"), o.t.str("session"), "Input.insertText", "{\"text\":${t3.q(text)}}", left(o), o.key) catch { t3.browser_cdp.Failed { tag, message, detail } => { if tag == "TimeoutError" { fail late(o) }; fail t3.browser_cdp.Failed { tag, message, detail } } }
+}
+
+pub fn press(key: str, i: t3.V) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let o = op(key, "keyboard.press", DEFAULT_MS)?
+    let all = frames(o)?
+    if all.len() > 1 && !focused_tag(o, all[0]) { if focused_frame(o, all)? is .Some(w) { focus_chain(o, w, all)? } }
+    let combo = ""
+    for n in 0..i.get("modifiers").len() { combo = "$combo${i.get("modifiers").item(n).text()}+" }
+    let before = o.t.clone()
+    press_combo(o, "$combo${i.str("key")}")?
+    if !t3.browser.asking(key) { settle(o, before) }
+}
+
+/// Whether something in this frame has the focus. A frame that does not answer at once is not where anybody types.
+priv fn focused_tag(o: Op, x: Frame) -> bool needs { t3.World } {
+    let tag = try { let w = world(o, x.session, x.id)?; run(o, w, "__t3.active()", if left(o) < 500 { left(o) } else { 500 })?.text() } catch { t3.browser_cdp.Failed { .. } => "" }
+    tag != "" && tag != "null" && tag != "BODY" && tag != "HTML"
+}
+
+/// The innermost child frame with the focus.
+priv fn focused_frame(o: Op, all: Vec<Frame>) -> Option<World> needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let having: Vec<u64> = []
+    for n in 1..all.len() { if focused_tag(o, all[n]) { having.push(n) } }
+    for n in having {
+        let inner = true
+        for m in having { if all[m].parent == all[n].id { inner = false } }
+        if inner { return .Some(world(o, all[n].session, all[n].id)?) }
+    }
+    .None
+}
+
+/// Focuses the frames down to `w` from the outside, and gives back the focus inside it when that moved.
+priv fn focus_chain(o: Op, w: World, all: Vec<Frame>) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let _ = run(o, w, "__t3.saveFocus()")?
+    let chain: Vec<Found> = []
+    let id = w.frame.clone()
+    while id != o.t.str("target") {
+        let up = ""
+        for x in all { if x.id == id { chain.push(holder(o, x, all)?); up = x.parent.clone() } }
+        if up == "" { return }
+        id = up
+    }
+    let shifted = false
+    while (try chain.pop()) is .Ok(h) { if run(o, h.w, "__t3.focus(${h.id})")?.raw.as_bool() ?? false { shifted = true } }
+    if shifted { let _ = run(o, w, "__t3.restoreFocus()")? }
+}
+
+/// Fails unless the field still has the focus and there is time.
+priv fn ready(o: Op, e: Found, sent: u64, total: u64) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    if t3.core.now_ms() >= o.end { fail wrong("TimeoutError", progress(sent, total), "{\"timeoutMs\":${o.ms},\"reason\":${t3.q(progress(sent, total))}}") }
+    if !(run(o, e.w, "__t3.ready()")?.raw.as_bool() ?? false) { fail wrong("ExecutionError", "The target lost focus. ${progress(sent, total)}") }
+}
+priv fn progress(sent: u64, total: u64) -> str { "Sent $sent of $total UTF-16 code units. Check the field before retrying." }
+
+/// Types into a field: into the one the request names, or the one with the focus.
+pub fn type_text(key: str, i: t3.V, ms: i64) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let o = op(key, "locator.evaluateHandle", ms)?
+    let sel = selector(o.t, i)?
+    let (text, clear) = (i.str("text"), i.bool("clear"))
+    let field: Option<Found> = .None
+    let date = false
+    let all = frames(o)?
+    if sel == "" {
+        let w = main_world(o)?
+        let r = run(o, w, "__t3.target(null, false)")?
+        if !r.has("id") && all.len() > 1 { if focused_frame(o, all)? is .Some(inner) { focus_chain(o, inner, all)?; r = run(o, inner, "__t3.target(null, false)")?; w = inner } }
+        if r.has("id") { field = .Some(Found { w: move w, id: r.int("id"), visible: true }) }
+    } else {
+        let n: u64 = 0
+        loop {
+            let e = locate(o, sel, false, mut n)?
+            let got = try run(o, e.w, "__t3.target(${e.id}, $clear)")
+            match got {
+                .Ok(r) => {
+                    date = r.str("tag") == "INPUT" && " color date datetime-local month range time week ".contains(" ${r.str("type")} ")
+                    if r.has("id") { field = .Some(Found { w: e.w.clone(), id: r.int("id"), visible: e.visible }) }
+                    break
+                }
+                .Err(bad) => { if bad.tag != "moved" { fail same(bad) } }
+            }
+        }
+    }
+    let e = field ?? fail wrong("TargetNotEditableError", "The target is not an enabled text field, so no text was typed.")
+    if sel != "" && e.w.frame != o.t.str("target") { focus_chain(o, e.w, all)?; if !clear { let _ = run(o, e.w, "__t3.el(${e.id}).focus()")? } }
+    o.api = "elementHandle.fill"
+    if clear && sel != "" && date { fill(mut o, e, text)?; return }
+    let _ = run(o, e.w, "__t3.guard(${e.id}, ${left(o)})")?
+    let sent: u64 = 0
+    let total = t3.wire.units(text)
+    o.api = "keyboard.press"
+    try {
+        if clear && sel != "" { fill(mut o, e, "")? } else if clear { ready(o, e, 0, total)?; press_combo(o, "ControlOrMeta+A")?; ready(o, e, 0, total)?; press_combo(o, "Delete")? }
+        o.api = "keyboard.type"
+        let parts = run(o, e.w, "__t3.typed(${t3.q(text)})")?
+        for n in 0..parts.len() {
+            let p = parts.item(n)
+            // ponytail: asked before every character; the original asks once and then listens. The same answer, a little slower.
+            ready(o, e, sent, total)?
+            if p.has("keys") { keys(o, p.get("keys"))? } else { insert(o, p.str("text"))? }
+            sent += t3.wire.units(p.str("text"))
+        }
+    } catch {
+        t3.browser_cdp.Failed { tag, message, detail } => {
+            let _ = run(o, e.w, "__t3.unguard()", 100) catch { t3.browser_cdp.Failed { .. } => t3.js("null") }
+            if tag == "TimeoutError" || tag == "moved" {
+                if tag == "TimeoutError" { let so_far = progress(sent, total); fail wrong("TimeoutError", so_far, "{\"timeoutMs\":$ms,\"reason\":${t3.q(so_far)}}") }
+                fail plain(message)
+            }
+            fail t3.browser_cdp.Failed { tag, message, detail }
+        }
+    }
+    if t3.browser.asking(key) { return }
+    let lost = run(o, e.w, "__t3.unguard()") catch { t3.browser_cdp.Failed { .. } => t3.js("false") }
+    if lost.raw.as_bool() ?? false { fail wrong("ExecutionError", "The target lost focus. ${progress(sent, total)}") }
+}
+
+/// Sets a field's text at once.
+priv fn fill(mut o: Op, e: Found, text: str) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let n: u64 = 0
+    loop {
+        pause(o, n)?
+        let r = word(run(o, e.w, "__t3.fill(${e.id}, ${t3.q(text)}, ${e.visible})")?)
+        if r == "needsinput" { return if text == "" { press_combo(o, "Delete")? } else { insert(o, text)? } }
+        if r == "error:notconnected" { fail plain("${o.api}: Element is not attached to the DOM") }
+        if !unready(mut o, r) { return }
+        n += 1
+    }
+}
+
+// ---- evaluating and waiting
+
+priv fn ask(o: Op, code: str, wait: bool, more: str) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } { t3.browser.call(o.t, "Runtime.evaluate", "{\"expression\":${t3.q(code)},\"awaitPromise\":$wait,\"returnByValue\":true$more}", left(o))? }
+
+/// Evaluates an agent's expression in the page itself.
+pub fn evaluate(key: str, i: t3.V, ms: i64) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let o = op(key, "evaluate", ms)?
+    let code = i.str("expression")
+    let wait = !i.has("awaitPromise") || i.bool("awaitPromise")
+    let r = try {
+        let r = ask(o, code, wait, "")?
+        let bad = r.get("exceptionDetails")
+        // The console's own mode takes a top-level `await`, but only what the page's parser refused goes there.
+        if bad.str("exception.className") == "SyntaxError" && bad.has("scriptId") && !bad.has("stackTrace") && code.contains("await") { ask(o, code, wait, ",\"replMode\":true")? } else { r }
+    } catch {
+        t3.browser_cdp.Failed { tag, message, detail } => {
+            if tag != "TimeoutError" { fail t3.browser_cdp.Failed { tag, message: "cdpSession.send: $message", detail } }
+            t3.browser.tell(o.t, "Runtime.terminateExecution")
+            fail wrong("TimeoutError", "Evaluation did not finish within ${ms}ms and was stopped.")
+        }
+    }
+    if r.has("exceptionDetails") { let said = r.str("exceptionDetails.exception.description"); fail wrong("ExecutionError", if said == "" { r.str("exceptionDetails.text") } else { said }) }
+    let v = if r.get("result").defined("value") { r.get("result.value") } else if r.has("result.description") { t3.js(t3.q(r.str("result.description"))) } else { t3.js("null") }
+    let n = v.json().len
+    if n > 64000 { fail wrong("ResultTooLargeError", "Evaluation result is $n bytes; the limit is 64000.", "{\"maximumBytes\":64000}") }
+    v
+}
+
+pub fn wait_for(key: str, i: t3.V) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let ms = if i.has("timeoutMs") { i.int("timeoutMs") } else { DEFAULT_MS }
+    let o = op(key, "locator.count", ms)?
+    let sel = selector(o.t, i)?
+    let no = wrong("TimeoutError", "Waited ${ms}ms without every condition holding.")
+    loop {
+        let t = t3.browser.get(key) ?? fail plain("page.evaluate: ${t3.browser_cdp.CLOSED}")
+        let held = !i.has("urlIncludes") || t.str("url").contains(i.str("urlIncludes"))
+        if held && sel != "" { held = (matches(o, sel) catch { t3.browser_cdp.Failed { tag, message, detail } => { if tag != "moved" && tag != "TimeoutError" { fail t3.browser_cdp.Failed { tag, message, detail } }; 0i64 } }) > 0i64 }
+        if held && i.has("text") { held = (eval(o, o.t.str("session"), 0, "(document.body?.innerText ?? \"\").includes(${t3.q(i.str("text"))})") catch { t3.browser_cdp.Failed { .. } => t3.js("false") }).raw.as_bool() ?? false }
+        if held { return }
+        if t3.core.now_ms() + 100 >= o.end { std.sys.Clock.sleep(std.time.millis(left(o).to_i64())); fail no }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+// ---- snapshots
+
+priv fn changed() -> t3.browser_cdp.Failed { wrong("ExecutionError", "The page changed while capturing its snapshot. Take another snapshot.") }
+
+pub fn base36(n: i64) -> str {
+    let out = ""
+    let left = n
+    while left > 0 { let d = (left % 36).to_u64(); out = "${"0123456789abcdefghijklmnopqrstuvwxyz"[d..d + 1]}$out"; left /= 36 }
+    out
+}
+
+/// A picture of what the page shows, as base64. `quality` 0 asks for a PNG.
+pub fn picture(t: t3.V, quality: i64, ms: u64 = 3000) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let how = if quality == 0 { "{\"format\":\"png\"}" } else { "{\"format\":\"jpeg\",\"quality\":$quality}" }
+    let r = t3.browser.call(t, "Page.captureScreenshot", how, ms) catch {
+        t3.browser_cdp.Failed { tag, message, detail } => {
+            if tag == "TimeoutError" { fail wrong("ExecutionError", "The browser is not producing screenshot frames. For a desktop tab, show or restore the T3 Code window and try again.") }
+            fail t3.browser_cdp.Failed { tag, message, detail }
+        }
+    }
+    r.str("data")
+}
+
+/// Redraws a picture smaller, in a world of its own in the page: this server has no image library.
+pub fn shrink(t: t3.V, data: str, mime: str, w: i64, h: i64, quality: str, ms: u64) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let c = t3.browser.call(t, "Page.createIsolatedWorld", "{\"frameId\":\"${t.str("target")}\",\"worldName\":\"t3-preview-screenshot\"}", ms)?.int("executionContextId")
+    let q = if quality == "" { "" } else { ",{\"value\":$quality}" }
+    let r = t3.browser.call(t, "Runtime.callFunctionOn", "{\"functionDeclaration\":${t3.q(t3.browser_script.SHRINK)},\"executionContextId\":$c,\"arguments\":[{\"value\":\"$data\"},{\"value\":\"$mime\"},{\"value\":$w},{\"value\":$h}$q],\"awaitPromise\":true,\"returnByValue\":true}", ms)?
+    if r.has("exceptionDetails") { fail plain("The snapshot could not shrink its screenshot.") }
+    r.str("result.value")
+}
+
+priv fn be(b: [u8], at: u64, n: u64) -> i64 { let v: i64 = 0; for i in at..at + n { v = v * 256 + b[i].to_i64() }; v }
+pub fn png_size(data: str) -> (i64, i64) {
+    let b = std.enc.base64_decode_vec(data[0..t3.cut.at(data, if data.len < 32 { data.len / 4 * 4 } else { 32 })], .Standard) ?? []
+    if b.len() < 24 { (0, 0) } else { (be(b.view_of(), 16, 4), be(b.view_of(), 20, 4)) }
+}
+/// Width and height of a JPEG; zeros for anything else.
+pub fn jpeg_size(data: str) -> (i64, i64) {
+    let v = std.enc.base64_decode_vec(data, .Standard) ?? []
+    let b = v.view_of()
+    let i: u64 = 2
+    while i + 9 < b.len && b[i] == 0xff {
+        let m = b[i + 1]
+        if m == 0xff { i += 1; continue }
+        if m == 0xd9 || m == 0xda { break }
+        if m == 1 || (m >= 0xd0 && m <= 0xd7) { i += 2; continue }
+        if m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc { return (be(b, i + 7, 2), be(b, i + 5, 2)) }
+        i += 2 + be(b, i + 2, 2).to_u64()
+    }
+    (0, 0)
+}
+priv fn scaled(n: i64, by: f64) -> i64 { (n.to_f64() * by + 0.5).floor().to_i64() }
+
+/// One frame's accessibility tree with its frames' trees, as `{json, children}`.
+priv fn aria(o: Op, w: World) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let r = t3.js("null")
+    for wait in [0i64, 1000, 2000, 4000, 8000] {
+        if wait > 0 { if t3.core.now_ms() + wait > o.end { std.sys.Clock.sleep(std.time.millis(left(o).to_i64())); fail late(o) }; std.sys.Clock.sleep(std.time.millis(wait)) }
+        r = run(o, w, "__t3.aria({mode:'ai',boxes:true})")?
+        if r.has("json") { break }
+    }
+    if !r.has("json") { fail late(o) }
+    let parts: Vec<str> = []
+    for n in 0..r.get("refs").len() {
+        let ref = r.get("refs").item(n).text()
+        let sub = try {
+            let e = run(o, w, "__t3.find(${t3.q("aria-ref=$ref")})")?
+            match inside(o, Found { w: w.clone(), id: e.int("id"), visible: true })? { .Some(c) => aria(o, c)?, .None => "" }
+        } catch { t3.browser_cdp.Failed { .. } => "" }
+        if sub != "" { parts.push("${t3.q(ref)}:$sub") }
+    }
+    "{\"json\":${r.get("json").json()},\"children\":{${std.text.join(parts, ",")}}}"
+}
+
+/// The hidden values in every frame, one JSON list each; "" for a frame that did not answer in a second.
+priv fn hidden(o: Op, all: Vec<Frame>) -> Vec<str> needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let now = frames(o)?
+    if now.len() != all.len() { fail changed() }
+    for n in 0..now.len() { if now[n].id != all[n].id { fail changed() } }
+    let out: Vec<str> = []
+    for x in all {
+        let own = x.session == o.t.str("session")
+        out.push(try { let w = world(o, x.session, x.id)?; run(o, w, "__t3.dotted()", if own { 0 } else { 1000 })?.json() } catch { t3.browser_cdp.Failed { tag, .. } => { if own { if tag == "TimeoutError" { fail late(o) }; fail changed() }; "" } })
+    }
+    out
+}
+
+/// One try at a snapshot. `stage` is kept for the timeout's message. `pixels` false asks only for the picture's size.
+priv fn capture(o: Op, pixels: bool, full: bool, mut stage: str) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let (w, _) = t3.browser.layout(o.t)
+    let _ = t3.memory.Memory.claim("browser:namespace", std.bytes.of_str(t3.core.uuid()[0..8]))
+    let space = std.text.from_utf8_lossy((t3.memory.Memory.get("browser:namespace") ?? std.bytes.Bytes.new()).view_of())
+    let gen = "$space-${base36(t3.memory.Memory.add("browser:snapshots", 1))}"
+    let at: i64 = 0
+    let _ = t3.browser.edit(o.key) { mut t => at = t.int("refs") + 1; t.seti("refs", at) }
+    stage = "frames"
+    let all = frames(o)?
+    let before = hidden(o, all)?
+    stage = "page state"
+    let page = eval(o, o.t.str("session"), 0, "({url: location.href, title: document.title, loading: document.readyState !== \"complete\", visibleText: document.body?.innerText || \"\"})")?
+    stage = "screenshot"
+    let data = picture(o.t, if pixels { 0 } else { 10 })?
+    let whole = ""
+    let (pw, ph) = if pixels { png_size(data) } else { jpeg_size(data) }
+    // The app draws at its screen's scale, this server at twice.
+    let scale = SHOT_WIDTH / (if o.t.bool("desktop") { pw.to_f64() } else { w.to_f64() * 2.0 })
+    if scale > 1.0 { scale = 1.0 }
+    if pixels && scale < 1.0 {
+        let small = shrink(o.t, data, "image/png", scaled(pw, scale), scaled(ph, scale), "", left(o))?
+        if full { whole = data }
+        data = small
+    }
+    stage = "accessibility tree"
+    let o2 = Op { key: o.key.clone(), t: o.t.clone(), end: o.end - 2000, ms: o.ms, api: "page.ariaSnapshot", saw: "" }
+    let top = main_world(o)?
+    let tree = run(o, top, "__t3.yaml(${aria(o2, top)?})")?.text()
+    stage = "frames"
+    let after = hidden(o, all)?
+    let values: Vec<str> = []
+    for n in 0..all.len() {
+        if after[n] != "" && after[n] != before[n] { fail changed() }
+        // A frame that did not answer could show a password; it only matters when the tree shows the frame.
+        if after[n] == "" {
+            let seqs = (t3.browser.get(o.key) ?? fail changed()).get("seqs")
+            if tree.contains("[ref=f${seqs.int(all[n].id)}e") && seqs.has(all[n].id) { fail wrong("TimeoutError", "A frame on the page didn't answer within 1000ms, so its content couldn't be checked for hidden values. Try the snapshot again.", "{\"timeoutMs\":1000,\"pendingStages\":[\"frames\"]}") }
+        } else if after[n] != "[]" { values.push(after[n].clone()) }
+    }
+    let done = run(o, top, "__t3.finish(${t3.q(tree)}, ${t3.q(page.str("visibleText"))}, [${std.text.join(values, ",")}].flat(), $TEXT_LIMIT, ${t3.q(gen)})")?
+    let good = false
+    let list: Vec<str> = []
+    for n in 0..done.get("refs").len() { list.push(done.get("refs").item(n).text()) }
+    let _ = t3.browser.edit(o.key) { mut t => if t.int("refs") == at { good = true; t.sets("refgen", gen); t.seti("refat", at); t.sets("reflist", " ${std.text.join(list, " ")} ") } }
+    if !good { fail changed() }
+    let out = t3.js("{}")
+    out.sets("url", t3.browser.bare(page.str("url")))
+    out.sets("title", page.str("title"))
+    out.setb("loading", page.bool("loading"))
+    out.sets("visibleText", done.str("visibleText"))
+    out.sets("accessibilityTree", done.str("accessibilityTree"))
+    let t = t3.browser.get(o.key) ?? fail changed()
+    out.set("consoleEntries", t3.browser.logged(t, "c"))
+    out.set("networkEntries", t3.browser.logged(t, "n"))
+    out.set("actionTimeline", t.get("actions"))
+    if pixels {
+        let (w, h) = png_size(data)
+        out.set("screenshot", t3.js("{\"mimeType\":\"image/png\",\"data\":\"$data\",\"width\":$w,\"height\":$h}"))
+        if whole != "" { out.set("fullScreenshot", t3.js("{\"data\":\"$whole\",\"width\":$pw,\"height\":$ph}")) }
+    } else { out.set("screenshot", t3.js("{\"width\":${scaled(pw, scale)},\"height\":${scaled(ph, scale)}}")) }
+    out
+}
+
+priv fn ended(stage: str) -> t3.browser_cdp.Failed { wrong("TimeoutError", "Snapshot capture timed out after ${SNAPSHOT_MS}ms. Try the snapshot again.", "{\"timeoutMs\":$SNAPSHOT_MS,\"pendingStages\":[\"$stage\"]}") }
+
+pub fn snapshot(key: str, pixels: bool, full: bool) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let o = op(key, "snapshot", SNAPSHOT_MS)?
+    let stage = "metrics"
+    let turn = t3.memory.Memory.add("browser:turns:$key", 1)
+    t3.browser_stream.hold(key, true)
+    t3.browser_record.pause(key, true)
+    defer { t3.browser_record.pause(key, false); t3.browser_stream.hold(key, false) }
+    capture(o, pixels, full, mut stage) catch {
+        t3.browser_cdp.Failed { tag, message, detail } => {
+            if t3.core.now_ms() >= o.end { fail ended(stage) }
+            if t3.memory.Memory.add("browser:turns:$key", 0) != turn || message.contains("A password field holds a value too long") { fail t3.browser_cdp.Failed { tag, message, detail } }
+            // One more try, while nobody else took a snapshot whose refs this one would end.
+            capture(o, pixels, full, mut stage) catch { t3.browser_cdp.Failed { tag, message, detail } => { if tag == "TimeoutError" || t3.core.now_ms() >= o.end { fail ended(stage) }; fail t3.browser_cdp.Failed { tag, message, detail } } }
+        }
+    }
+}
+
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } { t3.browser_record.background(kind, arg) }
+
+test "a picture's size is read from its header, and a cut one has none" {
+    let b: [u8] = b"\xff\xd8\xff\xe0\x00\x04ab\xff\xc0\x00\x0b\x08\x01\x2c\x02\x58\x01\x00\x00\x00"
+    let (w, h) = jpeg_size(std.enc.base64_str(b, .Standard))
+    assert w == 600 && h == 300
+    let (none, _) = jpeg_size(std.enc.base64_str(b[0..12], .Standard))
+    assert none == 0
+}

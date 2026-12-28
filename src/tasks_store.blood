@@ -1,0 +1,399 @@
+/// Stored scheduled tasks: reading, saving, switching and removing them, and telling clients.
+namespace t3.tasks_store
+
+/// The original's `ScheduledTaskError`.
+pub struct Failed {
+    message: str,
+    task: str = "",
+}
+
+const SIGNATURE: str = "header:n,encoding:'hex|'base64,prefix:s"
+const FILTER: str = "(path:n,op:'equals|'notEquals|'startsWith,value:s)|(path:n,op:'in,value:[s])|(path:n,op:'exists)"
+const TIMED: str = "(type:'fixed_time,timeOfDay:n,weekdays?:[#0..6])|(type:'once,runAt:n)"
+const DEDUPE: str = "(replayKey?:s,coalesceKey?:s,coalesceWindowSeconds?:#10..3600)"
+const HOOK: str = "maxDeliveryAgeMinutes?:#1..1440|null,dedupe?:$DEDUPE,filters?:[$FILTER]<16"
+const SCHEDULE: str = "(type:'interval,everyMs:#1..)|$TIMED|(type:'webhook,signature:($SIGNATURE)|null,$HOOK)"
+const SCHEDULE_IN: str = "(type:'interval,everyMs:#60000..)|$TIMED|(type:'webhook,signature?:($SIGNATURE,secret?:n,secretRef?:n)|null,$HOOK)"
+const WORKSPACE: str = "(type:'root,branch?:n)|(type:'existing_worktree,worktreePath:n,branch?:n)|(type:'worktree,baseRef:n,branch?:n,startFromOrigin?:bool,repositories?:[(path:n)]<128,discoveredOptional?:bool)"
+const ACTOR: str = "'user|'agent|'system"
+const SOURCE: str = "'web|'mobile|'mcp|'provider|'server"
+const THREADS: str = "'new_thread|'continue|'fresh_session"
+const TASK: str = "(id:n,title:n,prompt:n,enabled:bool,schedule:$SCHEDULE,projectId:n,threadId:n|null,threadMode?:$THREADS,sendMode:'queue|'auto,workspaceStrategy:$WORKSPACE,modelSelection:model,runtimeMode:runtime,interactionMode:'default|'plan,createdBy:$ACTOR,creationSource:$SOURCE,createdAt:n,updatedAt:n,nextRunAt:n|null,lastRunAt:n|null,lastRunStatus:'never|'running|'succeeded|'failed,lastRunError:s|null,lastRunQueued?:bool,lastRunInProgress?:bool,runCount:#0..,gateScript?:n,webhook?:any,blockedByPolicy?:s)"
+const UPSERT: str = "(id?:n,requireExisting?:bool,commandId?:n,title:n,prompt:n,enabled:bool,schedule:$SCHEDULE_IN,projectId:n,threadId?:n|null,unbindThread?:bool,threadMode?:$THREADS,sendMode?:'queue|'auto,workspaceStrategy:$WORKSPACE,modelSelection:model,runtimeMode:runtime,interactionMode:'default|'plan,gateScript?:n|null,createdBy?:$ACTOR,creationSource?:$SOURCE)"
+
+/// A stored row as JSON; the fields starting with `_` are for this server only.
+const ROW: str = """
+    select json_object('id', task_id, 'title', title, 'prompt', prompt, 'enabled', json(iif(enabled = 1, 'true', 'false')), 'schedule', json(iif(json_valid(schedule_json), schedule_json, 'null')),
+      'projectId', project_id, 'threadId', thread_id, 'threadMode', thread_mode, 'sendMode', send_mode, 'workspaceStrategy', json(iif(json_valid(workspace_strategy_json), workspace_strategy_json, 'null')),
+      'modelSelection', json(iif(json_valid(model_selection_json), model_selection_json, 'null')), 'runtimeMode', runtime_mode, 'interactionMode', interaction_mode, 'createdBy', created_by,
+      'creationSource', creation_source, 'createdAt', created_at, 'updatedAt', updated_at, 'nextRunAt', next_run_at, 'lastRunAt', last_run_at, 'lastRunStatus', last_run_status,
+      'lastRunError', last_run_error, 'runCount', run_count, '_queued', last_run_queued, '_pending', pending_outcome_message_id, '_thread', pending_outcome_thread_id, '_gate', gate_script,
+      '_token', webhook_token, '_secret', webhook_secret, '_delivery', last_run_webhook_delivery_id)
+    from scheduled_tasks
+    """
+
+pub fn rows_sql() -> str { ROW }
+
+/// Where webhooks reach this machine through T3 Connect: `<relay>/v1/hooks/<endpoint key>`, "" without one.
+pub fn relay_base() -> str needs { t3.World } {
+    let url = t3.instances.secret("cloud-relay-url")
+    let name = t3.js(t3.instances.secret("cloud-endpoint-runtime-config")).str("tunnelName")
+    let key = if name.contains("-") { name[t3.cut.at(name, (name.rfind("-") ?? 0) + 1)..name.len].clone() } else { name.clone() }
+    if url.len == 0 || key.len != 16 || !std.enc.is_lower_hex(key) { return "" }
+    while url.ends_with("/") { url = url[0..t3.cut.at(url, t3.cut.less(url.len, 1))].clone() }
+    "$url/v1/hooks/$key"
+}
+
+/// A row as clients read it; `None` when it cannot be read.
+pub fn task(r: t3.V, relay: str) -> Option<t3.V> needs { t3.World } {
+    let v = r.clone()
+    for k in ["_queued", "_pending", "_thread", "_gate", "_token", "_secret", "_delivery"] { v.del(k) }
+    if r.int("_queued") == 1 { v.setb("lastRunQueued", true) }
+    if r.has("_pending") { v.setb("lastRunInProgress", true) }
+    if r.has("_gate") { v.set("gateScript", r.get("_gate")) }
+    if r.str("schedule.type") == "webhook" {
+        if r.has("_token") {
+            let tail = "${t3.ids.enc(r.str("id"))}/${r.str("_token")}"
+            let w = t3.js("{}")
+            w.sets("path", "/api/hooks/$tail")
+            w.setq("url", if relay.len > 0 { "$relay/$tail" } else { "" })
+            w.setb("hasSecret", r.has("_secret"))
+            v.set("webhook", w)
+        }
+        let why = (t3.policy.denial("webhookTasks") ?? "")
+        if why.len > 0 { v.sets("blockedByPolicy", why) }
+    }
+    let out: Option<std.json.Value> = try t3.shape.decode(TASK, v.raw)
+    let t = t3.V { raw: out? }
+    if readable(t.get("schedule"), true) { .Some(t) } else { .None }
+}
+
+/// The checks on a schedule that its type cannot say. Tasks saved long ago may have looser filter paths.
+priv fn readable(s: t3.V, stored: bool) -> bool {
+    match s.str("type") {
+        "fixed_time" => t3.tasks_schedule.time_of_day(s.str("timeOfDay")) is .Some(_)
+        "once" => { let at = t3.tasks_schedule.parse(s.str("runAt")) ?? return false; !s.str("runAt").starts_with("+") && !s.str("runAt").starts_with("-") && at >= -62167219200000 && at < 253402300800000 }
+        "webhook" => {
+            for k in ["dedupe.replayKey", "dedupe.coalesceKey"] { if s.has(k) && !t3.tasks_template.dedupes(s.str(k)) { return false } }
+            let list = s.get("filters")
+            for i in 0..list.len() {
+                let f = list.item(i)
+                if !t3.tasks_template.filter_path(f.str("path"), stored) { return false }
+                if f.str("op") == "in" {
+                    let values = f.get("value")
+                    if values.len() == 0 { return false }
+                    for k in 0..values.len() { let x = values.item(k).text(); if x.len == 0 || x.contains(",") || t3.shape.trim(x).len < x.len { return false } }
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+/// The stored row of a task, `null` when there is none.
+pub fn row(db: t3.sqlite.Db, id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.js(t3.store.text(db, "$ROW where task_id = ?", [.Text(id.clone())])? ?? "null")
+}
+/// A task as clients read it, `null` when there is none.
+pub fn find(db: t3.sqlite.Db, id: str, relay: str) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let r = row(db, id)?
+    if r.is_null() { return r }
+    task(r, relay) ?? fail Failed { message: "Could not decode schedule task row.", task: id.clone() }
+}
+pub fn load(id: str) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let t = find(t3.store.Store.reader(), id, relay_base())?
+    if t.is_null() { fail Failed { message: "Schedule task not found.", task: id.clone() } }
+    t
+}
+
+/// Every task, newest first, and this machine's time zone. Someone who may only read gets no webhook addresses.
+pub fn list(hooks: bool = true) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let relay = relay_base()
+    let out = t3.js("[]")
+    for r in t3.orch.rows("$ROW order by created_at desc, task_id asc", [])? {
+        let t = task(r, relay) ?? fail Failed { message: "Could not list schedule tasks." }
+        if !hooks { t.del("webhook") }
+        out.push(t)
+    }
+    let v = t3.js("{}")
+    v.set("tasks", out)
+    v.sets("timeZone", zone())
+    v
+}
+
+/// Zones the original names by their older names, as its JavaScript engine does.
+const OLDER: str = " Africa/Asmara=Africa/Asmera America/Argentina/Buenos_Aires=America/Buenos_Aires America/Argentina/Catamarca=America/Catamarca America/Argentina/Cordoba=America/Cordoba America/Argentina/Jujuy=America/Jujuy America/Argentina/Mendoza=America/Mendoza America/Atikokan=America/Coral_Harbour America/Indiana/Indianapolis=America/Indianapolis America/Kentucky/Louisville=America/Louisville America/Nuuk=America/Godthab Asia/Ho_Chi_Minh=Asia/Saigon Asia/Kathmandu=Asia/Katmandu Asia/Kolkata=Asia/Calcutta Asia/Yangon=Asia/Rangoon Atlantic/Faroe=Atlantic/Faeroe Europe/Kyiv=Europe/Kiev Pacific/Chuuk=Pacific/Truk Pacific/Kanton=Pacific/Enderbury Pacific/Pohnpei=Pacific/Ponape Etc/GMT=UTC Etc/UCT=UTC Etc/UTC=UTC GMT=UTC UCT=UTC "
+/// The IANA name of this machine's time zone.
+pub fn zone() -> str needs { t3.World } {
+    let named = t3.core.env("TZ") ?? ""
+    if named.starts_with(":") { named = named[t3.cut.at(named, 1)..named.len].clone() }
+    if named.len == 0 { named = (try std.sys.Fs.read_link("/etc/localtime")).ok() ?? "" }
+    if named.contains("zoneinfo/") { named = named[t3.cut.at(named, (named.find("zoneinfo/") ?? 0) + 9)..named.len].clone() }
+    if named.len == 0 { return "UTC" }
+    if OLDER.contains(" $named=") { let rest = OLDER[t3.cut.at(OLDER, (OLDER.find(" $named=") ?? 0) + named.len + 2)..OLDER.len]; return rest[0..t3.cut.at(rest, rest.find(" ") ?? 0)].clone() }
+    named
+}
+
+/// Sends every client the new list. Changes that arrive meanwhile are sent together afterwards.
+pub fn changed() needs { t3.World } {
+    let _ = t3.memory.Memory.add("tasks:version", 1)
+    while true {
+        let n = t3.memory.Memory.add("tasks:version", 0)
+        if !t3.memory.Memory.claim("tasks:telling", []) { return }
+        for hooks in [true, false] {
+            let topic = topic(hooks)
+            if t3.hub.Hub.subs(topic).len() == 0 { continue }
+            let v: Option<t3.V> = try list(hooks)
+            if v is .Some(x) { t3.hub.Hub.publish(topic, n, x.bytes().view_of()); continue }
+            // A list that cannot be read ends every stream, which says why.
+            for s in t3.hub.Hub.subs(topic) { if t3.hub.Hub.unsubscribe(s.slot, s.rid) { t3.rpc.answer(s.slot, s.rid, failure(Failed { message: "Could not list schedule tasks." })) } }
+        }
+        let _ = t3.memory.Memory.remove("tasks:telling")
+        if t3.memory.Memory.add("tasks:version", 0) == n { return }
+    }
+}
+priv fn topic(hooks: bool) -> str { if hooks { "tasks:full" } else { "tasks:read" } }
+
+pub fn subscribe(c: t3.rpc.Call) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let hooks = c.session.scopes.contains("\"orchestration:operate\"")
+    t3.hub.Hub.hold(c.slot, c.rid, topic(hooks))
+    let n = t3.memory.Memory.add("tasks:version", 0)
+    let first = list(hooks) catch { _ => { let _ = t3.hub.Hub.unsubscribe(c.slot, c.rid); return failure(Failed { message: "Could not list schedule tasks." }) } }
+    t3.hub.Hub.release(c.slot, c.rid, first.bytes().view_of(), n)
+    .Stream
+}
+
+pub fn failure(e: Failed) -> t3.rpc.Reply {
+    let v = t3.js(r#"{"_tag":"ScheduledTaskError"}"#)
+    v.sets("message", e.message)
+    if e.task.len > 0 { v.sets("taskId", e.task) }
+    .Fail(v.bytes())
+}
+
+/// Reads a save request; `None` when it is not one.
+pub fn request(v: t3.V) -> Option<t3.V> {
+    let out: Option<std.json.Value> = try t3.shape.decode(UPSERT, v.raw)
+    let t = t3.V { raw: out? }
+    if readable(t.get("schedule"), false) { .Some(t) } else { .None }
+}
+
+/// Where runs go; rows from before the setting keep to their thread when they have one.
+pub fn thread_mode(t: t3.V) -> str { if t.has("threadMode") { t.str("threadMode") } else if t.has("threadId") { "continue" } else { "new_thread" } }
+/// How a run is sent: only a continuing conversation has a turn to join.
+pub fn send_mode(t: t3.V) -> str { if thread_mode(t) == "continue" { t.str("sendMode") } else { "queue" } }
+
+/// The workspace a project can really give: scratch, and a folder that is no repository, hold no worktree.
+pub fn workspace(project: str, s: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    if s.str("type") != "worktree" { return s.clone() }
+    let root = t3.projects.root(project)?
+    if t3.projects.is_scratch(project)? || (s.get("repositories").len() == 0 && root.len > 0 && !((try t3.checkpoints.is_repository(root)).ok() ?? true)) { return t3.js(r#"{"type":"root"}"#) }
+    s.clone()
+}
+
+priv fn destination(thread: str, project: str, task: str) needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let t = t3.orch.thread(thread)?
+    if t.is_null() || t.has("deletedAt") { fail Failed { message: "That thread no longer exists.", task: task.clone() } }
+    if t.has("archivedAt") { fail Failed { message: "That thread is archived. Unarchive it or pick another destination.", task: task.clone() } }
+    if t.str("projectId") != project { fail Failed { message: "That thread belongs to a different project.", task: task.clone() } }
+}
+
+/// An enabled one-time task in the past would never run.
+priv fn future(enabled: bool, schedule: t3.V, now: i64, task: str) needs { t3.World } fails { Failed } {
+    if enabled && schedule.str("type") == "once" && t3.tasks_schedule.next(schedule, now) is .None { fail Failed { message: "The run time has passed. Pick a time in the future.", task: task.clone() } }
+}
+
+pub fn token() -> str needs { t3.World } fails { Failed } {
+    std.enc.base64_str((try std.sys.Random.bytes(32)).ok() ?? fail Failed { message: "Could not generate webhook token." }, .UrlNoPad)
+}
+
+fn text_or(v: t3.V, key: str) -> t3.sqlite.Val { if v.has(key) { .Text(v.str(key)) } else { .Null } }
+
+/// Creates a task, or saves over the one with its id. `input` is what `request` read.
+pub fn upsert(input: t3.V) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let i = input.clone()
+    let hook = i.str("schedule.type") == "webhook"
+    let blocked = if hook { (t3.policy.denial("webhookTasks") ?? "") } else { "" }
+    if i.bool("enabled") && blocked.len > 0 { fail Failed { message: blocked, task: i.str("id") } }
+    let id = if i.has("id") { i.str("id") } else { "scheduled-task:${if i.has("commandId") { i.str("commandId") } else { t3.core.uuid() }}" }
+    let initial = find(t3.store.Store.reader(), id, "")?
+    // A destination nobody changed is not checked again: its thread may be archived by now.
+    if i.has("threadId") && i.str("threadId") == initial.str("threadId") { i.setn("threadId") }
+    if i.has("threadId") && i.str("threadMode") != "new_thread" { destination(i.str("threadId"), i.str("projectId"), id)? }
+    i.set("workspaceStrategy", workspace(i.str("projectId"), i.get("workspaceStrategy"))?)
+    let relay = relay_base()
+    // Taken before the write lock: a card's value is spent by this save, and a repeat keeps what the first one stored.
+    let ref = i.str("schedule.signature.secretRef")
+    // What `save` would refuse anyway must not spend it.
+    if ref.len > 0 && i.bool("requireExisting") && initial.is_null() { fail Failed { message: "Schedule task not found.", task: id } }
+    if ref.len > 0 && i.bool("enabled") && !i.has("threadId") && !initial.has("threadId") { let why = (t3.policy.mode_denial(i.str("runtimeMode")) ?? ""); if why.len > 0 { fail Failed { message: why, task: id } } }
+    let given: Option<str> = .None
+    let refused = ""
+    if ref.len > 0 { match (try t3.secret_cards.consume(ref, i.str("projectId"))) { .Ok(s) => { given = .Some(s) }, .Err(why) => { refused = why.message() } } } else if i.has("schedule.signature.secret") { given = .Some(i.str("schedule.signature.secret")) }
+    let fresh = token()?
+    let saved = t3.store.tx { db => save(db, id, i, initial, relay, blocked, fresh, given, refused)? }?
+    changed()
+    saved
+}
+
+priv fn save(db: t3.sqlite.Db, id: str, i: t3.V, initial: t3.V, relay: str, blocked: str, fresh: str, given: Option<str>, refused: str) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let ms = t3.core.now_ms()
+    let now = t3.core.iso(ms)
+    let stored = row(db, id)?
+    let old = find(db, id, relay)?
+    if i.bool("requireExisting") && old.is_null() { fail Failed { message: "Schedule task not found.", task: id.clone() } }
+    // A switch flipped since the form was opened wins over an edit of something else.
+    let enabled = if !initial.is_null() && !old.is_null() && initial.bool("enabled") == i.bool("enabled") { old.bool("enabled") } else { i.bool("enabled") }
+    let hook = i.str("schedule.type") == "webhook"
+    if enabled && blocked.len > 0 { fail Failed { message: blocked.clone(), task: id.clone() } }
+    let before = if old.is_null() { initial.clone() } else { old.clone() }
+    let mode = i.str("threadMode")
+    if mode.len == 0 {
+        mode = if before.is_null() { "new_thread" } else { thread_mode(before) }
+        if mode == "new_thread" && i.has("threadId") { mode = "continue" }
+    }
+    let thread = if i.has("threadId") { i.str("threadId") } else if i.bool("unbindThread") { "" } else { old.str("threadId") }
+    // A thread belongs to its project, so moving the task leaves it behind.
+    let left = !old.is_null() && old.str("projectId") != i.str("projectId") && thread == old.str("threadId")
+    if mode == "new_thread" || left { thread = "" }
+    if enabled && thread.len == 0 { let why = (t3.policy.mode_denial(i.str("runtimeMode")) ?? ""); if why.len > 0 { fail Failed { message: why, task: id.clone() } } }
+    let s = schedule(i.get("schedule"), old.get("schedule"))
+    let kept = !old.is_null() && old.bool("enabled") == enabled && t3.tasks_schedule.same(old.get("schedule"), s)
+    if !kept { future(enabled, s, ms, id)? }
+    let secret = ""
+    let turned = true
+    if hook {
+        let had = stored.str("_secret")
+        let signed = i.has("schedule.signature")
+        if refused.len > 0 && !(i.has("commandId") && stored.has("_secret")) { fail Failed { message: refused.clone(), task: id.clone() } }
+        secret = if signed { given ?? had } else { "" }
+        turned = !signed || given is .Some(_) || old.is_null()
+        if signed && secret.len == 0 { fail Failed { message: "A webhook signature check needs a signing secret.", task: id.clone() } }
+    }
+    let gate = if i.defined("gateScript") { i.str("gateScript") } else { old.str("gateScript") }
+    let timed = t3.js("{}")
+    timed.setb("enabled", enabled)
+    timed.set("schedule", s)
+    let next = if kept { old.str("nextRunAt") } else { t3.tasks_schedule.next_run(timed, ms) }
+    let unbound = if thread.len == 0 && i.bool("unbindThread") { old.str("threadId") } else { "" }
+    let args: [t3.sqlite.Val] = [
+        .Text(id.clone()), .Text(i.str("title")), .Text(i.str("prompt")), .Int(if enabled { 1 } else { 0 }), .Text(s.json()), .Text(i.str("projectId")), optional(thread), .Text(mode.clone()),
+        .Text(if i.has("sendMode") { i.str("sendMode") } else if old.is_null() { "queue" } else { old.str("sendMode") }), .Text(i.get("workspaceStrategy").json()), .Text(i.get("modelSelection").json()),
+        .Text(i.str("runtimeMode")), .Text(i.str("interactionMode")), .Text(if !before.is_null() { before.str("createdBy") } else if i.has("createdBy") { i.str("createdBy") } else { "user" }),
+        .Text(if i.has("creationSource") { i.str("creationSource") } else { "web" }), .Text(if old.is_null() { now.clone() } else { old.str("createdAt") }), .Text(now.clone()), optional(next),
+        optional(old.str("lastRunAt")), .Text(if old.is_null() { "never" } else { old.str("lastRunStatus") }), text_or(old, "lastRunError"), .Int(old.int("runCount")), optional(gate),
+        if hook { .Text(if stored.has("_token") { stored.str("_token") } else { fresh }) } else { .Null }, optional(secret),
+        .Int(if kept { 1 } else { 0 }), if kept { .Text(old.get("schedule").json()) } else { .Null }, optional(unbound), text_or(i, "sendMode"), .Int(if turned { 1 } else { 0 }),
+    ]
+    let _ = db.exec("""
+        insert into scheduled_tasks (task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode, send_mode, workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
+          created_by, creation_source, created_at, updated_at, next_run_at, last_run_at, last_run_status, last_run_error, run_count, gate_script, webhook_token, webhook_secret)
+        values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+        on conflict (task_id) do update set title = excluded.title, prompt = excluded.prompt, enabled = excluded.enabled, schedule_json = excluded.schedule_json, project_id = excluded.project_id,
+          thread_id = case when excluded.thread_mode = 'new_thread' then null when excluded.project_id != scheduled_tasks.project_id then excluded.thread_id
+            else coalesce(excluded.thread_id, nullif(scheduled_tasks.thread_id, ?28)) end,
+          thread_mode = excluded.thread_mode, send_mode = coalesce(?29, scheduled_tasks.send_mode), workspace_strategy_json = excluded.workspace_strategy_json, model_selection_json = excluded.model_selection_json,
+          runtime_mode = excluded.runtime_mode, interaction_mode = excluded.interaction_mode, gate_script = excluded.gate_script, updated_at = excluded.updated_at,
+          next_run_at = case when ?26 = 1 and scheduled_tasks.schedule_json in (excluded.schedule_json, ?27) and scheduled_tasks.enabled = excluded.enabled then scheduled_tasks.next_run_at else excluded.next_run_at end,
+          webhook_token = case when excluded.webhook_token is null then null else coalesce(scheduled_tasks.webhook_token, excluded.webhook_token) end,
+          webhook_secret = case when ?30 = 1 then excluded.webhook_secret else scheduled_tasks.webhook_secret end
+        """, args)?
+    find(db, id, relay)?
+}
+fn optional(s: str) -> t3.sqlite.Val { if s.len == 0 { .Null } else { .Text(s.clone()) } }
+
+/// The schedule to store: what the request leaves out of a webhook's stays as it was.
+priv fn schedule(s: t3.V, old: t3.V) -> t3.V {
+    let v = t3.js("{}")
+    match s.str("type") {
+        "webhook" => {
+            v.sets("type", "webhook")
+            v.setn("signature")
+            if s.has("signature") {
+                let g = t3.js("{}")
+                g.sets("header", std.text.lower(s.str("signature.header")))
+                g.set("encoding", s.get("signature.encoding"))
+                g.set("prefix", s.get("signature.prefix"))
+                v.set("signature", g)
+            }
+            v.set("maxDeliveryAgeMinutes", s.get("maxDeliveryAgeMinutes"))
+            let hook = old.str("type") == "webhook"
+            if s.defined("dedupe") { v.set("dedupe", s.get("dedupe")) } else if hook && old.defined("dedupe") { v.set("dedupe", old.get("dedupe")) }
+            let filters = if s.defined("filters") { s.get("filters") } else if hook { old.get("filters") } else { t3.js_null() }
+            if filters.len() > 0 { v.set("filters", filters) }
+            v
+        }
+        "once" => {
+            v.sets("type", "once")
+            v.sets("runAt", t3.tasks_schedule.iso(t3.tasks_schedule.parse(s.str("runAt")) ?? 0))
+            v
+        }
+        _ => s.clone()
+    }
+}
+
+pub fn set_enabled(id: str, on: bool) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let relay = relay_base()
+    let old = find(t3.store.Store.reader(), id, relay)?
+    if !old.is_null() && old.bool("enabled") == on { return old }
+    let v = t3.store.tx { db =>
+        let t = find(db, id, relay)?
+        if t.is_null() { fail Failed { message: "Schedule task not found.", task: id.clone() } }
+        if t.bool("enabled") != on {
+            let why = if !on { "" } else if t.str("schedule.type") == "webhook" { (t3.policy.denial("webhookTasks") ?? "") } else { "" }
+            if on && why.len == 0 && !t.has("threadId") { why = (t3.policy.mode_denial(t.str("runtimeMode")) ?? "") }
+            if why.len > 0 { fail Failed { message: why, task: id.clone() } }
+            let ms = t3.core.now_ms()
+            future(on, t.get("schedule"), ms, id)?
+            t.setb("enabled", on)
+            t.setq("nextRunAt", t3.tasks_schedule.next_run(t, ms))
+            t.sets("updatedAt", t3.core.iso(ms))
+            let _ = db.exec("update scheduled_tasks set enabled = ?, next_run_at = ?, updated_at = ? where task_id = ?", [.Int(if on { 1 } else { 0 }), optional(t.str("nextRunAt")), .Text(t.str("updatedAt")), .Text(id.clone())])?
+        }
+        t
+    }?
+    changed()
+    v
+}
+
+pub fn remove(id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let one: [t3.sqlite.Val] = [.Text(id.clone())]
+    let _: i64 = t3.store.tx { db =>
+        let _ = db.exec("delete from scheduled_task_webhook_deliveries where task_id = ?", one)?
+        let _ = db.exec("delete from scheduled_tasks where task_id = ?", one)?
+        0
+    }?
+    t3.tasks_hooks.forget(id)
+    changed()
+}
+
+/// Removes the tasks bound to a thread that is gone.
+pub fn remove_for(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let one: [t3.sqlite.Val] = [.Text(thread.clone())]
+    let gone = t3.store.tx { db =>
+        let list = t3.js(t3.store.text(db, "select json_group_array(task_id) from scheduled_tasks where thread_id = ?", one)? ?? "[]")
+        let _ = db.exec("delete from scheduled_task_webhook_deliveries where task_id in (select task_id from scheduled_tasks where thread_id = ?)", one)?
+        let _ = db.exec("delete from scheduled_tasks where thread_id = ?", one)?
+        list
+    }?
+    for i in 0..gone.len() { t3.tasks_hooks.forget(gone.item(i).text()) }
+    if gone.len() > 0 { changed() }
+}
+
+/// Threads moved to another project take their tasks along.
+pub fn move_threads(threads: Vec<str>, project: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let ids = t3.js("[]")
+    for t in threads { ids.push(t3.js_str(t)) }
+    let n = t3.store.tx { db => db.exec("update scheduled_tasks set project_id = ?1 where project_id != ?1 and thread_id in (select value from json_each(?2))", [.Text(project.clone()), .Text(ids.json())])? }?
+    if n > 0 { changed() }
+}
+
+pub fn rotate(id: str) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let t = load(id)?
+    if t.str("schedule.type") != "webhook" { fail Failed { message: "Only webhook tasks have a URL token.", task: id.clone() } }
+    let new = token()?
+    let n = t3.store.tx { db => db.exec("update scheduled_tasks set webhook_token = ?, updated_at = ? where task_id = ? and created_at = ?", [.Text(new.clone()), .Text(t3.core.now_iso()), .Text(id.clone()), .Text(t.str("createdAt"))])? }?
+    if n == 0 { fail Failed { message: "Schedule task was deleted or replaced.", task: id.clone() } }
+    changed()
+    load(id)?
+}

@@ -1,0 +1,354 @@
+/// Keeps the pull requests linked to threads as their hosts have them: state, checks and stack.
+/// The original's `PullRequestSyncReactor`; what threads do to it is in forge_links.blood.
+namespace t3.forge
+
+/// `tell_state` reaches this box too, so a state somebody saw is read at once.
+const SYNC: str = "pull-notices:sync"
+/// One nobody touched for half an hour is read every five minutes instead of every minute.
+const QUIET: i64 = 30 * 60_000
+const SLOW: i64 = 15 * 60_000
+const DAY: i64 = 24 * 60 * 60_000
+
+/// One thread's link.
+priv struct Tie { thread: t3.V, link: t3.V }
+
+/// One pull request and every link to it from a project's threads.
+priv struct Group { key: str, all: Vec<Tie> }
+
+/// What is remembered of a pull request that a project's threads link to.
+priv struct Kept {
+    /// When it was last read, -1 for never.
+    read_at: i64 = -1,
+    /// Somebody asked for a fresh one.
+    wanted: bool = false,
+    /// Its stack has to be read again.
+    stacks: bool = false,
+    /// After a failure: not before this, and how long the next pause is.
+    retry_at: i64 = 0, pause: i64 = 0,
+    /// The host has none, or cannot be read from here.
+    missing: bool = false,
+}
+
+/// Asks for a linked pull request to be read again soon, whatever is known of it.
+pub fn request_sync(host: str, repository: str, number: i64) needs { t3.World } { ask_sync("", t3.js("{\"host\":${t3.q(host)},\"repository\":${t3.q(repository)},\"number\":$number}")) }
+/// The same for what a client names; without a host it is the project's own.
+pub fn request_sync_of(ref: t3.V) needs { t3.World } {
+    if t3.reviews_target.synced_ref(ref) is .Some((host, repository)) { request_sync(host, repository, ref.int("number")) }
+}
+/// With a `project`, only unless its host did not have it.
+priv fn ask_sync(project: str, link: t3.V) needs { t3.World } {
+    let o = t3.js("{\"kind\":\"sync\"}")
+    o.sets("key", t3.links.key(link))
+    o.sets("project", project)
+    let _ = t3.jobs.Jobs.post(SYNC, o.bytes().view_of())
+}
+
+priv fn settled_thread(t: t3.V) -> bool { t.str("settledOverride") == "settled" || t.has("settledAt") }
+
+/// A side chat's copy of its parent's link counts only while the parent's does.
+priv fn alive(e: Tie, all: Vec<Tie>, depth: i64 = 0) -> bool {
+    if settled_thread(e.thread) { return false }
+    if !e.thread.bool("lineage.sideChat") || e.link.has("watch") || depth > 20 { return true }
+    for p in all { if p.thread.str("id") == e.thread.str("lineage.parentThreadId") && p.link.str("linkedAt") == e.link.str("linkedAt") { return alive(p, all, depth + 1) } }
+    true
+}
+
+priv fn due(k: Kept, all: Vec<Tie>, now: i64) -> bool {
+    if k.retry_at > now { return false }
+    if k.wanted { return true }
+    let since = if k.read_at < 0 { DAY * 365 } else { now - k.read_at }
+    let (any, unread, final, open, quiet) = (false, false, true, false, true)
+    for e in all {
+        if !alive(e, all) { continue }
+        any = true
+        let s = e.link.get("snapshot")
+        if s.is_null() { unread = true; continue }
+        let closed = t3.core.parse_iso(s.str("closedAt"))
+        match s.str("state") {
+            "open" => {
+                open = true
+                final = false
+                let at = t3.core.parse_iso(s.str("updatedAt"))
+                if at <= 0 || now - at < QUIET { quiet = false }
+            }
+            // A merged one without its time cannot settle threads, so it is read slowly until it has one.
+            "merged" => if !s.has("mergedAt") { final = false }
+            _ => if closed <= 0 || now - closed < DAY { final = false }
+        }
+    }
+    if !any { return false }
+    if k.missing { return since >= SLOW }
+    if k.stacks || unread { return true }
+    if final { return false }
+    if open { !quiet || since >= 5 * 60_000 } else { since >= SLOW }
+}
+
+priv fn snapshot_of(s: t3.V) -> t3.V {
+    let o = picked(s, "state title headBranch baseBranch")
+    o.setb("isDraft", s.bool("isDraft"))
+    for k in ["updatedAt", "closedAt", "mergedAt"] { o.set(k, s.get_key(k)) }
+    for k in ["author", "additions", "deletions", "changedFiles", "reviewDecision", "checksState", "mergeability", "rebaseRequired"] { if s.defined(k) { o.set(k, s.get_key(k)) } }
+    o
+}
+
+/// GitHub briefly says `unknown` after a push to the base; what it said before still holds.
+priv fn steadied(was: t3.V, now: t3.V, provider: str) -> t3.V {
+    if provider != "github" || now.str("state") != "open" || now.str("mergeability") != "unknown" || was.str("state") != "open" || was.str("updatedAt") != now.str("updatedAt") { return now.clone() }
+    let o = now.clone()
+    if was.has("mergeability") { o.set("mergeability", was.get("mergeability")) }
+    o
+}
+
+/// The picture without the token that ghe.com changes all the time.
+priv fn face(url: str) -> str {
+    let host = host_in(url)
+    if host != "ghe.com" && !host.ends_with(".ghe.com") { return url.clone() }
+    let at = url.find("token=") ?? return url.clone()
+    let end = url.find_from("&", at) ?? url.len
+    "${url[0..t3.cut.at(url, at)]}${url[t3.cut.at(url, end)..url.len]}"
+}
+
+priv fn same_snapshot(a: t3.V, b: t3.V) -> bool {
+    for k in ["state", "title", "headBranch", "baseBranch", "updatedAt", "closedAt", "mergedAt", "additions", "deletions", "changedFiles", "reviewDecision", "checksState", "mergeability", "rebaseRequired"] { if !a.get_key(k).same(b.get_key(k)) { return false } }
+    a.bool("isDraft") == b.bool("isDraft") && a.str("author.login") == b.str("author.login") && face(a.str("author.avatarUrl")) == face(b.str("author.avatarUrl"))
+}
+
+priv fn layers(s: t3.V, more: bool) -> str { let o: Vec<str> = []; for l in t3.github.items_of(s.get("layers")) { o.push(if more { "${l.int("number")} ${l.str("headBranch")} ${l.str("state")}" } else { "${l.int("number")}" }) }; std.text.join(o, "\n") }
+priv fn same_stack(a: t3.V, b: t3.V) -> bool {
+    if a.is_null() || b.is_null() { return a.is_null() && b.is_null() }
+    for k in ["kind", "id", "number", "url", "base"] { if !a.get_key(k).same(b.get_key(k)) { return false } }
+    layers(a, true) == layers(b, true)
+}
+
+/// Reads one for `[{link}]`: `{summary,needed,stack?}`, or `{failed,why,gone?,retryAt?,stacks?}`.
+priv fn read_linked(i: t3.V) -> str needs { t3.World } {
+    let ref = i.get("ref")
+    let links = t3.github.items_of(i.get("links"))
+    let forced = i.bool("wanted") || i.bool("stacks") || links.any({ l => l.str("snapshot.state") == "merged" && !l.has("snapshot.mergedAt") })
+    if forced { refresh(ref, false, false) }
+    let o = t3.js("{}")
+    try {
+        let c = open(ref)?
+        // What merged stays merged; anything else is read, though from no longer ago than a minute.
+        let s = peek("pulls:summary", c.key()) ?? t3.js_null()
+        if s.str("state") != "merged" { s = summary(c, false)? }
+        o.set("summary", s)
+        let now = snapshot_of(s)
+        let lone = s.defined("stack") && !s.has("stack") && !links.any({ l => l.has("stack") })
+        let needed = i.bool("wanted") || i.bool("stacks") || links.any({ l => !l.has("snapshot") || !same_snapshot(l.get("snapshot"), steadied(l.get("snapshot"), now, s.str("provider"))) || (s.defined("stack") && !l.get("stack.number").same(s.get("stack.number"))) })
+        o.setb("needed", needed)
+        if !needed { return o.json() }
+        if lone { o.setn("stack"); return o.json() }
+        let r = try stack(c, false)
+        match r {
+            .Ok(v) => { if v.is_null() { o.setn("stack") } else { let k = t3.js("{\"kind\":\"native\"}"); k.merge(v); let ls: Vec<t3.V> = []; for l in t3.github.items_of(v.get("layers")) { ls.push(picked(l, "number headBranch state")) }; k.set("layers", t3.github.list_of(ls)); o.set("stack", k) } }
+            .Err(e) => if e.failed is .Some(f) { if f.kind == "rate-limited" && f.retry_at > 0 { o.setb("stacks", true); fail e.clone() } }
+        }
+        o.json()
+    } catch {
+        Refusal { wire, failed } => {
+            o.setb("failed", true)
+            o.sets("why", if wire.has("detail") { wire.str("detail") } else { wire.str("reason") })
+            o.setb("gone", wire.str("reason") == "not-found" || wire.str("_tag") == "PullRequestUnavailableError")
+            if failed is .Some(f) { if f.kind == "rate-limited" { o.seti("retryAt", f.retry_at) } }
+            o.json()
+        }
+    }
+}
+
+priv struct Sweeper {
+    kept: Map<str, Kept>,
+    /// Links to read for whichever projects have them.
+    asked: Vec<str> = [],
+    /// Until when a project's host is left alone.
+    paused: Map<str, i64>,
+}
+priv fn Sweeper.at(s: Sweeper, k: str) -> Kept { let v: Option<Kept> = try s.kept.get(k); v ?? Kept {} }
+priv fn Sweeper.put(mut s: Sweeper, k: str, v: Kept) { let _ = s.kept.insert(k.clone(), v.clone()) }
+priv fn Sweeper.waits(s: Sweeper, e: Tie, now: i64) -> bool { let v: Option<i64> = try s.paused.get(area(e)); (v ?? 0) > now }
+priv fn area(e: Tie) -> str { "${e.thread.str("projectId")}\n${low(e.link.str("host"))}" }
+
+/// Carries out a server's own command; `false` when it was refused.
+priv fn order(kind: str, id: str, thread: str, with: t3.V) -> bool needs { t3.World } {
+    let c = t3.js("{}")
+    c.sets("type", kind)
+    c.sets("commandId", id)
+    c.sets("threadId", thread)
+    c.merge(with)
+    let r: Option<Result<t3.commands.Done, t3.orch.Refused>> = try t3.commands.dispatch(c)
+    let done = r ?? return false
+    if done is .Err(e) { std.sys.Stdio.eprintln("pull request sync skipped for a thread: ${e.text()}"); return false }
+    true
+}
+
+/// Stores what was read in one thread's link, and links the other layers of its stack; `false` when a command was refused.
+priv fn stored(e: Tie, r: t3.V, now: str, mut added: Vec<str>) -> bool needs { t3.World } {
+    let (l, id) = (e.link.clone(), e.thread.str("id"))
+    let s = r.get("summary")
+    let next = steadied(l.get("snapshot"), snapshot_of(s), s.str("provider"))
+    let stack = if r.defined("stack") { r.get("stack") } else { l.get("stack") }
+    let url = s.str("url")
+    let at = t3.reviews_target.parse(url)
+    if at is .Some(t) { url = if t.url == l.str("url") || t.number != l.int("number") { "" } else if t.kind == "gitcafe" { t.url.clone() } else { url } } else { url = "" }
+    let who = t3.js("{}")
+    who.sets("host", low(l.str("host")))
+    who.set("repository", l.get("repository"))
+    // The layers come first: a merged snapshot settles the thread.
+    if r.has("stack") && !settled_thread(e.thread) {
+        for x in t3.github.items_of(stack.get("layers")) {
+            who.set("number", x.get("number"))
+            let key = "$id ${t3.links.key(who)}"
+            let to = if x.int("number") < 1 { "" } else if t3.reviews_target.parse(if url.len > 0 { url } else { l.str("url") }) is .Some(t) { beside(t.home, t.kind, x.int("number")) } else { "" }
+            // One the user dismissed is still there, so it does not come back.
+            if to.len == 0 || added.contains(key) || t3.github.items_of(e.thread.get("pullRequests")).any({ p => t3.links.key(p) == t3.links.key(who) }) { continue }
+            let c = who.clone()
+            c.sets("url", to)
+            c.sets("source", "stack")
+            if !order("thread.pull-request.link", "server:pr-stack-link:$id:${t3.core.uuid()}", id, c) { return false }
+            added.push(key)
+        }
+    }
+    if url.len == 0 && l.has("snapshot") && same_snapshot(l.get("snapshot"), next) && same_stack(l.get("stack"), stack) { return true }
+    who.set("number", l.get("number"))
+    if url.len > 0 { who.sets("url", url) }
+    next.sets("syncedAt", now)
+    who.set("snapshot", next)
+    who.set("stack", stack)
+    order("thread.pull-request-link.sync", "server:pr-sync:$id:${t3.core.uuid()}", id, who)
+}
+
+/// One round over every linked pull request, or with `some` only over those asked for.
+priv fn Sweeper.sweep(mut s: Sweeper, some: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let now = t3.core.now_ms()
+    let groups: Vec<Group> = []
+    let where: Map<str, u64> = Map.new()
+    // The condition is migration 123's, so this walks its index.
+    for t in move t3.orch.rows("select json_object('id', thread_id, 'projectId', json_extract(payload_json, '$$.projectId'), 'lineage', json_extract(payload_json, '$$.lineage'), 'settledOverride', json_extract(payload_json, '$$.settledOverride'), 'settledAt', json_extract(payload_json, '$$.settledAt'), 'pullRequests', json_extract(payload_json, '$$.pullRequests')) from orchestration_v2_projection_threads where deleted_at is null and archived_at is null and (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$$.pullRequests[0]') END) IS NOT NULL order by updated_at, thread_id", [])? {
+        for link in t3.github.items_of(t.get("pullRequests")) {
+            if link.str("source") == "stack-dismissed" { continue }
+            let k = "${t.str("projectId")}\n${t3.links.key(link)}"
+            let known: Option<u64> = try where.get(k)
+            let i = known ?? groups.len()
+            if known is .None { let _ = where.insert(k.clone(), i); groups.push(Group { key: k.clone(), all: [] }) }
+            groups[i].all.push(Tie { thread: t.clone(), link: link.clone() })
+        }
+    }
+    // Each project that has an asked one keeps its own retry.
+    let kept: Map<str, Kept> = Map.new()
+    for g in groups {
+        let k = g.key
+        let v = s.at(k)
+        if s.asked.contains(k[t3.cut.at(k, (k.find("\n") ?? 0) + 1)..k.len]) { v.wanted = true; v.retry_at = 0 }
+        let _ = kept.insert(k.clone(), v)
+    }
+    s.kept = kept
+    s.asked = []
+    let todo: Vec<u64> = []
+    for i in 0..groups.len() { let v = s.at(groups[i].key); if (!some || v.wanted) && due(v, groups[i].all, now) && !s.waits(groups[i].all[0], now) { todo.push(i) } }
+    let added: Vec<str> = []
+    let at: u64 = 0
+    while at < todo.len() {
+        // As wide as one request for summaries, so that they share it.
+        let end = std.num.min(at + 100, todo.len())
+        let read: Vec<Group> = []
+        let asks: Vec<t3.V> = []
+        for n in at..end {
+            let (k, all) = (groups[todo[n]].key.clone(), groups[todo[n]].all.clone())
+            if s.waits(all[0], t3.core.now_ms()) { continue }
+            let i = t3.js("{\"ref\":{},\"links\":[]}")
+            let r = t3.js("{}")
+            r.set("projectId", all[0].thread.get("projectId"))
+            r.sets("host", low(all[0].link.str("host")))
+            for f in ["repository", "number"] { r.set(f, all[0].link.get(f)) }
+            i.set("ref", r)
+            let links: Vec<t3.V> = []
+            for e in all { links.push(e.link.clone()) }
+            i.set("links", t3.github.list_of(links))
+            i.setb("wanted", s.at(k).wanted)
+            i.setb("stacks", s.at(k).stacks)
+            read.push(groups[todo[n]].clone())
+            asks.push(i)
+        }
+        at = end
+        let answers: Vec<t3.V> = []
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for i in 0..asks.len() { tasks.push_linear(fork { read_linked(asks[i]) }) }
+            std.Vec.drain_with(move tasks) { move t => answers.push(t3.js(std.tasks.Task.join_ok(move t))) }
+        }
+        for i in 0..read.len() { s.told(read[i].key, read[i].all, answers[i], now) }
+        // A new upper layer changes nothing else in the older members, so whoever shows another list is read again in the next round.
+        for i in 0..read.len() {
+            if !answers[i].has("stack") { continue }
+            let one = read[i].all[0].clone()
+            for g in groups {
+                if g.key == read[i].key || g.all[0].thread.str("projectId") != one.thread.str("projectId") { continue }
+                let fresh: Option<t3.V> = .None
+                for j in 0..read.len() { if read[j].key == g.key && answers[j].defined("stack") { fresh = .Some(answers[j].get("stack")) } }
+                if g.all.any({ e => other_layers(e.link, fresh ?? e.link.get("stack"), one.link, answers[i].get("stack")) }) { let v = s.at(g.key); v.stacks = true; s.put(g.key, v) }
+            }
+        }
+        for i in 0..read.len() {
+            let r = answers[i]
+            if r.bool("failed") || (r.bool("needed") && !r.defined("stack")) { continue }
+            for e in read[i].all { if !stored(e, r, t3.core.iso(now), mut added) { let v = s.at(read[i].key); v.stacks = true; s.put(read[i].key, v) } }
+        }
+    }
+}
+
+/// Whether two links show one stack with different members.
+priv fn other_layers(a: t3.V, mine: t3.V, b: t3.V, theirs: t3.V) -> bool {
+    !mine.is_null() && low(a.str("host")) == low(b.str("host")) && low(a.str("repository")) == low(b.str("repository")) && mine.str("id") == theirs.str("id") && layers(mine, false) != layers(theirs, false)
+}
+
+/// Remembers how a read went.
+priv fn Sweeper.told(mut s: Sweeper, k: str, all: Vec<Tie>, r: t3.V, now: i64) needs { std.sys.Stdio } {
+    let v = s.at(k)
+    if r.bool("failed") {
+        if r.bool("gone") { v.missing = true; v.read_at = now; v.wanted = false } else if r.has("summary") { v.missing = false }
+        if r.bool("stacks") { v.stacks = true }
+        if r.int("retryAt") > 0 {
+            let area = area(all[0])
+            let was: Option<i64> = try s.paused.get(area)
+            let _ = s.paused.insert(area, std.num.max(was ?? 0, r.int("retryAt")))
+        } else {
+            v.pause = if v.pause == 0 { 60_000 } else { std.num.min(v.pause * 2, SLOW) }
+            v.retry_at = now + v.pause
+        }
+        std.sys.Stdio.eprintln("pull request sync skipped: ${k[t3.cut.at(k, (k.find("\n") ?? 0) + 1)..k.len]}: ${r.str("why")}")
+    } else {
+        v.missing = false
+        if r.bool("needed") { v.stacks = !r.defined("stack") }
+        if !v.stacks { v.read_at = now; v.wanted = false; v.retry_at = 0; v.pause = 0 }
+    }
+    s.put(k, v)
+}
+
+/// Reads what is due every minute, and what somebody asks for at once.
+pub fn sync_links() needs { t3.World } {
+    if !t3.jobs.Jobs.open(SYNC) { return }
+    defer t3.jobs.Jobs.close(SYNC)
+    let s = Sweeper { kept: Map.new(), paused: Map.new() }
+    let next: i64 = 0
+    while !t3.jobs.Jobs.stopped() {
+        let wait = std.num.max(next - t3.core.now_ms(), 0)
+        let m = if wait == 0 { t3.jobs.Jobs.try_take(SYNC) } else { t3.jobs.Jobs.take_for(SYNC, wait.to_u64()) }
+        while m is .Some(b) {
+            if b.len() == 0 { return }
+            s.heard(t3.js_bytes(b.view_of()))
+            m = t3.jobs.Jobs.try_take(SYNC)
+        }
+        let all = t3.core.now_ms() >= next
+        if !all && s.asked.len() == 0 { continue }
+        let r: Option<()> = try s.sweep(!all)
+        if r is .None { std.sys.Stdio.eprintln("pull request sync sweep failed") }
+        if all { next = t3.core.now_ms() + MINUTE }
+    }
+}
+
+priv fn Sweeper.heard(mut s: Sweeper, m: t3.V) {
+    let key = match m.str("kind") { "sync" => m.str("key"), "state" => t3.links.key(m), _ => "" }
+    if key.len == 0 || s.asked.contains(key) { return }
+    if m.str("project").len > 0 && s.at("${m.str("project")}\n$key").missing { return }
+    s.asked.push(key)
+}

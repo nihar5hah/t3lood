@@ -1,0 +1,326 @@
+/// Milestones POSTed to an outside client's webhook (`events/subscribe`), signed as Standard Webhooks.
+/// Subscriptions live in memory for an hour at most: a client renews its own, from its cursor.
+///
+/// A subscription is two records. `mcp-hook:KEY` is what the client asked for, and only its requests
+/// change it. `mcp-hook-run:KEY` is how far delivery got, and only the job that delivers changes it.
+namespace t3.mcp_webhooks
+
+priv const MINUTE: i64 = 60_000
+priv const ATTEMPTS: i64 = 5
+priv const PER_CLIENT: i64 = 100
+priv const PER_HOST: u64 = 10
+priv const CHALLENGE_MAX: u64 = 8192
+
+priv fn kept(key: str) -> t3.V needs { t3.World } { t3.js_bytes((t3.memory.Memory.get(key) ?? return t3.js_null()).view_of()) }
+priv fn keep(key: str, v: t3.V) needs { t3.World } { t3.memory.Memory.put(key, v.bytes().view_of()) }
+priv fn drop(key: str) needs { t3.World } { let _ = t3.memory.Memory.remove("mcp-hook:$key"); let _ = t3.memory.Memory.remove("mcp-hook-run:$key"); let _ = t3.memory.Memory.remove("mcp-hook-seen:$key") }
+
+// Where a webhook may go
+
+/// Hosts that may be private or plain `http:`, for a receiver on this machine.
+priv fn allowed(host: str) -> bool needs { t3.World } {
+    for h in std.text.split(t3.core.env("T3CODE_MCP_WEBHOOK_ALLOWED_HOSTS") ?? "", ",") { if h.trim().len > 0 && std.text.ascii_lower_str(h.trim()) == host { return true } }
+    false
+}
+
+/// Whether an address can be reached from the whole internet.
+fn public(address: str) -> bool {
+    match http.parse_ip(address) {
+        .Some(http.Ip.V4 { .. }) => !http.is_private(address)
+        .Some(http.Ip.V6 { hi, .. }) => (hi >> 61) == 1 && (hi >> 41) != (0x2001_0000_0000_0000 >> 41) && (hi >> 32) != 0x2001_0db8 && (hi >> 48) != 0x2002 && (hi >> 44) != 0x3fff0
+        .None => false
+    }
+}
+
+/// ponytail: a slow resolver holds the request up; the original gives up after 5 seconds.
+priv fn reachable(host: str) -> bool needs { t3.World } {
+    if allowed(host) { return true }
+    let found = provide { http.DnsLookup } { (try http.HostLookup.resolve(host)).ok() } ?? return false
+    found.len() > 0 && found.all({ a => public(a) })
+}
+
+priv fn bad(m: str) -> str { t3.mcp_http.error(-32602, "delivery.url $m", "") }
+
+/// The address without its fragment, and its host.
+priv fn address(v: t3.V) -> Result<(str, str), str> needs { t3.World } {
+    if !t3.mcp_http.is_text(v, "url") { return .Err(bad("is required")) }
+    let url = t3.web.clean(v.str("url"))
+    let at = url.find(":") ?? return .Err(bad("is not a valid URL"))
+    let scheme = std.text.ascii_lower_str(url[0..t3.cut.at(url, at)].clone())
+    for i in 0..scheme.len { let c = scheme.byte(i); if !((c >= 97 && c <= 122) || (i > 0 && ((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46))) { return .Err(bad("is not a valid URL")) } }
+    if at == 0 { return .Err(bad("is not a valid URL")) }
+    if scheme != "https" && scheme != "http" { return .Err(bad("must use https")) }
+    let whole = url[0..t3.cut.at(url, url.find("#") ?? url.len)].clone()
+    let rest = if whole[t3.cut.at(whole, at)..whole.len].starts_with("://") { whole[t3.cut.at(whole, at + 3)..whole.len].clone() } else { return .Err(bad("is not a valid URL")) }
+    let end: u64 = rest.len
+    for i in 0..rest.len { if rest.byte(i) == 47 || rest.byte(i) == 63 { end = i; break } }
+    let name = (try rest[0..t3.cut.at(rest, end)].find("@")).ok()
+    let u = (try http.parse_url("$scheme://${if name is .Some(n) { rest[t3.cut.at(rest, n + 1)..rest.len].clone() } else { rest.clone() }}")).ok() ?? return .Err(bad("is not a valid URL"))
+    let host = std.text.ascii_lower_str(u.host)
+    if host.starts_with("[") && host.ends_with("]") { host = host[t3.cut.from(host, 1, t3.cut.less(host.len, 1))..t3.cut.at(host, t3.cut.less(host.len, 1))].clone() }
+    if scheme == "http" && !allowed(host) { return .Err(bad("must use https")) }
+    if name is .Some(_) { return .Err(bad("must not carry credentials")) }
+    .Ok(("${t3.web.origin(u)}${if u.target.starts_with("/") { u.target.clone() } else { "/${u.target}" }}", host))
+}
+
+/// A secret's bytes: `whsec_` and the base64 of 24 to 64 of them.
+priv fn key_of(secret: str) -> Option<Vec<u8>> {
+    if !secret.starts_with("whsec_") { return .None }
+    let b = (try std.enc.base64_decode_vec(std.bytes.of_str(secret[t3.cut.at(secret, 6)..secret.len]), .Standard)).ok() ?? return .None
+    if b.len() < 24 || b.len() > 64 { .None } else { .Some(b) }
+}
+
+// Sending
+
+/// `hmac(id.time.body)` under each secret, as `webhook-signature` holds it.
+fn signature(secrets: Vec<str>, id: str, time: i64, body: str) -> str {
+    let out: Vec<str> = []
+    for s in secrets { if key_of(s) is .Some(k) { out.push("v1,${std.enc.base64_str(std.crypto.hmac_sha256(k, "$id.$time.$body"), .Standard)}") } }
+    std.text.join(out, " ")
+}
+
+priv fn status(n: u16, text: str) -> Sent {
+    if n >= 200 && n < 300 { .Taken(text.clone()) } else { .Failed { why: if n >= 500 { "http_5xx" } else { "http_4xx" }, again: n != 410 && n != 413 } }
+}
+
+priv enum Sent {
+    /// The answer's body, "" when it was too long to read.
+    Taken(str)
+    Failed { why: str, again: bool }
+}
+
+/// One POST, signed now. Never follows a redirect.
+priv fn send(c: t3.V, id: str, body: str, most: u64) -> Sent needs { t3.World } {
+    if !reachable(c.str("host")) { return .Failed { why: "connection_refused", again: true } }
+    let now = t3.core.now_ms()
+    let secrets: Vec<str> = [c.str("secret")]
+    if c.has("previous") && now < c.int("previous.until") { secrets.push(c.str("previous.secret")) }
+    let headers: Vec<(str, str)> = [("webhook-id", id.clone()), ("webhook-timestamp", "${now / 1000}"), ("webhook-signature", signature(secrets, id, now / 1000, body)), ("x-mcp-subscription-id", c.str("id")), ("content-type", "application/json")]
+    // ponytail: an answer that says nothing for 10 seconds counts as a timeout, and one above 1 MiB as taken, where the original
+    // looks only at the status: the HTTP client gives it once it has the whole answer.
+    match (try t3.web.attempt(.Post, c.str("url"), headers, body, 10, most, !allowed(c.str("host")))) {
+        .Ok(a) => status(a.status, std.text.from_utf8_lossy(a.body.view_of()))
+        // Longer than `most`, and then its status is not told.
+        .Err(http.ClientError.Response { kind: http.ResponseError.BodyTooLarge { .. }, .. }) => .Taken("")
+        .Err(http.ClientError.Response { .. }) => .Failed { why: "connection_refused", again: true }
+        .Err(http.ClientError.Request { kind, .. }) => .Failed { why: match kind { http.RequestError.Tls { .. } => "tls_error", http.RequestError.Timeout { .. } => "timeout", _ => "connection_refused" }, again: true }
+    }
+}
+
+priv fn failed(why: str) -> str { t3.mcp_http.error(-32027, "The callback endpoint failed verification: $why", ",\"data\":{\"reason\":\"$why\"}") }
+
+/// Has the endpoint echo a challenge; why it failed otherwise. Either answer is remembered for the client.
+priv fn verify(c: t3.V) -> Result<(), str> needs { t3.World } {
+    let key = "${c.str("client")} ${c.str("url")}"
+    // Another subscribe may be asking the same endpoint: its answer serves both.
+    while !t3.memory.Memory.claim("mcp-hook-asking:$key", []) { std.sys.Clock.sleep(std.time.millis(50)); if t3.jobs.Jobs.stopped() { return .Err(failed("timeout")) } }
+    defer { let _ = t3.memory.Memory.remove("mcp-hook-asking:$key") }
+    let now = t3.core.now_ms()
+    let known = kept("mcp-hook-endpoint:$key")
+    if known.int("until") > now { return if known.str("why") == "" { .Ok(()) } else { .Err(failed(known.str("why"))) } }
+    let recent: Vec<str> = []
+    let asked = kept("mcp-hook-host:${c.str("host")}")
+    for i in 0..asked.len() { if (asked.item(i).raw.as_i64() ?? 0) > now - MINUTE { recent.push(asked.item(i).json()) } }
+    if recent.len() >= PER_HOST { return .Err(t3.mcp_http.error(-32025, "Too many callback verifications for this host", ",\"data\":{\"limit\":\"verifications\",\"max\":$PER_HOST}")) }
+    recent.push("$now")
+    t3.memory.Memory.put("mcp-hook-host:${c.str("host")}", std.bytes.of_str("[${std.text.join(recent, ",")}]"))
+    let challenge = random(32)
+    let why = match send(c, "msg_verification_${random(18)}", "{\"type\":\"verification\",\"challenge\":\"$challenge\"}", CHALLENGE_MAX) {
+        .Taken(text) => if std.crypto.ct_eq(std.bytes.of_str(t3.js(text).str("challenge")), std.bytes.of_str(challenge)) { "" } else { "challenge_failed" }
+        .Failed { why, .. } => why
+    }
+    let v = t3.js("{}")
+    v.seti("until", t3.core.now_ms() + (if why == "" { 60 } else { 5 }) * MINUTE); v.sets("why", why)
+    keep("mcp-hook-endpoint:$key", v)
+    if why == "" { .Ok(()) } else { .Err(failed(why)) }
+}
+
+priv fn random(n: u64) -> str needs { t3.World } { std.enc.base64_str((try std.sys.Random.bytes(n)).ok() ?? std.crypto.sha256(std.bytes.of_str(t3.core.uuid())).to_vec(), .UrlNoPad) }
+
+// Requests
+
+priv fn whole(p: t3.V) -> bool { t3.mcp_events.fine(p) && p.get_key("delivery").json().starts_with("{") && (!p.has("ttlMs") || (p.get("ttlMs").raw.as_i64() is .Some(n) && n >= 0)) }
+
+/// One caller, address, event and arguments are one subscription.
+priv fn name_of(client: str, url: str, p: t3.V) -> str {
+    let args = ""
+    t3.shape.canonical(if p.defined("arguments") { p.get("arguments").raw } else { t3.shape.empty() }, mut args)
+    "sub_${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("[${t3.q(client)},${t3.q(url)},${t3.q(p.str("name"))},$args]")))[0..32]}"
+}
+
+priv fn client(who: t3.tools.Caller) -> Result<str, str> { if who.client == "" { .Err(t3.mcp_http.error(-32024, "Webhook delivery needs an outside client's sign-in", "")) } else { .Ok(who.client.clone()) } }
+
+pub fn subscribe(who: t3.tools.Caller, p: t3.V) -> Result<str, str> needs { t3.World } {
+    if !whole(p) { return .Err(t3.mcp_http.misshapen()) }
+    t3.mcp_events.known(who, p.str("name"))?
+    let me = client(who)?
+    let d = p.get("delivery")
+    if d.defined("mode") && !(d.get("mode").json() == "\"webhook\"") { return .Err(t3.mcp_http.error(-32602, "delivery.mode must be 'webhook'", "")) }
+    let (url, host) = address(d)?
+    if !t3.mcp_http.is_text(d, "secret") || key_of(d.str("secret")) is .None { return .Err(t3.mcp_http.error(-32602, "delivery.secret must be whsec_ and the base64 of 24 to 64 random bytes", "")) }
+    let id = name_of(me, url, p)
+    let now = t3.core.now_ms()
+    let ttl = if !p.defined("ttlMs") { 15 * MINUTE } else if !p.has("ttlMs") || p.int("ttlMs") > 60 * MINUTE { 60 * MINUTE } else if p.int("ttlMs") < MINUTE { MINUTE } else { p.int("ttlMs") }
+    if t3.memory.Memory.get("mcp-hook:$id") is .Some(_) { return .Ok(renew(id, p, now + ttl)) }
+    let held = t3.memory.Memory.add("mcp-hook-opening:$me", 1)
+    defer { let _ = t3.memory.Memory.add("mcp-hook-opening:$me", -1) }
+    for k in t3.memory.Memory.keys("mcp-hook:sub_") { if kept(k).str("client") == me { held += 1 } }
+    if held > PER_CLIENT { return .Err(t3.mcp_http.error(-32025, "Too many webhook subscriptions", ",\"data\":{\"limit\":\"subscriptions\",\"max\":$PER_CLIENT}")) }
+    // One answer whether the host is private or does not resolve, so it tells neither.
+    if !reachable(host) { return .Err(t3.mcp_http.error(-32602, "delivery.url is not allowed", "")) }
+    let c = t3.js("{}")
+    c.sets("id", id); c.sets("client", me); c.sets("url", url); c.sets("host", host); c.sets("secret", d.str("secret")); c.seti("until", now + ttl); c.sets("name", p.str("name"))
+    c.set("filter", t3.mcp_events.filter(p.str("name"), p.get("arguments"))?)
+    verify(c)?
+    if !t3.memory.Memory.claim("mcp-hook:$id", c.bytes().view_of()) { return .Ok(renew(id, p, now + ttl)) }
+    let page = t3.milestones.read(t3.mcp_events.from(p), t3.mcp_events.age(p), c.get("filter"), 1000)
+    let start = t3.mcp_events.begins(page)
+    let r = t3.js("{\"tries\":0,\"due\":0}")
+    r.sets("mark", start); r.sets("read", page.cursor); r.set("queue", queued(page))
+    keep("mcp-hook-run:$id", r)
+    .Ok("\"id\":\"$id\",\"refreshBefore\":\"${t3.core.iso(now + ttl)}\",\"cursor\":${t3.q(start)},\"truncated\":${page.truncated}")
+}
+
+/// A subscription asked for again: lives on, perhaps with another secret, and says how it goes.
+priv fn renew(id: str, p: t3.V, until: i64) -> str needs { t3.World } {
+    let c = kept("mcp-hook:$id")
+    let secret = p.str("delivery.secret")
+    if c.str("secret") != secret {
+        let old = t3.js("{}")
+        old.sets("secret", c.str("secret")); old.seti("until", t3.core.now_ms() + 5 * MINUTE)
+        c.set("previous", old); c.sets("secret", secret)
+    }
+    c.seti("until", until)
+    keep("mcp-hook:$id", c)
+    let r = kept("mcp-hook-run:$id")
+    // The client shows it saw past a gap by a cursor from after it.
+    if r.has("since") && p.has("cursor") && r.get("since").holds(p.str("cursor")) { keep("mcp-hook-seen:$id", r.get("gap")) }
+    "\"id\":\"$id\",\"refreshBefore\":\"${t3.core.iso(until)}\",\"cursor\":${r.get("mark").json()},\"truncated\":${unseen(id, r)},\"deliveryStatus\":{\"active\":true,\"lastDeliveryAt\":${r.get("last").json()},\"lastError\":${r.get("error").json()}}"
+}
+
+/// Whether the endpoint never heard of a gap, and its client has not shown it knows.
+priv fn unseen(id: str, r: t3.V) -> bool needs { t3.World } { r.has("since") && kept("mcp-hook-seen:$id").json() != r.get("gap").json() }
+
+pub fn unsubscribe(who: t3.tools.Caller, p: t3.V) -> Result<str, str> needs { t3.World } {
+    if !whole(p) { return .Err(t3.mcp_http.misshapen()) }
+    t3.mcp_events.known(who, p.str("name"))?
+    let me = client(who)?
+    let (url, _) = address(p.get("delivery"))?
+    let id = name_of(me, url, p)
+    if t3.memory.Memory.get("mcp-hook:$id") is .None { return .Err(t3.mcp_http.error(-32023, "No webhook subscription matches", ",\"data\":{\"kind\":\"subscription\"}")) }
+    drop(id)
+    .Ok("")
+}
+
+// Delivery
+
+/// What is to be told, oldest first: milestones, and before them the gap when some were lost.
+priv fn queued(page: t3.milestones.Page, gap: bool = false) -> t3.V {
+    let out: Vec<str> = []
+    if gap && page.truncated { out.push("{\"gap\":${t3.q(t3.mcp_events.begins(page))}}") }
+    for (e, at) in page.events { out.push("{\"event\":${e.json()},\"at\":${t3.q(at)}}") }
+    t3.js("[${std.text.join(out, ",")}]")
+}
+
+/// Once a second: starts a job for every subscription with something to tell.
+pub fn tick(now: i64) needs { t3.World } {
+    if now / 1000 % 60 == 0 {
+        for k in t3.memory.Memory.keys("mcp-hook-endpoint:") { if kept(k).int("until") <= now { let _ = t3.memory.Memory.remove(k) } }
+        for k in t3.memory.Memory.keys("mcp-hook-host:") { let v = kept(k); if v.len() == 0 || (v.item(v.len() - 1).raw.as_i64() ?? 0) <= now - MINUTE { let _ = t3.memory.Memory.remove(k) } }
+    }
+    for k in t3.memory.Memory.keys("mcp-hook:") {
+        let key = k[t3.cut.at(k, "mcp-hook:".len)..k.len].clone()
+        let c = kept(k)
+        let r = kept("mcp-hook-run:$key")
+        if c.int("until") <= now || (c.bool("over") && t3.memory.Memory.get("mcp-hook:${c.str("id")}") is .Some(_)) { drop(key); continue }
+        if r.is_null() || r.int("due") > now || t3.memory.Memory.get("mcp-hook-busy:$key") is .Some(_) { continue }
+        if r.get("queue").len() == 0 {
+            if c.bool("over") { drop(key); continue }
+            if !t3.mcp.signed_in(c.str("client")) {
+                // It ends before it says so, so that a client that signs in again starts afresh.
+                drop(key)
+                let last = "end-${t3.core.uuid()}"
+                c.setb("over", true)
+                keep("mcp-hook-run:$last", t3.js("{\"tries\":0,\"due\":0,\"queue\":[{\"over\":true}]}"))
+                keep("mcp-hook:$last", c)
+                continue
+            }
+            if r.str("read") == t3.milestones.now() { continue }
+        }
+        // Each holds a thread for up to 10 seconds when its endpoint is silent; the others wait for the next second.
+        if t3.memory.Memory.keys("mcp-hook-busy:").len() >= 48 { return }
+        if t3.memory.Memory.claim("mcp-hook-busy:$key", []) { t3.jobs.Jobs.start("mcp.webhook", key) }
+    }
+}
+
+/// Tells one subscription's endpoint what is waiting, one at a time, until nothing is or one must be tried again later.
+pub fn deliver(key: str) needs { t3.World } {
+    defer { let _ = t3.memory.Memory.remove("mcp-hook-busy:$key") }
+    loop {
+        let r = kept("mcp-hook-run:$key")
+        let c = kept("mcp-hook:$key")
+        if r.is_null() || c.is_null() || t3.jobs.Jobs.stopped() { return }
+        let queue = r.get("queue")
+        if queue.len() == 0 {
+            if c.bool("over") || r.str("read") == t3.milestones.now() { return }
+            let page = t3.milestones.read(.Some(r.str("read")), .None, c.get("filter"), 1000)
+            r.sets("read", page.cursor); r.set("queue", queued(page, true))
+            if r.get("queue").len() == 0 { advance(key, mut r, page.cursor) }
+            save(key, r)
+            continue
+        }
+        let item = queue.item(0)
+        // A message keeps its id however often it is sent.
+        if !r.has("msg") { r.sets("msg", if item.has("event") { t3.mcp_events.event_id("${c.str("id")}\0${t3.mcp_events.event_id(item.str("event.id"))}") } else if item.has("gap") { "msg_gap_${random(18)}" } else { "msg_terminated_${random(18)}" }) }
+        let id = r.str("msg")
+        let body = if item.has("event") { "{\"eventId\":${t3.q(id)},\"name\":${t3.q(c.str("name"))},\"timestamp\":${t3.q(item.str("event.occurredAt"))},\"data\":${item.get("event").json()},\"cursor\":${t3.q(item.str("at"))}}" }
+            else if item.has("gap") { "{\"type\":\"gap\",\"cursor\":${t3.q(item.str("gap"))}}" }
+            else { "{\"type\":\"terminated\",\"error\":${t3.mcp_events.REVOKED}}" }
+        let began = t3.core.now_ms()
+        let done = true
+        match send(c, id, body, 1 << 20) {
+            .Taken(_) => { r.sets("last", t3.core.now_iso()); r.setn("error") }
+            .Failed { why, again } => {
+                r.sets("error", why)
+                r.seti("tries", r.int("tries") + 1)
+                if again && r.int("tries") < ATTEMPTS { r.seti("due", began + (30_000 << (r.int("tries") - 1))); save(key, r); return }
+                done = false
+            }
+        }
+        r.seti("tries", 0); r.seti("due", 0); r.setn("msg")
+        let rest: Vec<str> = []
+        for i in 1..queue.len() { rest.push(queue.item(i).json()) }
+        r.set("queue", t3.js("[${std.text.join(rest, ",")}]"))
+        if item.has("gap") {
+            if !done { r.set("since", t3.js("[]")); r.sets("gap", id) }
+            advance(key, mut r, item.str("gap"))
+        } else if item.has("event") { advance(key, mut r, item.str("at")) }
+        if rest.len() == 0 && !c.bool("over") && r.has("read") { advance(key, mut r, r.str("read")) }
+        save(key, r)
+    }
+}
+
+/// Everything up to `cursor` was taken or given up on.
+priv fn advance(key: str, mut r: t3.V, cursor: str) needs { t3.World } {
+    r.sets("mark", cursor)
+    if !r.has("since") { return }
+    if !unseen(key, r) { r.setn("since"); return }
+    let since = r.get("since")
+    if since.holds(cursor) { return }
+    let out: Vec<str> = []
+    for i in (if since.len() >= 1024 { since.len() - 1023 } else { 0u64 })..since.len() { out.push(since.item(i).json()) }
+    out.push(t3.q(cursor))
+    r.set("since", t3.js("[${std.text.join(out, ",")}]"))
+}
+
+/// Nothing is written for a subscription that ended meanwhile.
+priv fn save(key: str, r: t3.V) needs { t3.World } { if t3.memory.Memory.get("mcp-hook:$key") is .Some(_) { keep("mcp-hook-run:$key", r) } }
+
+test "which addresses a webhook may reach" {
+    for a in ["8.8.8.8", "2606:4700::1", "2a00:1450::1"] { assert public(a) }
+    for a in ["10.0.0.1", "127.0.0.1", "169.254.1.1", "192.0.2.1", "224.0.0.1", "255.255.255.255", "::1", "::ffff:8.8.8.8", "64:ff9b::808:808", "fd00::1", "fe80::1", "2001::1", "2001:db8::1", "2002::1", "3fff::1", "nope"] { assert !public(a) }
+}
+
+test "the Standard Webhooks example" {
+    assert signature(["whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"], "msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330, "{\"test\": 2432232314}") == "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+}

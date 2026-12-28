@@ -1,0 +1,809 @@
+/// A command's output as a terminal shows it. The last 64 lines can still be changed by cursor moves and
+/// redraws; lines above them are fixed text. The web client folds the same bytes the same way, so every rule
+/// here is the original's, down to its limits. Lengths are UTF-16 units, as the client counts them.
+namespace t3.screen
+
+/// How much of the end of an output is kept.
+pub const TAIL: u64 = 65536
+priv const LIVE: u64 = 64
+priv const MOST_COLUMNS: u64 = 131072
+/// Changes of style a line may hold; the oldest lose theirs beyond it.
+priv const MOST_RUNS: u64 = 2048
+priv const MOST_PENDING: u64 = 64
+priv const ESC: u32 = 27
+
+/// One character: its columns (0 for a mark on the one before) and its style.
+@derive(Copy, Eq)
+priv struct Cell {
+    c: u32,
+    w: u32,
+    pen: u64,
+}
+
+@derive(Eq)
+priv struct Line {
+    cells: Vec<Cell> = [],
+    /// Cells at the front already cut off.
+    skip: u64 = 0,
+    width: u64 = 0,
+    units: u64 = 0,
+    /// Stretches of one style.
+    runs: u64 = 0,
+    /// Where a second plain stretch follows the one styles were taken off, 0 for nowhere: the original counts both.
+    seam: u64 = 0,
+    /// Every cell takes one column, so a column is an index.
+    plain: bool = true,
+}
+
+@derive(Copy, Eq)
+priv struct Saved {
+    row: u64,
+    col: u64,
+    pen: Option<u64>,
+}
+
+pub struct Screen {
+    /// Output was left out.
+    pub cut: bool = false,
+    /// An escape sequence the next chunk has to finish.
+    priv pending: str = "",
+    /// The fixed lines, each with its newline, and their length.
+    priv above: str = "",
+    priv above_units: u64 = 0,
+    /// Never empty.
+    priv lines: Vec<Line> = [Line {}],
+    priv row: u64 = 0,
+    priv col: u64 = 0,
+    priv pen: u64 = 0,
+    priv saved: Option<Saved> = .None,
+}
+
+pub struct Shown {
+    text: str,
+    cut: bool,
+}
+
+pub fn new() -> Screen { Screen {} }
+
+/// The output shown for a whole text.
+pub fn normalize(text: str) -> Shown {
+    let s = new()
+    append(mut s, text)
+    shown(s)
+}
+
+pub fn append(mut s: Screen, chunk: str) {
+    if s.pending == "" && chunk == "" { return }
+    feed(mut s, chunk)
+    let total: u64 = 0
+    for l in s.lines { total += l.units }
+    while total > TAIL && s.row > 0 { total -= scroll_out(mut s) }
+    // Lines below a cursor that moved up cannot scroll out; they keep only their ends.
+    if total > TAIL {
+        let left = TAIL.to_i64()
+        for r in 0..s.row + 1 { left -= s.lines[r].units.to_i64() }
+        for r in s.row + 1..s.lines.len() {
+            let have = s.lines[r].units.to_i64()
+            let keep = if left < 0 { 0 } else if left < have { left } else { have }
+            if keep < have {
+                s.cut = true
+                let gone = trim(mut s.lines[r], (have - keep).to_u64())
+                if s.saved is .Some(at) && at.row == r { s.saved = .Some(Saved { row: r, col: less(at.col, gone), pen: at.pen }) }
+            }
+            left -= s.lines[r].units.to_i64()
+        }
+    }
+    if tail(s.above, s.above_units) is .Some(kept) { keep(mut s, kept) }
+    if !s.cut && s.above_units + window_units(s) > TAIL { s.cut = true }
+}
+
+/// The end of the output, with colours as its only escapes.
+pub fn shown(s: Screen) -> Shown {
+    let text = s.above.clone()
+    push_window(mut text, s)
+    if tail(text, s.above_units + window_units(s)) is .Some(kept) { return Shown { text: kept, cut: true } }
+    Shown { text, cut: s.cut }
+}
+
+/// Text that rebuilds this screen from an empty one, cursor and all, so later chunks land the same.
+pub fn resume(s: Screen) -> str {
+    let last = s.lines.len() - 1
+    let out = s.above.clone()
+    if out != "" && last < LIVE - 1 {
+        // Blank rows scroll the fixed lines out, and are cleared before the live ones.
+        for _ in 0..LIVE - 1 { out.push("\n") }
+        out.push("\u{1b}[2J")
+    }
+    push_window(mut out, s)
+    let pen: u64 = 0
+    if s.saved is .Some(at) {
+        let save = if at.pen is .Some(_) { "\u{1b}7" } else { "\u{1b}[s" }
+        if at.pen is .Some(p) && p != 0 { push_pen(mut out, p); pen = p }
+        if at.row > last {
+            let extra = at.row - last
+            for _ in 0..extra { out.push("\n") }
+            out.push("\u{1b}[${at.col + 1}G$save\u{1b}[${extra}A\u{1b}[${s.lines[last].width + 2}G\u{1b}[J")
+        } else {
+            go_to(mut out, last - at.row, at.col)
+            out.push(save)
+            if last > at.row { out.push("\u{1b}[${last - at.row}B") }
+        }
+    }
+    if s.saved is .Some(_) || s.row < last || s.col != s.lines[s.row].width { go_to(mut out, last - s.row, s.col) }
+    if s.pen != pen { push_pen(mut out, s.pen) }
+    out.push(s.pending)
+    out
+}
+
+priv fn go_to(mut out: str, up: u64, col: u64) {
+    if up > 0 { out.push("\u{1b}[${up}A") }
+    out.push("\u{1b}[${col + 1}G")
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn units_of(c: u32) -> u64 { if c > 0xffff { 2 } else { 1 } }
+
+pub fn units(s: str) -> u64 {
+    let n: u64 = 0
+    // Every byte but a continuation starts a character; those of four bytes take two units.
+    for b in std.bytes.of_str(s) { if b < 0x80 || b >= 0xc0 { n += if b >= 0xf0 { 2 } else { 1 } } }
+    n
+}
+
+// Styles. Bits 0 to 5: bold, dim, italic, underline, inverse, strike. Then 26 bits of text colour and 26 of
+// background: 2 for the kind (1 a basic code, 2 a palette number, 3 red, green and blue), 24 for the value.
+
+priv const FG: u64 = 6
+priv const BG: u64 = 32
+
+priv fn colour(pen: u64, at: u64, kind: u64, value: u64) -> u64 {
+    let mask: u64 = 0x3ffffff << at
+    (pen & ~mask) | ((kind | (value << 2)) << at)
+}
+
+/// The escape for a style, always from the plain one.
+priv fn push_pen(mut out: str, pen: u64) {
+    out.push("\u{1b}[0")
+    let codes: [u64; 6] = [1, 2, 3, 4, 7, 9]
+    for i in 0..6 { if (pen >> i) & 1 == 1 { out.push(";${codes[i]}") } }
+    for at in [FG, BG] {
+        let x = (pen >> at) & 0x3ffffff
+        let v = x >> 2
+        let head: u64 = if at == FG { 38 } else { 48 }
+        match x & 3 {
+            1 => out.push(";$v")
+            2 => out.push(";$head;5;$v")
+            3 => out.push(";$head;2;${v >> 16};${(v >> 8) & 255};${v & 255}")
+            _ => {}
+        }
+    }
+    out.push("m")
+}
+
+priv fn styled(start: u64, all: Vec<i64>) -> u64 {
+    if all.len() == 0 { return 0 }
+    let pen = start
+    let i: u64 = 0
+    while i < all.len() {
+        let c = all[i]
+        i += 1
+        match c {
+            0 => { pen = 0 }
+            1 | 2 | 3 | 4 => { pen = pen | (1 << (c - 1).to_u64()) }
+            7 => { pen = pen | 16 }
+            9 => { pen = pen | 32 }
+            22 => { pen = pen & ~3 }
+            23 => { pen = pen & ~4 }
+            24 => { pen = pen & ~8 }
+            27 => { pen = pen & ~16 }
+            29 => { pen = pen & ~32 }
+            39 => { pen = colour(pen, FG, 0, 0) }
+            49 => { pen = colour(pen, BG, 0, 0) }
+            38 | 48 | 58 => {
+                let at = if c == 38 { FG } else { BG }
+                let mode = if i < all.len() { all[i] } else { 0 }
+                if mode == 5 {
+                    if c != 58 && i + 1 < all.len() && all[i + 1] <= 255 { pen = colour(pen, at, 2, all[i + 1].to_u64()) }
+                    i += 2
+                } else if mode == 2 {
+                    if c != 58 && i + 3 < all.len() {
+                        pen = colour(pen, at, 3, ((all[i + 1] & 255) << 16 | (all[i + 2] & 255) << 8 | (all[i + 3] & 255)).to_u64())
+                    }
+                    i += 4
+                } else { i += 1 }
+            }
+            _ => {
+                if (c >= 30 && c <= 37) || (c >= 90 && c <= 97) { pen = colour(pen, FG, 1, c.to_u64()) }
+                if (c >= 40 && c <= 47) || (c >= 100 && c <= 107) { pen = colour(pen, BG, 1, c.to_u64()) }
+            }
+        }
+    }
+    pen
+}
+
+/// The numbers of an escape. Colons hold a colour's parts, with a colour space the plain form does not have.
+priv fn numbers(p: [u32]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if p.len == 0 { return out }
+    let mode = false
+    let values: u64 = 0
+    let i: u64 = 0
+    while i <= p.len {
+        let sub: Vec<i64> = [0]
+        while i < p.len && p[i] != ';' {
+            let last = sub.len() - 1
+            if p[i] == ':' { sub.push(0) } else if sub[last] < 100000000000000 { sub[last] = sub[last] * 10 + (p[i] - 48).to_i64() }
+            i += 1
+        }
+        i += 1
+        let head = sub[0]
+        let n = sub.len()
+        if values > 0 {
+            out.push(head)
+            values -= 1
+        } else if mode {
+            mode = false
+            if n == 1 {
+                out.push(head)
+                values = if head == 5 { 1 } else if head == 2 { 3 } else { 0 }
+            } else {
+                if head == 2 && n >= 5 { let _ = try sub.remove(1) }
+                first(mut out, sub, if head == 5 { 2 } else if head == 2 { 4 } else { 1 })
+            }
+        } else if n == 1 {
+            out.push(head)
+            mode = head == 38 || head == 48 || head == 58
+        } else if head != 38 && head != 48 && head != 58 {
+            // A curly underline is an underline; `4:0` turns it off.
+            out.push(if head == 4 && sub[1] == 0 { 24 } else { head })
+        } else {
+            if sub[1] == 2 && n >= 6 { let _ = try sub.remove(2) }
+            first(mut out, sub, if sub[1] == 5 { 3 } else if sub[1] == 2 { 5 } else { 2 })
+        }
+    }
+    out
+}
+
+priv fn first(mut out: Vec<i64>, all: Vec<i64>, n: u64) { for i in 0..all.len() { if i < n { out.push(all[i]) } } }
+
+// Lines.
+
+priv fn blank(pen: u64) -> Cell { Cell { c: 32, w: 1, pen } }
+
+priv fn line_of(move cells: Vec<Cell>) -> Line {
+    let l = Line {}
+    add(mut l, cells)
+    l
+}
+
+/// Adds cells at the end.
+priv fn add(mut l: Line, more: Vec<Cell>) {
+    for x in more {
+        if l.cells.len() == l.skip || l.cells[l.cells.len() - 1].pen != x.pen { l.runs += 1 }
+        l.width += x.w.to_u64()
+        l.units += units_of(x.c)
+        if x.w != 1 { l.plain = false }
+        l.cells.push(x)
+    }
+}
+
+/// How many cells of `from..to` start a new style.
+priv fn turns(l: Line, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..if to < l.cells.len() { to } else { l.cells.len() } {
+        if i == l.skip || i == l.seam || l.cells[i].pen != l.cells[i - 1].pen { n += 1 }
+    }
+    n
+}
+
+/// Copies the columns `start..end`. Half of a wide character becomes a blank, and marks stay with the
+/// character they are on; `marks` keeps those before the first.
+priv fn columns(mut out: Vec<Cell>, l: Line, start: u64, end: u64, marks: bool) {
+    if start >= end && !marks { return }
+    if l.plain {
+        for i in start..if end < l.width { end } else { l.width } { out.push(l.cells[l.skip + i]) }
+        return
+    }
+    let col: u64 = 0
+    let base: u64 = 0
+    let base_end: u64 = 0
+    for i in l.skip..l.cells.len() {
+        if col > end { break }
+        let x = l.cells[i]
+        let w = x.w.to_u64()
+        if w == 0 {
+            if if base_end == 0 { marks } else { base >= start && base < end && base_end <= end } { out.push(x) }
+            continue
+        }
+        base = col
+        base_end = col + w
+        if col < end && base_end > start {
+            if col >= start && base_end <= end { out.push(x) } else {
+                for _ in (if start > col { start } else { col })..if end < base_end { end } else { base_end } { out.push(blank(x.pen)) }
+            }
+        }
+        col = base_end
+    }
+}
+
+// ponytail: a write into the middle of a line that holds wide characters copies the line, so many small writes
+// into one very long such line are slow; index its columns if that turns up.
+priv fn put(mut l: Line, col: u64, more: Vec<Cell>, width: u64, insert: bool) {
+    if col >= l.width {
+        let gap: Vec<Cell> = []
+        for _ in l.width..col { gap.push(blank(0)) }
+        add(mut l, gap)
+        add(mut l, more)
+        return
+    }
+    if !insert && l.plain && width == more.len() && !has_wide(more) {
+        if l.seam > l.skip { l.runs -= 1 }
+        l.seam = 0
+        let at = l.skip + col
+        let old = if at + width < l.cells.len() { at + width } else { l.cells.len() }
+        l.runs -= turns(l, at, old + 1)
+        for i in at..old { l.units -= units_of(l.cells[i].c) }
+        for i in 0..more.len() {
+            if at + i < l.cells.len() { l.cells[at + i] = more[i] } else { l.cells.push(more[i]) }
+            l.units += units_of(more[i].c)
+        }
+        l.runs += turns(l, at, at + width + 1)
+        l.width = l.cells.len() - l.skip
+        return
+    }
+    let out: Vec<Cell> = []
+    columns(mut out, l, 0, col, true)
+    out.append_copy(more)
+    columns(mut out, l, if insert { col } else { col + width }, l.width, false)
+    l = line_of(out)
+}
+
+priv fn has_wide(all: Vec<Cell>) -> bool {
+    for x in all { if x.w != 1 { return true } }
+    false
+}
+
+/// 0 erases from the cursor on, 1 up to and with it, 2 everything.
+priv fn erase(mut l: Line, col: u64, mode: i64) {
+    let out: Vec<Cell> = []
+    if mode == 0 { columns(mut out, l, 0, col, col > 0) } else if mode == 1 {
+        for _ in 0..if col + 1 < l.width { col + 1 } else { l.width } { out.push(blank(0)) }
+        columns(mut out, l, col + 1, l.width, false)
+    } else if mode != 2 { return }
+    l = line_of(out)
+}
+
+/// Whether a character belongs to those before it, so that a text cannot start with it: a mark, a skin tone on
+/// a person, or the second letter of a flag. `back(0)` is the character before it, of `n`.
+priv fn joined(c: u32, n: u64, back: |u64| -> u32 from {}) -> bool {
+    if t3.widths.width(c) == 0 { return true }
+    if c >= 0x1f3fb && c <= 0x1f3ff {
+        for k in 0..n {
+            let b = back(k)
+            if (b >= 0xfe00 && b <= 0xfe0f) || (b >= 0xe0100 && b <= 0xe01ef) || (b >= 0x180b && b <= 0x180d) || b == 0x180f { continue }
+            return t3.widths.takes_tone(b)
+        }
+        return false
+    }
+    if !flag(c) { return false }
+    let odd = false
+    for k in 0..n { if flag(back(k)) { odd = !odd } else { break } }
+    odd
+}
+
+priv fn flag(c: u32) -> bool { c >= 0x1f1e6 && c <= 0x1f1ff }
+
+/// Cuts at least `count` units off the front, and what would be left hanging; returns the columns that went.
+priv fn trim(mut l: Line, count: u64) -> u64 {
+    let from = l.skip
+    let i = from
+    let units: u64 = 0
+    let width: u64 = 0
+    while i < l.cells.len() && (units < count || joined(l.cells[i].c, i - from, |k| l.cells[i - 1 - k].c)) {
+        units += units_of(l.cells[i].c)
+        width += l.cells[i].w.to_u64()
+        i += 1
+    }
+    l.runs -= turns(l, from, i)
+    if i < l.cells.len() && i > from && i != l.seam && l.cells[i].pen == l.cells[i - 1].pen { l.runs += 1 }
+    l.units -= units
+    l.width -= width
+    l.skip = i
+    if i > 4096 && i * 2 > l.cells.len() {
+        let n = l.cells.len() - i
+        l.cells.copy_within(0, i, n)
+        l.cells.truncate(n)
+        l.skip = 0
+        l.seam = less(l.seam, i)
+    }
+    width
+}
+
+/// Appends a line with an escape at each change of style; returns its length.
+priv fn push_line(mut out: str, l: Line) -> u64 {
+    let from = out.len
+    let pen: u64 = 0
+    for i in l.skip..l.cells.len() {
+        let x = l.cells[i]
+        if x.pen != pen { push_pen(mut out, x.pen); pen = x.pen }
+        std.text.push_scalar(mut out, x.c)
+    }
+    if pen != 0 { push_pen(mut out, 0) }
+    // Everything but the characters is ASCII, so only they differ from their bytes.
+    if l.runs <= 1 && pen == 0 { l.units } else { units(out[t3.cut.at(out, from)..out.len]) }
+}
+
+priv fn push_window(mut out: str, s: Screen) {
+    for i in 0..s.lines.len() {
+        if i > 0 { out.push("\n") }
+        let _ = push_line(mut out, s.lines[i])
+    }
+}
+
+priv fn window_units(s: Screen) -> u64 {
+    let n = s.lines.len() - 1
+    let spare: str = ""
+    for l in s.lines { if l.runs == 0 || (l.runs == 1 && l.cells[l.skip].pen == 0) { n += l.units } else { spare = ""; n += push_line(mut spare, l) } }
+    n
+}
+
+// The screen.
+
+priv fn keep(mut s: Screen, move text: str) {
+    s.cut = true
+    s.above_units = units(text)
+    s.above = text
+}
+
+priv fn scroll_out(mut s: Screen) -> u64 {
+    let l = s.lines.remove(0) ?? return 0
+    s.above_units += push_line(mut s.above, l) + 1
+    s.above.push("\n")
+    if s.above_units > 2 * TAIL && tail(s.above, s.above_units) is .Some(kept) { keep(mut s, kept) }
+    s.row -= 1
+    if s.saved is .Some(at) { s.saved = .Some(Saved { row: less(at.row, 1), col: at.col, pen: at.pen }) }
+    l.units
+}
+
+priv fn newline(mut s: Screen) {
+    s.row += 1
+    s.col = 0
+    if s.row == s.lines.len() { s.lines.push(Line {}) }
+    while s.lines.len() > LIVE { let _ = scroll_out(mut s) }
+}
+
+priv fn move_to(mut s: Screen, row: i64, col: i64) {
+    s.row = clamp(row, LIVE - 1)
+    while s.lines.len() <= s.row { s.lines.push(Line {}) }
+    s.col = clamp(col, MOST_COLUMNS)
+}
+
+priv fn clamp(x: i64, most: u64) -> u64 { if x < 0 { 0 } else if x > most.to_i64() { most } else { x.to_u64() } }
+
+priv fn write(mut s: Screen, more: Vec<Cell>, insert: bool) {
+    let width: u64 = 0
+    for x in more { width += x.w.to_u64() }
+    let row = s.row
+    let col = s.col
+    put(mut s.lines[row], col, more, width, insert)
+    if !insert { s.col += width }
+    if s.lines[row].runs > MOST_RUNS { flatten(mut s.lines[row]) }
+    let have = s.lines[row].units
+    if have > TAIL {
+        let gone = trim(mut s.lines[row], have - TAIL)
+        s.cut = true
+        s.col = less(s.col, gone)
+        if s.saved is .Some(at) && at.row == row { s.saved = .Some(Saved { row, col: less(at.col, gone), pen: at.pen }) }
+    }
+}
+
+/// Takes the style off all but the last runs.
+priv fn flatten(mut l: Line) {
+    let left = l.runs - MOST_RUNS / 8
+    let i = l.skip
+    while i < l.cells.len() {
+        let pen = l.cells[i].pen
+        let from = i
+        while i < l.cells.len() && l.cells[i].pen == pen && (i == from || i != l.seam) { l.cells[i] = Cell { c: l.cells[i].c, w: l.cells[i].w, pen: 0 }; i += 1 }
+        left -= 1
+        if left == 0 { break }
+    }
+    l.seam = if i < l.cells.len() && l.cells[i].pen == 0 { i } else { 0 }
+    l.runs = turns(l, l.skip, l.cells.len())
+}
+
+/// Writes text whose only controls are tabs.
+priv fn print(mut s: Screen, all: Vec<u32>, from: u64, to: u64) {
+    let more: Vec<Cell> = []
+    for i in from..to {
+        if all[i] != 9 { more.push(Cell { c: all[i], w: t3.widths.width(all[i]), pen: s.pen }); continue }
+        if more.len() > 0 { write(mut s, more, false); more.clear() }
+        let _ = control(mut s, 9)
+    }
+    if more.len() > 0 { write(mut s, more, false) }
+}
+
+/// Applies a control character; `false` when it is none that acts, or is skipped, inside an escape.
+priv fn control(mut s: Screen, c: u32) -> bool {
+    match c {
+        10 | 11 | 12 => newline(mut s)
+        13 => { s.col = 0 }
+        8 => { s.col = less(s.col, 1) }
+        9 => move_to(mut s, s.row.to_i64(), ((s.col / 8 + 1) * 8).to_i64())
+        7 | 0 => {}
+        _ => return false
+    }
+    true
+}
+
+priv fn feed(mut s: Screen, chunk: str) {
+    let all: Vec<u32> = []
+    for c in s.pending.chars() { let x: u32 = c; all.push(x) }
+    for c in chunk.chars() { let x: u32 = c; all.push(x) }
+    s.pending = ""
+    let n = all.len()
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = all[i]
+        if c == 9 || (c >= 32 && c != 127 && (c < 128 || c > 159)) { i += 1; continue }
+        if i > from { print(mut s, all, from, i) }
+        // The one-character form of an escape and its introducer.
+        let short: u32 = match c { 0x90 | 0x98 | 0x9b | 0x9d | 0x9e | 0x9f => c - 0x40, _ => 0 }
+        i += 1
+        from = i
+        if c == ESC || short != 0 {
+            let start = if short == 0 { i } else { i - 1 }
+            if short == 0 { while start < n && control(mut s, all[start]) { start += 1 } }
+            let next = if short != 0 { short } else if start < n { all[start] } else { 0xffffffff }
+            let end = escape_end(all, start, next)
+            let seq: Vec<u32> = []
+            if short != 0 { seq.push(short) }
+            for k in (if short == 0 { start } else { start + 1 })..end ?? n {
+                let x = all[k]
+                if next == '[' {
+                    // Controls inside act at once.
+                    if x == 0 || (x >= 7 && x <= 13) { let _ = control(mut s, x); continue }
+                } else if x == 0 && !holds_text(next) { continue }
+                seq.push(x)
+            }
+            if end is .Some(at) {
+                escape(mut s, seq)
+                i = at
+                from = at
+                continue
+            }
+            let size: u64 = 1
+            for x in seq { size += units_of(x) }
+            if size <= MOST_PENDING || (seq.len() > 0 && holds_text(seq[0])) {
+                s.pending.push("\u{1b}")
+                for k in 0..seq.len() { if size <= MOST_PENDING || k == 0 || (k == seq.len() - 1 && seq[k] == ESC) { std.text.push_scalar(mut s.pending, seq[k]) } }
+            }
+            return
+        }
+        if c == 0x85 { newline(mut s) } else if c == 0x84 { escape(mut s, ['D']) } else if c == 0x8d { escape(mut s, ['M']) } else { let _ = control(mut s, c) }
+    }
+    if n > from { print(mut s, all, from, n) }
+}
+
+/// Whether an escape with this introducer holds text, up to a terminator.
+priv fn holds_text(c: u32) -> bool { c == ']' || c == 'P' || c == 'X' || c == '_' || c == '^' }
+
+/// Where the escape ends whose first character after ESC, `next`, is at `start`; `None` while it is unfinished.
+priv fn escape_end(all: Vec<u32>, start: u64, next: u32) -> Option<u64> {
+    if next == 0xffffffff { return .None }
+    if next == ESC { return .Some(start) }
+    let i = start + 1
+    if next == '[' {
+        while i < all.len() {
+            let c = all[i]
+            if c == ESC { return .Some(i) }
+            if c == 24 || c == 26 || (c >= 0x40 && c != 127) { return .Some(i + 1) }
+            i += 1
+        }
+        return .None
+    }
+    if holds_text(next) {
+        while i < all.len() {
+            let c = all[i]
+            if (c == 7 && next == ']') || c == 24 || c == 26 || c == 0x9c { return .Some(i + 1) }
+            // A stray introducer must not hide the lines after it.
+            if c == 10 { return .Some(i) }
+            if c == ESC { return if i + 1 >= all.len() { .None } else if all[i + 1] == '\\' { .Some(i + 2) } else { .Some(i) } }
+            i += 1
+        }
+        return .None
+    }
+    i = start
+    while i < all.len() && (all[i] == 0 || (all[i] >= 0x20 && all[i] <= 0x2f)) { i += 1 }
+    if i >= all.len() { return .None }
+    if i > start && (all[i] < 0x30 || all[i] > 0x7e) { return .Some(i) }
+    .Some(i + 1)
+}
+
+priv fn escape(mut s: Screen, seq: Vec<u32>) {
+    if seq.len() == 0 { return }
+    if seq[0] == '[' {
+        if seq.len() > 1 { csi(mut s, seq[1..seq.len() - 1], seq[seq.len() - 1]) }
+        return
+    }
+    if seq.len() != 1 { return }
+    match seq[0] {
+        'c' => {
+            csi(mut s, ['3'], 'J')
+            csi(mut s, ['2'], 'J')
+            s.pen = 0
+            s.saved = .None
+        }
+        '7' => { s.saved = .Some(Saved { row: s.row, col: s.col, pen: .Some(s.pen) }) }
+        '8' => if s.saved is .Some(at) {
+            move_to(mut s, at.row.to_i64(), at.col.to_i64())
+            if at.pen is .Some(p) { s.pen = p }
+        }
+        'M' => if s.row > 0 { move_to(mut s, s.row.to_i64() - 1, s.col.to_i64()) } else {
+            let _ = try s.lines.insert(0, Line {})
+            if s.lines.len() > LIVE || s.lines[s.lines.len() - 1].runs == 0 { let _ = s.lines.try_pop() }
+        }
+        'E' => newline(mut s)
+        'D' => {
+            let col = s.col
+            newline(mut s)
+            s.col = col
+        }
+        _ => {}
+    }
+}
+
+priv fn csi(mut s: Screen, p: [u32], end: u32) {
+    for c in p { if !((c >= 48 && c <= 57) || c == ';' || (c == ':' && end == 'm')) { return } }
+    let all = numbers(p)
+    if end == 'm' { s.pen = styled(s.pen, all); return }
+    let one = if all.len() > 0 { all[0] } else { 0 }
+    let count = if one == 0 { 1 } else { one }
+    let row = s.row.to_i64()
+    let col = s.col.to_i64()
+    let r = s.row
+    match end {
+        '@' => if s.col < s.lines[r].width {
+            let more: Vec<Cell> = []
+            for _ in 0..clamp(count, TAIL) { more.push(blank(s.pen)) }
+            write(mut s, more, true)
+        }
+        'A' => move_to(mut s, row - count, col)
+        'B' | 'e' => move_to(mut s, row + count, col)
+        'C' | 'a' => move_to(mut s, row, col + count)
+        'D' => move_to(mut s, row, col - count)
+        'E' => move_to(mut s, row + count, 0)
+        'F' => move_to(mut s, row - count, 0)
+        'G' | '`' => move_to(mut s, row, count - 1)
+        'I' => move_to(mut s, row, (col / 8 + count) * 8)
+        'Z' => move_to(mut s, row, ((col + 7) / 8 - count) * 8)
+        'd' => move_to(mut s, count - 1, col)
+        'H' | 'f' => move_to(mut s, count - 1, if all.len() > 1 && all[1] > 0 { all[1] - 1 } else { 0 })
+        'b' => {
+            // Repeats the character left of the cursor.
+            let what: Vec<Cell> = []
+            let from = less(s.col, 2)
+            columns(mut what, s.lines[r], from, s.col, from == 0 && s.col > 0)
+            if what.len() == 0 || t3.widths.width(what[0].c) != 2 {
+                what.clear()
+                let near = less(s.col, 1)
+                columns(mut what, s.lines[r], near, s.col, near == 0 && s.col > 0)
+            }
+            let size: u64 = 0
+            for x in what { size += units_of(x.c) }
+            if size == 0 { return }
+            let more: Vec<Cell> = []
+            for _ in 0..clamp(count, (TAIL + size - 1) / size) { for x in what { more.push(Cell { c: x.c, w: x.w, pen: s.pen }) } }
+            write(mut s, more, false)
+        }
+        'X' => if s.col < s.lines[r].width {
+            let more: Vec<Cell> = []
+            let at = s.col
+            let width = clamp(count, s.lines[r].width - at)
+            for _ in 0..width { more.push(blank(0)) }
+            put(mut s.lines[r], at, more, width, false)
+        }
+        'K' => { let at = s.col; erase(mut s.lines[r], at, one) }
+        'M' => {
+            let gone = clamp(count, s.lines.len() - r)
+            for _ in 0..gone { let _ = try s.lines.remove(r) }
+            for _ in 0..gone { s.lines.push(Line {}) }
+            s.col = 0
+        }
+        'J' => match one {
+            0 => { let at = s.col; erase(mut s.lines[r], at, 0); s.lines.truncate(r + 1) }
+            1 => {
+                for k in 0..r { s.lines[k] = Line {} }
+                let at = s.col
+                erase(mut s.lines[r], at, 1)
+            }
+            2 => { s.lines = [Line {}]; s.row = 0; s.col = 0 }
+            3 => {
+                if s.above != "" { s.cut = true }
+                s.above = ""
+                s.above_units = 0
+            }
+            _ => {}
+        }
+        'S' | 'T' => {
+            if all.len() > 1 { return }
+            for _ in 0..clamp(count, LIVE) {
+                if end == 'S' { let _ = try s.lines.remove(0) } else { let _ = try s.lines.insert(0, Line {}) }
+            }
+            s.lines.truncate(LIVE)
+            while s.lines.len() > r + 1 && s.lines[s.lines.len() - 1].cells.len() == s.lines[s.lines.len() - 1].skip { let _ = s.lines.try_pop() }
+            move_to(mut s, row, col)
+        }
+        'L' => {
+            for _ in 0..clamp(count, LIVE) { let _ = try s.lines.insert(r, Line {}) }
+            s.lines.truncate(LIVE)
+            s.col = 0
+        }
+        's' => { s.saved = .Some(Saved { row: s.row, col: s.col, pen: .None }) }
+        'u' => if s.saved is .Some(at) { move_to(mut s, at.row.to_i64(), at.col.to_i64()) }
+        _ => {}
+    }
+}
+
+// Cutting a text whose only escapes are styles.
+
+/// The last `TAIL` units of a text that is `size` long, from a new line on where one is near; `None` when it fits.
+pub fn tail(text: str, size: u64) -> Option<str> {
+    if size <= TAIL { return .None }
+    let want = size - TAIL
+    let at = want
+    let half: u64 = 0
+    if size != text.len {
+        let n: u64 = 0
+        at = 0
+        while n < want { let d = std.text.decode_char(text, at); n += units_of(d.c); at += d.len }
+        half = n - want
+    }
+    if half == 0 && text.byte(at - 1) == '\n' { return .Some(text[t3.cut.at(text, at)..text.len].clone()) }
+    if (try text.find_from("\n", at)) is .Ok(nl) && units(text[t3.cut.from(text, at, nl)..t3.cut.at(text, nl)]) + half < TAIL / 4 { return .Some(text[t3.cut.at(text, nl + 1)..text.len].clone()) }
+    // The cut is inside a line: keep its colour, and start neither in an escape nor on a mark.
+    let line = at
+    while line > 0 && text.byte(line - 1) != '\n' { line -= 1 }
+    let pen: str = ""
+    let i = line
+    while i < at {
+        let esc = text.find_from("\u{1b}[", i) ?? at
+        if esc >= at { break }
+        let m = text.find_from("m", esc) ?? break
+        pen = text[t3.cut.from(text, esc, m + 1)..t3.cut.at(text, m + 1)].clone()
+        i = m + 1
+    }
+    if i > at { at = i }
+    let back: Vec<u32> = []
+    let known = false
+    while at < text.len {
+        if text[t3.cut.at(text, at)..text.len].starts_with("\u{1b}[") {
+            let m = text.find_from("m", at + 2) ?? break
+            pen = text[t3.cut.from(text, at, m + 1)..t3.cut.at(text, m + 1)].clone()
+            at = m + 1
+            continue
+        }
+        let d = std.text.decode_char(text, at)
+        if !known && d.c > 0x1f1e5 && d.c < 0x1f400 { back = before(text[t3.cut.from(text, line, at)..t3.cut.at(text, at)]); known = true }
+        if !joined(d.c, back.len(), |k| back[back.len() - 1 - k]) { break }
+        let x: u32 = d.c
+        back.push(x)
+        at += d.len
+    }
+    if at >= text.len { return .Some("") }
+    if pen == "\u{1b}[0m" { pen = "" }
+    pen.push(text[t3.cut.at(text, at)..text.len])
+    .Some(pen)
+}
+
+/// The characters of a line without its styles.
+priv fn before(text: str) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let hidden = false
+    for c in text.chars() {
+        if c == ESC { hidden = true } else if !hidden { let x: u32 = c; all.push(x) } else if c == 'm' { hidden = false }
+    }
+    all
+}

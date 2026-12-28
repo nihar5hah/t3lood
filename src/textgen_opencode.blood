@@ -1,0 +1,172 @@
+/// Texts written by OpenCode (`provider-opencode/src/server/{textGeneration,v2/textGeneration}.ts`), in a session that is removed again.
+namespace t3.textgen_opencode
+
+priv const REJECTED: str = "The model provider rejected the credentials. Check the provider's sign-in or API key in OpenCode."
+priv const LIMITED: str = "The model provider's usage or rate limit was reached. Try again later."
+priv const LATE: str = "OpenCode did not finish generating in time."
+
+pub fn run(j: t3.textgen.Job, i: t3.instances.Instance) -> Result<str, str> needs { t3.World } {
+    let model = t3.dom.text(j.selection, "model").trim().clone()
+    let until = std.num.min(j.until, t3.core.now_ms() + 180_000)
+    let s = t3.opencode.enter(i, "")?
+    defer { t3.opencode.leave(s) }
+    if !t3.opencode.second(s.version) { if t3.provider_status.broken("opencode", "OpenCode", s.version) is .Some(why) { return .Err(why) } }
+    let at = model.find("/") ?? 0
+    if at == 0 || at + 1 == model.len { return .Err("OpenCode model selection must use the 'provider/model' format.") }
+    let variant = t3.textgen.option(j, "variant")
+    if variant == "default" { variant = "" }
+    let w = Work { provider: model[0..t3.cut.at(model, at)].clone(), model: model[t3.cut.at(model, at + 1)..model.len].clone(), variant, until }
+    let out = if t3.opencode.second(s.version) { second(j, s, w) } else { first(j, s, w) }?
+    if out.len == 0 { .Err("OpenCode returned empty output.") } else { .Ok(out) }
+}
+
+priv struct Work { provider: str, model: str, variant: str, until: i64 }
+
+priv fn txt(s: str) -> Option<std.json.Value> { .Some(t3.dom.of_str(s)) }
+
+/// One request that is not a read; `None` when nothing answered in time.
+priv fn send(s: t3.opencode.Server, method: http.Method, path: str, body: std.json.Value, cwd: str, until: i64) -> Option<(u16, std.json.Value)> needs { t3.World } {
+    let ms = until - t3.core.now_ms()
+    if ms <= 0 { return .None }
+    let h = t3.opencode.headers(s.password)
+    if cwd.len > 0 { h.push(("x-opencode-directory", t3.mcp_oauth.escaped(cwd))) }
+    if !body.is_null() { h.push(("content-type", "application/json")) }
+    let a = t3.web.ask(method, "${s.url}$path", h, if body.is_null() { "" } else { body.encode() }, std.num.max(1i64, (ms + 999) / 1000).to_u64(), 33_554_432) ?? return .None
+    .Some((a.status, t3.dom.parse(std.text.from_utf8_lossy(a.body.view_of()))))
+}
+
+priv fn soon(ms: i64) -> i64 needs { t3.World } { t3.core.now_ms() + ms }
+
+priv fn refusal(name: str, status: i64) -> str {
+    if name == "ProviderAuthError" || status == 401 || status == 403 { return REJECTED }
+    if status == 429 { return LIMITED }
+    if name == "ContextOverflowError" { return "The prompt is too long for the selected model's context window." }
+    if name == "MessageAbortedError" { return "OpenCode stopped the generation." }
+    if status > 0 { "The model provider failed the request (HTTP $status)." } else { "OpenCode could not generate the text." }
+}
+
+priv fn whole(v: std.json.Value, key: str) -> i64 { (t3.dom.num(v, key) ?? 0.0).to_i64() }
+
+priv fn first(j: t3.textgen.Job, s: t3.opencode.Server, w: Work) -> Result<str, str> needs { t3.World } {
+    // OpenCode's free models refuse requests without tools, so reading stays.
+    let rules = "[{\"permission\":\"*\",\"pattern\":\"*\",\"action\":\"deny\"},{\"permission\":\"read\",\"pattern\":\"*\",\"action\":\"allow\"}]"
+    let failed = "OpenCode session.create request failed."
+    let (code, made) = send(s, .Post, "/session", t3.dom.of([("title", txt("T3 Code ${j.op}")), ("permission", .Some(t3.dom.parse(rules)))]), j.cwd, w.until) ?? return .Err(if t3.core.now_ms() >= w.until { LATE } else { failed })
+    let id = t3.dom.text(made, "id")
+    if code >= 300u16 { return .Err(failed) }
+    if id.len == 0 { return .Err("OpenCode session.create returned no session payload.") }
+    let path = "/session/${t3.mcp_oauth.escaped(id)}"
+    defer { let _ = send(s, .Delete, path, .Null, j.cwd, soon(5000)) }
+    let variant = w.variant.clone()
+    if variant.len > 0 {
+        // Only a catalog that knows the model and not the variant proves the saved one is gone.
+        if t3.opencode.read(s, t3.opencode.in_directory("/provider", "directory", j.cwd), 10_000) is .Ok(list) {
+            for p in t3.dom.items(list, "all") {
+                if t3.dom.text(p, "id") != w.provider { continue }
+                let m = t3.dom.get(t3.dom.get(p, "models"), w.model)
+                if m.is_object() && !t3.dom.has(t3.dom.get(m, "variants"), variant) { variant = "" }
+            }
+        }
+    }
+    let parts: Vec<std.json.Value> = [t3.dom.of([("type", txt("text")), ("text", txt(j.prompt))])]
+    for p in j.images { if native(p) is .Some(mime) { parts.push(t3.dom.of([("type", txt("file")), ("mime", txt(mime)), ("filename", txt(p.name)), ("url", txt(file_url(p.path)))])) } }
+    let agent = t3.textgen.option(j, "agent")
+    let body = t3.dom.of([
+        ("model", .Some(t3.dom.of([("providerID", txt(w.provider)), ("modelID", txt(w.model))]))), ("agent", if agent.len > 0 { txt(agent) } else { .None }),
+        ("variant", if variant.len > 0 { txt(variant) } else { .None }), ("parts", .Some(t3.dom.of_list(parts))),
+    ])
+    let (status, said) = send(s, .Post, "$path/message", body, j.cwd, w.until) ?? {
+        if t3.core.now_ms() < w.until { return .Err("OpenCode session.prompt request failed.") }
+        let _ = send(s, .Post, "$path/abort", .Null, j.cwd, soon(10_000))
+        return .Err(LATE)
+    }
+    if status >= 300u16 { return .Err("OpenCode session.prompt request failed.") }
+    let e = t3.dom.get(t3.dom.get(said, "info"), "error")
+    let data = t3.dom.get(e, "data")
+    if e.is_object() && (t3.dom.text(e, "name").trim().len > 0 || t3.dom.has(data, "statusCode") || t3.dom.text(data, "message").trim().len > 0) { return .Err(refusal(t3.dom.text(e, "name").trim(), whole(data, "statusCode"))) }
+    let out = ""
+    for p in t3.dom.items(said, "parts") { if t3.dom.text(p, "type") == "text" { out.push(t3.dom.text(p, "text")) } }
+    .Ok(out.trim().clone())
+}
+
+/// The type OpenCode can show a model an image as, `None` when it cannot.
+priv fn native(p: t3.textgen.Image) -> Option<str> needs { t3.World } {
+    let mime = std.text.ascii_lower_str(p.mime.trim())
+    match mime { "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {}, _ => return .None }
+    let size = (try std.sys.Fs.stat(p.path)).ok() ?? return .None
+    if size.len > 20_971_520 { return .None }
+    let seen = t3.sniff.header(p.path)
+    .Some(if seen.len > 0 { seen } else { mime })
+}
+
+priv fn file_url(path: str) -> str { t3.web.clean("file://${path.replace("%", "%25").replace("#", "%23").replace("?", "%3F")}") }
+
+priv fn second(j: t3.textgen.Job, s: t3.opencode.Server, w: Work) -> Result<str, str> needs { t3.World } {
+    let failed = "OpenCode text generation failed."
+    // Listening comes first: the server repeats nothing.
+    let events = t3.opencode.events(s) ?? return .Err(failed)
+    defer { let _ = t3.talk.close(move events) }
+    let made = t3.dom.of([
+        ("title", txt("T3 Code ${j.op}")), ("model", .Some(t3.dom.of([("id", txt(w.model)), ("providerID", txt(w.provider)), ("variant", if w.variant.len > 0 { txt(w.variant) } else { .None })]))),
+        ("location", .Some(t3.dom.of([("directory", txt(j.cwd))]))), ("permissions", .Some(t3.dom.parse("[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"ask\"}]"))),
+    ])
+    let (code, v) = send(s, .Post, "/api/session", made, "", w.until) ?? return .Err(if t3.core.now_ms() >= w.until { LATE } else { failed })
+    let id = t3.dom.text(t3.dom.get(v, "data"), "id")
+    if code != 200u16 || id.len == 0 { return .Err(failed) }
+    let path = "/api/session/${t3.mcp_oauth.escaped(id)}"
+    defer { let _ = send(s, .Delete, path, .Null, "", soon(5000)) }
+    let files: Vec<std.json.Value> = []
+    // The user's own server may not see this machine's files, and one missing file fails the prompt.
+    if s.lent.len > 0 { for p in j.images { if native(p) is .Some(_) { files.push(t3.dom.of([("uri", txt(file_url(p.path))), ("name", txt(p.name))])) } } }
+    let body = t3.dom.of([("text", txt(j.prompt)), ("files", if files.len() > 0 { .Some(t3.dom.of_list(files)) } else { .None })])
+    let (sent, _) = send(s, .Post, "$path/prompt", body, "", w.until) ?? return .Err(if t3.core.now_ms() >= w.until { LATE } else { failed })
+    if sent != 200u16 { return .Err(failed) }
+    let texts: Vec<(str, str)> = []
+    loop {
+        let e = t3.opencode.event(mut events, w.until) ?? {
+            if events.over { return .Err("The OpenCode event stream was lost.") }
+            let _ = send(s, .Post, "$path/interrupt", .Null, "", soon(5000))
+            return .Err(LATE)
+        }
+        let d = t3.dom.get(e, "data")
+        if t3.dom.text(d, "sessionID") != id { continue }
+        match t3.dom.text(e, "type") {
+            "session.text.ended" => {
+                let key = "${t3.dom.text(d, "assistantMessageID")}:${t3.dom.get(d, "ordinal").encode()}"
+                let at: Option<u64> = .None
+                for k in 0..texts.len() { if texts[k].0 == key { at = .Some(k) } }
+                if at is .Some(k) { texts[k].1 = t3.dom.text(d, "text") } else { texts.push((key, t3.dom.text(d, "text"))) }
+            }
+            "permission.asked" => { let _ = send(s, .Post, "$path/permission/${t3.mcp_oauth.escaped(t3.dom.text(d, "id"))}/reply", t3.dom.parse("{\"decision\":\"reject\",\"message\":\"Tools are not available while generating text.\"}"), "", soon(10_000)) }
+            "session.execution.succeeded" => {
+                let all: Vec<str> = []
+                for (_, t) in texts { all.push(t.clone()) }
+                return .Ok(std.text.join(all, "\n").trim().clone())
+            }
+            "session.execution.failed" => return .Err(second_refusal(t3.dom.text(t3.dom.get(d, "error"), "type"), whole(t3.dom.get(d, "error"), "status")))
+            "session.execution.interrupted" => return .Err("OpenCode stopped the generation.")
+            _ => {}
+        }
+    }
+}
+
+priv fn second_refusal(kind: str, status: i64) -> str {
+    match kind {
+        "provider.free-limit" => "OpenCode's free usage limit was reached. Connect a provider in OpenCode or switch models."
+        "provider.auth" | "provider.go-access" => REJECTED
+        _ => {
+            if status == 401 || status == 403 { return REJECTED }
+            match kind {
+                "provider.rate-limit" | "provider.go-limit" | "provider.chatgpt-limit" | "provider.chatgpt-workspace-limit" | "provider.budget-limit" | "provider.model-budget-limit" => LIMITED
+                "provider.no-route" => if status == 429 { LIMITED } else { "The selected model is not available. Choose another model." }
+                "aborted" => if status == 429 { LIMITED } else { "OpenCode stopped the generation." }
+                _ => refusal("", status)
+            }
+        }
+    }
+}
+
+test "a refusal names what the user can do" {
+    assert second_refusal("provider.auth", 429) == REJECTED && second_refusal("x", 429) == LIMITED
+    assert refusal("", 500) == "The model provider failed the request (HTTP 500)." && refusal("X", 0) == "OpenCode could not generate the text."
+}

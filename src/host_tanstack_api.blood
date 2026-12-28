@@ -1,0 +1,457 @@
+/// What every part of TanStack Source stands on: whose token goes out, one request, lists over several pages, the stream of
+/// changes, files, and what its pages and answers call things. The original's `TanStackSourceApi`, `...Credentials`,
+/// `tanStackSourceListing`, `...Events`, `...MediaFetch` and `...AuthStatus`.
+namespace t3.host_tanstack
+
+priv const LOGIN: str = "src auth login --web --hostname source.tanstack.com"
+priv const TOKENS: str = "tanstack-source:token"
+
+/// The original's name for a failed request; other failures have one of their own or, for "", none.
+priv const API: str = "TanStackSourceApiError"
+priv fn no(detail: str, kind: str = "failed", tag: str = "") -> t3.forge.Failed { t3.forge.Failed { kind: kind.clone(), tag: tag.clone(), host: HOST, detail: detail.clone() } }
+/// A failure's own error as clients see it, and the request for `op` it was met in; an answer that made no sense stands for itself.
+priv fn own(e: t3.forge.Failed) -> str { if e.tag == API || !e.tag.starts_with("TanStack") { e.cause.clone() } else { "{\"name\":\"${e.tag}\",\"message\":${t3.q(e.detail)}}" } }
+priv fn behind(op: str, e: t3.forge.Failed) -> str {
+    let below = own(e)
+    if !e.tag.starts_with("TanStack") { return below }
+    "{\"name\":\"$API\",\"message\":${t3.q("TanStack Source $op failed on $HOST: ${e.detail}")}${if below != "" { ",\"cause\":$below" } else { "" }}}"
+}
+
+// Whose token.
+
+priv fn chosen() -> t3.V needs { t3.World } { t3.forge.setting(KIND, "hosts").get_key(HOST) }
+priv fn off() -> bool needs { t3.World } { chosen().has("enabled") && !chosen().bool("enabled") }
+/// `src` sends SRC_TOKEN to SRC_HOST only, and so do we.
+priv fn from_environment() -> str needs { t3.World } {
+    let at = std.text.lower(t3.environment.variable("SRC_HOST").trim())
+    if at == "" || at == HOST { t3.environment.variable("SRC_TOKEN").trim().clone() } else { "" }
+}
+priv fn from_src(account: str) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let argv: Vec<str> = ["src", "auth", "token", "--hostname", HOST]
+    if account != "" { argv.push("--user"); argv.push(account.clone()) }
+    // An inherited SRC_TOKEN would answer in place of the login asked for.
+    let r = t3.forge.cli(argv, t3.core.Cfg.get().cwd, [("SRC_TOKEN", ""), ("SRC_NO_TELEMETRY", "1")], "", 10) catch { e => {
+        if e.kind == "missing-tool" { fail no("No TanStack Source credential for $HOST: save a token in Settings, set SRC_TOKEN, or install the src CLI and run `src auth login --web`.", "missing-tool", "TanStackSourceCliMissingError") }
+        if e.tag == "VcsProcessTimeoutError" { fail no("The src CLI did not hand over a credential for $HOST within 10 seconds. The server may be overloaded; try again.", "failed", "TanStackSourceCliTimeoutError") }
+        fail no("The src CLI could not hand over a credential for $HOST. Check `src auth status` on the server.", "failed", "TanStackSourceCliFailedError")
+    } }
+    let token = r.out.trim().clone()
+    if r.code == 0 && token != "" { return token }
+    if account != "" { return from_src("")? }
+    fail no("No TanStack Source credential for $HOST: run `$LOGIN`.", "unauthenticated", "TanStackSourceNotSignedInError")
+}
+
+/// The token saved in Settings, else the environment's, else the one `src` has. Never print, log or store it.
+priv fn credential() -> t3.forge.Held needs { t3.World } fails { t3.forge.Failed } {
+    if off() { fail no("TanStack Source host $HOST is turned off in Settings → Source control & issues.", "unauthenticated", "TanStackSourceHostDisabledError") }
+    let saved = t3.forge.setting_secret(KIND, "tokens", HOST)?
+    if saved != "" { return t3.forge.Held { token: saved, source: "settings" } }
+    let env = from_environment()
+    if env != "" { return t3.forge.Held { token: env, source: "env" } }
+    let account = chosen().str("account").trim().clone()
+    let key = "$TOKENS\t$account"
+    // One caller asks `src` while the others wait. A login holds for five minutes, having none for ten seconds.
+    t3.github.hold(key)
+    let had = t3.github.recall(key)
+    let v = if had is .Some(v) { v.clone() } else {
+        let r = try from_src(account)
+        let v = match r { .Ok(t) => t3.js("{\"token\":${t3.q(t)}}"), .Err(e) => t3.js("{\"kind\":${t3.q(e.kind)},\"tag\":${t3.q(e.tag)},\"detail\":${t3.q(e.detail)}}") }
+        if v.str("kind") != "failed" { t3.github.note(key, if v.has("token") { 300_000 } else { 10_000 }, v, 8) }
+        v
+    }
+    t3.github.let_go(key)
+    if !v.has("token") { fail no(v.str("detail"), v.str("kind"), v.str("tag")) }
+    t3.forge.Held { token: v.str("token"), source: "src", account }
+}
+/// After a refusal: `src` may hold a newer one.
+priv fn forget(h: t3.forge.Held) needs { t3.World } { if h.source == "src" { let _ = t3.memory.Memory.remove("$TOKENS\t${h.account}") } }
+
+// One request.
+
+/// Asks `path`, below `/api/v1`. `body` is JSON, "" for none.
+priv fn send(host: str, path: str, method: http.Method = .Get, body: str = "", accept: str = "application/json") -> t3.web.Answer needs { t3.World } fails { t3.forge.Failed } {
+    // A remote or a link may name any host; the token goes to Source's own only.
+    if std.text.lower(host.trim()) != HOST { fail no("TanStack Source lives on $HOST, not $host.", "failed", API) }
+    let held = credential()?
+    let headers: Vec<(str, str)> = [("accept", accept.clone())]
+    if body != "" { headers.push(("content-type", "application/json")) }
+    let root = "https://$HOST/api/v1"
+    // Followed inside the API only: an issue that moved answers with its new place.
+    let a = t3.forge.fetch(t3.forge.Sent { method, url: "$root$path", headers, secrets: [("authorization", "Bearer ${held.token}")], body: body.clone(), max: 64 << 20, within: "$root/", unreached: no("Could not reach TanStack Source.", "failed", API) })?
+    let s = a.status.to_i64()
+    if s >= 200 && s < 300 { return a }
+    if s == 401 { forget(held) }
+    let v = t3.js_bytes(a.body.view_of())
+    let said = words(if v.has("error") { v.str("error") } else { v.str("message") })
+    let f = no(if said != "" { said } else { "TanStack Source answered HTTP $s." }, match s { 401 => "unauthenticated", 403 => "forbidden", 404 => "not-found", 429 => "rate-limited", _ => "failed" }, API)
+    f.status = s
+    let wait = counted((a.headers.get("retry-after") ?? "").trim()) ?? -1
+    if s == 429 && wait >= 0 { f.retry_at = t3.core.now_ms() + std.num.min(wait, 1_000_000_000) * 1000 }
+    fail f
+}
+/// At most 300 UTF-16 units on one line.
+priv fn words(s: str) -> str {
+    let all: Vec<str> = []
+    for w in s.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") { if w != "" { all.push(w.clone()) } }
+    t3.browser_tools.cut(std.text.join(all, " "), 300)
+}
+/// The JSON a request answers with, which must hold `field`, or be a list when that is "".
+// ponytail: the original checks every field of an answer; more here when Source is seen to leave fields out.
+priv fn read(host: str, path: str, field: str, method: http.Method = .Get, body: str = "") -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let v = t3.js_bytes(send(host, path, method, body)?.body.view_of())
+    if !(if field == "" { v.raw.is_array() } else { v.defined(field) }) { fail no("TanStack Source returned an unreadable response.") }
+    v
+}
+/// `?a=b&c=d`
+priv fn query(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for (k, v) in pairs { out.push(if out == "" { "?" } else { "&" }); out.push("$k=${t3.mcp_oauth.escaped(v)}") }
+    out
+}
+priv fn username(host: str) -> str needs { t3.World } fails { t3.forge.Failed } { read(host, "/user", "username")?.str("username") }
+/// Who the token belongs to, kept for five minutes.
+priv fn viewer_now(host: str) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let held = credential()?
+    let key = "tanstack-source:viewer\t${held.source} ${held.account} ${t3.forge.fingerprint(HOST, held.token)}"
+    t3.github.hold(key)
+    let had = t3.github.recall(key)
+    let r: Result<str, t3.forge.Failed> = if had is .Some(v) { .Ok(v.text()) } else { try username(host) }
+    if r is .Ok(name) { t3.github.note(key, 300_000, t3.js_str(name), 4) }
+    t3.github.let_go(key)
+    r?
+}
+
+// What pages and answers call things.
+
+/// The repository a change request is in: a private one's branch lives in `owner/name.private`, everything else about it in `owner/name`.
+priv fn public(repository: str) -> str { if std.text.lower(repository).ends_with(".private") { repository[0..t3.cut.at(repository, t3.cut.less(repository.len, 8))].clone() } else { repository.clone() } }
+priv fn unowned(path: str) -> str { for mark in ["@", "%40"] { if path.starts_with(mark) { return path[t3.cut.at(path, mark.len)..path.len].clone() } }; path.clone() }
+/// `owner/name` in the API's spelling, or `None`: it becomes a part of an address.
+priv fn repository_in(path: str) -> Option<str> {
+    let p = path.trim().clone()
+    while p.starts_with("/") { p = p[t3.cut.at(p, 1)..p.len].clone() }
+    while p.ends_with("/") { p = p[0..t3.cut.at(p, t3.cut.less(p.len, 1))].clone() }
+    if p.ends_with(".git") { p = p[0..t3.cut.at(p, t3.cut.less(p.len, 4))].clone() }
+    let s = std.text.split(unowned(p), "/")
+    if s.len() != 2 || !s.all({ x => x != "" && x != "." && x != ".." && t3.schemas.all(x, { c => std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-' }) }) { return .None }
+    .Some("${s[0]}/${s[1]}")
+}
+/// The repository in the address of a remote. Source serves git over https alone.
+priv fn repository_at(url: str) -> Option<str> {
+    let parsed: Option<http.Url> = try { let text = std.url.parse(url.trim())?.text; http.parse_url(text)? }
+    let u = parsed?
+    if std.text.lower(u.host) != HOST { return .None }
+    let path = u.target.clone()
+    for c in ["?", "#"] { path = path[0..t3.cut.at(path, path.find(c) ?? path.len)].clone() }
+    repository_in(path)
+}
+priv fn page(host: str, repository: str, kind: str, number: str) -> str { "https://$host/@$repository/$kind/$number" }
+priv fn pull_page(host: str, repository: str, number: i64) -> str { page(host, public(unowned(repository)), "pull", "$number") }
+/// A branch's name: a private change request's is `owner:branch`, one synced from a fork on GitHub has only `refs/pull/N/head`.
+priv fn branch_of(head: str) -> str {
+    let h = if head.starts_with("refs/heads/") { head[t3.cut.at(head, 11)..head.len].clone() } else { head.clone() }
+    let i = h.find(":") ?? return h
+    if i > 0 && !h[0..t3.cut.at(h, i)].contains("/") { h[t3.cut.at(h, i + 1)..h.len].clone() } else { h }
+}
+priv fn person(login: str, host: str) -> t3.V {
+    if login.trim() == "" { return t3.js_null() }
+    t3.js("{\"login\":${t3.q(login)},\"name\":null,\"avatarUrl\":${t3.q("https://$host/avatars/${t3.media.component(login)}")}${if login.ends_with("[bot]") { ",\"isBot\":true" } else { "" }}}")
+}
+priv fn labels_of(v: t3.V) -> t3.V { let out = t3.js("[]"); for l in t3.github.items_of(v) { out.push(t3.js("{\"name\":${l.json()},\"color\":null}")) }; out }
+priv fn iso_of(v: t3.V) -> t3.V { if v.is_null() { v.clone() } else { t3.js_str(t3.core.iso((v.raw.as_f64() ?? 0.0).to_i64())) } }
+
+// Lists: Source gives open and closed rows apart, each newest first, a page at a time.
+
+/// Where a list goes on: after which row (`None` before any), and each state's next page ("" the first, `None` when it has no more).
+/// Written as `<createdAt>.<number>` or `_`, then `~state:` and `-` for ended, `0` for the first page or `p` and its token in base64url.
+priv struct Place { after: Option<(i64, i64)> = .None, pages: Vec<(str, Option<str>)> = [] }
+priv fn written(p: Place) -> str {
+    let out = if p.after is .Some((at, n)) { "$at.$n" } else { "_" }
+    for (state, page) in p.pages { out.push("~$state:${if page is .Some(t) { if t == "" { "0" } else { "p${std.enc.base64_str(std.bytes.of_str(t), .UrlNoPad)}" } } else { "-" }}") }
+    out
+}
+priv fn placed(raw: str) -> Option<Place> {
+    let parts = std.text.split(raw, "~")
+    let p = Place {}
+    if parts[0] != "_" {
+        let (a, b) = cut(parts[0], ".") ?? return .None
+        p.after = .Some((counted(a)?, counted(b)?))
+    }
+    for part in parts[1..parts.len()] {
+        let (state, v) = cut(part, ":") ?? return .None
+        if state == "" || !t3.schemas.all(state, { c => c >= 'a' && c <= 'z' }) { return .None }
+        if v == "-" { p.pages.push((state.clone(), .None)) } else if v == "0" { p.pages.push((state.clone(), .Some(""))) } else if v.starts_with("p") {
+            let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(v[t3.cut.at(v, 1)..v.len], .UrlNoPad)
+            let text: Option<str> = try std.text.from_utf8_slice(bytes?)
+            p.pages.push((state.clone(), .Some(text?)))
+        } else { return .None }
+    }
+    .Some(p)
+}
+/// What stands before and behind the first `mark`.
+priv fn cut(s: str, mark: str) -> Option<(str, str)> { let i: Option<u64> = try s.find(mark); let k = i ?? return .None; .Some((s[0..t3.cut.at(s, k)].clone(), s[t3.cut.at(s, k + mark.len)..s.len].clone())) }
+priv fn counted(s: str) -> Option<i64> { if s == "" || !t3.schemas.all(s, { c => std.text.is_ascii_digit(c) }) { return .None }; try std.text.parse_i64(s) }
+
+priv fn key_of(row: t3.V) -> (i64, i64) { (row.int("createdAt"), row.int("number")) }
+priv fn newer(a: (i64, i64), b: (i64, i64)) -> bool { a.0 > b.0 || (a.0 == b.0 && a.1 > b.1) }
+
+/// What one state gave: its rows with the page each was on, its next page and its oldest row.
+priv struct Pages { state: str, rows: Vec<(t3.V, str)> = [], next: Option<str> = .None, oldest: Option<(i64, i64)> = .None }
+priv fn pages_of(host: str, path: str, params: Vec<(str, str)>, state: str, from: Place, limit: i64) -> Pages needs { t3.World } fails { t3.forge.Failed } {
+    let out = Pages { state: state.clone() }
+    let page = ""
+    for (s, p) in from.pages { if s == state && p is .Some(t) { page = t.clone() } }
+    for _ in 0..PAGES {
+        let q = params.clone()
+        q.push(("state", state.clone()))
+        if page != "" { q.push(("cursor", page.clone())) }
+        let v = read(host, "$path${query(q)}", "items")?
+        let items = t3.github.items_of(v.get("items"))
+        for r in items { if from.after is .Some(a) && !newer(a, key_of(r)) { continue }; out.rows.push((r.clone(), page.clone())) }
+        if items.len() > 0 { out.oldest = .Some(key_of(items[items.len() - 1])) }
+        out.next = if items.len() == 0 || !v.has("next") { .None } else { .Some(v.str("next")) }
+        if out.next is .Some(n) { page = n.clone() } else { break }
+        if out.rows.len().to_i64() > limit { break }
+    }
+    out
+}
+
+/// Up to `limit` rows of `states` together, newest first, and the cursor behind them ("" at the end). A row is handed over only
+/// once every state with more pages was read past it. Rows `keep` drops still move the cursor.
+priv fn listed(host: str, path: str, params: Vec<(str, str)>, states: Vec<str>, cursor: str, limit: i64, keep: |t3.V| -> bool) -> (Vec<t3.V>, str) needs { t3.World } fails { t3.forge.Failed } {
+    let from = if cursor == "" { Place {} } else { placed(cursor) ?? Place {} }
+    merged(gathered(host, path, params, states, from, limit)?, from, limit, keep)
+}
+/// Both states at once.
+priv fn gathered(host: str, path: str, params: Vec<(str, str)>, states: Vec<str>, from: Place, limit: i64) -> Vec<Pages> needs { t3.World } fails { t3.forge.Failed } {
+    let left: Vec<str> = []
+    for s in states { if !from.pages.any({ p => p.0 == s && p.1 is .None }) { left.push(s.clone()) } }
+    let all: Vec<Pages> = []
+    if left.len() == 2 {
+        let first: Result<Pages, t3.forge.Failed> = .Err(no(""))
+        let second: Result<Pages, t3.forge.Failed> = .Err(no(""))
+        scope {
+            let t = fork { try pages_of(host, path, params, left[0], from, limit) }
+            second = try pages_of(host, path, params, left[1], from, limit)
+            first = std.tasks.Task.join_ok(move t)
+        }
+        all.push(first?)
+        all.push(second?)
+    } else if left.len() == 1 { all.push(pages_of(host, path, params, left[0], from, limit)?) }
+    all
+}
+priv fn merged(all: Vec<Pages>, from: Place, limit: i64, keep: |t3.V| -> bool) -> (Vec<t3.V>, str) {
+    let edge: Option<(i64, i64)> = .None
+    for p in all { if p.next is .Some(_) { if p.oldest is .Some(o) { if edge is .Some(e) { if newer(o, e) { edge = .Some(o) } } else { edge = .Some(o) } } } }
+    let rows: Vec<t3.V> = []
+    for p in all { for (r, _) in p.rows { if edge is .Some(e) && newer(e, key_of(r)) { continue }; rows.push(r.clone()) } }
+    rows.sort_by({ a, b => if newer(key_of(a), key_of(b)) { .Less } else if newer(key_of(b), key_of(a)) { .Greater } else { .Equal } })
+    let seen: Vec<i64> = []
+    let out: Vec<t3.V> = []
+    let last: Option<(i64, i64)> = .None
+    let more = false
+    for r in rows {
+        // One that changed its state between two reads is in both.
+        if seen.contains(r.int("number")) { continue }
+        seen.push(r.int("number"))
+        if out.len().to_i64() >= limit { more = true; break }
+        last = .Some(key_of(r))
+        if keep(r) { out.push(r.clone()) }
+    }
+    let to = Place { after: if last is .Some(l) { .Some(l) } else { from.after }, pages: from.pages.clone() }
+    for p in all {
+        // A page is read again from its first row that was not handed over, so nothing between pages is lost.
+        let next = p.next.clone()
+        for (r, page) in p.rows { if last is .Some(l) && !newer(l, key_of(r)) { continue }; next = .Some(page.clone()); break }
+        let at = to.pages.find_index({ x => x.0 == p.state })
+        if at is .Some(i) { to.pages[i] = (p.state.clone(), next) } else { to.pages.push((p.state.clone(), next)) }
+    }
+    (out, if more || to.pages.any({ p => p.1 is .Some(_) }) { written(to) } else { "" })
+}
+
+// Changes as they happen, and files.
+
+/// Its own stream of changes: a job, once per `pr`, that wants it read for each while it is watched.
+pub fn follow(c: t3.forge.Ctx, pr: str) needs { t3.World } {
+    let repository = repository_in(public(c.place.repository)) ?? return
+    if std.text.lower(c.place.host) != HOST || !t3.memory.Memory.claim("tanstack-source:following\t$pr", []) { return }
+    t3.jobs.Jobs.start("pulls.source-events", "{\"repository\":${t3.q(repository)},\"number\":${c.number},\"pr\":${t3.q(pr)}}")
+}
+/// The job behind `follow`. It ends when Source refuses it; the next round of the watches asks again.
+pub fn follow_now(arg: str) needs { t3.World } {
+    let o = t3.js(arg)
+    let pr = o.str("pr")
+    defer { let _ = t3.memory.Memory.remove("tanstack-source:following\t$pr") }
+    let failures: i64 = 0
+    let last = ""
+    while t3.forge.followed(pr) && failures <= 6 {
+        if failures > 0 { t3.github.back_off(failures, pr) }
+        let healthy = streamed(o.str("repository"), o.int("number"), pr, mut last) ?? break
+        failures = if healthy { 0 } else { failures + 1 }
+    }
+}
+/// One connection, which Source ends after a minute: whether it worked, `None` when Source refuses it. `last` is the id of the last event.
+priv fn streamed(repository: str, number: i64, pr: str, mut last: str) -> Option<bool> needs { t3.World } {
+    let held: Option<t3.forge.Held> = try credential()
+    let h = held ?? return .Some(false)
+    let headers: Vec<str> = ["accept: text/event-stream", "user-agent: t3code", "authorization: Bearer ${h.token}"]
+    if last != "" { headers.push("last-event-id: $last") }
+    let (pid, fd) = t3.curl.open("https://$HOST/api/v1/repos/$repository/events?scope=pr&number=$number", headers) ?? return .Some(false)
+    defer {
+        t3.child.signal(pid, t3.child.KILL)
+        t3.child.close(fd)
+        let _ = t3.child.wait(pid)
+    }
+    let began = t3.core.now_ms()
+    let heard = began
+    let open = false
+    let events: i64 = 0
+    let reports = false
+    let some = std.bytes.Bytes.new()
+    // It says `: ok` every 15 seconds.
+    while t3.forge.followed(pr) && t3.core.now_ms() - heard < 45_000 {
+        let fds = std.os.poll_batch(fd, std.os.POLLIN)
+        if t3.child.ready(mut fds, 1, 500) == 0 { continue }
+        if t3.child.read(fd, mut some) == 0 { break }
+        heard = t3.core.now_ms()
+        if !open {
+            let head = std.text.from_utf8_lossy(some.view_of())
+            let end = head.find("\r\n\r\n") ?? continue
+            // `HTTP/1.1 200 OK`
+            let status = head.get_view(9, 12) ?? ""
+            if status == "401" || status == "403" || status == "404" { return .None }
+            if status != "200" { return .Some(false) }
+            open = true
+            // Without an event to go on from, something may have been missed.
+            if last == "" { t3.reviews_watching.want(pr, false) }
+            some = t3.json.bytes(head[t3.cut.at(head, end + 4)..head.len])
+        }
+        loop {
+            let all = some.view_of()
+            let end: u64 = 0
+            while end < all.len && all[end] != 10 { end += 1 }
+            if end >= all.len { break }
+            let line = std.text.from_utf8_lossy(all[0..end]).replace("\r", "")
+            some = t3.json.bytes(std.text.from_utf8_lossy(all[end + 1..all.len]))
+            if line == "" { if reports { events += 1; t3.reviews_watching.want(pr, false) }; reports = false; continue }
+            let (field, value) = cut(line, ":") ?? (line.clone(), "")
+            // Some frames only move the cursor.
+            if field == "id" { last = if value.starts_with(" ") { value[t3.cut.at(value, 1)..value.len].clone() } else { value.clone() } } else if field == "event" || field == "data" { reports = true }
+        }
+    }
+    // One that fell silent failed, whatever it told before.
+    if t3.core.now_ms() - heard >= 45_000 { return .Some(false) }
+    .Some(events > 0 || (open && t3.core.now_ms() - began >= 30_000))
+}
+
+/// A picture or file at `url`, an address of `HOST`; `None` when it cannot be reached. Signed out, public ones still load.
+pub fn fetch_media(url: str, headers: Vec<(str, str)>) -> Option<t3.web.Answer> needs { t3.World } {
+    let held: Option<t3.forge.Held> = try credential()
+    let a = t3.github_media.follow(url, headers, if held is .Some(h) { h.token.clone() } else { "" }, [HOST])?
+    if a.status == 401 && held is .Some(h) { forget(h) }
+    .Some(a)
+}
+
+// Who is signed in.
+
+/// The accounts `src auth status` tells of: a host's line, then per login a ✓ or X line and `- key: value` lines below it, the last
+/// of a failed one its reason. `{host,account,active,authenticated,error?,environmentVariable?}`; without a name for a refused SRC_TOKEN.
+priv fn accounts_in(text: str) -> Vec<t3.V> {
+    let out: Vec<t3.V> = []
+    let current = false
+    for raw in text.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..t3.cut.at(raw, t3.cut.less(raw.len, 1))].clone() } else { raw.clone() }
+        let t = line.trim().clone()
+        let mark = t.starts_with("✓") || t.starts_with("X")
+        let said = if mark { t[t3.cut.at(t, (if t.starts_with("X") { 1u64 } else { "✓".len }))..t.len].trim().clone() } else { "" }
+        let good = said.starts_with("Logged in to ")
+        if good || said.starts_with("Failed to log in to ") {
+            let w = std.text.split(said[t3.cut.at(said, (if good { 13u64 } else { 20u64 }))..said.len].clone(), " ")
+            let n = w.len()
+            // `HOST account NAME (VARIABLE)` or `HOST using token (VARIABLE)`
+            let named = n >= 3 && w[1] == "account"
+            if !named && !(n >= 4 && w[1] == "using" && w[2] == "token") { continue }
+            let v = t3.js("{\"host\":${t3.q(std.text.lower(w[0]))},\"account\":${t3.q(if named { w[2] } else { "" })},\"active\":false,\"authenticated\":$good}")
+            if n >= 4 && w[3].starts_with("(") && w[3].ends_with(")") && w[3].len > 2 && t3.schemas.all(w[3][t3.cut.from(w[3], 1, w[3].len - 1)..t3.cut.at(w[3], w[3].len - 1)], { c => (c >= 'A' && c <= 'Z') || std.text.is_ascii_digit(c) || c == '_' }) { v.sets("environmentVariable", w[3][t3.cut.from(w[3], 1, w[3].len - 1)..t3.cut.at(w[3], w[3].len - 1)]) }
+            out.push(v)
+            current = true
+        } else if !t.starts_with("- ") {
+            // The next host.
+            if t != "" && !line.starts_with(" ") && t3.schemas.all(t, { c => std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == ':' }) { current = false }
+        } else if current {
+            let told = t[t3.cut.at(t, 2)..t.len].trim().clone()
+            let v = out[out.len() - 1].clone()
+            if told.starts_with("Active account:") { v.setb("active", told.ends_with("true")) } else if !v.bool("authenticated") && told != "" && !told.starts_with("Token:") && !told.starts_with("Git operations protocol:") { v.sets("error", told) }
+            out[out.len() - 1] = v
+        }
+    }
+    out
+}
+/// The login requests go out as: SRC_TOKEN, else the one picked in Settings, else the active one.
+priv fn acting(all: Vec<t3.V>, picked: str) -> str {
+    let mine: Vec<t3.V> = []
+    for a in all { if a.str("host") == HOST && a.bool("authenticated") { mine.push(a.clone()) } }
+    for a in mine { if a.has("environmentVariable") { return a.str("account") } }
+    for a in mine { if picked != "" && a.str("account") == picked { return picked.clone() } }
+    for a in mine { if a.bool("active") { return a.str("account") } }
+    if mine.len() > 0 { mine[0].str("account") } else { "" }
+}
+
+/// This host's entry of `server.discoverSourceControl`. `src` has no version to ask for, so who is signed in is all that is asked,
+/// and Source itself about a token `src` knows nothing of.
+pub fn discover() -> t3.V needs { t3.World } {
+    let hint = "Install the TanStack Source CLI with `curl -fsSL https://$HOST/install | sh`, then run `$LOGIN`, save a token in Settings, or set SRC_TOKEN on the server."
+    let ran: Result<t3.forge.Ran, t3.forge.Failed> = try t3.forge.cli(["src", "auth", "status"], t3.core.Cfg.get().cwd, [("SRC_NO_TELEMETRY", "1")], "", 5)
+    let there = match ran { .Ok(_) => true, .Err(e) => e.kind != "missing-tool" }
+    let all = if ran is .Ok(r) { accounts_in("${r.out}\n${r.err}") } else { [] }
+    let saved = try t3.forge.setting_secret(KIND, "tokens", HOST)
+    let token = if saved is .Ok(t) { t.clone() } else { "" }
+    let by_token = token != "" || from_environment() != ""
+    let auth = if off() { t3.discovery.auth("unauthenticated", "", HOST, "$HOST is turned off in Settings → Source control & issues.") } else if saved is .Err(e) { t3.discovery.auth("unauthenticated", "", HOST, e.detail) } else if by_token {
+        let who: Result<str, t3.forge.Failed> = try username(HOST)
+        match who {
+            .Ok(name) => t3.discovery.auth("authenticated", name, HOST, if token != "" { "Using the token saved in Settings; it overrides SRC_TOKEN and the src login." } else { "Using SRC_TOKEN from the server environment; it overrides the account chosen in Settings." })
+            .Err(e) => if e.kind == "unauthenticated" { t3.discovery.auth("unauthenticated", "", HOST, if token != "" { "TanStack Source refused the token saved in Settings. Replace or remove it in Settings → Source control & issues." } else { "TanStack Source refused the token in SRC_TOKEN. Replace it, or unset it to use `src auth login`." }) } else { t3.discovery.auth("unknown", "", HOST, "Could not check ${if token != "" { "the token saved in Settings" } else { "SRC_TOKEN" }}: ${if e.detail.contains("unreadable response") { "TanStack Source returned an unreadable account." } else { e.detail }}") }
+        }
+    } else if !there { t3.discovery.auth("unknown", "", "", hint) } else if acting(all, chosen().str("account")) != "" { t3.discovery.auth("authenticated", acting(all, chosen().str("account")), HOST, "") } else {
+        let why = ""
+        for a in all { if a.str("host") == HOST { why = a.str("error"); break } }
+        t3.discovery.auth(if ran is .Ok(_) { "unauthenticated" } else { "unknown" }, "", HOST, if why != "" { why } else { "Run `$LOGIN` to sign the src CLI in." })
+    }
+    if all.len() > 0 {
+        let l = t3.js("[]")
+        for a in all { if a.str("account") != "" { l.push(a) } }
+        auth.set("accounts", l)
+    }
+    let v = t3.discovery.service(KIND, "TanStack Source", hint, auth, "src")
+    if !there && (off() || (saved is .Ok(_) && !by_token)) { v.sets("status", "missing") }
+    v
+}
+
+test "what stands behind a refused request" {
+    assert t3.js(behind("merge", no("No.", "failed", API))).str("message") == "TanStack Source merge failed on source.tanstack.com: No."
+    assert t3.js(behind("merge", no("Sign in.", "unauthenticated", "TanStackSourceNotSignedInError"))).str("cause.name") == "TanStackSourceNotSignedInError"
+    assert behind("merge", no("Odd.")) == ""
+    assert words(" a\n b ") == "a b" && words(std.text.repeat("x", 301)) == "${std.text.repeat("x", 300)}…"
+    assert words(std.text.repeat("😀", 151)) == "${std.text.repeat("😀", 150)}…"
+}
+
+test "a list's cursor, rows of two states together, who src says is signed in" {
+    let at = Place { after: .Some((1700, 4)), pages: [("open", .Some("a/b?")), ("closed", .None), ("x", .Some(""))] }
+    assert written(at) == "1700.4~open:pYS9iPw~closed:-~x:0"
+    assert written(placed(written(at)) ?? Place {}) == written(at)
+    for bad in ["", "1.", "x.2", "_~open", "_~Open:0", "_~open:q", "1.2.3"] { assert placed(bad) is .None }
+    let row = t3.js("{\"createdAt\":5,\"number\":5}")
+    let old = t3.js("{\"createdAt\":3,\"number\":3}")
+    let mid = t3.js("{\"createdAt\":4,\"number\":4}")
+    let all: Vec<Pages> = [Pages { state: "open", rows: [(row.clone(), ""), (old.clone(), "")], next: .Some("n"), oldest: .Some((3, 3)) }, Pages { state: "closed", rows: [(mid.clone(), ""), (t3.js("{\"createdAt\":1,\"number\":1}"), "")] }]
+    let (some, next) = merged(all, Place {}, 2, { _ => true })
+    assert some.len() == 2 && some[1].int("number") == 4 && next == "4.4~open:0~closed:0"
+    // The closed row of 1 waits: the next page of open ones may hold a newer.
+    let (more, behind) = merged(all, Place {}, 9, { r => r.int("number") != 4 })
+    assert more.len() == 2 && behind == "3.3~open:pbg~closed:0"
+    let said = accounts_in("source.tanstack.com\n  ✓ Logged in to source.tanstack.com account labby (keyring)\n  - Active account: false\n  - Token: src_***\n  X Failed to log in to source.tanstack.com account robin\n  - Active account: true\n  - The token is no longer valid.\n  X Failed to log in to source.tanstack.com using token (SRC_TOKEN)\n")
+    assert said.len() == 3 && acting(said, "robin") == "labby" && said[1].str("error") == "The token is no longer valid." && said[2].str("environmentVariable") == "SRC_TOKEN" && !said[0].has("environmentVariable")
+    assert repository_at("https://source.tanstack.com/%40TanStack/router.git") is .Some(r) && r == "TanStack/router"
+    assert repository_at("git@source.tanstack.com:a/b.git") is .None && repository_in("a/..") is .None && branch_of("robin:feat/x") == "feat/x" && branch_of("refs/pull/3/head") == "refs/pull/3/head"
+}

@@ -1,0 +1,3 @@
+// Where GitHub keeps uploads: signed links, answered with one small picture. A request that carries a token here is a mistake.
+import { PNG } from "./github/issues.mjs";
+export default { hosts: ["private-user-images.githubusercontent.com", "github-production-user-asset-6210df.s3.amazonaws.com", "media.githubusercontent.com"], handle: (q) => (q.headers.authorization && q.host !== "media.githubusercontent.com" ? { status: 400, body: "a token reached the store" } : q.host === "media.githubusercontent.com" && !q.path.endsWith("/lfs.png") ? { status: 404, headers: { "content-type": "text/plain" }, body: "Not Found" } : { status: 200, headers: { "content-type": "image/png" }, body: PNG }) };

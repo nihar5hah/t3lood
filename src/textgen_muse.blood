@@ -1,0 +1,105 @@
+/// Texts written by Muse Code (`provider-muse/src/server/textGeneration.ts`), over `muse serve` in an empty folder.
+namespace t3.textgen_muse
+
+priv const FAILED: str = "Muse Code text generation failed. Check Muse login and availability on this T3 server host."
+
+pub fn run(j: t3.textgen.Job, i: t3.instances.Instance) -> Result<str, str> needs { t3.World } {
+    if !i.enabled { return .Err("Muse Code is disabled.") }
+    let model = t3.dom.text(j.selection, "model").trim().clone()
+    let own = model.len > 0 && model != "default"
+    let listed: std.json.Value = .Null
+    for m in t3.dom.items(t3.provider_store.one(i.id), "models") {
+        if if own { t3.dom.text(m, "slug") == model } else { t3.dom.flag(m, "isDefault") && !t3.dom.flag(m, "isCustom") } { listed = m.clone(); break }
+    }
+    if !own { model = t3.dom.text(listed, "slug") }
+    let caps = if listed.is_object() { t3.dom.get(listed, "capabilities") } else { t3.agent_checks.fallback("muse") }
+    let choices = t3.models.descriptor(t3.models.descriptors(caps), "reasoningEffort")
+    let effort = t3.textgen.option(j, "reasoningEffort")
+    if effort.len == 0 { effort = "low" }
+    let known = false
+    for o in t3.dom.items(choices, "options") { if t3.dom.text(o, "id") == effort { known = true } }
+    if !known { effort = t3.dom.text(choices, "currentValue") }
+
+    let cwd = t3.git.scratch("t3code-muse-text-") catch { std.sys.IoError { .. } => return .Err(FAILED) }
+    defer { let _ = try std.sys.Fs.remove_tree(cwd) }
+    // Muse tells the turn's end from its session log, so that stays on.
+    let talk = t3.talk.open([i.binary.clone(), "serve", "--disable-shell", "--disable-write"], cwd, i.env.clone()) ?? return .Err(FAILED)
+    let r = t3.codex_rpc.Rpc { talk, named: true }
+    defer { t3.codex_rpc.close(move r) }
+    let until = std.num.min(j.until, t3.core.now_ms() + 180_000)
+    let late = if j.late.len > 0 { j.late.clone() } else { "Muse request timed out." }
+    let hello = t3.agent_checks.muse_hello(mut r)
+    match t3.codex_rpc.answer(mut r, hello, until) { .Got { .. } => {}, .Silent => return .Err(late), _ => return .Err(FAILED) }
+    let _ = t3.talk.say(r.talk, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}")
+    let start = t3.dom.of([("workspaceRoot", .Some(t3.dom.of_str(cwd))), ("providerId", .Some(t3.dom.of_str("meta"))), ("modelId", if model.len > 0 { .Some(t3.dom.of_str(model)) } else { .None }), ("approvalMode", .Some(t3.dom.of_str("denyUnmatched"))), ("commandId", .Some(t3.dom.of_str(t3.core.uuid())))])
+    let asked = t3.codex_rpc.ask(mut r, "session/start", start.encode())
+    let session = match t3.codex_rpc.answer(mut r, asked, until) { .Got { value } => t3.dom.text(t3.dom.get(value, "session"), "sessionId"), .Silent => return .Err(late), _ => "" }
+    if session.len == 0 { return .Err(FAILED) }
+    let turn = t3.core.uuid()
+    let words = "${j.prompt}\n\nReturn only a JSON object matching this schema, with no markdown fences. Do not use tools or ask questions.\n${j.schema}"
+    let input = t3.dom.of_list([t3.dom.of([("type", .Some(t3.dom.of_str("text"))), ("text", .Some(t3.dom.of_str(words)))])])
+    let p = t3.dom.of([("sessionId", .Some(t3.dom.of_str(session))), ("input", .Some(input)), ("reasoningEffort", if effort.len > 0 { .Some(t3.dom.of_str(effort)) } else { .None }), ("commandId", .Some(t3.dom.of_str(turn)))])
+    let sent = "${t3.codex_rpc.ask(mut r, "turn/start", p.encode())}"
+    // A turn may talk before its answer: the last message that was not taken back counts.
+    let messages: Vec<std.json.Value> = []
+    loop {
+        let v = t3.talk.hear(mut r.talk, until) ?? return .Err(if r.talk.over { FAILED } else { late })
+        let method = t3.dom.text(v, "method")
+        let q = t3.dom.get(v, "params")
+        if method.len == 0 { if t3.dom.get(v, "id").encode() == sent && t3.dom.has(v, "error") { return .Err(FAILED) }; continue }
+        // Muse asks for something only a person can answer.
+        if t3.dom.has(v, "id") || method == "view/gap" { return .Err(FAILED) }
+        if t3.dom.text(q, "sessionId") != session { continue }
+        match method {
+            "item/completed" | "item/updated" => {
+                let item = t3.dom.get(q, "item")
+                if t3.dom.text(item, "turnId") != turn || t3.dom.text(item, "kind") != "agentMessage" { continue }
+                let at: Option<u64> = .None
+                for k in 0..messages.len() { if t3.dom.text(messages[k], "itemId") == t3.dom.text(item, "itemId") { at = .Some(k) } }
+                if at is .Some(k) { if (t3.dom.num(item, "revision") ?? 0.0) > (t3.dom.num(messages[k], "revision") ?? 0.0) { messages[k] = item } } else { messages.push(item) }
+            }
+            "approval/requested" | "userInput/requested" => {
+                decline(mut r, session, method, q, until)
+                return .Err(FAILED)
+            }
+            "turn/completed" => {
+                if t3.dom.text(q, "turnId") != turn { continue }
+                if t3.dom.text(q, "terminal") != "completed" { return .Err(refusal(t3.dom.get(q, "error"), t3.dom.text(q, "reason"))) }
+                let last: std.json.Value = .Null
+                for m in messages { if !t3.dom.flag(m, "retracted") { last = m.clone() } }
+                return if t3.dom.flag(last, "truncated") { .Err(FAILED) } else { .Ok(t3.dom.text(last, "text")) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn decline(mut r: t3.codex_rpc.Rpc, session: str, method: str, q: std.json.Value, until: i64) needs { t3.World } {
+    let p = t3.dom.of([("sessionId", .Some(t3.dom.of_str(session)))])
+    let name = "userInput/cancel"
+    if method == "approval/requested" {
+        name = "approval/decide"
+        let choice = ""
+        for c in t3.dom.items(q, "availableChoices") { if choice.len == 0 && t3.dom.text(c, "decision") == "denied" { choice = t3.dom.text(c, "choiceId") } }
+        if choice.len == 0 { return }
+        t3.dom.set(mut p, "approvalId", t3.dom.get(q, "approvalId"))
+        t3.dom.set(mut p, "requirementId", t3.dom.get(q, "currentRequirementId"))
+        t3.dom.set(mut p, "choiceId", t3.dom.of_str(choice))
+    } else {
+        t3.dom.set(mut p, "userInputId", t3.dom.get(q, "userInputId"))
+        t3.dom.set(mut p, "reason", t3.dom.of_str("T3 Code text generation cannot request user input."))
+    }
+    t3.dom.set(mut p, "commandId", t3.dom.of_str(t3.core.uuid()))
+    let id = t3.codex_rpc.ask(mut r, name, p.encode())
+    let _ = t3.codex_rpc.answer(mut r, id, std.num.min(until, t3.core.now_ms() + 2_000))
+}
+
+priv fn refusal(e: std.json.Value, reason: str) -> str {
+    let said = std.text.ascii_lower_str(if e.is_object() { t3.dom.text(e, "message") } else { reason })
+    let kind = t3.dom.text(e, "kind")
+    // Muse adds `quota` only when the plan is used up, though it still calls that a model error.
+    if t3.dom.has(e, "quota") || (said.contains("429") && (said.contains("quota") || said.contains("usage limit"))) { return "Muse Code usage limit reached. Try again after it resets." }
+    if kind == "authRequired" { return "Muse Code is not signed in. Run `muse login` on this T3 server host." }
+    if kind == "modelError" { return "Muse Code's model request failed. Try again or choose another Muse model." }
+    FAILED
+}

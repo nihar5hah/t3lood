@@ -1,0 +1,247 @@
+/// OpenCode's part in background compaction: a fork of the session, cut after its last finished answer, is summarized
+/// beside it, and a later turn moves there with what was said since.
+namespace t3.agents
+
+/// The metadata on a copy's last message that names the session it was made of: {id, count, snapshot}. Turns from before
+/// the move are known by that session's message ids.
+priv const OC_FROM: str = "t3CompactedFrom"
+
+/// `state`: `making`, `ready`, `claimed` by a starting turn, or `gone`. `snapshot` is of all the messages we left there.
+priv struct OcCopy { native: str, source: str, cut: str, count: u64, snapshot: str, state: str = "making", asked: str = "" }
+
+priv fn oc_digest(messages: Vec<str>) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(t3.wire.list(messages)))) }
+priv fn oc_part_of(messages: Vec<str>, from: u64, to: u64) -> Vec<str> { let out: Vec<str> = []; for i in from..std.num.max(from, std.num.min(to, messages.len())) { out.push(messages[i].clone()) }; out }
+priv fn oc_complete(m: str) -> bool { dig(m, "info.role") == "user" || present(raw(raw(m, "info"), "time"), "completed") }
+/// How many messages a copy takes: up to the last answer with nothing unfinished before it.
+priv fn oc_cut(messages: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for i in 0..messages.len() { if !oc_complete(messages[i]) { break }; if dig(messages[i], "info.role") == "assistant" { n = i + 1 } }
+    n
+}
+priv fn oc_link(ids: Vec<(str, str)>, id: str) -> str { let at = get(ids, id); if at.len > 0 { at } else { opt(id) } }
+/// What messages say apart from their own ids, which a fork makes anew.
+priv fn oc_content(messages: Vec<str>) -> str {
+    let ids: Vec<(str, str)> = []
+    for i in 0..messages.len() { ids.push((dig(messages[i], "info.id"), "$i")) }
+    let out: Vec<str> = []
+    for m in messages {
+        let parts: Vec<str> = []
+        for p in rows(m, "parts") { parts.push(with(p, [("id", "null"), ("sessionID", "null"), ("messageID", "null"), ("tail_start_id", oc_link(ids, peek(p, "tail_start_id")))])) }
+        out.push(with(raw(m, "info"), [("id", "null"), ("sessionID", "null"), ("parentID", oc_link(ids, dig(m, "info.parentID"))), ("parts", t3.wire.list(parts))]))
+    }
+    t3.wire.list(out)
+}
+priv fn oc_compacts(m: str) -> bool { if flag(raw(m, "info"), "summary") { return true }; for p in rows(m, "parts") { if peek(p, "type") == "compaction" { return true } }; false }
+/// Whether a copy ends in one finished compaction of its first `count` messages.
+priv fn oc_summed(copy: Vec<str>, count: u64) -> bool {
+    if copy.len() != count + 2 || !oc_compacts(copy[count]) { return false }
+    let info = raw(copy[count + 1], "info")
+    if peek(info, "role") != "assistant" || !flag(info, "summary") || peek(info, "finish").len == 0 || present(info, "error") || !present(raw(info, "time"), "completed") { return false }
+    for p in rows(copy[count + 1], "parts") { if peek(p, "type") == "text" && !flag(p, "ignored") && peek(p, "text").trim().len > 0 { return true } }
+    false
+}
+priv fn oc_attached(m: str) -> bool { for p in rows(m, "parts") { if peek(p, "type") == "file" || (peek(p, "type") == "tool" && dig(p, "state.status") == "completed" && rows(raw(p, "state"), "attachments").len() > 0) { return true } }; false }
+/// Messages as text: OpenCode cannot copy messages between sessions.
+priv fn oc_told(messages: Vec<str>) -> str {
+    let blocks: Vec<str> = []
+    for m in messages {
+        let who = if dig(m, "info.role") == "user" { "User" } else { "Assistant" }
+        let lines: Vec<str> = []
+        for p in rows(m, "parts") {
+            match peek(p, "type") {
+                "text" => if !flag(p, "ignored") && peek(p, "text").trim().len > 0 { lines.push("$who: ${peek(p, "text").trim()}") }
+                "file" => { let (name, url) = (peek(p, "filename"), peek(p, "url")); lines.push("$who attached ${if name.len > 0 { name } else if url.starts_with("data:") { "a file" } else { url }} (${peek(p, "mime")})") }
+                "subtask" => lines.push("User asked the ${peek(p, "agent")} agent: ${peek(p, "prompt")}")
+                "tool" => {
+                    let state = raw(p, "state")
+                    lines.push("Assistant called ${peek(p, "tool")} with ${raw(state, "input")}")
+                    if peek(state, "status") == "completed" { lines.push("${peek(p, "tool")} returned: ${peek(state, "output")}") } else if peek(state, "status") == "error" { lines.push("${peek(p, "tool")} failed: ${peek(state, "error")}") }
+                }
+                _ => {}
+            }
+        }
+        if lines.len() > 0 { blocks.push(std.text.join(lines, "\n")) }
+    }
+    std.text.join(blocks, "\n\n")
+}
+/// OpenCode's own estimate: four characters a token.
+priv fn oc_tokens(text: str) -> i64 { (t3.wire.units(text).to_i64() + 2) / 4 }
+
+/// Where OpenCode compacts by itself, 0 when it never does.
+priv fn oc_threshold(limit: str, config: str, most: i64) -> i64 {
+    let context = num(limit, "context") ?? 0
+    if context == 0 || raw(config, "auto") == "false" { return 0 }
+    let output = std.num.min(num(limit, "output") ?? 0, most)
+    if output == 0 { output = most }
+    let input = num(limit, "input") ?? 0
+    std.num.max(0i64, if input > 0 { input - (num(config, "reserved") ?? std.num.min(20_000i64, output)) } else { context - output })
+}
+/// Reads what the point depends on and tells it to `t3.compaction`.
+priv fn oc_watch_limit(mut s: Oc, slug: str) -> i64 needs { t3.World } {
+    let known = oc_catalog(mut s, slug)
+    if s.compacts.len == 0 { if (try oc_send(s.server, s.cwd, "config.get", "GET", "/config", "", 10)) is .Ok(v) { s.compacts = or_null(raw(v, "compaction")) } }
+    let n = if s.compacts.len == 0 { 0i64 } else { oc_threshold(raw(known, "limit"), s.compacts, if s.output_most > 0 { s.output_most } else { 32_000 }) }
+    t3.compaction.limit(s.w.session, n)
+    n
+}
+
+priv fn oc_info(s: Oc, native: str) -> str needs { t3.World } fails { No } { oc_send(s.server, s.cwd, "session.get", "GET", "/session/${t3.wire.part(native)}", "", 10)? }
+/// The messages of a copy that still holds just what we left there. Other clients see it too, and OpenCode deletes its children with it.
+priv fn oc_owned(s: Oc, c: OcCopy) -> Option<Vec<str>> needs { t3.World } fails { No } {
+    if present(oc_info(s, c.native)?, "revert") || t3.acp.array_of(oc_send(s.server, s.cwd, "session.children", "GET", "/session/${t3.wire.part(c.native)}/children", "", 10)?).len() > 0 { return .None }
+    let all = oc_messages(s, c.native)?
+    if c.state != "making" { return if oc_digest(all) == c.snapshot { .Some(all) } else { .None } }
+    // Its summary may have begun, and is ours as well.
+    if oc_digest(oc_part_of(all, 0, c.count)) != c.snapshot || all.len() > c.count + 2 { return .None }
+    for m in oc_part_of(all, c.count, all.len()) { if !oc_compacts(m) { return .None } }
+    .Some(all)
+}
+
+/// Makes the fork and has it summarized; the message is answered when that is done, `null` when there is nothing to cut.
+priv fn oc_prepare(mut s: Oc, asked: str, input: str) needs { t3.World } fails { No } {
+    if !t3.compaction.on() { fail oc_no(s, "Background compaction is off") }
+    let source = dig(input, "providerThread.nativeThreadRef.nativeId")
+    if source.len == 0 { fail oc_no(s, "OpenCode has no session for this thread, so it cannot compact a copy of it") }
+    let slug = dig(input, "modelSelection.model")
+    let (maker, model) = oc_model(slug) ?? fail oc_no(s, "OpenCode model '$slug' must use provider/model format")
+    if present(oc_info(s, source)?, "revert") { fail oc_no(s, "OpenCode's session has a pending revert") }
+    let all = oc_messages(s, source)?
+    let count = oc_cut(all)
+    if count == 0 { answer(s.w, asked, .Ok("null")); return }
+    let head = oc_part_of(all, 0, count)
+    let native = peek(oc_send(s.server, s.cwd, "session.fork", "POST", "/session/${t3.wire.part(source)}/fork", ob([("messageID", if all.len() > count { q(dig(all[count], "info.id")) } else { "" })]), 10)?, "id")
+    let fork = oc_messages(s, native)?
+    // Without a message after the cut the fork takes all, and a step that began since.
+    if native.len == 0 || native == source || oc_content(fork) != oc_content(head) { fail oc_no(s, "OpenCode's copy does not match the cut") }
+    s.copies.push(OcCopy { native: native.clone(), source, cut: oc_digest(head), count, snapshot: oc_digest(fork), asked: asked.clone() })
+    s.timers.push((t3.core.now_ms() + 1_200_000, "copy", native.clone(), 0))
+    oc_call(s, "copy:$native", "session.summarize", "/session/${t3.wire.part(native)}/summarize", ob([("providerID", q(maker)), ("modelID", q(model)), ("auto", "false")]))
+}
+/// The fork's summary came, failed or took too long.
+priv fn oc_copied(mut s: Oc, native: str, r: Result<str, No>) needs { t3.World } {
+    for k in 0..s.copies.len() {
+        if s.copies[k].native != native || s.copies[k].state != "making" { continue }
+        let c = s.copies[k].clone()
+        let done: Result<str, No> = try {
+            if r is .Err(e) { fail No { cause: e.cause.clone() } }
+            let all = oc_messages(s, native)?
+            if !oc_summed(all, c.count) || oc_digest(oc_part_of(all, 0, c.count)) != c.snapshot { fail oc_no(s, "OpenCode did not compact the copy") }
+            s.copies[k].snapshot = oc_digest(all)
+            s.copies[k].state = "ready"
+            ob([("nativeThreadId", q(native)), ("sourceNativeThreadId", q(c.source)), ("cutPoint", q(c.cut))])
+        }
+        if done is .Err(_) { oc_discard(mut s, native) }
+        answer(s.w, c.asked, done)
+    }
+}
+/// Deletes a copy that nobody took. A turn that could not start on one gives it back, and its thread the old session.
+priv fn oc_discard(mut s: Oc, native: str) needs { t3.World } {
+    for k in 0..s.copies.len() {
+        if s.copies[k].native != native || s.copies[k].state == "gone" { continue }
+        if s.copies[k].state == "claimed" {
+            if oc_find(s, native) is .Some(i) { s.threads[i].native = "moved:$native" }
+            if oc_find(s, "moved:${s.copies[k].source}") is .Some(i) { s.threads[i].native = s.copies[k].source.clone() }
+        }
+        let c = s.copies[k].clone()
+        s.copies[k].state = "gone"
+        let r: Result<(), No> = try {
+            if oc_owned(s, c)? is .None { return }
+            if c.state == "making" {
+                let _ = oc_send(s.server, s.cwd, "session.abort", "POST", "/session/${t3.wire.part(native)}/abort", "", 10)?
+                if oc_owned(s, c)? is .None { return }
+            }
+            let _ = oc_send(s.server, s.cwd, "session.delete", "DELETE", "/session/${t3.wire.part(native)}", "", 10)?
+        }
+        if r is .Err(_) { std.sys.Stdio.eprintln("OpenCode could not delete a background compaction copy.") }
+    }
+}
+
+/// Moves a resting thread to its copy: the thread there, or `null` when the copy cannot be used.
+priv fn oc_apply(mut s: Oc, input: str) -> str needs { t3.World } fails { No } {
+    let given = raw(input, "providerThread")
+    let source = dig(given, "nativeThreadRef.nativeId")
+    let slug = dig(input, "modelSelection.model")
+    let (maker, model) = oc_model(slug) ?? return "null"
+    let at: Option<u64> = .None
+    for k in 0..s.copies.len() { if s.copies[k].native == dig(input, "prepared.nativeThreadId") && s.copies[k].state == "ready" && s.copies[k].source == source { at = .Some(k) } }
+    let k = at ?? return "null"
+    let i = oc_find(s, source) ?? return "null"
+    if s.threads[i].turn >= 0 || s.threads[i].wake is .Some(_) { return "null" }
+    for list in [s.busy.clone(), s.unstarted.clone()] { for id in list { if oc_owner(s, id) is .Some(o) { if oc_root(s, o) == i { return "null" } } } }
+    if present(oc_info(s, source)?, "revert") { return "null" }
+    let c = s.copies[k].clone()
+    let all = oc_messages(s, source)?
+    let copy = oc_owned(s, c)? ?? return "null"
+    if oc_digest(oc_part_of(all, 0, c.count)) != c.cut || all.len() < c.count || !oc_summed(copy, c.count) { return "null" }
+    let tail = oc_part_of(all, c.count, all.len())
+    for m in tail {
+        if !oc_complete(m) || oc_compacts(m) || oc_attached(m) || (dig(m, "info.role") == "user" && (dig(m, "info.model.providerID") != maker || dig(m, "info.model.modelID") != model)) { return "null" }
+    }
+    // OpenCode keeps the turns from here on as they are.
+    let from = ""
+    for p in rows(copy[c.count], "parts") { if from.len == 0 && peek(p, "type") == "compaction" { from = peek(p, "tail_start_id") } }
+    let kept: Vec<str> = []
+    if from.len > 0 {
+        for n in 0..c.count { if kept.len() > 0 || dig(copy[n], "info.id") == from { if oc_attached(copy[n]) { return "null" }; kept.push(copy[n].clone()) } }
+        if kept.len() == 0 { return "null" }
+    }
+    let since = oc_told(tail)
+    let text = if since.len == 0 { "The conversation continued after the summary above with nothing new." } else { "The conversation continued after the summary above. What happened since, in order:\n\n$since" }
+    let limit = oc_watch_limit(mut s, slug)
+    // The tail is never cut short: one that does not fit leaves compaction to OpenCode.
+    if limit == 0 || (num(raw(raw(copy[c.count + 1], "info"), "tokens"), "output") ?? 0) + oc_tokens(oc_told(kept)) + oc_tokens(text) >= limit { return "null" }
+    let agent = ""
+    for m in all { if dig(m, "info.role") == "user" { agent = dig(m, "info.agent") } }
+    let id = oc_message_id(mut s)
+    let link = ob([("id", q(source)), ("count", "${all.len()}"), ("snapshot", q(oc_digest(all)))])
+    let _ = oc_send(s.server, s.cwd, "session.prompt", "POST", "/session/${t3.wire.part(c.native)}/message", ob([
+        ("messageID", q(id)), ("model", ob([("providerID", q(maker)), ("modelID", q(model))])), ("agent", opt(agent)), ("noReply", "true"),
+        ("parts", t3.wire.list([ob([("type", "\"text\""), ("synthetic", "true"), ("text", q(text)), ("metadata", ob([(OC_FROM, link.clone())]))])])),
+    ]), 10)?
+    // A plugin can change even a message that asks for no answer.
+    let now = oc_messages(s, c.native)?
+    if now.len() != copy.len() + 1 || oc_digest(oc_part_of(now, 0, copy.len())) != c.snapshot { return "null" }
+    let last = now[copy.len()].clone()
+    let parts = rows(last, "parts")
+    if dig(last, "info.id") != id || parts.len() != 1 || peek(parts[0], "text") != text || !flag(parts[0], "synthetic") || flag(parts[0], "ignored") || raw(raw(parts[0], "metadata"), OC_FROM) != link { return "null" }
+    s.copies[k].snapshot = oc_digest(now)
+    // What the old session gained meanwhile would be lost.
+    if present(oc_info(s, source)?, "revert") || oc_digest(oc_messages(s, source)?) != oc_digest(all) { return "null" }
+    let moved = with(given, [("nativeThreadRef", with(raw(given, "nativeThreadRef"), [("nativeId", q(c.native))])), ("updatedAt", q(t3.core.now_iso()))])
+    let app = s.threads[i].app.clone()
+    let n = oc_keep(mut s, oc_info(s, c.native)?, moved, app)
+    s.threads[n].users.push(id)
+    s.threads[i].native = "moved:$source"
+    s.copies[k].state = "claimed"
+    moved
+}
+
+/// The session that holds a message and how many come before it: the one asked for, or one a copy was made of.
+priv fn oc_holder(s: Oc, native: str, message: str) -> Option<(str, Vec<str>)> needs { t3.World } fails { No } {
+    let at = native.clone()
+    let all = oc_messages(s, native)?
+    let seen: Vec<str> = []
+    while !has(seen, at) {
+        seen.push(at.clone())
+        for n in 0..all.len() { if dig(all[n], "info.id") == message { return .Some((at, oc_part_of(all, 0, n))) } }
+        let from = ""
+        for m in all { for p in rows(m, "parts") { if peek(p, "type") == "text" && flag(p, "synthetic") && present(raw(p, "metadata"), OC_FROM) { from = raw(raw(p, "metadata"), OC_FROM) } } }
+        let count = num(from, "count") ?? 0
+        if count <= 0 || peek(from, "id").len == 0 { return .None }
+        at = peek(from, "id")
+        all = oc_part_of(oc_messages(s, at)?, 0, count.to_u64())
+        if all.len() != count.to_u64() || oc_digest(all) != peek(from, "snapshot") { return .None }
+    }
+    .None
+}
+
+priv fn oc_said(id: str) -> str { "{\"info\":{\"id\":\"$id\",\"role\":\"user\"},\"parts\":[{\"type\":\"text\",\"text\":\"ask\"}]}" }
+priv fn oc_did(id: str, up: str, time: str) -> str { "{\"info\":{\"id\":\"$id\",\"role\":\"assistant\",\"parentID\":\"$up\",\"time\":$time},\"parts\":[{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"input\":{\"a\":1},\"output\":\"ok\"}}]}" }
+test "a copy is cut after the last finished answer, and told what came since" {
+    let all: Vec<str> = [oc_said("1"), oc_did("2", "1", "{\"completed\":1}"), oc_said("3"), oc_did("4", "3", "{}")]
+    assert oc_cut(all) == 2 && oc_cut([oc_said("1")]) == 0
+    assert oc_content([oc_said("1"), oc_did("2", "1", "{}")]) == oc_content([oc_said("8"), oc_did("9", "8", "{}")]) && oc_content([oc_said("1"), oc_did("2", "1", "{}")]) != oc_content([oc_said("8"), oc_did("9", "7", "{}")])
+    assert oc_told(oc_part_of(all, 1, 3)) == "Assistant called bash with {\"a\":1}\nbash returned: ok\n\nUser: ask"
+    assert oc_threshold("{\"context\":200000,\"output\":32000}", "null", 32000) == 168000 && oc_threshold("{\"context\":100000,\"input\":90000,\"output\":8000}", "null", 32000) == 82000
+    assert oc_threshold("{\"context\":200000,\"output\":32000}", "{\"auto\":false}", 32000) == 0
+}

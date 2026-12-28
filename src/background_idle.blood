@@ -1,0 +1,94 @@
+/// Sends `/compact` to an idle Claude thread shortly before its prompt cache expires, or at once when its schedule
+/// runs again only after that (`IdleCompactionService.ts`). Timers live in memory: a restart skips those still waiting.
+namespace t3.background
+
+/// Below this a cold read is cheap, and compacting mostly loses context.
+const LEAST: i64 = 200_000
+/// Enough for the session to resume and compact while the cache is warm.
+const LEAD: i64 = 120_000
+
+/// Looks at threads whose run just completed.
+pub fn watch(events: Vec<t3.events.Event>) needs { t3.World } {
+    for e in events {
+        if e.kind == "run.updated" && t3.js_bytes(e.payload.view_of()).str("status") == "completed" { t3.jobs.Jobs.start("runs.compact-idle", e.thread) }
+    }
+}
+
+/// Starts the looks whose time has come.
+pub fn due(now: i64) needs { t3.World } {
+    for k in t3.memory.Memory.keys("idle:compact:") {
+        if t3.memory.Memory.get(k) is .Some(b) { if (t3.js_bytes(b.view_of()).raw.as_i64() ?? 0) <= now { let _ = t3.memory.Memory.remove(k); t3.jobs.Jobs.start("runs.compact-idle", k[t3.cut.at(k, "idle:compact:".len)..k.len].clone()) } }
+    }
+}
+
+/// When this mode sends a compaction of its own: `beforeCacheExpires`, `onReturn` or `off`.
+priv fn idle_mode(set: std.json.Value, instance: str) -> str {
+    let own = t3.V { raw: set.clone() }.get("providerInstances").get_key(instance).str("config.idleCompaction")
+    if own.len > 0 && own != "default" { own } else { t3.shape.str_at(set, "idleCompaction") }
+}
+
+/// The time the prompt cache of the thread's last request ends, or 0 when the thread must not be compacted (`idleCompactionWindow`).
+fn window(t: t3.V, run: t3.V, said: str, home: t3.V, usage: t3.V, now: i64) -> i64 {
+    if t.has("deletedAt") || t.has("archivedAt") || t.has("settledAt") || t.str("settledOverride") == "settled" { return 0 }
+    if t3.core.parse_iso(t.str("snoozedUntil")) > now { return 0 }
+    if t.str("lineage.relationshipToParent") == "subagent" || t.bool("lineage.sideChat") || t.bool("lineage.workflowStep") { return 0 }
+    if run.str("status") != "completed" || !run.has("completedAt") || said.len == 0 || std.text.ascii_lower_str(said.trim()) == "/compact" { return 0 }
+    let instance = t.str("providerInstanceId")
+    if home.str("driver") != "claudeAgent" || home.str("id") != run.str("providerThreadId") || home.str("providerInstanceId") != instance || run.str("providerInstanceId") != instance { return 0 }
+    if run.str("modelSelection.model") != t.str("modelSelection.model") || usage.int("usedTokens") < LEAST { return 0 }
+    let end = t3.core.parse_iso(usage.str("promptCacheExpiresAt"))
+    if now >= end { 0 } else { end }
+}
+
+/// Compacts the thread when it is time, or sets its timer.
+pub fn compact_idle(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = t3.memory.Memory.remove("idle:compact:$thread")
+    let t = t3.orch.thread(thread)?
+    let instance = t.str("providerInstanceId")
+    let set = t3.settings.now()
+    if t.is_null() || t3.orch.driver_of(instance) != "claudeAgent" || !t3.settings.provider_enabled(set, t.str("projectId"), instance) { return }
+    let mode = idle_mode(set, instance)
+    if mode == "off" { return }
+    let runs = t3.orch.all("runs", thread)?
+    let last = t3.js_null()
+    for r in runs { if (r.str("status") != "cancelled" || r.has("startedAt")) && (last.is_null() || r.int("ordinal") > last.int("ordinal")) { last = r.clone() } }
+    let m = t3.orch.one("messages", "message_id", last.str("userMessageId"))?
+    let home = t3.orch.one("provider_threads", "provider_thread_id", t.str("activeProviderThreadId"))?
+    let usage = t3.orch.row("select json_extract(payload_json,'$.tokenUsage') from orchestration_v2_projection_provider_turns where provider_thread_id = ? and json_extract(payload_json,'$.tokenUsage') is not null order by json_extract(payload_json,'$.tokenUsage.updatedAt') desc limit 1", [.Text(home.str("id"))])?
+    let now = t3.core.now_ms()
+    let end = window(t, last, m.str("text"), home, usage, now)
+    if end == 0 { return }
+    // The schedule that sent the last message finds the cache cold when it runs later than that.
+    let next: i64 = 0
+    if m.has("scheduledTaskId") {
+        let k = t3.tasks_store.load(m.str("scheduledTaskId")) catch { t3.tasks_store.Failed { .. } => t3.js_null(), _ => ? }
+        if k.bool("enabled") && k.str("threadId") == thread && t3.tasks_store.thread_mode(k) == "continue" { next = t3.core.parse_iso(k.str("nextRunAt")) }
+    }
+    if next <= end {
+        if mode != "beforeCacheExpires" { return }
+        if now < end - LEAD { t3.memory.Memory.put("idle:compact:$thread", std.bytes.of_str("${end - LEAD}")); return }
+    }
+    if t3.orch.count("select (select count(*) from orchestration_v2_projection_runtime_requests where thread_id = ?1 and status = 'pending') + (select count(*) from orchestration_v2_projection_context_transfers where json_extract(payload_json,'$.targetThreadId') = ?1 and json_extract(payload_json,'$.type') = 'merge_back' and json_extract(payload_json,'$.status') = 'pending')", [.Text(thread.clone())])? > 0 || tasks(t, runs, true)?.len() > 0 { return }
+    // The turn's files are still being kept; the run is reported again with them.
+    if !last.has("checkpointId") && t3.orch.count("select count(*) from orchestration_v2_effect_outbox where thread_id = ? and effect_type = 'checkpoint.capture' and status in ('pending','running')", [.Text(thread.clone())])? > 0 { return }
+    let c = t3.js(r#"{"type":"message.dispatch","text":"/compact","attachments":[],"createdBy":"agent","creationSource":"server","idleCompaction":"beforeCacheExpires","dispatchMode":{"type":"start_immediately"}}"#)
+    // One compaction for each completed run.
+    c.sets("commandId", "server:idle-compact:$thread:${last.str("id")}")
+    c.sets("messageId", "idle-compact:$thread:${last.str("id")}")
+    c.sets("threadId", thread)
+    if t3.commands.dispatch(c)? is .Err(e) { std.sys.Stdio.eprintln("idle compaction skipped: ${e.text()}") }
+}
+
+test "an idle thread is compacted only while its cache is warm and nothing else stands against it" {
+    let t = t3.js(r#"{"providerInstanceId":"claudeAgent","modelSelection":{"model":"m"},"lineage":{}}"#)
+    let run = t3.js(r#"{"status":"completed","completedAt":"x","providerThreadId":"h","providerInstanceId":"claudeAgent","modelSelection":{"model":"m"}}"#)
+    let home = t3.js(r#"{"id":"h","driver":"claudeAgent","providerInstanceId":"claudeAgent"}"#)
+    let usage = t3.js(r#"{"usedTokens":200000,"promptCacheExpiresAt":"1970-01-01T01:00:00.000Z"}"#)
+    assert window(t, run, "hello", home, usage, 0) == 3_600_000
+    assert window(t, run, "hello", home, usage, 3_600_000) == 0
+    assert window(t, run, " /Compact ", home, usage, 0) == 0
+    for (k, v) in [("settledAt", "\"x\""), ("archivedAt", "\"x\""), ("snoozedUntil", "\"1970-01-01T00:00:01.000Z\""), ("lineage", "{\"sideChat\":true}"), ("modelSelection", "{\"model\":\"n\"}")] { let x = t.clone(); x.set(k, t3.js(v)); assert window(x, run, "hello", home, usage, 0) == 0 }
+    let small = usage.clone()
+    small.seti("usedTokens", 199_999)
+    assert window(t, run, "hello", home, small, 0) == 0
+}

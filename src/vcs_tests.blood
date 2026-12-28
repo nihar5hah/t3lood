@@ -1,0 +1,425 @@
+namespace t3.vcs
+
+// Every case gets a whole server of its own in a scratch folder, which no other run of the
+// tests shares, with `bin` first in PATH for stand-in programs.
+
+fn base() -> str needs { t3.core.Cfg } { t3.core.Cfg.get().base.clone() }
+
+fn world(case: str) -> bool needs { std.sys.Host, std.tasks.Tasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+    let ok = false
+    try {
+        let base = t3.core.scratch("vcs-test-$case")?
+        for d in ["bin", "home", "tmp", "worktrees", "userdata/secrets"] { std.sys.Fs.make_dir_all("$base/$d")? }
+        let env: Vec<str> = [
+            "PATH=$base/bin:/opt/homebrew/bin:/usr/bin:/bin", "HOME=$base/home", "TMPDIR=$base/tmp", "SHELL=/bin/zsh", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_AUTHOR_NAME=lab", "GIT_AUTHOR_EMAIL=lab@example.invalid", "GIT_COMMITTER_NAME=lab", "GIT_COMMITTER_EMAIL=lab@example.invalid",
+        ]
+        let cfg = t3.core.Config {
+            host: "127.0.0.1", port: 0, base: base.clone(), state: "$base/userdata", client: "", cwd: base.clone(), home: "$base/home",
+            environment_id: "e", label: "l", machine: "laptop", started: "", env,
+        }
+        let conns = t3.store.Connections.open("$base/userdata/statev2.sqlite")?
+        defer conns.close()
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live(t3.auth.secret("$base/userdata", "k")?), t3.app.App.Live } {
+            scope {
+                let jobs = fork { t3.jobs.supervise() }
+                ok = run(case)
+                t3.jobs.Jobs.stop()
+                std.tasks.Task.join_ok(move jobs)
+            }
+        }
+        if ok { let _ = try std.sys.Fs.remove_tree(base) }
+    } catch {
+        std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("$case: cannot use $path")
+        t3.sqlite.SqlError { message, .. } => std.sys.Stdio.eprintln("$case: $message")
+        std.os.Errno { code } => std.sys.Stdio.eprintln("$case: system error $code")
+    }
+    ok
+}
+
+fn run(case: str) -> bool needs { t3.World } {
+    let r: Result<(), Wrong> = try { match case {
+        "checkpoints" => checkpoints()?
+        "alone" => alone()?
+        "line" => line()?
+        "branches" => branches()?
+        "setup" => setup()?
+        "storage" => storage()?
+        "fast" => fast()?
+        _ => fail Wrong { what: "no such case" }
+    } }
+    if r is .Err(e) { std.sys.Stdio.eprintln("$case: ${e.what}"); return false }
+    true
+}
+
+struct Wrong { what: str }
+
+fn same(what: str, got: str, want: str) fails { Wrong } { if got != want { fail Wrong { what: "$what\n  got  $got\n  want $want" } } }
+
+// Runs a shell script in `dir`; its trimmed output.
+fn sh(dir: str, script: str) -> str needs { t3.World } fails { Wrong } {
+    let r: Option<t3.git.Out> = try t3.git.exec(["/bin/sh", "-ec", script.clone()], dir, t3.git.Options {}, { _, _ => () })
+    let .Some(o) = r else { fail Wrong { what: "cannot run $script" } }
+    if o.code != 0 { fail Wrong { what: "$script: ${std.text.from_utf8_lossy(o.err.view_of())}" } }
+    t3.git.text(o).trim()
+}
+
+fn files(record: std.bytes.Bytes) -> str {
+    let t = std.text.from_utf8_lossy(record.view_of())
+    let a = t.find("\"status\":") ?? return t
+    let z = t.find(",\"capturedAt\"") ?? return t
+    t[t3.cut.from(t, a, z)..t3.cut.at(t, z)].clone()
+}
+
+fn checkpoints() needs { t3.World } fails { Wrong } {
+    let hub = "${base()}/hub.git"
+    let dir = "${base()}/work"
+    let _ = sh(base(), "git init -q --bare -b main hub.git; git init -q -b main work; cd work; printf 'a\\nb\\n' > a.txt; echo x > gone.txt; echo '*.log' > .gitignore; git add -A; git commit -qm one; git remote add origin $hub; git push -qu origin main; echo staged > s.txt; git add s.txt; echo forced > keep.log; git add -f keep.log; echo hidden > hidden.log; echo loose > loose.txt; git update-index --assume-unchanged a.txt")?
+    let s = t3.turn_files.Scope { id: t3.checkpoints.scope_id("t:1", "root"), thread: "t:1", cwd: dir.clone() }
+    same("scope id", s.id, "checkpoint-scope:thread:t%3A1:name:root")?
+    let index = sh(dir, "git diff --cached --name-only")?
+    let _ = try t3.turn_files.before(s, 0, -1)
+    same("the user's index is untouched", sh(dir, "git diff --cached --name-only")?, index)?
+    let zero = t3.checkpoints.ref(s.id, 0)
+    same("what is recorded", sh(dir, "git ls-tree -r --name-only $zero | tr '\\n' ' '")?, ".gitignore a.txt gone.txt keep.log loose.txt s.txt")?
+    same("recorded", files(t3.turn_files.recorded(s, 0, "n", "t", false)), "\"status\":\"ready\",\"files\":[]")?
+
+    let _ = sh(dir, "echo c >> a.txt; rm gone.txt; mkdir -p d; printf '1\\n2\\n' > d/new.txt; echo no > x.log")?
+    same("first run", files(t3.turn_files.after(s, "r1", "n", 1, "t", false)), "\"status\":\"ready\",\"files\":[{\"path\":\"a.txt\",\"kind\":\"modified\",\"additions\":1,\"deletions\":0},{\"path\":\"d/new.txt\",\"kind\":\"modified\",\"additions\":2,\"deletions\":0},{\"path\":\"gone.txt\",\"kind\":\"modified\",\"additions\":0,\"deletions\":1}]")?
+
+    // A pull brings files the run did not write; its own commit still counts.
+    let _ = sh(dir, "git update-index --no-assume-unchanged a.txt; git add -A; git commit -qm mine")?
+    let _ = try t3.turn_files.before(s, 1, -1)
+    same("a start of its own", sh(dir, "git rev-parse --verify -q ${t3.checkpoints.start_ref(t3.checkpoints.ref(s.id, 2))} | wc -c | tr -d ' '")?, "41")?
+    let _ = sh(base(), "sleep 1; git clone -q $hub other; cd other; echo theirs > theirs.txt; git add -A; git commit -qm theirs; git push -q origin main")?
+    let _ = sh(dir, "echo own > own.txt; git add own.txt; git commit -qm own; git pull -q --no-rebase --no-edit origin main")?
+    same("a run that pulled", files(t3.turn_files.after(s, "r2", "n", 2, "t", false)), "\"status\":\"ready\",\"files\":[{\"path\":\"own.txt\",\"kind\":\"modified\",\"additions\":1,\"deletions\":0}]")?
+
+    // A branch switch is not the run's work either.
+    let _ = sh(dir, "git branch side; git checkout -q side; echo side > side.txt; git add -A; git commit -qm side; git checkout -q main")?
+    let _ = try t3.turn_files.before(s, 2, -1)
+    let _ = sh(dir, "git checkout -q side; echo more >> own.txt")?
+    same("a run that switched", files(t3.turn_files.after(s, "r3", "n", 3, "t", false)), "\"status\":\"ready\",\"files\":[{\"path\":\"own.txt\",\"kind\":\"modified\",\"additions\":1,\"deletions\":0}]")?
+
+    let pair = t3.checkpoints.Pair { cwd: dir.clone(), from: t3.checkpoints.ref(s.id, 0), to: t3.checkpoints.ref(s.id, 1) }
+    let cut: Option<str> = try t3.turn_files.patch(pair, 40)
+    same("a long patch is cut and marked", cut ?? "", "diff --git a/a.txt b/a.txt\n\n\n[truncated]")?
+
+    // Back to the first state: newer files go, ignored ones stay.
+    let _ = sh(dir, "echo y > .gitignore; echo junk > junk.txt")?
+    let back = t3.turn_files.Target { scope: s.id.clone(), cwd: dir.clone(), ordinal: 1, ref: t3.checkpoints.ref(s.id, 1), status: "ready" }
+    let r: Result<(), t3.git.Failed> = try t3.turn_files.put_back([back], [(s.id.clone(), dir.clone())])
+    if r is .Err(e) { fail Wrong { what: "put_back: ${e.detail}" } }
+    same("restored", sh(dir, "ls | tr '\\n' ' '; cat a.txt | tr '\\n' ' '; git for-each-ref refs/t3 | grep -c pre-rewind || true")?, "a.txt d hidden.log keep.log loose.txt s.txt x.log a b c 0")?
+    t3.turn_files.forget(s, [2, 3])
+    same("forgotten", sh(dir, "git for-each-ref --format='%(refname)' refs/t3 | sed 's/.*ordinal/o/' | tr '\\n' ' '")?, "o/0 o/1")?
+    // Outside a repository there is nothing to record, and that is no error.
+    let none = t3.turn_files.Scope { id: "x", thread: "t", cwd: "${base()}/home" }
+    same("no repository", files(t3.turn_files.after(none, "r", "n", 1, "t", false)), "\"status\":\"missing\",\"files\":[]")?
+}
+
+test "checkpoints record a run's own changes and put them back" { provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert world("checkpoints") } }
+
+fn sql(q: str) needs { t3.World } fails { Wrong } {
+    let r: Result<(), t3.sqlite.SqlError> = try t3.store.Store.writer().script(q)
+    if r is .Err(e) { fail Wrong { what: "$q: ${e.message}" } }
+}
+
+fn add_thread(id: str, more: str) needs { t3.World } fails { Wrong } {
+    sql("insert into orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json) values('$id','p','T','codex','full-access','default','t','t','$more')")?
+}
+
+fn lone(what: str, tree: str, want: bool) needs { t3.World } fails { Wrong } {
+    let got = t3.turn_files.alone("me", tree) catch { t3.sqlite.SqlError { message, .. } => fail Wrong { what: "$what: $message" } }
+    same(what, "$got", "$want")?
+}
+
+fn alone() needs { t3.World } fails { Wrong } {
+    let tree = "${base()}/worktrees/w"
+    let _ = sh(base(), "mkdir -p worktrees/w/sub; ln -s worktrees/w link")?
+    sql("insert into projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at) values('p','P','${base()}/home','[]','t','t')")?
+    add_thread("me", "{\"worktreePath\":\"$tree\"}")?
+    add_thread("far", "{\"worktreePath\":null}")?
+    lone("only the project's own folder is elsewhere", tree, true)?
+    add_thread("side", "{\"worktreePath\":\"$tree\",\"lineage\":{\"sideChat\":true}}")?
+    lone("an idle side chat", tree, true)?
+    sql("insert into orchestration_v2_projection_turn_items(turn_item_id,thread_id,ordinal,type,status,updated_at,payload_json) values('i','side',1,'file_change','completed','t','{}')")?
+    lone("a side chat that wrote", tree, false)?
+    sql("delete from orchestration_v2_projection_threads where thread_id = 'side'")?
+    add_thread("kid", "{\"worktreePath\":\"$tree\",\"creationSource\":\"provider\",\"forkedFrom\":{\"type\":\"node\",\"nodeId\":\"task\"},\"lineage\":{\"relationshipToParent\":\"subagent\",\"parentThreadId\":\"me\"}}")?
+    lone("a subagent without a record", tree, false)?
+    sql("insert into orchestration_v2_projection_subagents(subagent_id,thread_id,parent_node_id,provider,child_thread_id,origin,status,updated_at,payload_json) values('task','me','n','codex','kid','provider_native','completed','t','{}')")?
+    lone("a finished subagent", tree, true)?
+    sql("insert into orchestration_v2_projection_provider_threads(provider_thread_id,thread_id,provider,status,updated_at,payload_json) values('pt','me','codex','idle','t','{\"pendingBackgroundTasks\":[{}]}')")?
+    lone("its parent still runs something in the background", tree, false)?
+    sql("delete from orchestration_v2_projection_provider_threads; insert into orchestration_v2_projection_checkpoint_scopes(scope_id,thread_id,node_id,kind,ordinal_within_parent,advances_app_run_count,created_at,payload_json) values('s','far','n','root_run',0,1,'t','{\"cwd\":\"${base()}/link/sub\"}')")?
+    lone("another thread once ran inside, through a link", tree, false)?
+}
+
+test "files are only put back in a folder no other thread uses" { provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert world("alone") } }
+
+fn branches() needs { t3.World } fails { Wrong } {
+    let tree = "${base()}/worktrees/w"
+    let _ = sh(base(), "mkdir -p worktrees/w; ln -s worktrees/w link")?
+    add_thread("old", "{\"worktreePath\":\"$tree\",\"branch\":\"was\"}")?
+    add_thread("linked", "{\"worktreePath\":\"${base()}/link\",\"branch\":null}")?
+    add_thread("same", "{\"worktreePath\":\"$tree\",\"branch\":\"now\"}")?
+    add_thread("far", "{\"worktreePath\":\"${base()}\",\"branch\":\"was\"}")?
+    add_thread("gone", "{\"worktreePath\":\"$tree\",\"branch\":\"was\"}")?
+    sql("update orchestration_v2_projection_threads set deleted_at='t' where thread_id='gone'; update orchestration_v2_projection_threads set archived_at='t' where thread_id='old'")?
+    let got = t3.branch_sync.updates(tree, "now") catch { t3.sqlite.SqlError { message, .. } => fail Wrong { what: message } }
+    let said = ""
+    for c in got { said.push(c[t3.cut.at(c, c.find("\"threadId\"") ?? 0)..c.len]); said.push("\n") }
+    same("live threads of the folder, archived ones last", said, "\"threadId\":\"linked\",\"branch\":\"now\",\"expectedBranch\":null,\"expectedWorktreePath\":\"${base()}/link\"}\n\"threadId\":\"old\",\"branch\":\"now\",\"expectedBranch\":\"was\",\"expectedWorktreePath\":\"$tree\"}\n")?
+    let _ = sh(tree, "git init -q -b now .")?
+    t3.vcs_status.moved(tree)
+    let b = t3.memory.Memory.get("vcs:branch:${t3.vcs_status.real(tree)}") ?? std.bytes.Bytes.new()
+    same("the branch where a turn ended while nobody looked", std.text.from_utf8_lossy(b.view_of()), "{\"refName\":\"now\",\"isRepo\":true}")?
+    let k = "vcs:pr:${t3.git.ask(tree, ["rev-parse", "--path-format=absolute", "--git-common-dir"])}\nnow\norigin/now"
+    let left = ""
+    for (found, turn) in [(false, true), (true, true), (true, false)] {
+        t3.memory.Memory.put(k, std.bytes.of_str("9000000000000 0").view_of())
+        if found { t3.memory.Memory.put("$k\nvalue", []) }
+        if turn { t3.vcs_status.turned(tree, "now") } else { t3.vcs_status.moved(tree) }
+        left.push(if t3.memory.Memory.get(k) is .Some(_) { "known " } else { "asked " })
+    }
+    same("the pull request after a turn that knew none, one that knew one, and a person's own action", left, "asked known asked ")?
+}
+
+fn next(who: str) needs { t3.World } {
+    let k = t3.turn_files.hold("/f")
+    t3.memory.Memory.put("order", "${order()}$who")
+    t3.git.unlock(k)
+}
+fn in_line(n: i64) needs { t3.World } { while t3.memory.Memory.add("files:line:/f", 0) < n { std.sys.Clock.sleep(std.time.millis(1)) } }
+fn order() -> str needs { t3.World } { std.text.from_utf8_lossy((t3.memory.Memory.get("order") ?? std.bytes.Bytes.new()).view_of()) }
+fn line() needs { t3.World } fails { Wrong } {
+    let key = t3.turn_files.hold("/f")
+    scope(max_concurrency = 4) {
+        let a = fork { next("a") }
+        in_line(2)
+        let b = fork { next("b") }
+        in_line(3)
+        let c = fork { next("c") }
+        in_line(4)
+        t3.git.unlock(key)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+    }
+    same("snapshots of a folder, in the order asked for", order(), "abc")?
+}
+
+test "snapshots of one folder keep their order" { provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert world("line") } }
+
+test "threads follow the branch checked out in their worktree" { provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert world("branches") } }
+
+// What clients see of a setup: phase, error, every stage as `id:status:detail`, then the script's last lines.
+fn seen(thread: str) -> str needs { t3.World } {
+    let b = t3.memory.Memory.get("vcs:setup:$thread") ?? return "none"
+    let r: Option<Option<str>> = try t3.store.text(t3.store.Store.reader(), "select json_extract(?1,'$$.phase') || '|' || coalesce(json_extract(?1,'$$.error'),'') || '|' || (select group_concat(json_extract(value,'$$.id') || ':' || json_extract(value,'$$.status') || ':' || coalesce(json_extract(value,'$$.detail'),''), ' ') from json_each(?1,'$$.stages')) || '|' || coalesce((select group_concat(value,',') from json_each(?1,'$$.stages[3].tail')),'')", [t3.sqlite.Val.Text(std.text.from_utf8_lossy(b.view_of()))])
+    if r is .Some(.Some(t)) { t.clone() } else { "unreadable" }
+}
+
+fn phase(thread: str) -> str needs { t3.World } { std.text.split(seen(thread), "|")[0].clone() }
+
+fn use_script(command: str, wait: bool) needs { t3.World } fails { Wrong } {
+    sql("update projection_projects set scripts_json = json_array(json_object('id','boot','name','Boot','command','${std.text.replace(command, "'", "''")}','icon','play','runOnWorktreeCreate',json('true'),'async',json('${!wait}')))")?
+}
+
+fn made(thread: str, dir: str) -> t3.worktrees.Tree needs { t3.World } fails { Wrong } {
+    t3.worktree_setup.prepare(t3.worktree_setup.Want { thread: thread.clone(), cwd: dir.clone(), base: "main", branch: "b-$thread" }) catch { t3.git.Failed { detail, .. } => fail Wrong { what: "prepare: $detail" } }
+}
+
+fn cancel_soon(thread: str) needs { t3.World } {
+    while !seen(thread).contains("setup-script:running") { std.sys.Clock.sleep(std.time.millis(10)) }
+    let _ = t3.worktree_setup.cancel(thread)
+}
+
+fn setup() needs { t3.World } fails { Wrong } {
+    let dir = "${base()}/work"
+    let _ = sh(base(), "git init -q -b main work; cd work; echo a > a.txt; git add -A; git commit -qm one")?
+    sql("insert into projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at) values('p','P','$dir','[]','t','t')")?
+    let head = "fetch:skipped: checkout:done: submodules:skipped:none"
+
+    t3.terminal.start()
+    std.sys.Fs.write("${base()}/home/.zshrc", []) catch { std.sys.IoError { .. } => fail Wrong { what: "no .zshrc" } }
+
+    // Waited for, and fine.
+    use_script("echo root=$$T3CODE_PROJECT_ROOT; pwd > where; echo two", true)?
+    let one = made("one", dir)?
+    let ran: Option<()> = try t3.worktree_setup.run_script("one", "p", dir, one.path, true)
+    same("before the agent", seen("one"), "running||$head setup-script:done:exited with 0 agent:pending:|root=$dir,two")?
+    same("ran in the worktree", "${ran is .Some(_)} ${sh(one.path, "basename $$(cat where); git branch --show-current")?.trim()}", "true ${std.path.file_name(one.path) ?? ""}\nb-one")?
+    same("started", "${t3.worktree_setup.started("one")} ${phase("one")} ${t3.worktree_setup.cancel("one")}", "true done false")?
+
+    // Waited for, failing, and too long for one line of a shell that is still starting.
+    let long = std.bytes.Bytes.new()
+    for _ in 0..300 { long.push_str("it's ") }
+    use_script("echo \"${std.text.from_utf8_lossy(long.view_of())}\" | wc -w | tr -d ' ' >&2; exit 3", true)?
+    let two = made("two", dir)?
+    ran = try t3.worktree_setup.run_script("two", "p", dir, two.path, true)
+    same("a failing script", "${ran is .Some(_)} ${seen("two")}", "false failed|Workspace preparation failed during run setup script: Setup script exited with 3.|$head setup-script:failed:exited with 3 agent:pending:|300")?
+
+    // Left running while the agent starts.
+    use_script("sleep 1; echo late", false)?
+    let three = made("three", dir)?
+    ran = try t3.worktree_setup.run_script("three", "p", dir, three.path, true)
+    same("started beside it", "${t3.worktree_setup.started("three")} ${phase("three")}", "true running")?
+    for _ in 0..500 { if phase("three") == "done" { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+    same("both over", seen("three"), "done||$head setup-script:done:exited with 0 agent:done:|late")?
+
+    // Cancelled while the script runs.
+    use_script("sleep 20", true)?
+    let four = made("four", dir)?
+    let began = t3.core.now_ms()
+    scope {
+        let other = fork { cancel_soon("four") }
+        ran = try t3.worktree_setup.run_script("four", "p", dir, four.path, true)
+        std.tasks.Task.join_ok(move other)
+    }
+    same("cancelled", "${ran is .Some(_)} ${t3.core.now_ms() - began < 5000} ${t3.worktree_setup.started("four")} ${phase("four")}", "false true false cancelled")?
+    t3.worktree_setup.abandon(dir, four)
+    same("taken back", sh(dir, "git worktree list | wc -l | tr -d ' '; git branch --list b-four")?.trim(), "4")?
+    t3.worktree_setup.tick(t3.core.now_ms() + 31_000)
+    same("forgotten", "${seen("one")} ${seen("four")}", "none none")?
+}
+
+test "a new worktree's setup" { provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert world("setup") } }
+
+fn rules_are(json: str) needs { t3.World } fails { Wrong } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic("${base()}/userdata/settings.json", std.bytes.of_str("{\"storageCleanup\":$json}"))
+    if r is .Err(_) { fail Wrong { what: "cannot write settings" } }
+}
+
+/// One line for each entry: outcome, folder name, reason.
+fn swept() -> str needs { t3.World } {
+    let b = t3.storage.sweep(true)
+    let r: Option<Option<str>> = try t3.store.text(t3.store.Store.reader(), "select group_concat(line, char(10)) from (select json_extract(value,'$$.outcome') || ' ' || coalesce(replace(json_extract(value,'$$.path'), rtrim(json_extract(value,'$$.path'), replace(json_extract(value,'$$.path'),'/','')), ''), json_extract(value,'$$.kind')) || ': ' || json_extract(value,'$$.reason') line from json_each(?1,'$$.entries') order by line)", [t3.sqlite.Val.Text(std.text.from_utf8_lossy(b.view_of()))])
+    if r is .Some(.Some(t)) { t.clone() } else { "" }
+}
+
+/// A thread row last used in 2020, in a worktree `w-<id>` of its own on the branch `<id>`.
+fn aged(id: str, more: str) needs { t3.World } fails { Wrong } {
+    let _ = sh("${base()}/work", "git worktree add -q -b $id ${base()}/worktrees/work/w-$id main")?
+    past(id, "json_object('branch','$id','worktreePath','${base()}/worktrees/work/w-$id'$more)")?
+}
+
+fn past(id: str, payload: str) needs { t3.World } fails { Wrong } {
+    let old = "2020-01-01T00:00:00.000Z"
+    sql("insert into orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json,provider_instance_id) values('$id','p','T $id','claudeAgent','full-access','default','$old','$old',$payload,'claudeAgent')")?
+}
+
+fn holds_all(said: str, want: Vec<str>) fails { Wrong } { for w in want { if !said.contains(w) { fail Wrong { what: "no line `$w` in\n$said" } } } }
+
+fn storage() needs { t3.World } fails { Wrong } {
+    let home = "${base()}/worktrees/work"
+    let _ = sh(base(), "git init -q -b main work; cd work; echo a > a.txt; echo b > b.txt; printf '*.log\\nnode_modules\\n' > .gitignore; git add -A; git commit -qm one")?
+    sql("insert into projection_projects(project_id,title,workspace_root,scripts_json,created_at,updated_at) values('p','P','${base()}/work','[]','t','t')")?
+    rules_are("{}")?
+    aged("clean", "")?
+    same("no rules, nothing happens", swept(), "")?
+
+    for id in ["dirty", "loose", "hidden", "nested", "moved", "detached", "busy", "asked", "inside", "locked"] { aged(id, "")? }
+    let _ = sh(home, "echo x >> w-dirty/a.txt; echo x > w-loose/new.txt; cd w-hidden; git update-index --skip-worktree a.txt; echo x >> a.txt; cd ../w-nested; mkdir deep.log; git init -q deep.log; cd ../w-moved; git switch -qc elsewhere; cd ../w-detached; git checkout -q --detach; git commit -q --allow-empty -m lost; cd ..; git -C w-locked worktree lock $home/w-locked; mkdir w-orphan; touch -t 202001010000 w-orphan; echo x > w-clean/keep.log; mkdir w-clean/node_modules; echo y > w-clean/node_modules/m")?
+    sql("insert into orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,status,requested_at,payload_json,provider_instance_id) values('r','busy',1,'claudeAgent','running','2020-01-01T00:00:00.000Z','{}','claudeAgent')")?
+    sql("insert into orchestration_v2_projection_runtime_requests(runtime_request_id,thread_id,node_id,kind,status,created_at,payload_json) values('q','asked','n','approval','pending','2020-01-01T00:00:00.000Z','{}')")?
+    past("guest", "json_object('branch','x','worktreePath','$home/w-inside/sub')")?
+    rules_are("{\"worktreeAfterDays\":30,\"worktreeKeepWhen\":\"any-local-files\"}")?
+    holds_all(swept(), ["kept w-clean: Has ignored files (keep.log)"])?
+
+    // A terminal in a folder of the worktree, or one opened for it.
+    rules_are("{\"worktreeAfterDays\":30}")?
+    for at in ["$home/w-clean/node_modules\0", "/\0$home/w-clean"] {
+        t3.memory.Memory.put("${t3.terminal.PLACES}t\0x", std.bytes.of_str(at))
+        holds_all(swept(), ["kept w-clean: Open terminal"])?
+    }
+    let _ = t3.memory.Memory.remove("${t3.terminal.PLACES}t\0x")
+    let days = (t3.core.now_ms() - 1_577_836_800_000) / 86_400_000
+    let want: Vec<str> = [
+        "failed w-locked: git worktree remove: fatal: cannot remove a locked working tree;",
+        "kept w-asked: Thread is running or has pending work",
+        "kept w-busy: Thread is running or has pending work",
+        "kept w-detached: Repository or branch changed",
+        "kept w-dirty: Has uncommitted changes (1 file)",
+        "kept w-hidden: Has uncommitted changes hidden from git status (a.txt)",
+        "kept w-inside: Shared by 2 threads",
+        "kept w-loose: Has uncommitted changes (1 file)",
+        "kept w-moved: Repository or branch changed",
+        "kept w-nested: Contains a nested Git repository",
+        "kept w-orphan: No thread uses this folder, and it isn't a git worktree",
+        "removed w-clean: Inactive for $days days",
+    ]
+    same("old worktrees", swept(), std.text.join(want, "\n"))?
+    same("only the clean one is gone, its branch stays", sh(base(), "ls worktrees/work | tr '\\n' ' '; git -C work branch --list clean")?, "w-asked w-busy w-detached w-dirty w-hidden w-inside w-locked w-loose w-moved w-nested w-orphan   clean")?
+
+    // Settling, and a thread deleted with its checkpoints.
+    rules_are("{\"worktreeSettledAfterDays\":0,\"worktreeOnDelete\":true}")?
+    aged("settled", ",'settledAt','2020-01-02T00:00:00.000Z'")?
+    aged("open", "")?
+    aged("deleted", "")?
+    sql("update orchestration_v2_projection_threads set deleted_at='2020-01-03T00:00:00.000Z' where thread_id='deleted'")?
+    let scope_id = t3.checkpoints.scope_id("deleted", "root")
+    sql("insert into orchestration_v2_projection_checkpoint_scopes(scope_id,thread_id,node_id,kind,ordinal_within_parent,advances_app_run_count,created_at,payload_json) values('$scope_id','deleted','n','root',0,1,'t',json_object('cwd','${base()}/work'))")?
+    let other = t3.checkpoints.ref("other", 0)
+    let _ = sh("${base()}/work", "git update-ref ${t3.checkpoints.ref(scope_id, 0)} HEAD; git update-ref $other HEAD")?
+    holds_all(swept(), ["removed w-settled: Settled for", "kept w-open: Not settled", "removed w-deleted: Thread was deleted"])?
+    same("only the deleted thread's checkpoints go", sh("${base()}/work", "git for-each-ref --format='%(refname)' refs/t3")?, other)?
+    let left: Option<i64> = try t3.store.int(t3.store.Store.reader(), "select count(*) from orchestration_v2_projection_checkpoint_scopes", [])
+    same("and its rows", "${left ?? -1}", "0")?
+
+    // Nothing beyond the remote's main.
+    let _ = sh(base(), "git init -q --bare -b main hub.git; cd work; git remote add origin ${base()}/hub.git; git push -q origin main; git remote set-head origin main")?
+    rules_are("{\"worktreeUnchanged\":true}")?
+    aged("same", ",'settledAt','2020-01-02T00:00:00.000Z'")?
+    aged("ahead", ",'settledAt','2020-01-02T00:00:00.000Z'")?
+    let _ = sh("$home/w-ahead", "echo z > z.txt; git add z.txt; git commit -qm z")?
+    holds_all(swept(), ["removed w-same: No commits beyond the default branch", "kept w-ahead: Has commits beyond the default branch"])?
+
+    // Old files.
+    let state = "${base()}/userdata"
+    let _ = sh(state, "mkdir -p browser-artifacts/sub logs/provider; for f in browser-artifacts/old.png browser-artifacts/new.png browser-artifacts/sub/old.png logs/server.log logs/provider/a.log.2 logs/x.ndjson.1; do echo 1 > $$f; done; touch -t 202001010000 browser-artifacts/old.png browser-artifacts/sub/old.png logs/server.log logs/provider/a.log.2")?
+    rules_are("{\"browserArtifactsAfterDays\":7,\"logsAfterDays\":7}")?
+    same("old files", swept(), "removed browser-artifacts: Removed 1 browser artifact\nremoved logs: Removed 1 rotated log")?
+    same("the rest stays", sh(state, "find browser-artifacts logs -type f | sort | tr '\\n' ' '")?, "browser-artifacts/new.png browser-artifacts/sub/old.png logs/server.log logs/x.ndjson.1")?
+}
+
+test "storage cleanup removes only what is safe to lose" { provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert world("storage") } }
+
+test "Codex versions that know --thread-source" {
+    for v in ["codex-cli 0.150.0\n", "codex-cli 0.166.0", "1.0.0", "0.150.1-alpha.2"] { assert t3.textgen_codex.names_source(v) }
+    for v in ["codex-cli 0.149.9", "codex-cli 0.150.0-alpha.1", "", "codex"] { assert !t3.textgen_codex.names_source(v) }
+}
+
+// One checkout from the cache as `new`, from `main`: whether it came from there, and what Git says about it.
+fn cloned(new: str) -> str needs { t3.World } fails { Wrong } {
+    let (dir, at) = ("${base()}/work", "${base()}/worktrees/$new")
+    let _ = sh(dir, "git branch $new main")?
+    let r: Result<bool, t3.git.Failed> = try t3.fast_checkout.create(t3.fast_checkout.Ask { cwd: dir, path: at.clone(), ref: new.clone(), workers: "6", how: t3.fast_checkout.How {} })
+    if r is .Err(e) { return e.detail.clone() }
+    if r is .Ok(false) { return if (try std.sys.Fs.exists(at)) is .Ok(true) { "left something" } else { "no" } }
+    sh(at, "git status --porcelain; git diff-files --name-only; git rev-parse --abbrev-ref HEAD; git ls-files; cat one two/* link")?
+}
+
+fn keep(at: str) needs { t3.World } { let _ = t3.fast_checkout.background("checkout.build", "${t3.fast_checkout.generation()}\n6\n$at") }
+
+fn fast() needs { t3.World } fails { Wrong } {
+    let (dir, trees) = ("${base()}/work", "${base()}/worktrees")
+    let _ = sh(base(), "git init -q -b main work; cd work; mkdir two; echo 1 > one; echo 3 > two/three; ln -s one link; chmod +x two/three; git add -A; git commit -qm a; git worktree add -q -b first $trees/first")?
+    same("nothing cached", cloned("a")?, "no")?
+    keep("$trees/first")
+    let count = "ls ${base()}/caches/worktree-checkouts/* | wc -l | tr -d ' '"
+    same("kept", sh(dir, count)?, "1")?
+    same("the same tree", cloned("b")?, "b\nlink\none\ntwo/three\n1\n3\n1")?
+    let _ = sh(dir, "mkdir four; echo 5 > four/five; git mv two/three two/six; echo 11 > one; git add -A; git commit -qm b")?
+    same("another tree", cloned("c")?, "c\nfour/five\nlink\none\ntwo/six\n11\n3\n11")?
+    let _ = sh(dir, "printf '#!/bin/sh\\nexit 3\\n' > .git/hooks/post-checkout; chmod +x .git/hooks/post-checkout")?
+    same("a hook that fails", cloned("d")?, "git worktree add failed: the post-checkout hook failed")?
+    let _ = sh(dir, "chmod -x .git/hooks/post-checkout; git config core.autocrlf input")?
+    same("other settings", cloned("e")?, "no")?
+    let _ = sh(dir, "git config core.autocrlf false; git config --unset core.autocrlf; for d in ${base()}/caches/worktree-checkouts/*/*/files; do echo x > $$d/stray; done")?
+    same("a changed entry", cloned("f")?, "no")?
+    same("is thrown away", sh(dir, count)?, "0")?
+}
+
+test "a worktree cloned from the cache is what Git would have written" { provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } { assert std.os.linux() || world("fast") } }

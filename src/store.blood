@@ -1,0 +1,141 @@
+/// The server's database: one writer connection, a few readers, and helpers that turn rows into JSON.
+namespace t3.store
+
+priv const READERS: u64 = 16
+priv const SETUP: str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA checkpoint_fullfsync = ON; PRAGMA journal_size_limit = 134217728"
+
+pub shareable service Store {
+    /// The writer. Outside `tx`, use it only for a single statement.
+    fn writer() -> t3.sqlite.Db;
+    fn reader() -> t3.sqlite.Db;
+    fn lock();
+    fn unlock();
+}
+
+pub struct Connections {
+    priv writer: t3.sqlite.Db,
+    priv readers: Vec<t3.sqlite.Db>,
+}
+
+pub fn Connections.open(path: str) -> Connections needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    try { Connections { writer: open_writer(path, Atomic.new<u64>(0))?, readers: open_readers(path)? } } catch {
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message: if code & 0xff == 11 || code & 0xff == 26 { "The T3 Code database at $path is damaged or is not a SQLite database, so T3 Code cannot start. To recover, quit T3 Code, then move that file and any -wal and -shm files next to it out of the folder, or replace them with a backup. T3 Code creates a new database on the next start." } else { message } }
+    }
+}
+
+/// The database as it stands, whatever its version: a repair changes no tables.
+pub fn Connections.as_is(path: str) -> Connections needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let db = t3.sqlite.Db.open(path, false)?
+    db.script("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; $SETUP")?
+    Connections { writer: db, readers: open_readers(path)? }
+}
+
+pub fn Connections.close(c: Connections) needs { t3.sqlite.Lib } {
+    for r in c.readers { r.close() }
+    c.writer.close()
+}
+
+pub layer Store.Live(c: Connections): Store needs { t3.sqlite.Lib } {
+    let turn: Atomic<u64> = Atomic.new<u64>(0)
+    // Holds one token while nobody writes.
+    let gate: std.sync.Channel<u8> = new_gate()
+    defer drop_gate(move gate)
+
+    fn writer() -> t3.sqlite.Db { c.writer }
+    // A connection somebody is reading from shows what was true when they began, so an idle one is
+    // given out: it shows every change made before this call.
+    // ponytail: with all of them reading, one of them it is.
+    fn reader() -> t3.sqlite.Db {
+        let at = turn.fetch_add(1, .Relaxed)
+        for i in 0..READERS { let db = c.readers[(at + i) % READERS]; if !db.busy() { return db } }
+        c.readers[at % READERS]
+    }
+    fn lock() { let _ = try gate.recv() }
+    fn unlock() { let _ = gate.send(1) }
+}
+
+priv fn drop_gate(move c: std.sync.Channel<u8>) { std.sync.Channel.release(move c) }
+
+priv fn new_gate() -> std.sync.Channel<u8> {
+    let c = std.sync.Channel.unbounded<u8>()
+    let _ = c.send(1)
+    c
+}
+
+/// Brings the database up to date and says in `step` how far it is; see `t3.store_upgrade.Step`.
+pub fn bring_up(path: str, step: Atomic<u64>) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } { open_writer(path, step)?.close() }
+
+/// Whether it holds T3 Code's tables. A start that was cut off can leave the list of migrations empty.
+priv fn made(db: t3.sqlite.Db) -> bool needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    int(db, "select count(*) from sqlite_schema where name = 'effect_sql_migrations'", [])? > 0 && int(db, "select count(*) from effect_sql_migrations", [])? > 0
+}
+
+/// Opens the database, creating the schema in a new file and bringing an older one up to date.
+priv fn open_writer(path: str, told: Atomic<u64>) -> t3.sqlite.Db needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let db = t3.sqlite.Db.open(path, false)?
+    db.script("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY")?
+    if !made(db)? {
+        db.script("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; BEGIN IMMEDIATE")?
+        // Two commands can find the same new file; the first one in makes it.
+        if !made(db)? { db.script("DROP TABLE IF EXISTS effect_sql_migrations; ${t3.schema.SQL}")? }
+        db.script("COMMIT")?
+    }
+    db.script(SETUP)?
+    t3.store_upgrade.run(db, told)?
+    // Statistics somebody collected once mislead the planner as the tables grow.
+    if int(db, "select count(*) from sqlite_schema where name = 'sqlite_stat1'", [])? > 0 { db.script("DELETE FROM sqlite_stat1; ANALYZE sqlite_schema")? }
+    db
+}
+
+priv fn open_readers(path: str) -> Vec<t3.sqlite.Db> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let v: Vec<t3.sqlite.Db> = []
+    for _ in 0..READERS {
+        let db = t3.sqlite.Db.open(path, true)?
+        db.script("PRAGMA temp_store = MEMORY")?
+        v.push(db)
+    }
+    v
+}
+
+/// Runs `f` in one write transaction, rolled back when it fails.
+pub fn tx<R>(f: (t3.sqlite.Db) -> R from { f } fails E) -> R needs { Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError, E } {
+    Store.lock()
+    defer Store.unlock()
+    let db = Store.writer()
+    db.script("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.script("ROLLBACK") }
+    let r = f(db)?
+    db.script("COMMIT")?
+    r
+}
+
+/// The first column of the first row as an integer, 0 when there is no row.
+pub fn int(db: t3.sqlite.Db, sql: str, args: [t3.sqlite.Val]) -> i64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let st = db.prepare(sql)?
+    defer st.finish()
+    st.bind_all(args)?
+    if st.step()? { st.i64(0) } else { 0 }
+}
+
+/// The first column of the first row as text, `None` when there is no row or it is NULL.
+pub fn text(db: t3.sqlite.Db, sql: str, args: [t3.sqlite.Val]) -> Option<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let st = db.prepare(sql)?
+    defer st.finish()
+    st.bind_all(args)?
+    if st.step()? { if st.is_null(0) { .None } else { .Some(st.text(0)) } } else { .None }
+}
+
+/// Appends the first column of every row to `out`, separated by commas: with a query that selects
+/// `json_object(..)`, the inside of a JSON array. Returns how many rows there were.
+pub fn json_rows(db: t3.sqlite.Db, sql: str, args: [t3.sqlite.Val], mut out: std.bytes.Bytes) -> u64 needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let st = db.prepare(sql)?
+    defer st.finish()
+    st.bind_all(args)?
+    let n: u64 = 0
+    while st.step()? {
+        if n > 0 { out.push_byte(44) }
+        st.push_into(0, mut out)
+        n += 1
+    }
+    n
+}

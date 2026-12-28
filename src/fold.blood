@@ -1,0 +1,379 @@
+/// Which rows of a long finished run fold behind its first piece of work, and which replies stay in sight.
+namespace t3.fold
+
+pub const INLINE: u64 = 150
+/// Longer replies all count as this long, so their text need not be compared.
+const LONG: u64 = 400
+
+/// One row of a thread's timeline, without the item's body.
+pub struct Row {
+    position: i64,
+    visibility: str = "local",
+    thread: str,
+    id: str,
+    /// Where the stored item is; 0 for the fork marker, whose `item` is set.
+    rowid: i64,
+    kind: str,
+    status: str,
+    ordinal: i64,
+    run: str,
+    node: str,
+    run_status: str,
+    attempt: str = "",
+    attempt_status: str = "",
+    /// Its output shows in the conversation, so it never folds.
+    inline: bool = false,
+    /// A failure of the run itself, not of one of its steps.
+    top_error: bool = false,
+    intent: str = "",
+    by: str = "",
+    message: str = "",
+    /// The JSON of `deferredWork`, on a row that stands for those folded behind it.
+    deferred: str = "",
+    item: str = "",
+}
+
+pub fn work(kind: str) -> bool {
+    kind == "command_execution" || kind == "reasoning" || kind == "file_change" || kind == "file_search" || kind == "web_search" || kind == "dynamic_tool"
+}
+
+pub fn turn_start(r: Row) -> bool { r.kind == "user_message" && (r.intent == "turn_start" || r.intent == "queued_turn") }
+pub fn user_turn(r: Row) -> bool { turn_start(r) && r.by == "user" }
+
+pub fn deferrable(r: Row) -> bool { r.status == "completed" && !r.inline && work(r.kind) }
+pub fn foldable(r: Row) -> bool { r.run != "" && (r.run_status == "completed" || r.attempt_status == "superseded") && deferrable(r) }
+fn candidate(r: Row) -> bool {
+    r.run != "" && r.run_status == "completed" && r.attempt_status != "superseded" && (r.kind == "assistant_message" || r.kind == "subagent" || r.kind == "checkpoint")
+}
+fn ended(status: str) -> bool { status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted" }
+
+/// Rows that fold together; the first stays and stands for the rest.
+pub struct Group {
+    rows: Vec<u64>,
+    /// Holds more than work.
+    turn: bool,
+    agents: bool,
+    replies: bool,
+}
+
+pub enum Agents { Normal, Include, Exclude }
+
+/// How to group: `turns` folds replies, subagents and checkpoints along with work.
+pub struct Plan {
+    limit: u64 = INLINE,
+    turns: bool = false,
+    agents: Agents = .Normal,
+    /// The newest run that started; its subagents stay.
+    latest: str = "",
+    /// Only this run's turns fold, when set.
+    only: str = "",
+}
+
+struct Entry {
+    kind: str,
+    /// Index of the row, for a reply; its rowid, for work.
+    row: u64 = 0,
+    rowid: i64 = 0,
+    text: str = "",
+    phase: str = "",
+    later: bool = false,
+    /// Work whose tool has been read.
+    known: bool = false,
+    tool: str = "",
+    /// Preparing the workspace, which counts as nothing.
+    none: bool = false,
+}
+
+/// What a run's rows say about folding its turn.
+struct Turn {
+    streaming: bool = false,
+    live_agent: bool = false,
+    has_end: bool = false,
+    /// The row of the last reply, or one past every row.
+    end: u64,
+    kept: std.Set<u64>,
+    /// Replies that cannot fold: async, with attachments, still streaming.
+    fixed: std.Set<u64>,
+    workflows: std.Set<u64>,
+}
+
+pub fn plan(db: t3.sqlite.Db, rows: Vec<Row>, p: Plan) -> Vec<Group> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let blocked: std.Set<str> = std.Set.new()
+    for r in rows {
+        if r.run != "" && (((r.kind == "run_interrupt_request" || r.kind == "run_interrupt_result") && r.status != "cancelled") || r.top_error) { let _ = blocked.insert(r.run.clone()) }
+    }
+    // First by what could fold at all, then, where that is enough rows, by what the turn's replies allow.
+    let wide = gather(rows, blocked, |i| foldable(rows[i]) || (p.turns && candidate(rows[i])))
+    let of_run: std.Map<str, Vec<u64>> = std.Map.new()
+    for g in wide {
+        let run = rows[g[0]].run.clone()
+        if !p.turns || rows[g[0]].run_status != "completed" || (p.only != "" && run != p.only) || g.len() <= p.limit || of_run.contains(run) { continue }
+        of_run.insert(run, [])
+    }
+    for i in 0..rows.len() { if of_run.contains(rows[i].run) { of_run.push_entry(rows[i].run.clone(), i) } }
+    let turns: std.Map<str, Turn> = std.Map.new()
+    for run in of_run.keys() { turns.insert(run.clone(), read_turn(db, rows, of_run.lookup(run) ?? [])?) }
+    let out: Vec<Group> = []
+    let made = gather(rows, blocked, |i| foldable(rows[i]) || (p.turns && folds(rows[i], i, turns, p)))
+    for g in made {
+        if g.len() <= p.limit { continue }
+        let turn = false
+        let agents = false
+        let replies = false
+        for i in g {
+            if !deferrable(rows[i]) { turn = true }
+            if rows[i].kind == "subagent" { agents = true; replies = true }
+            if rows[i].kind == "assistant_message" { replies = true }
+        }
+        out.push(Group { rows: g.clone(), turn, agents, replies })
+    }
+    out
+}
+
+/// Whether the turn of row `i` lets it fold although it is not work.
+fn folds(r: Row, i: u64, turns: std.Map<str, Turn>, p: Plan) -> bool {
+    if r.attempt_status == "superseded" { return false }
+    if turns.get_view(r.run) is .Some(t) { ends(r, i, t, p) } else { false }
+}
+
+fn ends(r: Row, i: u64, t: Turn, p: Plan) -> bool {
+    if t.streaming || i >= t.end { return false }
+    if r.kind == "assistant_message" { return r.status == "completed" && !t.fixed.contains(i) && !t.kept.contains(i) }
+    if r.kind == "checkpoint" { return t.has_end }
+    if r.kind != "subagent" || t.workflows.contains(i) { return false }
+    match p.agents {
+        .Exclude => false
+        .Include => true
+        .Normal => !t.live_agent && ended(r.status) && r.run != p.latest
+    }
+}
+
+/// Rows that pass, grouped by run, attempt and the stretch between two user messages, each group from its first work on.
+fn gather(rows: Vec<Row>, blocked: std.Set<str>, pass: (u64) -> bool) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    let segments: std.Map<str, u64> = std.Map.new()
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if r.run == "" { continue }
+        if r.kind == "user_message" { segments.insert(r.run.clone(), (segments.lookup(r.run) ?? 0) + 1) }
+        if blocked.contains(r.run) || !pass(i) { continue }
+        let key = "${r.run} ${segments.lookup(r.run) ?? 0} ${r.attempt}"
+        if at.lookup(key) is .Some(g) { out[g].push(i) } else if foldable(r) { at.insert(key, out.len()); out.push([i]) }
+    }
+    out
+}
+
+const REPLIES: str = r#"SELECT item.rowid,
+  CASE WHEN item.type = 'assistant_message' THEN json_extract(item.payload_json, '$.text') END,
+  json_extract(item.payload_json, '$.phase'), json_extract(item.payload_json, '$.delivery'), json_extract(item.payload_json, '$.streaming'),
+  COALESCE(json_array_length(item.payload_json, '$.attachments') > 0, 0) OR COALESCE((SELECT json_array_length(message.payload_json, '$.attachments') > 0
+    FROM orchestration_v2_projection_messages AS message WHERE message.message_id = json_extract(item.payload_json, '$.messageId')), 0),
+  COALESCE((SELECT json_type(agent.payload_json, '$.workflow') NOT IN ('null') FROM orchestration_v2_projection_subagents AS agent
+    WHERE item.type = 'subagent' AND agent.subagent_id = json_extract(item.payload_json, '$.subagentId')), 0),
+  json_type(item.payload_json, '$.questionAnswer') IS NOT NULL
+FROM orchestration_v2_projection_turn_items AS item WHERE item.run_id = ?1 AND item.type IN ('assistant_message', 'subagent', 'user_input_request')"#
+
+fn read_turn(db: t3.sqlite.Db, rows: Vec<Row>, own: Vec<u64>) -> Turn needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let t = Turn { end: rows.len(), kept: std.Set.new(), fixed: std.Set.new(), workflows: std.Set.new() }
+    if own.len() == 0 { return t }
+    let facts: std.Map<str, Vec<str>> = std.Map.new()
+    for f in t3.shell_rows.table(db, REPLIES, [.Text(rows[own[0]].run.clone())], 8)? { facts.insert(f[0].clone(), f.clone()) }
+    let entries: Vec<Entry> = []
+    let blank_end: Option<u64> = .None
+    let loud = false
+    for i in own {
+        let r = rows[i].clone()
+        let f: Vec<str> = facts.lookup("${r.rowid}") ?? ["", "", "", "", "", "0", "0", "0"]
+        match r.kind {
+            "user_message" => { if r.intent == "steer" || r.intent == "promoted_queued_to_steer" { entries.push(Entry { kind: "steer" }) } }
+            "assistant_message" => {
+                let streaming = f[4] == "1"
+                let later = f[3] == "async"
+                let files = f[5] == "1"
+                if streaming { t.streaming = true }
+                if f[2] == "final_answer" { let _ = t.kept.insert(i) }
+                if streaming || later || files { let _ = t.fixed.insert(i) }
+                let withdrawn = r.status == "cancelled" && f[1] == "" && !files
+                let blank = !streaming && !files && t3.tool.blank(f[1])
+                if !withdrawn { if later { if !blank { loud = true } } else { blank_end = .Some(i) } }
+                if withdrawn || blank { continue }
+                let text = f[1].trim()
+                entries.push(Entry { kind: "assistant", row: i, text: if t3.tool.units(text) > LONG { "x".repeat(LONG) } else { text }, phase: f[2].clone(), later })
+            }
+            "checkpoint" | "system_notice" | "todo_list" => {}
+            "user_input_request" => entries.push(Entry { kind: if f[7] == "1" { "answer" } else { "pause" } })
+            "reasoning" => entries.push(Entry { kind: "reasoning" })
+            "approval_request" | "secret_request" | "link_request" | "feedback_request" | "handoff_request" => entries.push(Entry { kind: "pause" })
+            _ => {
+                if r.kind == "subagent" {
+                    if !ended(r.status) { t.live_agent = true }
+                    if f[6] == "1" { let _ = t.workflows.insert(i) }
+                }
+                entries.push(Entry { kind: "work", rowid: r.rowid, known: r.kind != "dynamic_tool" && r.kind != "command_execution" })
+            }
+        }
+    }
+    let last: Option<u64> = .None
+    for k in 0..entries.len() { if entries[k].kind == "assistant" && !entries[k].later { last = .Some(k) } }
+    if last is .Some(k) { t.end = entries[k].row; t.has_end = true } else if !loud { if blank_end is .Some(i) { t.end = i; t.has_end = true } }
+    if t.has_end { let _ = t.kept.insert(t.end) }
+    retain(db, mut entries, last, mut t.kept)?
+    steered(db, mut entries, mut t.kept)?
+    t
+}
+
+/// Reads which tool a piece of work ran; few rows ever need it.
+fn learn(db: t3.sqlite.Db, mut e: Entry) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    if e.kind != "work" || e.known { return }
+    e.known = true
+    let f = t3.shell_rows.table(db, "SELECT CASE WHEN type = 'dynamic_tool' THEN json_extract(payload_json, '$.toolName') END, type = 'command_execution' AND json_extract(payload_json, '$.input') = 'Preparing workspace' FROM orchestration_v2_projection_turn_items WHERE rowid = ?1", [.Int(e.rowid)], 2)?
+    if f.len() == 0 { return }
+    e.tool = f[0][0].ascii_lower_str()
+    e.none = f[0][1] == "1"
+}
+
+/// Replies that answered a message sent mid-turn and were followed by another reply, and that other reply.
+fn steered(db: t3.sqlite.Db, mut v: Vec<Entry>, mut kept: std.Set<u64>) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let waiting = false
+    let found: Option<u64> = .None
+    for i in 0..v.len() {
+        if v[i].kind == "reasoning" || v[i].later { continue }
+        if found is .Some(_) { learn(db, mut v[i])?; if v[i].none { continue } }
+        let reply = v[i].kind == "assistant"
+        if reply { if found is .Some(at) { let _ = kept.insert(at); let _ = kept.insert(v[i].row) } }
+        found = .None
+        if v[i].kind == "steer" { waiting = true } else if reply && waiting { found = .Some(v[i].row); waiting = false }
+    }
+}
+
+/// Replies a folded turn keeps besides its last: notices, the one before an answered question or a message sent
+/// mid-turn, and the answer a short sign-off followed.
+fn retain(db: t3.sqlite.Db, mut v: Vec<Entry>, last: Option<u64>, mut kept: std.Set<u64>) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    for i in 0..v.len() {
+        if v[i].later { let _ = kept.insert(v[i].row); continue }
+        let steer = v[i].kind == "steer"
+        if !steer && v[i].kind != "answer" { continue }
+        let paused = false
+        let k = i
+        while k > 0 {
+            k -= 1
+            learn(db, mut v[k])?
+            let e = v[k].clone()
+            if e.kind == "reasoning" || e.later || e.none { continue }
+            if names(e.tool, ["askuserquestion", "ask_question"], true) || (steer && (e.kind == "pause" || e.kind == "answer" || names(e.tool, ["request_secret"], true))) { paused = true; continue }
+            if e.kind == "assistant" && e.phase != "commentary" && (!steer || paused || (t3.tool.units(e.text) >= 120 && !narration(e.text))) { let _ = kept.insert(e.row) }
+            break
+        }
+    }
+    let end = last ?? return
+    let words = v[end].text.clone()
+    if t3.tool.units(words) > 260 || rich(words) || listed(words) >= 2 { return }
+    let tidying: u64 = 0
+    let works: u64 = 0
+    let k = end
+    while k > 0 {
+        k -= 1
+        learn(db, mut v[k])?
+        let e = v[k].clone()
+        if e.kind == "reasoning" || e.later || e.none { continue }
+        if e.kind == "assistant" {
+            let n = t3.tool.units(e.text)
+            if n < 180 { continue }
+            if e.phase == "" && (works == 0 || n >= LONG) && n * 2 >= t3.tool.units(words) * 3 && !narration(e.text) { let _ = kept.insert(e.row) }
+            return
+        }
+        if e.kind != "work" { return }
+        if names(e.tool, HOUSEKEEPING.split(" "), false) { tidying += 1; if tidying > 4 { return } } else { works += 1; if works > 1 { return } }
+    }
+}
+
+const HOUSEKEEPING: str = "watch_pull_request unwatch_pull_request link_pull_request link_pull_requests link_issue t3_background_wait taskstop manage_task t3_preview_close preview_close device_close t3_thread_organize"
+
+/// Whether a tool's name is one of these, alone or after a server's prefix.
+fn names(tool: str, wanted: [str], spaces: bool) -> bool {
+    for w in wanted {
+        if !tool.ends_with(w) { continue }
+        if tool.len == w.len { return true }
+        let c = tool.byte(tool.len - w.len - 1)
+        if c == '.' || c == '_' || c == ':' || c == '/' || c == '-' || (spaces && std.text.is_ascii_space(c)) { return true }
+    }
+    false
+}
+
+/// Headings, code fences or tables.
+fn rich(s: str) -> bool {
+    let at: u64 = 0
+    for l in s.split("\n") {
+        let n: u64 = 0
+        while n < l.len && l.byte(n) == '#' { n += 1 }
+        at += l.len + 1
+        if l.starts_with("```") { return true }
+        if l.starts_with("|") && l.trim_end().len >= 3 && l.trim_end().ends_with("|") { return true }
+        // The space after the marks may be a line break.
+        if n >= 1 && n <= 6 && (n == l.len || std.text.is_ascii_space(l.byte(n))) {
+            if !t3.tool.blank(l[t3.cut.at(l, n)..l.len]) || (at < s.len && !t3.tool.blank(s[t3.cut.at(s, at)..s.len])) { return true }
+        }
+    }
+    false
+}
+
+/// How many list items a text has.
+fn listed(s: str) -> u64 {
+    let n: u64 = 0
+    for l in s.split("\n") {
+        let t = l.trim_start()
+        if t == "" { continue }
+        let mark: u64 = 0
+        if t.byte(0) == '-' || t.byte(0) == '*' || t.byte(0) == '+' { mark = 1 } else {
+            while mark < t.len && t.byte(mark) >= '0' && t.byte(mark) <= '9' { mark += 1 }
+            if mark == 0 || mark >= t.len || t.byte(mark) != '.' { continue }
+            mark += 1
+        }
+        if mark < t.len && std.text.is_ascii_space(t.byte(mark)) && !t3.tool.blank(t[t3.cut.at(t, mark)..t.len]) { n += 1 }
+    }
+    n
+}
+
+const DOING: str = "check read look inspect run search edit update fix test verify start open create write build investigate fetch pull push commit wait watch review compare trace find grep scan query continue proceed try clean kill stop"
+const DONE: str = "checking reading looking inspecting running searching editing updating fixing testing verifying starting opening creating writing building investigating fetching pulling pushing committing waiting watching reviewing comparing tracing finding grepping scanning querying continuing proceeding trying cleaning killing stopping"
+const ANSWERS: str = "know|be clear|be honest|be direct|be upfront|be explicit|summarise|summarize|explain|clarify|recap|answer|restate|reiterate"
+
+/// A short first-person progress note such as "Let me check": no answer.
+fn narration(s: str) -> bool {
+    t3.tool.units(s) < 320 && !s.contains("\n\n") && !rich(s) && listed(s) == 0 && progress(s)
+}
+
+/// What follows `word` at the start of `s`, when it stands there as a whole word.
+fn after(s: str, word: str) -> Option<str> {
+    if !s.starts_with(word) { return .None }
+    if s.len > word.len { let c = s.byte(word.len); if c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') { return .None } }
+    .Some(s[t3.cut.at(s, word.len)..s.len].clone())
+}
+
+fn one_of(s: str, words: str, by: str) -> bool {
+    for w in words.split(by) { if after(s, w) is .Some(_) { return true } }
+    false
+}
+
+fn progress(text: str) -> bool {
+    let s = text.trim().ascii_lower_str().replace("\u{2019}", "'")
+    if s.starts_with("now ") { s = s[t3.cut.at(s, 4)..s.len].clone() }
+    if after(s, "let me") is .Some(rest) {
+        let r = rest.trim_start()
+        if r.len == rest.len { return true }
+        for w in ["just ", "briefly "] { if r.starts_with(w) { r = r[t3.cut.at(r, w.len)..r.len].clone(); break } }
+        for w in ["take a moment to ", "take a second to "] { if r.starts_with(w) { r = r[t3.cut.at(r, w.len)..r.len].clone(); break } }
+        return !one_of(r, ANSWERS, "|")
+    }
+    for lead in ["i'll ", "i will ", "i am ", "i'm "] {
+        if !s.starts_with(lead) { continue }
+        let r = s[t3.cut.at(s, lead.len)..s.len].clone()
+        for w in ["now ", "going to "] { if r.starts_with(w) && one_of(r[t3.cut.at(r, w.len)..r.len], DOING, " ") { return true } }
+        if one_of(r, DOING, " ") { return true }
+        if lead != "i am " && lead != "i'm " { continue }
+        for w in ["now ", "still ", "currently "] { if r.starts_with(w) && one_of(r[t3.cut.at(r, w.len)..r.len], DONE, " ") { return true } }
+        if one_of(r, DONE, " ") { return true }
+    }
+    false
+}

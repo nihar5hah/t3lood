@@ -1,0 +1,337 @@
+/// Cards an agent puts in its thread for the person to answer, moves to another machine, and guests.
+namespace t3.cards
+
+/// Carries out this module's commands; `false` for any other.
+pub fn decide(mut p: t3.orch.Plan) -> bool needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    match p.kind {
+        "secret_request.record" => record(mut p, "secret_request", "secretStatus")?
+        "link_request.record" => record(mut p, "link_request", "linkStatus")?
+        "feedback_request.record" => record(mut p, "feedback_request", "feedbackStatus")?
+        "handoff_request.record" => record(mut p, "handoff_request", "handoffStatus")?
+        "thread.handoff.update" => moving(mut p)?
+        "thread.link-origin.adopt" => {
+            let t = p.live()?
+            if t.has("linkOrigin") && !t.bool("linkOrigin.adopted") {
+                let o = t.get("linkOrigin")
+                o.setb("adopted", true)
+                t.set("linkOrigin", o)
+                t.sets("updatedAt", p.now)
+                p.thread_event("thread.metadata-updated", t)
+            }
+        }
+        "thread.guest-share.open" | "thread.guest-share.redeem" | "thread.guest-share.close" | "thread.guest-message.submit" | "thread.guest-message.dismiss" => share(mut p)?
+        "thread.created.record" => made(mut p)?
+        _ => return false,
+    }
+    true
+}
+
+/// Asks with a new card, or writes down the answer. An answered card never changes again.
+priv fn record(mut p: t3.orch.Plan, kind: str, field: str) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let t = p.known()?
+    let (id, run) = (c.str("turnItemId"), c.str("runId"))
+    let r = t3.orch.one("runs", "run_id", run)?
+    if r.str("threadId") != p.thread { r = t3.js_null() }
+    let old = t3.orch.one("turn_items", "turn_item_id", id)?
+    let mine = old.is_null() || (old.str("type") == kind && old.str("runId") == run)
+    let answer = c.str(field)
+    let shown = kind == "secret_request" || kind == "link_request"
+    let closed = !old.is_null() && (old.str(field) != "pending" || answer == "pending")
+    if shown {
+        let what = if kind == "secret_request" { "secret request" } else { "link request" }
+        if r.is_null() { fail p.no("Run $run was not found.") }
+        if !old.is_null() && old.str("type") != kind { fail p.no("Turn item $id is not a $what.") }
+        if !mine { fail p.no("${if kind == "secret_request" { "Secret" } else { "Link" }} request $id belongs to another run.") }
+    } else {
+        if !mine { fail p.no("Turn item $id is not a ${if kind == "feedback_request" { "feedback report" } else { "move request" }} of run $run.") }
+        if closed {
+            if kind == "handoff_request" && old.str(field) != "pending" && answer == "declined" { fail p.no("This request to move the thread was already answered.") }
+            return
+        }
+        if r.is_null() { fail p.no("Run $run does not exist.") }
+    }
+    // Only a new card needs its run's current root: a steer can replace the root before the answer comes.
+    if old.is_null() && r.str("rootNodeId") != c.str("nodeId") { fail p.no("Node ${c.str("nodeId")} is not the root of run $run.") }
+    if old.is_null() && kind == "link_request" && (!t3.orch.active(r.str("status")) || t3.send.stopping(run)?) { fail p.no("Run $run is not active.") }
+    let i = old.clone()
+    if !closed {
+        i = t3.js("{}")
+        for k in c.keys() { match k { "type" | "commandId" | "turnItemId" | "answeringTurnItemIds" | "wake" => {}, _ => i.set(k, c.get_key(k)) } }
+        i.sets("id", id)
+        i.sets("threadId", p.thread)
+        if old.is_null() {
+            i.set("providerThreadId", r.get("providerThreadId"))
+            i.setq("providerTurnId", turn_of(r)?)
+        } else { for k in ["nodeId", "providerThreadId", "providerTurnId"] { i.set(k, old.get(k)) } }
+        i.setn("nativeItemRef")
+        i.setn("parentItemId")
+        i.seti("ordinal", if old.is_null() { t3.orch.next_item(p.thread)? } else { old.int("ordinal") })
+        i.sets("status", match answer { "pending" => "waiting", "saved" | "sent" | "accepted" | "linked" => "completed", "failed" => "failed", _ => "cancelled" })
+        i.sets("title", match kind { "secret_request" => c.str("label"), "feedback_request" => "Feedback for the T3 team", "handoff_request" => "Move this thread", _ => if c.has("label") { c.str("label") } else if c.has("url") { c.str("url") } else { "Link an environment" } })
+        i.sets("startedAt", if old.has("startedAt") { old.str("startedAt") } else { p.now })
+        i.setq("completedAt", if answer == "pending" { "" } else { p.now })
+        i.sets("updatedAt", p.now)
+        i.sets("type", kind)
+        if (answer == "saved" || answer == "linked") && t.has("snoozedUntil") {
+            let n = t.clone()
+            n.setn("snoozedUntil")
+            n.setn("snoozedAt")
+            n.sets("updatedAt", p.now)
+            p.thread_event("thread.unsnoozed", n)
+        }
+    }
+    p.run_event("turn-item.updated", i, r, i.str("nodeId"))
+    if kind != "link_request" || closed { return }
+    // The link answers older cards that asked for the same machine and access.
+    if answer == "linked" {
+        for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') = 'link_request' and json_extract(payload_json,'$.linkStatus') = 'pending' and ordinal < ? order by ordinal", [.Text(p.thread.clone()), .Int(i.int("ordinal"))])? {
+            if x.str("id") == id || c.get("answeringTurnItemIds").holds(x.str("id")) || !same_machine(x, c) { continue }
+            x.sets("status", "cancelled")
+            x.sets("linkStatus", "cancelled")
+            x.sets("completedAt", p.now)
+            x.sets("updatedAt", p.now)
+            p.emit("turn-item.updated", x, x.str("runId"), x.str("nodeId"))
+        }
+    }
+    if !c.has("wake") || t.has("archivedAt") || t.has("deletedAt") { return }
+    let m = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"queue_after_active"},"createdBy":"agent","creationSource":"server"}"#)
+    m.sets("commandId", p.id)
+    m.sets("threadId", p.thread)
+    m.set("messageId", c.get("wake.messageId"))
+    m.set("text", c.get("wake.text"))
+    let n = c.get("wake.notification")
+    n.sets("sourceRunId", run)
+    m.set("notification", n)
+    p.cmd = m
+    t3.send.message(mut p)?
+    p.cmd = c
+}
+/// Closes the run's open secret cards: whoever stops it or writes into it will not answer them.
+pub fn dismiss_secrets(mut p: t3.orch.Plan, run: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and run_id = ? and status = 'waiting' and json_extract(payload_json,'$.type') = 'secret_request' and json_extract(payload_json,'$.secretStatus') = 'pending' order by ordinal", [.Text(p.thread.clone()), .Text(run.str("id"))])? {
+        for k in ["status", "secretStatus"] { x.sets(k, "cancelled") }
+        for k in ["completedAt", "updatedAt"] { x.sets(k, p.now) }
+        p.run_event("turn-item.updated", x, run, x.str("nodeId"))
+    }
+}
+/// Closes the thread's open link cards: a link made later must not wake a thread that was put away.
+pub fn dismiss_links(mut p: t3.orch.Plan) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and status = 'waiting' and json_extract(payload_json,'$.type') = 'link_request' and json_extract(payload_json,'$.linkStatus') = 'pending' order by ordinal", [.Text(p.thread.clone())])? {
+        for k in ["status", "linkStatus"] { x.sets(k, "cancelled") }
+        for k in ["completedAt", "updatedAt"] { x.sets(k, p.now) }
+        p.emit("turn-item.updated", x, x.str("runId"), x.str("nodeId"))
+    }
+}
+priv fn turn_of(r: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.text(t3.store.Store.reader(), "select provider_turn_id from orchestration_v2_projection_provider_turns where run_attempt_id = ? order by ordinal desc limit 1", [.Text(r.str("activeAttemptId"))])? ?? ""
+}
+priv fn same_machine(card: t3.V, linked: t3.V) -> bool {
+    if card.str("requestedAccess") != linked.str("requestedAccess") { return false }
+    if card.has("environmentId") { return card.str("environmentId") == linked.str("linkedEnvironmentId") }
+    if card.has("url") { return card.str("url") == linked.str("url") }
+    let hint = std.text.ascii_lower_str(card.str("hint").trim())
+    hint.len > 0 && hint == std.text.ascii_lower_str(linked.str("hint").trim()) && hint == std.text.ascii_lower_str(linked.str("linkedLabel").trim())
+}
+
+/// `thread.handoff.update`: the next step of a thread's move to a linked environment.
+priv fn moving(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let t = p.live()?
+    let now = t.str("handoff.state")
+    if now != c.str("expected") { fail p.no(if now.len == 0 { "This thread is not being moved." } else { "This thread's move is $now, not ${if c.has("expected") { c.str("expected") } else { "absent" }}." }) }
+    let h = c.get("handoff")
+    let next = h.str("state")
+    let runs = t3.orch.all("runs", p.thread)?
+    if next == "departing" { for r in runs { if r.str("status") == "queued" || t3.orch.active(r.str("status")) { fail p.no("A thread moves only while no turn runs or waits on it.") } } }
+    if c.has("acceptRequestId") {
+        if next != "pending" && next != "departing" { fail p.no("A move request can only be accepted when starting a move.") }
+        let q = t3.orch.one("turn_items", "turn_item_id", c.str("acceptRequestId"))?
+        if q.str("threadId") != p.thread || q.str("type") != "handoff_request" || q.str("handoffStatus") != "pending" { fail p.no("This request to move the thread was already answered.") }
+        let r = t3.orch.find(runs, q.str("runId"))
+        if r.is_null() { fail p.no("The move request's run no longer exists.") }
+        q.sets("handoffStatus", "accepted")
+        q.sets("status", "completed")
+        q.sets("completedAt", p.now)
+        q.sets("updatedAt", p.now)
+        q.set("acceptedEnvironmentId", h.get("environmentId"))
+        q.set("acceptedLabel", h.get("label"))
+        q.set("acceptedHandoffId", h.get("handoffId"))
+        p.run_event("turn-item.updated", q, r, q.str("nodeId"))
+    }
+    // The agent that asked reads its card, not the thread's move.
+    if next == "failed" {
+        for q in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') = 'handoff_request' and json_extract(payload_json,'$.handoffStatus') = 'accepted' and json_extract(payload_json,'$.acceptedHandoffId') = ? and json_extract(payload_json,'$.failure') is null order by ordinal", [.Text(p.thread.clone()), .Text(h.str("handoffId"))])? {
+            let r = t3.orch.find(runs, q.str("runId"))
+            if r.is_null() { continue }
+            q.set("failure", h.get("lastError"))
+            q.sets("updatedAt", p.now)
+            p.run_event("turn-item.updated", q, r, q.str("nodeId"))
+        }
+    }
+    t.del("handoff")
+    if !h.is_null() { t.set("handoff", h) }
+    t.sets("updatedAt", p.now)
+    p.thread_event("thread.metadata-updated", t)
+}
+
+/// `thread.created.record`: shows, in the turn that asked for it, a thread an agent started.
+priv fn made(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let parent = p.known()?
+    let to = t3.orch.known(c.str("targetThreadId"))?
+    let r = t3.orch.one("runs", "run_id", c.str("parentRunId"))?
+    let n = t3.orch.one("nodes", "node_id", c.str("parentNodeId"))?
+    if r.str("threadId") != p.thread || n.str("runId") != r.str("id") || r.str("rootNodeId") != n.str("id") || n.is_null() { fail p.no("Parent node ${c.str("parentNodeId")} is not the root of run ${c.str("parentRunId")}.") }
+    if parent.str("projectId") != to.str("projectId") { fail p.no("Target thread ${to.str("id")} belongs to another project.") }
+    if c.has("targetRunId") && t3.orch.one("runs", "run_id", c.str("targetRunId"))?.str("threadId") != to.str("id") { fail p.no("Target run ${c.str("targetRunId")} does not belong to thread ${to.str("id")}.") }
+    let i = t3.js("""
+        {"id":${t3.q("turn-item:created-thread:${t3.ids.enc(p.id)}")},"threadId":${t3.q(p.thread)},"runId":${t3.q(r.str("id"))},"nodeId":${t3.q(n.str("id"))},"providerThreadId":${t3.qn(r.str("providerThreadId"))},"providerTurnId":${t3.qn(turn_of(r)?)},"nativeItemRef":null,"parentItemId":null,"ordinal":${t3.orch.next_item(p.thread)?},"status":"completed","title":${t3.q(to.str("title"))},"startedAt":${t3.q(p.now)},"completedAt":${t3.q(p.now)},"updatedAt":${t3.q(p.now)},"type":"thread_created","targetThreadId":${t3.q(to.str("id"))},"targetRunId":${t3.qn(c.str("targetRunId"))},"targetProviderInstanceId":${t3.q(to.str("modelSelection.instanceId"))},"targetModel":${t3.q(to.str("modelSelection.model"))}}
+        """)
+    p.run_event("turn-item.updated", i, r, n.str("id"))
+}
+
+// Guests
+
+const WAITING_MAX: u64 = 3
+const ANSWERED_MAX: u64 = 20
+const WAITING_BYTES: i64 = 20971520
+
+priv fn share(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let t = p.live()?
+    let s = t.get("guestShare")
+    let old = s.clone()
+    let list = s.get("messages")
+    let waiting: Vec<t3.V> = []
+    for i in 0..list.len() { if list.item(i).str("status") == "pending" { waiting.push(list.item(i)) } }
+    let open = !t.has("archivedAt") && !s.is_null() && s.str("id") == c.str("shareId") && p.now < s.str("expiresAt")
+    match p.kind {
+        "thread.guest-share.open" => {
+            if t.has("archivedAt") { fail p.no("Archived threads cannot be shared.") }
+            if waiting.len() > 0 { fail p.no("Answer or dismiss waiting guest messages before replacing this link.") }
+            s = t3.js("{}")
+            s.set("id", c.get("shareId"))
+            s.set("host", c.get("host"))
+            s.sets("createdAt", p.now)
+            s.set("expiresAt", c.get("expiresAt"))
+            s.setn("guestName")
+            s.set("messages", t3.js("[]"))
+        }
+        "thread.guest-share.close" => { if s.is_null() { return }; s = t3.js_null() }
+        "thread.guest-share.redeem" => {
+            if !open { fail p.no("This guest link is no longer active.") }
+            if s.has("guestName") { fail p.no("This guest link was already used.") }
+            s.set("guestName", c.get("guestName"))
+        }
+        "thread.guest-message.submit" => {
+            if !open || !s.has("guestName") { fail p.no("This guest link is no longer active.") }
+            if waiting.len() >= WAITING_MAX { fail p.no("Wait for the owner to answer your earlier messages.") }
+            let files = c.get("attachments")
+            let bytes: i64 = 0
+            for i in 0..files.len() { bytes += files.item(i).int("sizeBytes") }
+            for w in waiting { let l = w.get("attachments"); for i in 0..l.len() { bytes += l.item(i).int("sizeBytes") } }
+            if files.len() > 0 && bytes > WAITING_BYTES { fail p.no("Wait for the owner to answer your earlier messages before you attach more files.") }
+            let m = t3.js(r#"{"status":"pending"}"#)
+            m.set("id", c.get("guestMessageId"))
+            m.set("text", c.get("text"))
+            m.sets("submittedAt", p.now)
+            if files.len() > 0 { m.set("attachments", files) }
+            list.push(m)
+            s.set("messages", kept(list))
+            if t.str("settledOverride") == "settled" { t.setn("settledOverride"); t.setn("settledAt"); t.sets("unsettledAt", p.now) }
+        }
+        _ => { if s.is_null() { fail p.no("This thread has no guest link.") }; s = answered(p, s, c.str("guestMessageId"), "dismissed")? }
+    }
+    t.set("guestShare", s)
+    t.sets("updatedAt", p.now)
+    p.thread_event("thread.guest-share-updated", t)
+    release(mut p, old, s)
+}
+
+/// Files of waiting messages that were dismissed or went with the share have no owner any more.
+pub fn release(mut p: t3.orch.Plan, old: t3.V, now: t3.V) {
+    let gone = t3.js("[]")
+    let still = if now.str("id") == old.str("id") { now.get("messages") } else { t3.js("[]") }
+    let list = old.get("messages")
+    for n in 0..list.len() {
+        if list.item(n).str("status") != "pending" { continue }
+        let l = list.item(n).get("attachments")
+        for i in 0..l.len() {
+            let keep = false
+            for j in 0..still.len() { let m = still.item(j); let own = m.get("attachments"); if m.str("status") != "dismissed" { for k in 0..own.len() { if own.item(k).str("id") == l.item(i).str("id") { keep = true } } } }
+            if !keep { gone.push(l.item(i).get("id")) }
+        }
+    }
+    if gone.len() > 0 { let e = t3.js(r#"{"type":"attachment.cleanup"}"#); e.set("attachmentIds", gone); p.effect(e, "", "effect:${p.id}:guest-attachment.cleanup") }
+}
+
+/// Every waiting message, and only the newest answered ones.
+priv fn kept(list: t3.V) -> t3.V {
+    let left = ANSWERED_MAX
+    let drop = t3.js("[]")
+    let i = list.len()
+    while i > 0 { i -= 1; if list.item(i).str("status") != "pending" { if left == 0 { drop.push(list.item(i).get("id")) } else { left -= 1 } } }
+    let out = t3.js("[]")
+    for j in 0..list.len() { if !drop.holds(list.item(j).str("id")) { out.push(list.item(j)) } }
+    out
+}
+priv fn answered(p: t3.orch.Plan, share: t3.V, id: str, how: str) -> t3.V fails { t3.orch.Refused } {
+    let s = share.clone()
+    let list = s.get("messages")
+    let out = t3.js("[]")
+    let hit = false
+    for i in 0..list.len() { let m = list.item(i); if m.str("id") == id && m.str("status") == "pending" { m.sets("status", how); hit = true }; out.push(m) }
+    if !hit { fail p.no("Guest message $id is not pending.") }
+    s.set("messages", kept(out))
+    s
+}
+
+/// Before a message goes out: the guest message it sends is marked sent and becomes its text. Only
+/// this server says a message came from a guest.
+pub fn send(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    if p.cmd.has("context.guest") { let x = p.cmd.get("context"); x.del("guest"); p.cmd.set("context", x) }
+    let id = p.cmd.str("guestMessageId")
+    if id.len == 0 { return }
+    let t = p.known()?
+    t3.send.moved(t)?
+    let s = t.get("guestShare")
+    if s.is_null() { fail p.no("This thread has no guest link.") }
+    let list = s.get("messages")
+    let text = ""
+    for i in 0..list.len() { if list.item(i).str("id") == id { text = list.item(i).str("text") } }
+    let name = if s.has("guestName") { s.str("guestName") } else { "Guest" }
+    t.set("guestShare", answered(p, s, id, "sent")?)
+    t.sets("updatedAt", p.now)
+    p.thread_event("thread.guest-share-updated", t)
+    p.cmd.sets("text", "Message from guest $name, sent by the owner:\n\n$text")
+    p.cmd.set("context", t3.js("{\"version\":1,\"records\":[],\"guest\":{\"guestMessageId\":${t3.q(id)},\"name\":${t3.q(name)},\"text\":${t3.q(text)},\"shareId\":${t3.q(s.str("id"))}}}"))
+}
+/// The owner cancelled a queued guest message: the guest sees it dismissed.
+pub fn unsent(mut p: t3.orch.Plan, guest: t3.V) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let t = p.known()?
+    let s = t.get("guestShare")
+    if s.is_null() || s.str("id") != guest.str("shareId") { return }
+    let list = s.get("messages")
+    let out = t3.js("[]")
+    let hit = false
+    for i in 0..list.len() { let m = list.item(i); if m.str("id") == guest.str("guestMessageId") && m.str("status") == "sent" { m.sets("status", "dismissed"); hit = true }; out.push(m) }
+    if !hit { return }
+    s.set("messages", out)
+    t.set("guestShare", s)
+    t.sets("updatedAt", p.now)
+    p.thread_event("thread.guest-share-updated", t)
+}
+
+test "cards: waiting guest messages all stay, answered ones only while they are new" {
+    let l = t3.js("[]")
+    for i in 0..25 { l.push(t3.js("{\"id\":\"m$i\",\"status\":\"${if i == 1 { "pending" } else { "sent" }}\"}")) }
+    let k = kept(l)
+    assert k.len() == 21 && k.item(0).str("id") == "m1" && k.item(1).str("id") == "m5" && k.item(20).str("id") == "m24"
+}
+test "cards: a link answers older cards for the same machine" {
+    let card = t3.js(r#"{"requestedAccess":"full","hint":" Studio "}"#)
+    assert same_machine(card, t3.js(r#"{"requestedAccess":"full","hint":"studio","linkedLabel":"STUDIO"}"#))
+    assert !same_machine(card, t3.js(r#"{"requestedAccess":"read","hint":"studio","linkedLabel":"studio"}"#))
+    assert !same_machine(t3.js(r#"{"requestedAccess":"full"}"#), t3.js(r#"{"requestedAccess":"full"}"#))
+}

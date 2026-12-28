@@ -1,0 +1,248 @@
+/// Runs a project's script in a terminal people can see and type in (`ProjectSetupScriptRunner.ts`).
+/// `t3.terminal` tells the mailbox `box` what the terminal does while one is open.
+namespace t3.worktree_script
+
+/// How a script that has no exit code ended: its shell went away, or it was never typed.
+pub const LOST: i64 = -1
+pub const SKIPPED: i64 = -2
+
+const DONE: str = "__T3_SETUP_DONE__"
+const PASTE_ON: str = "\u{1b}[?2004h"
+const PASTE_OFF: str = "\u{1b}[?2004l"
+/// Longer than one look at the shell's programs, so a question asked while it starts is seen as busy.
+const QUIET_MS: i64 = 3000
+/// A terminal line read before a line editor starts holds less than 1 KiB.
+const LINE_MAX: u64 = 1023
+
+pub struct Order {
+    thread: str,
+    terminal: str,
+    root: str,
+    path: str,
+    command: str,
+    stop_on_settle: bool,
+    /// Its shell goes when the script is fine, even one whose prompt still works.
+    settle: bool,
+    /// Wait for the end; otherwise only until the command is typed.
+    watch: bool,
+}
+
+pub fn box(thread: str, terminal: str) -> str { "script:$thread\0$terminal" }
+
+fn ask(tag: str, p: t3.V) needs { t3.World } {
+    let _ = t3.jobs.Jobs.post("terminal", std.bytes.of_str("r{\"tag\":\"$tag\",\"slot\":0,\"rid\":\"\",\"topic\":\"\",\"p\":${p.json()}}"))
+}
+
+/// Runs the script and returns its exit code, 0 once it is typed when nobody waits. `on` is asked
+/// "stop" all the time (`true` ends the terminal and the wait) and "may" just before the command is
+/// typed, and is told "typed" after that and every "line" the script prints.
+pub fn run(o: Order, on: (str, str) -> bool) -> i64 needs { t3.World } {
+    let b = box(o.thread, o.terminal)
+    if !t3.jobs.Jobs.open(b) { return LOST }
+    let code = follow(o, b, on)
+    t3.jobs.Jobs.close(b)
+    code
+}
+
+fn follow(o: Order, b: str, on: (str, str) -> bool) -> i64 needs { t3.World } {
+    let p = t3.js("{}")
+    p.sets("threadId", o.thread)
+    p.sets("terminalId", o.terminal)
+    // A shell from before may still stand in a folder that was deleted.
+    if !o.settle { ask("terminal.close", p) }
+    p.sets("cwd", o.path)
+    p.sets("worktreePath", o.path)
+    p.setb("stopOnSettle", o.stop_on_settle)
+    let env = t3.js(r#"{"COLORTERM":"","FORCE_COLOR":"0","NO_COLOR":"1","T3CODE_TERMINAL_SHELL":""}"#)
+    env.sets("T3CODE_PROJECT_ROOT", o.root)
+    env.sets("T3CODE_WORKTREE_PATH", o.path)
+    p.set("env", env)
+    ask("terminal.open", p)
+
+    let token = "${DONE}_${std.text.replace(t3.core.uuid(), "-", "")}:"
+    let text = o.command.clone()
+    let wrapper: Vec<str> = []
+    let pid: i64 = 0
+    let kind = ""
+    let sent = false
+    let busy = false
+    let reading = false
+    let editor = false
+    let carry = ""
+    let part = ""
+    let code: Option<i64> = .None
+    let began = t3.core.now_ms()
+    let seen = began
+    let over: i64 = 0
+    loop {
+        if on("stop", "") {
+            if pid > 0 { t3.terminal.close_shell(o.thread, o.terminal, pid, true) }
+            return LOST
+        }
+        if t3.jobs.Jobs.stopped() { return LOST }
+        let m = t3.jobs.Jobs.take_for(b, 100)
+        let now = t3.core.now_ms()
+        if m is .Some(raw) {
+            let v = raw.view_of()
+            if v.len == 0 { continue }
+            seen = now
+            if v[0] == 102 { return LOST }
+            if v[0] == 115 {
+                let f = std.text.split(std.text.from_utf8_lossy(v[1..v.len]), "\n")
+                pid = std.text.parse_i64(f[0]) ?? 0
+                kind = shell(f[1])
+                if o.watch { text = wrap(o.command, kind, token) }
+                for l in std.text.split(text, "\r") { if l.len > 0 { wrapper.push(l.clone()) } }
+            }
+            // What the shell before it still said.
+            if pid == 0 { continue }
+            let e = t3.js_bytes(v)
+            match e.str("type") {
+                "exited" | "closed" => return if code is .Some(c) { c } else { LOST }
+                "activity" => { busy = e.bool("hasRunningSubprocess") }
+                "output" => {
+                    let data = e.str("data")
+                    let both = "$carry$data"
+                    let shown: Option<u64> = try both.rfind(PASTE_ON)
+                    let hidden: Option<u64> = try both.rfind(PASTE_OFF)
+                    reading = match (shown, hidden) { (.Some(a), .Some(z)) => a > z, (.Some(_), .None) => true, (.None, .Some(_)) => false, _ => reading }
+                    carry = t3.wire.tail_units(both, PASTE_ON.len - 1).clone()
+                    if o.watch {
+                        let all = std.text.split(std.text.replace(std.text.replace("$part$data", "\r\n", "\n"), "\r", "\n"), "\n")
+                        for i in 0..all.len() - 1 { heard(all[i], token, wrapper, mut code, on) }
+                        part = t3.wire.tail_units(all[all.len() - 1], 4096).clone()
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pid == 0 { if now - began > 60_000 { return LOST }; continue }
+        if !sent {
+            if !reading && kind != "powershell" {
+                if now - seen < QUIET_MS { continue }
+                seen = now
+                // Something the shell runs while it starts asks a question: its line has no end yet.
+                if busy { heard(part, token, wrapper, mut code, on); part = ""; continue }
+            }
+            editor = reading
+            sent = true
+            if !on("may", "") { return SKIPPED }
+            let w = t3.js("{}")
+            w.sets("threadId", o.thread)
+            w.sets("terminalId", o.terminal)
+            w.seti("expectedPid", pid)
+            w.sets("data", if editor && kind == "posix" { "\u{1b}[200~ ${std.text.replace(text, "\r", "\n")}\u{1b}[201~\r" } else { " ${std.text.replace(std.text.replace(text, "\r\n", "\r"), "\n", "\r")}\r" })
+            ask("terminal.write", w)
+            let _ = on("typed", "")
+            if !o.watch { return 0 }
+            continue
+        }
+        let c = code ?? continue
+        if over == 0 { over = now }
+        // The prompt first: a shell that still draws it looks busy.
+        if now - over < 1000 && !((reading || !editor) && plain(part).len > 0) { continue }
+        if c == 0 { t3.terminal.close_shell(o.thread, o.terminal, pid, o.settle) }
+        return c
+    }
+}
+
+fn heard(raw: str, token: str, wrapper: Vec<str>, mut code: Option<i64>, on: (str, str) -> bool) {
+    if code is .None && (try raw.find(token)) is .Ok(at) {
+        let from = at + token.len
+        let to = from
+        while to < raw.len && (raw.byte(to) == 45 && to == from || raw.byte(to) >= 48 && raw.byte(to) <= 57) { to += 1 }
+        // The echoed command holds the token too, without a number.
+        code = try std.text.parse_i64(raw[t3.cut.from(raw, from, to)..t3.cut.at(raw, to)])
+        if code is .Some(_) { return }
+    }
+    let t = plain(raw).trim_end().clone()
+    if t.len == 0 || t.contains(token) { return }
+    for w in wrapper { if t.ends_with(w) && (t.len == w.len || t.byte(t.len - w.len - 1) == 32) { return } }
+    let _ = on("line", t)
+}
+
+/// The text without control characters and escapes; one still open at the end goes too.
+pub fn plain(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len {
+        let c = s.byte(i)
+        i += 1
+        if c != 27 { if c >= 32 && c != 127 || c == 9 || c == 10 || c == 13 { out.push_byte(c) }; continue }
+        if i >= s.len { break }
+        let k = s.byte(i)
+        if k == 91 {
+            i += 1
+            while i < s.len && (s.byte(i) < 64 || s.byte(i) > 126) { i += 1 }
+        } else if k == 93 {
+            while i < s.len && s.byte(i) != 7 && s.byte(i) != 27 { i += 1 }
+            if i < s.len && s.byte(i) == 27 { i += 1 }
+        } else { while i < s.len && s.byte(i) >= 32 && s.byte(i) <= 47 { i += 1 } }
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn shell(path: str) -> str {
+    match std.text.lower(std.path.file_name(path) ?? path) {
+        "fish" => "fish"
+        "nu" => "nushell"
+        "pwsh" | "pwsh-preview" | "powershell" => "powershell"
+        _ => "posix"
+    }
+}
+
+/// The command that runs the script and then prints `token` with its exit code.
+pub fn wrap(command: str, kind: str, token: str) -> str {
+    let body = std.text.replace(std.text.replace(command, "\r\n", "\r"), "\n", "\r")
+    match kind {
+        "fish" => return "begin\r$body\rend; printf '\\n$token%s\\n' $$status"
+        "powershell" => {
+            let s = "\r$body\r"
+            for q in ["'", "\u{2018}", "\u{2019}", "\u{201a}", "\u{201b}"] { s = std.text.replace(s, q, "$q$q") }
+            return "$$global:LASTEXITCODE = $$null; $$global:__t3ok = $$null; $$__t3s = '$s'; ${r#"try { $__t3a = [scriptblock]::Create($__t3s).Ast; $__t3e = @($__t3a.EndBlock, $__t3a.ProcessBlock, $__t3a.BeginBlock) | Where-Object { $_ } | Select-Object -First 1; if ($__t3e) { $__t3s = $__t3s.Insert($__t3e.Extent.EndOffset - [int](-not $__t3e.Unnamed), [char]13 + '$global:__t3ok = $?' + [char]13) }; & ([scriptblock]::Create($__t3s)); $__t3c = if ($LASTEXITCODE) { $LASTEXITCODE } elseif ($false -eq $__t3ok) { 1 } else { 0 } } catch { $_ | Out-Host; $__t3c = 1 }"#}; Write-Host \"$token$$__t3c\""
+        }
+        "nushell" => {
+            let s = std.bytes.Bytes.new()
+            for c in std.bytes.of_str(command) { if c == 34 || c == 92 { s.push_byte(92); s.push_byte(c) } else if c < 32 { s.push_str("\\u{${hex(c)}}") } else { s.push_byte(c) } }
+            return "${r#"$env.LAST_EXIT_CODE = 0; let __t3f = try { mktemp --tmpdir-path $env.T3CODE_WORKTREE_PATH --suffix .nu .t3-setup-XXXXXXXX } catch {|e| print -e $e.msg; null }; if $__t3f == null { $env.LAST_EXIT_CODE = 1 } else { try { [$"rm --permanent ($__t3f | to nuon)" ""#}${std.text.from_utf8_lossy(s.view_of())}${r#""] | str join (char newline) | save --force --raw $__t3f; ^$nu.current-exe --login --commands $"cd $env.T3CODE_WORKTREE_PATH; source ($__t3f | to nuon)" } catch {|e| if $e != null and $e.exit_code? == null { print -e $e.msg }; if $env.LAST_EXIT_CODE == 0 { $env.LAST_EXIT_CODE = 1 } } }; let __t3c = $env.LAST_EXIT_CODE; try { if $__t3f != null and ($__t3f | path exists) { rm --permanent $__t3f } } catch {|e| print -e $e.msg }; print $""#}\\n$token($$__t3c)\""
+        }
+        _ => {}
+    }
+    // The `_` keeps newlines at the end; the subshell holds exits and syntax errors.
+    let text = std.text.replace(command, "\r\n", "\n")
+    let end = "); eval \"$${__t3_command%_}\" ); printf '\\n$token%s\\n' \"$$?\""
+    let one = "( __t3_command=$$(printf '%b_' '${escaped(text)}'$end"
+    if one.len + 2 <= LINE_MAX { return one }
+    let lines: Vec<str> = []
+    let more = "__t3_command=\"$$__t3_command\""
+    let head = "__t3_command="
+    let room = LINE_MAX - more.len - 4
+    let piece = ""
+    let i: u64 = 0
+    while i < text.len {
+        let n = i + 1
+        while n < text.len && text.byte(n) >= 128 && text.byte(n) < 192 { n += 1 }
+        let e = escaped(text[t3.cut.from(text, i, n)..t3.cut.at(text, n)])
+        if piece.len + e.len > room { lines.push("$head'$piece'"); head = more; piece = "" }
+        piece = "$piece$e"
+        i = n
+    }
+    lines.push("$head'$piece'")
+    lines.push("( __t3_command=$$(printf '%b_' \"$$__t3_command\"$end; unset __t3_command")
+    // The space keeps every line out of the history, as the first.
+    std.text.join(lines, "\r ")
+}
+
+fn hex(c: u8) -> str { let d = "0123456789abcdef"; if c < 16 { d[t3.cut.from(d, c.to_u64(), c.to_u64() + 1)..t3.cut.at(d, c.to_u64() + 1)].clone() } else { "${d[t3.cut.from(d, (c >> 4).to_u64(), (c >> 4).to_u64() + 1)..t3.cut.at(d, (c >> 4).to_u64() + 1)]}${d[t3.cut.from(d, (c & 15).to_u64(), (c & 15).to_u64() + 1)..t3.cut.at(d, (c & 15).to_u64() + 1)]}" } }
+
+/// For `printf %b` between single quotes.
+fn escaped(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        if c == 39 { b.push_str("'\\''") }
+        else if c == 92 || c < 32 || c == 127 { b.push_str("\\0${c >> 6}${(c >> 3) & 7}${c & 7}") }
+        else { b.push_byte(c) }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}

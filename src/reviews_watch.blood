@@ -1,0 +1,379 @@
+/// What a watched pull request's news is, and how its thread is told. Nothing here reads or stores.
+/// The original's `pullRequestWatch.ts`.
+namespace t3.reviews_watch
+
+/// Comment-only wakes in a row before a watch ends, which stops loops of bots answering each other.
+const WAKES: i64 = 10
+/// How long a head may go without any check before the agent is told none reported.
+pub const NO_CHECKS: i64 = 900_000
+const LISTED: u64 = 10
+const SNIPPET: u64 = 200
+
+/// One piece of news. `items` are its checks or remarks.
+pub struct Change { kind: str, items: Vec<t3.V> = [], count: i64 = 0, required: bool = false, reason: str = "" }
+
+/// `next` is the watch to store; `exhausted` when it ends with this wake.
+pub struct Report { changes: Vec<Change>, next: t3.V, exhausted: bool }
+
+fn broken(c: t3.V) -> bool { let s = c.str("status"); s == "failure" || s == "cancelled" }
+fn pending(c: t3.V) -> bool { c.str("status") == "pending" }
+
+/// A GitHub Actions job's address extends its run's; "" for any other check.
+fn run_of(url: str) -> str { let m = t3.reviews_shell.all(r#"^.*/actions/runs/\d+"#, url); if m.len() > 0 { t3.reviews_shell.group(m[0], 0) } else { "" } }
+fn approval(c: t3.V) -> str { let r = run_of(c.str("url")); if r.len > 0 { r } else { c.str("name") } }
+
+fn names(l: Vec<t3.V>) -> Vec<str> { let out: Vec<str> = []; for x in l { out.push(x.str("name")) }; out }
+fn list(v: t3.V) -> Vec<str> { let out: Vec<str> = []; for i in 0..v.len() { out.push(v.item(i).text()) }; out }
+fn array(l: Vec<str>) -> t3.V { let out = t3.js("[]"); for s in l { out.push(t3.js_str(s)) }; out }
+fn add(mut l: Vec<str>, s: str) { if !l.contains(s) { l.push(s.clone()) } }
+
+pub fn at(remark: t3.V) -> str { if remark.has("editedAt") { remark.str("editedAt") } else { remark.str("createdAt") } }
+
+/// CodeRabbit saying it started what was asked of it is no news.
+fn acknowledges(r: t3.V) -> bool {
+    let who = std.text.ascii_lower_str(r.str("author.login"))
+    if who != "coderabbitai" && who != "coderabbitai[bot]" { return false }
+    let body = r.str("body")
+    t3.reviews_shell.has(r#"<!-- This is an auto-generated reply by CodeRabbit -->[\s\S]*?<summary>[^\p{L}<]*Actions? performed</summary>\s*(?:<dl>\s*<dd>\s*<br>\s*)?(?:Full review|Review) triggered\."#, body[0..t3.cut.at(body, t3.tool.offset(body, 1_000))])
+}
+
+/// Compares what was read with what the watch already told. `remarks` is `null` when they were not read.
+pub fn evaluate(watch: t3.V, detail: t3.V, remarks: t3.V, now: i64) -> Report {
+    let changes: Vec<Change> = []
+    // A read without a head says nothing about pushes, so the last known one stays.
+    let head = if detail.has("headSha") { detail.get("headSha") } else { watch.get("headSha") }
+    let moved = watch.has("headSha") && !head.same(watch.get("headSha"))
+    let baseline = watch.defined("awaitingBaseline") && !moved
+    let failed_before: Vec<str> = if moved { [] } else { list(watch.get("failedChecks")) }
+    let failed_now = failed_before.clone()
+    let passed = !moved && watch.bool("passed")
+    let told_passed: Vec<str> = if moved { [] } else { list(watch.get("passedChecks")) }
+    let owed_before: Vec<str> = if moved { [] } else { list(watch.get("owedChecks")) }
+    let owed_now = owed_before.clone()
+    let held: Vec<str> = if moved { [] } else { list(watch.get("awaitingApproval")) }
+    let announced = !moved && watch.bool("approvalAnnounced")
+    let waits = !moved && (if watch.has("checksPending") { watch.bool("checksPending") } else { watch.has("checksAwaitedSince") })
+    // A placeholder stands for approvals that could not be read: it proves neither success nor that no checks exist.
+    let unread = false
+    let checks: Vec<t3.V> = []
+    let failed: Vec<t3.V> = []
+    let waiting: Vec<t3.V> = []
+    let fresh: Vec<t3.V> = []
+    let running = false
+    let all = detail.get("checks")
+    for i in 0..all.len() {
+        let c = all.item(i)
+        if c.bool("placeholder") { unread = true; continue }
+        if broken(c) { failed.push(c.clone()); if !failed_before.contains(c.str("name")) { fresh.push(c.clone()) } }
+        if c.str("status") == "action-required" { waiting.push(c.clone()) }
+        if pending(c) { running = true }
+        checks.push(c)
+    }
+    let told_failed = false
+    if checks.len() > 0 {
+        // A run awaiting approval waits for a person, as a review does, so only running checks count.
+        waits = running || (baseline && unread && watch.bool("checksPending"))
+        // The baseline hides failures from before the watch, but CI running at the start can fail before the first read.
+        told_failed = fresh.len() > 0 && (!baseline || watch.bool("checksPending"))
+        if told_failed { changes.push(Change { kind: "checks-failed", items: fresh.clone() }) }
+        if !announced && waiting.len() > 0 {
+            if !baseline { changes.push(Change { kind: "checks-awaiting-approval", items: waiting.clone() }) }
+            announced = true
+        }
+        failed_now = names(failed)
+        // Reads of approvals can leave runs out, so each hold stays until its jobs finish.
+        let keys: Vec<str> = []
+        for c in waiting { add(mut keys, approval(c)) }
+        // GitHub shows one job of a name, so a pending one may hide one of an awaited run; one with another host's address cannot.
+        let jobs = false
+        for c in checks { if pending(c) && (!c.has("url") || run_of(c.str("url")).len > 0) { jobs = true } }
+        for k in held {
+            if keys.contains(k) { continue }
+            let still = false
+            if run_of(k) == k {
+                still = true
+                if !jobs { for c in checks { if !pending(c) && c.str("status") != "action-required" && run_of(c.str("url")) == k { still = false } } }
+            } else {
+                let any = false
+                for c in checks { if c.str("name") == k { any = true; if pending(c) || c.str("status") == "action-required" { still = true } } }
+                if !any { still = true }
+            }
+            if still { keys.push(k.clone()) }
+        }
+        held = keys
+    }
+    let required: Vec<t3.V> = []
+    for c in checks { if c.bool("required") { required.push(c.clone()) } }
+    let gate = if required.len() > 0 { required.clone() } else { checks.clone() }
+    let gate_failed = false
+    let passes = held.len() == 0
+    for c in gate { if broken(c) { gate_failed = true }; if broken(c) || pending(c) { passes = false } }
+    if checks.len() > 0 && !(unread && passes) {
+        let gates = names(gate)
+        // A pass told about this head stays told through reruns until a check of the gate fails.
+        let told = if passed && told_passed.len() == 0 { gates.clone() } else { told_passed.clone() }
+        let grew = false
+        for n in gates { if !told.contains(n) { grew = true } }
+        // Other checks still running when the required ones passed are owed one wake when all have finished.
+        let owed: Vec<str> = []
+        if !gate_failed && told.len() > 0 { for c in checks { if !c.bool("required") && owed_before.contains(c.str("name")) { owed.push(c.str("name")) } } }
+        let settled = failed.len() == 0 && held.len() == 0 && !running
+        owed_now = owed.clone()
+        if passes && (told.len() == 0 || grew) {
+            // The first read can be pending only on optional checks, so a passed gate alone is no news then.
+            if !baseline || (watch.bool("checksPending") && settled) { changes.push(Change { kind: "checks-passed", count: gate.len().to_i64(), required: required.len() > 0 }) }
+            owed_now = []
+            if required.len() > 0 { for c in checks { if !c.bool("required") && pending(c) { owed_now.push(c.str("name")) } } }
+        } else if settled && owed.len() > 0 {
+            changes.push(Change { kind: "checks-passed", count: checks.len().to_i64() })
+            owed_now = []
+        } else if gate_failed {
+            // A failed gate never passes, so once everything has finished the agent is told so, once.
+            let rerun = false
+            for n in failed_before { if !failed_now.contains(n) { rerun = true } }
+            if unread || held.len() > 0 || running || waiting.len() > 0 {
+                if owed_before.len() > 0 || rerun || fresh.len() > 0 { owed_now = failed_now.clone() }
+            } else if owed_before.len() > 0 || rerun || (told_failed && failed.len() < checks.len()) {
+                let good: i64 = 0
+                for c in checks { if c.str("status") == "success" { good += 1 } }
+                changes.push(Change { kind: "checks-finished", count: good, items: failed.clone() })
+            }
+        }
+        passed = passes
+        // Without required checks the names add up, so a list that varies cannot wake twice.
+        if gate_failed { told_passed = [] } else if !passes { told_passed = told } else if required.len() > 0 { told_passed = gates } else { told_passed = []; for n in told { add(mut told_passed, n) }; for n in gates { add(mut told_passed, n) } }
+    }
+
+    // Only a head never read with checks waits for them. Running out of time is news only where a host always
+    // reports checks: elsewhere an empty list can mean there are none.
+    let awaited = if checks.len() > 0 { "" } else if moved || watch.str("awaitingBaseline") == "all" { t3.core.iso(now) } else { watch.str("checksAwaitedSince") }
+    let waited = if awaited.len > 0 { now - t3.core.parse_iso(awaited) } else { 0i64 }
+    if !unread && waited >= NO_CHECKS {
+        if detail.bool("capabilities.checksAlwaysReport") { changes.push(Change { kind: "no-checks", count: (waited + 30_000) / 60_000 }) }
+        awaited = ""
+        waits = false
+    } else if awaited.len > 0 { waits = true }
+
+    let own = std.text.ascii_lower_str(if detail.has("viewer") { detail.str("viewer") } else { detail.str("author.login") })
+    let through = t3.core.parse_iso(watch.str("remarksThrough"))
+    // Hosts stamp remarks to the second, so those at the boundary are told apart by id.
+    let ids = list(watch.get("remarkIds"))
+    let news: Vec<t3.V> = []
+    let heard: Vec<t3.V> = []
+    let latest = through
+    for i in 0..remarks.len() {
+        let r = remarks.item(i)
+        let t = t3.core.parse_iso(at(r))
+        if !(t > through || (t == through && !ids.contains(r.str("id")))) || std.text.ascii_lower_str(r.str("author.login")) == own { continue }
+        if t > latest { latest = t }
+        if !acknowledges(r) { news.push(r.clone()) }
+        heard.push(r)
+    }
+    if news.len() > 0 { changes.push(Change { kind: "remarks", items: news }) }
+    let until = watch.str("remarksThrough")
+    if latest != through { ids = [] }
+    for r in heard { if t3.core.parse_iso(at(r)) == latest { if latest != through && ids.len() == 0 { until = at(r) }; ids.push(r.str("id")) } }
+
+    // Like a failed check, a conflict or rebase that a push did not resolve is news for the new head.
+    let all_new = watch.str("awaitingBaseline") == "all"
+    let told_conflict = !moved && watch.bool("conflicting")
+    let m = detail.str("mergeability")
+    if !all_new && m == "conflicting" && !told_conflict { changes.push(Change { kind: "conflicting" }) }
+    if !all_new && detail.bool("rebaseRequired") && !(!moved && watch.bool("rebaseRequired")) { changes.push(Change { kind: "needs-rebase" }) }
+    let rebase = if detail.has("rebaseRequired") { detail.get("rebaseRequired") } else if moved { t3.js_null() } else { watch.get("rebaseRequired") }
+
+    // The queue checks a commit of its own, so the head can stay green after the queue drops it. The first read goes by
+    // time to leave out removals from before the watch; merging records one too.
+    let gone = detail.get("mergeQueueRemoval")
+    if !gone.is_null() && gone.str("reason") != "merged" && gone.str("id") != watch.str("mergeQueueRemovalId") && (watch.defined("mergeQueueRemovalId") || t3.core.parse_iso(gone.str("removedAt")) >= t3.core.parse_iso(watch.str("startedAt")) / 1000 * 1000) {
+        changes.push(Change { kind: "merge-queue-removed", reason: gone.str("reason") })
+    }
+
+    let only_remarks = changes.len() > 0
+    for c in changes { if c.kind != "remarks" { only_remarks = false } }
+    let wakes = (if moved || (changes.len() > 0 && !only_remarks) { 0i64 } else { watch.int("wakes") }) + if only_remarks { 1i64 } else { 0i64 }
+    let n = t3.js("{}")
+    n.set("startedAt", watch.get("startedAt"))
+    n.set("headSha", head)
+    n.set("failedChecks", array(failed_now))
+    n.setb("passed", passed)
+    n.set("passedChecks", array(told_passed))
+    n.set("owedChecks", array(owed_now))
+    n.set("awaitingApproval", array(held))
+    n.setb("approvalAnnounced", announced)
+    n.sets("remarksThrough", until)
+    n.set("remarkIds", array(ids))
+    // `unknown` is a host still computing after a push; only a clean answer clears a conflict.
+    n.setb("conflicting", if m == "unknown" { told_conflict } else { m == "conflicting" })
+    if !rebase.is_null() { n.set("rebaseRequired", rebase) }
+    n.set("mergeQueueRemovalId", if gone.is_null() { watch.get("mergeQueueRemovalId") } else { gone.get("id") })
+    n.seti("wakes", wakes)
+    // Only a read that cannot be trusted to show the checks leaves the baseline to the next one.
+    if baseline && (unread || (!detail.has("headSha") && checks.len() == 0)) { n.sets("awaitingBaseline", "checks") }
+    n.setq("checksAwaitedSince", awaited)
+    n.setb("checksPending", waits)
+    if watch.has("until") { n.set("until", watch.get("until")) }
+    Report { changes, next: n, exhausted: only_remarks && wakes >= WAKES }
+}
+
+/// Whether storing `next` would change nothing the watch goes by.
+pub fn same(a: t3.V, b: t3.V) -> bool {
+    for k in ["startedAt", "headSha", "failedChecks", "passed", "passedChecks", "remarksThrough", "remarkIds", "conflicting", "wakes"] { if !a.get(k).same(b.get(k)) { return false } }
+    for k in ["rebaseRequired", "mergeQueueRemovalId", "awaitingBaseline", "checksAwaitedSince", "checksPending", "until"] { if a.defined(k) != b.defined(k) || !a.get(k).same(b.get(k)) { return false } }
+    for k in ["owedChecks", "awaitingApproval"] { if list(a.get(k)) != list(b.get(k)) { return false } }
+    a.bool("approvalAnnounced") == b.bool("approvalAnnounced")
+}
+
+const TAGS: str = "a|abbr|b|blockquote|br|caption|cite|code|dd|del|details|div|dl|dt|em|h[1-6]|hr|i|img|ins|kbd|li|mark|ol|p|picture|pre|q|s|samp|small|source|span|strike|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|tr|tt|ul|var"
+
+/// Markdown prose without its HTML tags. A code span keeps the tags in it, and so does a type argument (`Vec<code>`).
+fn untagged(prose: str) -> str {
+    let kept: Map<str, i64> = Map.new()
+    let out = ""
+    let from: u64 = 0
+    for m in t3.reviews_shell.all("(?<!`)(`+)(?!`)(?:(?!\\n[ \\t\\r]*\\n)[\\s\\S])*?(?<!`)\\1(?!`)|<(/?)($TAGS)(?=[\\s/>])(?:[^<>\"']|\"[^\"]*\"|'[^']*')*>", prose) {
+        let name = t3.reviews_shell.group(m, 3)
+        if name.len == 0 { continue }
+        let held = kept.get(name) ?? 0
+        if t3.reviews_shell.group(m, 2) == "/" { if held > 0 { let _ = kept.insert(name, held - 1); continue } }
+        else if m.at > 0 && word(prose.byte(m.at - 1)) { let _ = kept.insert(name, held + 1); continue }
+        out.push(prose[t3.cut.from(prose, from, m.at)..t3.cut.at(prose, m.at)])
+        out.push(" ")
+        from = m.end
+    }
+    if from < prose.len { out.push(prose[t3.cut.at(prose, from)..prose.len]) }
+    out
+}
+
+fn word(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+
+/// Markdown without the HTML tags in its prose; fenced and indented code stays as it is.
+fn unmarked(body: str) -> str {
+    let out: Vec<str> = []
+    let prose: Vec<str> = []
+    let fence = ""
+    let text = false
+    for line in std.text.split(body, "\n") {
+        let code = false
+        let f = t3.reviews_shell.all(r#"^ {0,3}(`{3,}|~{3,})([\s\S]*)$"#, line)
+        let mark = if f.len() > 0 { t3.reviews_shell.group(f[0], 1) } else { "" }
+        let rest = if f.len() > 0 { t3.reviews_shell.group(f[0], 2) } else { "" }
+        if fence.len > 0 {
+            if mark.len >= fence.len && mark.starts_with(fence[0..t3.cut.at(fence, 1)]) && rest.trim().len == 0 { fence = "" }
+            code = true
+        } else if mark.len > 0 && !(mark.starts_with("`") && rest.contains("`")) { fence = mark; code = true }
+        // Indented code needs a blank line before it; after text the indent goes on with it.
+        else if !text && t3.reviews_shell.has(r#"^(?: {4}| {0,3}\t)\s*\S"#, line) { code = true }
+        if !code { prose.push(line.clone()); text = line.trim().len > 0; continue }
+        if prose.len() > 0 { out.push(untagged(std.text.join(prose, "\n"))); prose.clear() }
+        out.push(line.clone())
+        text = false
+    }
+    if prose.len() > 0 { out.push(untagged(std.text.join(prose, "\n"))) }
+    std.text.join(out, "\n")
+}
+
+fn snippet(body: str) -> str {
+    let bare = ""
+    let from: u64 = 0
+    for m in t3.reviews_shell.all(r#"<!--[\s\S]*?-->"#, body) { bare.push(body[t3.cut.from(body, from, m.at)..t3.cut.at(body, m.at)]); bare.push(" "); from = m.end }
+    if from < body.len { bare.push(body[t3.cut.at(body, from)..body.len]) }
+    let text = std.text.join(std.text.split_whitespace(unmarked(bare)), " ")
+    if t3.tool.units(text) <= SNIPPET { text } else { "${text[0..t3.cut.at(text, t3.tool.offset(text, SNIPPET - 3))]}..." }
+}
+
+fn check_line(c: t3.V, plain: bool) -> str { "\n  - ${c.str("name")}${if plain || c.str("status") == "failure" { "" } else { " (${c.str("status")})" }}${if c.str("url").len > 0 { " ${c.str("url")}" } else { "" }}" }
+
+fn lines(c: Change, base: str, commit: str) -> str {
+    let n = c.items.len()
+    let out = match c.kind {
+        "checks-failed" => "- Checks failed$commit:"
+        "checks-finished" => "- Every check has finished$commit: ${c.count} passed, $n still failing:"
+        "checks-awaiting-approval" => "- Checks are waiting for approval or action from a maintainer$commit:"
+        "checks-passed" => "- All ${c.count} ${if c.required { "required " } else { "" }}${if c.count == 1 { "check" } else { "checks" }} passed$commit."
+        "remarks" => "- $n new ${if n == 1 { "comment" } else { "comments" }}:"
+        "no-checks" => "- No checks have reported$commit after ${c.count} minutes. None may be configured to run on this change."
+        "needs-rebase" => "- The branch requires a rebase onto $base."
+        "conflicting" => "- The branch now conflicts with $base."
+        _ => "- It was removed from the merge queue without merging${if c.reason.len > 0 { ": ${c.reason}" } else { "" }}."
+    }
+    for i in 0..n {
+        if i == LISTED { out.push("\n  - and ${n - LISTED} more"); break }
+        let x = c.items[i].clone()
+        if c.kind != "remarks" { out.push(check_line(x, c.kind == "checks-awaiting-approval")); continue }
+        let body = snippet(x.str("body"))
+        let said = if body.len > 0 { "\"$body\"" } else if x.has("reviewState") { x.str("reviewState") } else { "reviewed" }
+        out.push("\n  - ${if x.has("author") { x.str("author.login") } else { "someone" }}${if x.has("path") { " on ${x.str("path")}" } else { "" }}: $said${if x.str("url").len > 0 { " ${x.str("url")}" } else { "" }}")
+    }
+    out
+}
+
+fn summary(kind: str) -> str {
+    match kind {
+        "checks-failed" => "checks failed"
+        "checks-passed" => "checks passed"
+        "checks-finished" => "checks finished"
+        "checks-awaiting-approval" => "checks await approval"
+        "remarks" => "new comments"
+        "no-checks" => "no checks reported"
+        "conflicting" => "merge conflict"
+        "needs-rebase" => "rebase required"
+        _ => "removed from merge queue"
+    }
+}
+
+const CLOSING: str = "Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox."
+const CLOSING_ALL: str = "Look into each item and act on it as your task requires. Each PR T3 Code still watches stays linked and watched, so do not link, watch, or list them again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request for each first so the thread returns to their inbox."
+
+/// `{text, notification}`: what the thread is sent.
+pub fn wake(text: str, outcome: str, summary: str) -> t3.V { t3.js("{\"text\":${t3.q(text)},\"notification\":{\"source\":{\"kind\":\"monitor\"},\"outcome\":${t3.q(outcome)},\"summary\":${t3.q(summary)}}}") }
+
+pub fn message(number: i64, url: str, base: str, r: Report) -> t3.V {
+    let head = r.next.str("headSha")
+    let commit = if head.len == 0 { "" } else if head.len > 7 { " on ${head[0..t3.cut.at(head, 7)]}" } else { " on $head" }
+    let text = "Update on pull request #$number ($url), which T3 Code is watching for you:"
+    let said = ""
+    let failed = false
+    let passed = true
+    for c in r.changes {
+        text.push("\n")
+        text.push(lines(c, base, commit))
+        if said.len > 0 { said.push(", ") }
+        said.push(summary(c.kind))
+        for k in ["checks-failed", "checks-finished", "conflicting", "needs-rebase", "merge-queue-removed"] { if k == c.kind { failed = true } }
+        if c.kind != "checks-passed" { passed = false }
+    }
+    if r.exhausted { said.push(", stopped watching") }
+    text.push(if r.exhausted { "\n\nT3 Code stopped watching after $WAKES comment-only updates in a row. Call watch_pull_request to watch it again." } else { "\n\n$CLOSING" })
+    wake(text, if failed { "failed" } else if passed { "completed" } else { "updated" }, "#$number: $said")
+}
+
+/// The wake for a pull request that merged or closed. `detail` needs `state`, `baseBranch`, `mergeCommitSha` and `mergedBy`.
+pub fn ending(number: i64, url: str, detail: t3.V) -> t3.V {
+    let merged = detail.str("state") == "merged"
+    let sha = detail.str("mergeCommitSha")
+    let how = if merged { "was merged into ${detail.str("baseBranch")}${if detail.has("mergedBy") { " by ${detail.str("mergedBy.login")}" } else { "" }}${if sha.len > 0 { " as ${sha[0..t3.cut.at(sha, if sha.len > 7 { 7 } else { sha.len })]}" } else { "" }}" } else { "was closed without merging" }
+    wake("Pull request #$number ($url) $how, so T3 Code stopped watching it.${if merged { "" } else { " If it is reopened, call watch_pull_request to watch it again." }}", if merged { "completed" } else { "updated" }, "#$number: ${if merged { "merged" } else { "closed" }}, stopped watching")
+}
+
+/// One wake for news on several pull requests, with the closing words said once.
+pub fn together(wakes: Vec<t3.V>) -> t3.V {
+    if wakes.len() == 1 { return wakes[0].clone() }
+    let text = ""
+    let said = ""
+    let watching = false
+    let failed = false
+    let done = true
+    for w in wakes {
+        let t = w.str("text")
+        if t.ends_with("\n\n$CLOSING") { watching = true; t = t[0..t3.cut.at(t, t.len - CLOSING.len - 2)].clone() }
+        if text.len > 0 { text.push("\n\n"); said.push("; ") }
+        text.push(t)
+        said.push(w.str("notification.summary"))
+        let o = w.str("notification.outcome")
+        if o == "failed" { failed = true }
+        if o != "completed" { done = false }
+    }
+    if watching { text.push("\n\n$CLOSING_ALL") }
+    wake(text, if failed { "failed" } else if done { "completed" } else { "updated" }, said)
+}

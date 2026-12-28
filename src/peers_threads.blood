@@ -1,0 +1,334 @@
+/// A thread read across a link: what this environment serves of its threads to the ones linked to it
+/// (`peer/linkThreadHttp.ts`), and what it relays of theirs to its own clients (`peer/PeerThreadRelay.ts`).
+namespace t3.peers_threads
+
+priv const NO_STORE: str = "cache-control: no-store\r\n"
+/// Cloudflare closes idle streams after about 100 seconds.
+priv const BEAT_MS: i64 = 20_000
+/// How soon an open stream ends after its link is revoked here.
+priv const RECHECK_MS: i64 = 30_000
+/// The peer sends a heartbeat every 20 seconds, so a stream this quiet has lost its connection.
+priv const SILENT_MS: i64 = 75_000
+/// Bytes a client may be behind before its peer's stream waits for it.
+priv const BEHIND: u64 = 8 << 20
+/// The largest answer or single item taken from a peer.
+priv const MOST: u64 = 256 << 20
+
+// ---- The owner's side
+
+priv fn refusal(status: u16, error: str) -> t3.server.Response { t3.server.Response { status, headers: NO_STORE, body: t3.json.bytes("{\"error\":\"$error\"}") } }
+
+/// `GET /api/links/thread/{stream,history,item}?thread=ID`, for a link's own session only.
+pub fn serve(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    if req.header("origin") is .Some(_) { return refusal(403, "origin_not_allowed") }
+    let who = t3.auth.authenticate_mcp(req) catch { _ => return refusal(401, "unauthorized") }
+    if !who.peer { return refusal(403, "not_a_link_session") }
+    if t3.peers_links.disabled().len > 0 { return refusal(403, "linked_environments_off") }
+    let id = t3.core.query(req.query, "thread") ?? ""
+    if id.len == 0 { return refusal(400, "invalid_request") }
+    // Not an id at all, which the original only notices by breaking.
+    if id.trim().len == 0 { return t3.auth.empty(500) }
+    let t = t3.orch.thread(id) catch { t3.sqlite.SqlError { .. } => return refusal(500, "thread_read_failed") }
+    if t.is_null() || t.has("deletedAt") { return refusal(404, "thread_not_found") }
+    let res = match req.path {
+        "/api/links/thread/stream" => stream(req, id, who)
+        "/api/links/thread/history" => {
+            let cursor = t3.core.query(req.query, "cursor") ?? ""
+            if cursor.len == 0 { return refusal(400, "invalid_request") }
+            let ids = if asks(req, "compactIds") { "&compactIds=1" } else { "" }
+            t3.threads.history(id, "cursor=${t3.ids.enc(cursor)}$ids") catch { _ => refusal(500, "thread_read_failed") }
+        }
+        _ => {
+            let item = t3.core.query(req.query, "item") ?? ""
+            if item.len == 0 { return refusal(400, "invalid_request") }
+            if item.trim().len == 0 { return t3.auth.empty(500) }
+            let p = t3.json.bytes("{\"threadId\":${t3.q(id)},\"itemId\":${t3.q(item)}}")
+            match t3.threads.turn_item(std.json.Cursor.new(p.view_of())) catch { std.json.Bad { .. } => t3.rpc.Reply.Unknown } {
+                .Ok(b) => t3.server.Response { body: b.clone() }
+                _ => refusal(500, "thread_read_failed")
+            }
+        }
+    }
+    if res.status != 200 { return res }
+    if res.content_type != "text/event-stream" { res.headers = NO_STORE }
+    res.headers = "${res.headers}t3-link-expires-at: ${who.link_expires}\r\n"
+    res
+}
+
+priv fn asks(req: t3.server.Request, name: str) -> bool { (t3.core.query(req.query, name) ?? "") == "1" }
+
+/// The thread's own subscription, as server-sent events. A slot of the hub stands in for the client's socket.
+priv fn stream(req: t3.server.Request, id: str, who: t3.auth.McpClient) -> t3.server.Response needs { t3.World } {
+    // no-transform keeps the answer from being compressed, which would hold it back.
+    let res = t3.server.Response { content_type: "text/event-stream", headers: "cache-control: no-store, no-transform\r\nx-accel-buffering: no\r\n", body: std.bytes.Bytes.new() }
+    if req.method is .Head { return res }
+    let p = t3.js("{\"acceptBoundedSnapshot\":true}")
+    p.sets("threadId", id)
+    for (name, field) in [("compactTurnItems", "acceptCompactTurnItems"), ("dedupeBodies", "acceptDedupedBodies"), ("compactIds", "acceptCompactIds"), ("textDeltas", "acceptTextDeltas"), ("compactItemBodies", "acceptCompactItemBodies")] {
+        if asks(req, name) { p.setb(field, true) }
+    }
+    let box = "peers:events:${t3.core.uuid()}"
+    if !t3.jobs.Jobs.open(box) { return refusal(500, "thread_read_failed") }
+    let slot = t3.hub.Hub.open(1) ?? { t3.jobs.Jobs.close(box); return refusal(500, "thread_read_failed") }
+    let raw = p.bytes()
+    let got = t3.threads.rpc(t3.rpc.Call { slot, rid: "1", tag: "orchestration.subscribeThread", session: t3.rpc.Session {} }, std.json.Cursor.new(raw.view_of())) catch { _ => t3.rpc.Reply.Unknown }
+    if !(got is .Stream) {
+        t3.hub.Hub.close(slot)
+        t3.jobs.Jobs.close(box)
+        return refusal(500, "thread_read_failed")
+    }
+    let a = t3.js("{}")
+    a.sets("box", box)
+    a.seti("slot", slot.to_i64())
+    a.sets("session", who.id)
+    a.sets("known", t3.core.query(req.query, "ifSnapshotMatches") ?? "")
+    t3.jobs.Jobs.start("peers:events", a.json())
+    res.stream = box
+    res
+}
+
+priv fn hash(raw: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(raw)) }
+
+/// Copies a hub slot's stream to an open response until the client leaves or its link ends.
+pub fn events(arg: str) needs { t3.World } {
+    let a = t3.js(arg)
+    let box = a.str("box")
+    let slot = a.int("slot").to_u64()
+    let known = a.str("known")
+    let beat = t3.core.now_ms() + BEAT_MS
+    let check = t3.core.now_ms() + RECHECK_MS
+    let going = true
+    while going && !t3.jobs.Jobs.stopped() {
+        let out = std.bytes.Bytes.new()
+        let now = t3.core.now_ms()
+        if move t3.hub.Hub.next_within(slot, 1000) is .Some(frame) {
+            t3.hub.Hub.ack(slot, "1")
+            let c = std.json.Cursor.new(frame.view_of())
+            going = try {
+                if c.str_or("_tag", "")? != "Chunk" { false } else {
+                    let each = c.field("values")?
+                    while each.next_elem()? is .Some(v) {
+                        let raw = v.raw()?
+                        let same = known.len > 0 && (v.str_or("kind", "")?) == "snapshot" && hash(raw) == known
+                        out.push_str("data: ")
+                        if same { out.push_str("{\"kind\":\"synchronized\"}") } else { out.push_bytes(raw) }
+                        out.push_str("\n\n")
+                    }
+                    true
+                }
+            } catch { std.json.Bad { .. } => false }
+        }
+        if now >= beat { out.push_str(": ping\n\n"); beat = now + BEAT_MS }
+        if now >= check {
+            check = now + RECHECK_MS
+            let live: Option<i64> = (try t3.orch.count("select count(*) from auth_sessions where session_id = ? and revoked_at is null and expires_at > ?", [.Text(a.str("session")), .Text(t3.core.now_iso())])).ok()
+            going = going && (live ?? 0) > 0
+        }
+        if out.len() > 0 && !t3.jobs.Jobs.post(box, out.view_of()) { break }
+    }
+    let _ = t3.jobs.Jobs.post(box, [])
+    let _ = t3.hub.Hub.unsubscribe(slot, "1")
+    t3.hub.Hub.close(slot)
+}
+
+// ---- The linking side
+
+/// A `PeerLinkThreadReadError`.
+pub struct Unread {
+    reason: str,
+    label: str,
+    message: str,
+}
+
+priv fn Unread.reply(u: Unread) -> t3.rpc.Reply {
+    let v = t3.js("{\"_tag\":\"PeerLinkThreadReadError\"}")
+    v.sets("reason", u.reason)
+    v.setq("label", u.label)
+    v.sets("message", u.message)
+    .Fail(v.bytes())
+}
+
+priv fn silent(label: str) -> Unread { Unread { reason: "unreachable", label: label.clone(), message: "$label did not answer." } }
+
+/// The peer's refusal, as the client that asked hears it.
+priv fn refused(status: i64, code: str, label: str) -> Unread {
+    if status == 404 && code == "thread_not_found" { return Unread { reason: "thread_not_found", label: label.clone(), message: "That thread is no longer on $label." } }
+    // An address that stopped serving the route, as after a downgrade there.
+    if status == 404 { return Unread { reason: "incompatible", label: label.clone(), message: "$label runs a T3 Code version that does not share its threads over a link. Update it to read its threads from here." } }
+    if status == 401 || status == 403 {
+        return Unread { reason: "rejected", label: label.clone(), message: if code == "linked_environments_off" { "$label has linked environments turned off. If it runs an older T3 Code version, update it or turn them on in its Settings → Labs." } else { "$label refused the read. Its link may have been revoked there; link it again." } }
+    }
+    silent(label)
+}
+
+/// The linked environment, ready to be asked for a thread.
+priv fn peer(id: str) -> t3.peers_links.Resolved needs { t3.World } fails { Unread } {
+    let off = t3.peers_links.disabled()
+    if off.len > 0 { fail Unread { reason: "disabled", label: "", message: off } }
+    let link = t3.peers_links.get(id) catch { t3.peers_links.Failed { .. } => fail Unread { reason: "unreachable", label: "", message: "This environment could not read its links." } }
+    if link.is_null() { fail Unread { reason: "unknown_link", label: "", message: "This environment is no longer linked to the one this thread is on." } }
+    let label = link.str("label")
+    let r = t3.peers_links.resolve(id) catch {
+        t3.peers_links.Failed { reason, message, .. } => fail Unread { reason: if reason == "unknown_link" || reason == "expired" || reason == "incompatible" { reason } else { "unreachable" }, label, message }
+    }
+    if !r.capabilities.bool("linkThreadStream") { fail refused(404, "", label) }
+    r.link.sets("label", label)
+    r
+}
+
+/// Records how a read went. A refusal is still an answer, except where the link was turned away.
+priv fn settle(id: str, status: i64, body: [u8], label: str) needs { t3.World } fails { Unread } {
+    if status == 200 { t3.peers_links.outcome(id, ""); return }
+    let u = refused(status, t3.js_bytes(body).str("error"), label)
+    t3.peers_links.outcome(id, if u.reason == "thread_not_found" { "" } else { u.message })
+    fail u
+}
+
+/// A history page or one item, read whole.
+priv fn read(id: str, thread: str, route: str, name: str, value: str) -> t3.rpc.Reply needs { t3.World } {
+    let made: Result<std.bytes.Bytes, Unread> = try {
+        let r = peer(id)?
+        let label = r.link.str("label")
+        let query = "thread=${t3.ids.enc(thread)}&$name=${t3.ids.enc(value)}${if route == "history" { "&compactIds=1" } else { "" }}"
+        let a = t3.web.ask(.Get, "${r.url}/api/links/thread/$route?$query", [("authorization", "Bearer ${r.token}")], "", t3.peers_links.patience(r.url), MOST) ?? fail silent(label)
+        settle(id, a.status.to_i64(), a.body.view_of(), label)?
+        t3.peers_links.renewed(id, a.headers.get("t3-link-expires-at") ?? "")
+        let got = t3.js_bytes(a.body.view_of())
+        if !got.defined(if route == "history" { "snapshotSequence" } else { "item" }) { fail silent(label) }
+        a.body.clone()
+    }
+    match made { .Ok(b) => .Ok(b.clone()), .Err(u) => u.reply() }
+}
+
+pub fn history(v: t3.V, cursor: str) -> t3.rpc.Reply needs { t3.World } { read(v.str("environmentId"), v.str("threadId"), "history", "cursor", cursor) }
+pub fn item(v: t3.V, item: str) -> t3.rpc.Reply needs { t3.World } { read(v.str("environmentId"), v.str("threadId"), "item", "item", item) }
+
+/// Opens the client's stream; a job of its own fills it.
+pub fn subscribe(c: t3.rpc.Call, v: t3.V) -> t3.rpc.Reply needs { t3.World } {
+    let a = v.clone()
+    a.seti("slot", c.slot.to_i64())
+    a.sets("rid", c.rid)
+    a.sets("topic", "peer-thread:${t3.core.uuid()}")
+    t3.hub.Hub.hold(c.slot, c.rid, a.str("topic"))
+    t3.hub.Hub.release(c.slot, c.rid, [], 0)
+    t3.jobs.Jobs.start("peers:relay", a.json())
+    .Stream
+}
+
+/// Carries the peer's stream of a thread to one client, until either leaves.
+pub fn relay(arg: str) needs { t3.World } {
+    let a = t3.js(arg)
+    let slot = a.int("slot").to_u64()
+    let rid = a.str("rid")
+    let made: Result<(), Unread> = try { follow(a, slot, rid)? }
+    // A client that left has no stream to end.
+    if made is .Err(u) { if listening(a.str("topic")) && t3.hub.Hub.unsubscribe(slot, rid) { t3.rpc.answer(slot, rid, u.reply()) } }
+}
+
+priv fn listening(topic: str) -> bool needs { t3.hub.Hub } { t3.hub.Hub.subs(topic).len() > 0 }
+
+/// Returns when the client left; the peer's end of the stream is a failure the client hears and asks again.
+priv fn follow(a: t3.V, slot: u64, rid: str) needs { t3.World } fails { Unread } {
+    let id = a.str("environmentId")
+    let topic = a.str("topic")
+    let r = peer(id)?
+    let label = r.link.str("label")
+    let known = a.str("ifSnapshotMatches")
+    let query = "thread=${t3.ids.enc(a.str("threadId"))}&compactIds=1${if known.len > 0 { "&ifSnapshotMatches=$known" } else { "" }}"
+    for (field, name) in [("acceptCompactTurnItems", "compactTurnItems"), ("acceptDedupedBodies", "dedupeBodies"), ("acceptTextDeltas", "textDeltas"), ("acceptCompactItemBodies", "compactItemBodies")] {
+        if a.bool(field) { query.push("&$name=1") }
+    }
+    let (pid, fd) = t3.curl.open("${r.url}/api/links/thread/stream?$query", ["authorization: Bearer ${r.token}"]) ?? fail silent(label)
+    let buf = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let status: i64 = 0
+    let data = std.bytes.Bytes.new()
+    let quiet = t3.core.now_ms() + t3.peers_links.patience(r.url).to_i64() * 1000
+    let done: Result<(), Unread> = try {
+        loop {
+            if t3.jobs.Jobs.stopped() || !listening(topic) { return_end(pid, fd); return }
+            // ponytail: a slow client holds its peer's stream back; the pause is a poll, a hub that signals would end it sooner.
+            if t3.hub.Hub.backlog(slot, rid) > BEHIND { std.time.sleep(std.time.millis(100)); continue }
+            let p = std.os.poll_batch(fd, std.os.POLLIN)
+            if t3.child.ready(mut p, 1, 1000) == 0 {
+                if t3.core.now_ms() <= quiet { continue }
+                // A refusal is told by its status, however its body ends.
+                if status != 0 && status != 200 { settle(id, status, buf.view_of(), label)? }
+                fail silent(label)
+            }
+            if t3.child.read(fd, mut buf) == 0 {
+                if status != 0 && status != 200 { settle(id, status, buf.view_of(), label)? }
+                fail silent(label)
+            }
+            if buf.len() + data.len() > MOST { fail silent(label) }
+            if status == 0 {
+                let end = std.bytes.find(buf.view_of(), 0, buf.len(), std.bytes.of_str("\r\n\r\n"))
+                if end == buf.len() { continue }
+                let head = std.text.from_utf8_lossy(buf.view_of()[0..end])
+                status = code(head)
+                buf.consume(end + 4)
+                if status == 200 {
+                    settle(id, 200, [], label)?
+                    let lines: Vec<str> = std.text.split(head, "\r\n").map(|x| x.clone())
+                    for line in lines {
+                        if std.text.ascii_lower_str(line).starts_with("t3-link-expires-at:") { t3.peers_links.renewed(id, line[t3.cut.at(line, "t3-link-expires-at:".len)..line.len].trim()) }
+                    }
+                }
+                scanned = 0
+            }
+            if status != 200 { quiet = t3.core.now_ms() + 3000; continue }
+            quiet = t3.core.now_ms() + SILENT_MS
+            let from: u64 = 0
+            let size = buf.len()
+            for i in scanned..size {
+                if buf.view_of()[i] != 10 { continue }
+                let end = if i > from && buf.view_of()[i - 1] == 13 { i - 1 } else { i }
+                let line = buf.view_of()[from..end]
+                if line.len == 0 {
+                    if data.len() > 0 { hand(slot, rid, data.view_of(), a.defined("ifSnapshotMatches"), known) }
+                    data.clear()
+                } else if line.len > 5 && line[0..5] == std.bytes.of_str("data:") {
+                    if data.len() > 0 { data.push_byte(10) }
+                    let skip: u64 = if line[5] == 32 { 6 } else { 5 }
+                    data.push_bytes(line[skip..line.len])
+                }
+                from = i + 1
+            }
+            buf.consume(from)
+            scanned = buf.len()
+        }
+    }
+    return_end(pid, fd)
+    if done is .Err(u) { fail u.clone() }
+}
+
+/// The status in an answer's head, 500 when there is none.
+priv fn code(head: str) -> i64 {
+    let parts = std.text.split(head, " ")
+    if parts.len() < 2 { 500 } else { std.text.parse_i64(std.text.split(parts[1], "\r\n")[0]) ?? 500 }
+}
+
+test "a status is read from any head" {
+    assert code("HTTP/1.1 200 OK\r\na: b") == 200 && code("HTTP/1.1 404") == 404 && code("HTTP/1.1 403\r\na: b c") == 403
+    assert code("HTTP/1.1 4") == 4 && code("HTTP/1.1 ") == 500 && code("") == 500 && code("nonsense x") == 500
+}
+
+priv fn return_end(pid: i32, fd: i32) needs { t3.World } {
+    t3.child.signal(pid, t3.child.KILL)
+    t3.child.close(fd)
+    let _ = t3.child.wait(pid)
+}
+
+/// Passes one of the peer's items on. One of a newer peer that this version does not know goes too: the client skips it.
+priv fn hand(slot: u64, rid: str, raw: [u8], hashed: bool, known: str) needs { t3.World } {
+    let kind = std.json.Cursor.new(raw).str_or("kind", "") catch { std.json.Bad { .. } => return }
+    if kind != "snapshot" && kind != "event" && kind != "text-delta" && kind != "synchronized" { return }
+    if kind != "snapshot" || !hashed { t3.hub.Hub.push(slot, rid, raw); return }
+    // An older owner still sends its whole snapshot; the client need not hear it again.
+    let now = hash(raw)
+    if now == known { t3.hub.Hub.push(slot, rid, std.bytes.of_str("{\"kind\":\"synchronized\"}")); return }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(raw[0..raw.len - 1])
+    b.push_str(",\"snapshotHash\":\"$now\"}")
+    t3.hub.Hub.push(slot, rid, b.view_of())
+}

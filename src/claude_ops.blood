@@ -1,0 +1,830 @@
+/// What T3 asks of a Claude session: opening it, running and steering turns, stopping, rolling back and
+/// forking, and the session's own loop.
+namespace t3.claude
+
+priv const STOP_MS: i64 = 10_000
+pub const GONE: str = "Claude provider query ended before the turn could start."
+
+/// The job `claudeAgent.session`: owns the mailbox until it is closed or the server stops.
+priv fn run_session(id: str) needs { t3.World } {
+    let box = "session:$id"
+    if !t3.jobs.Jobs.open(box) { return }
+    let s = new_session(id)
+    while !s.done && !t3.jobs.Jobs.stopped() {
+        let m = if s.queue.len() > 0 { s.queue.remove(0) ?? "" } else { pump(mut s) }
+        if m.len > 0 { handle(mut s, m) }
+    }
+    s.done = true
+    close_cli(mut s)
+    let _ = await_exit(mut s, 9000)
+    drop_asks(mut s)
+    copy_plan(mut s, false)
+    t3.compaction.closed(id)
+    let gone = o([("_tag", "\"ProviderAdapterSessionStoppedError\""), ("driver", q(DRIVER))])
+    for m in s.queue { t3.adapter.answer(text(m, "reply"), false, std.bytes.of_str(gone)) }
+    while t3.jobs.Jobs.try_take(box) is .Some(b) {
+        let m = std.text.from_utf8_lossy(b.view_of())
+        if m.starts_with("{") { if text(m, "op") == "close" { s.closer = text(m, "reply") } else { t3.adapter.answer(text(m, "reply"), false, std.bytes.of_str(gone)) } }
+    }
+    t3.jobs.Jobs.close(box)
+    t3.adapter.answer(s.closer, true, std.bytes.of_str("null"))
+}
+
+priv fn new_session(id: str) -> Sess {
+    Sess { id: id.clone(), input: "", instance: "", config: "{}", models: Vec.new(), env: Map.new(), dir: "", provider: "", turn: new_turn(), tools: Map.new(), opened: Map.new(), adopted: Map.new(), lost: Set.new(), titles: Map.new(), budgets: Map.new(), contexts: Map.new(), goals: Map.new(), threads: Map.new(), queue: Vec.new(), answers: Map.new(), apps: Map.new(), asks: Map.new(), grants: Vec.new(), subs: Map.new(), sub_of: Map.new(), launches: Map.new(), frames: Map.new(), background: Map.new(), eligible: Vec.new(), tombs: Vec.new(), held_notes: Map.new(), known_tasks: Map.new(), wake: Vec.new(), nested: Vec.new(), wakeups: Vec.new(), monitor_tasks: Map.new(), tasks: Map.new(), tails: Map.new(), members: Map.new(), skills: Map.new(), stops: Map.new(), shown_plans: Map.new(), monitors: Vec.new(), task_tools: Map.new(), applied: Vec.new(), listed: Vec.new(), reports: Map.new() }
+}
+
+/// Carries out one request and answers it.
+priv fn handle(mut s: Sess, m: str) needs { t3.World } {
+    let i = or(raw(m, "input"), "{}")
+    let op = text(m, "op")
+    if one_of(op, ["listTools", "callTool", "readResource"]) { app_ask(mut s, m); return }
+    let r: Result<str, str> = match op {
+        "open" => open_session(mut s, i),
+        "ensure" | "ensureThread" => ensure(mut s, i),
+        "resume" | "resumeThread" => within(resume(mut s, i), "ProviderAdapterResumeThreadError", [("providerSessionId", q(s.id)), ("providerThreadId", raw(i, "providerThread.id"))]),
+        "turn" | "startTurn" => turn(mut s, i),
+        "resumeTurn" => turn(mut s, with(i, [("resume", "true"), ("message", o([("messageId", raw(i, "messageId")), ("text", "\"\""), ("attachments", "[]"), ("createdBy", "\"user\""), ("creationSource", "\"server\"")]))])),
+        "compactThread" => turn(mut s, with(i, [("message", with(raw(i, "message"), [("text", "\"/compact\"")]))])),
+        "steer" | "steerTurn" => within(steer(mut s, i), "ProviderAdapterSteerRunError", [("providerThreadId", raw(i, "providerThread.id")), ("providerTurnId", raw(i, "providerTurnId"))]),
+        "interrupt" | "interruptTurn" => within(interrupt(mut s, i), "ProviderAdapterInterruptError", [("providerThreadId", raw(i, "providerThread.id")), ("providerTurnId", raw(i, "providerTurnId"))]),
+        "rollbackThread" => within(rollback(mut s, i), "ProviderAdapterRollbackThreadError", [("providerThreadId", raw(i, "providerThread.id"))]),
+        "forkThread" => within(fork_thread(mut s, i), "ProviderAdapterForkThreadError", [("providerThreadId", raw(i, "sourceProviderThread.id"))]),
+        "readThreadSnapshot" => .Err(o([("_tag", "\"ProviderAdapterReadThreadSnapshotError\""), ("driver", q(DRIVER)), ("providerThreadId", raw(i, "providerThread.id")), ("cause", "\"Claude V2 adapter does not implement snapshots.\"")])),
+        "applyModelSelection" => select(mut s, i),
+        "getModelContextWindow" => .Ok(match window_of(raw(i, "modelSelection"), s.models) { .Some(n) => "$n", .None => "null" }),
+        "applyThreadTitle" => { title_live(mut s, text(i, "title")); .Ok("null") }
+        "stopTask" => stop_task(mut s, i),
+        "stopSubagent" => stop_subagent(mut s, i),
+        "awaitBackgroundTasks" => .Ok(await_tasks(mut s, i)),
+        "hasPendingBackgroundWork" => .Ok(yes(holds_work(s))),
+        "hasPendingBackgroundWorkForThread" => .Ok(yes(s.held_notes.len() > 0 || s.background.len() > 0 || (flag(i, "options.includeSubagents") && s.live.on && !s.live.stopping && works(s, false)))),
+        "mcpSignIn.start" | "mcpSignIn.reconnect" | "mcpSignIn.complete" => sign_in(mut s, op[t3.cut.at(op, "mcpSignIn.".len)..op.len], i),
+        "retireWake" => { retire_wake(mut s); .Ok("null") }
+        // Claude takes no copy in the middle of a turn, so the answer waits for its end.
+        "prepareCompaction" => { s.copying = text(m, "reply"); if !s.turn.on { copy_plan(mut s, s.settled.len > 0 && s.settled == s.live.native) }; return }
+        "applyPreparedCompaction" => take_copy(mut s, i),
+        _ => .Err(protocol("Claude sessions do not support $op.", "")),
+    }
+    match r {
+        .Ok(v) => t3.adapter.answer(text(m, "reply"), true, std.bytes.of_str(v)),
+        .Err(e) => t3.adapter.answer(text(m, "reply"), false, std.bytes.of_str(e)),
+    }
+}
+
+/// `{"_tag": tag, driver, ...fs, cause}`.
+priv fn wrapped(tag: str, fs: [(str, str)], cause: str) -> str { with(with(o([("_tag", q(tag)), ("driver", q(DRIVER))]), fs), [("cause", cause.clone())]) }
+
+/// Wraps a failed call's cause, unless it is one the caller tells apart.
+priv fn within(r: Result<str, str>, tag: str, fs: [(str, str)]) -> Result<str, str> {
+    match r {
+        .Ok(v) => .Ok(v.clone()),
+        .Err(e) => if one_of(text(e, "_tag"), ["ProviderAdapterSteerDeclinedError", "ProviderAdapterInterruptTimeoutError"]) { .Err(e.clone()) } else { .Err(wrapped(tag, fs, e)) },
+    }
+}
+
+// Opening.
+
+/// Reads the instance's settings and answers with the provider session. No process starts yet.
+priv fn open_session(mut s: Sess, i: str) -> Result<str, str> needs { t3.World } {
+    let cfg = t3.core.Cfg.get()
+    s.input = i.clone()
+    s.instance = or(text(i, "modelSelection.instanceId"), DRIVER)
+    t3.mcp_input.shown(s.instance)
+    s.attachments = "${cfg.state}/attachments"
+    let own = raw(i, "instance")
+    if own.len == 0 {
+        for (k, v) in fields(raw(t3.settings.file().encode(), "providerInstances")) { if k == s.instance { own = v.clone() } }
+    }
+    s.config = or(raw(own, "config"), "{}")
+    s.models = catalog(raw(s.config, "customModels"))
+    let home = text(s.config, "homePath").trim().clone()
+    if home == "~" || home.starts_with("~/") { home = "${cfg.home}${cut_from(home, 1)}" } else if home.len > 0 { home = resolved(cfg.cwd, home) }
+    s.env = base_env(cfg.env, raw(own, "environment"), home)
+    if raw(i, "instance").len == 0 && t3.instances.find(s.instance) is .Some(kept) {
+        // The settings file leaves secret values out; the instance has them, and the folders installers use on its PATH.
+        for x in items(raw(own, "environment")) { let n = text(x, "name"); if text(x, "value").len == 0 { s.env.insert(n.clone(), t3.instances.get(kept.env, n) ?? "") } }
+        s.env.insert("PATH", t3.instances.get(kept.env, "PATH") ?? "")
+    }
+    let set = (s.env.lookup("CLAUDE_CONFIG_DIR") ?? "").trim().clone()
+    s.dir = if set.len > 0 { resolved(or(text(i, "runtimePolicy.cwd"), cfg.cwd), set) } else { "${cfg.home}/.claude" }
+    let now = now_q()
+    s.provider = o([("id", q(s.id)), ("driver", q(DRIVER)), ("providerInstanceId", q(s.instance)), ("status", "\"ready\""), ("cwd", nul(raw(i, "runtimePolicy.cwd"))), ("model", nul(raw(i, "modelSelection.model"))), ("capabilities", CAPABILITIES.clone()), ("createdAt", now.clone()), ("updatedAt", now), ("lastError", "null")])
+    .Ok(paper(s))
+}
+
+priv fn provider_thread(s: Sess, app: str, owner: str, native: str, forked: str, metadata: str) -> str needs { t3.World } {
+    let now = now_q()
+    o([("id", q(thread_id(native))), ("driver", q(DRIVER)), ("providerInstanceId", q(s.instance)), ("providerSessionId", q(s.id)), ("appThreadId", nul(app)), ("ownerNodeId", nul(owner)), ("nativeThreadRef", ref_of(native, "strong")), ("nativeConversationHeadRef", "null"), ("status", "\"idle\""), ("firstRunOrdinal", "null"), ("lastRunOrdinal", "null"), ("handoffIds", "[]"), ("forkedFrom", nul(forked)), ("nativeMetadata", metadata.clone()), ("createdAt", now.clone()), ("updatedAt", now)])
+}
+
+priv fn ensure(mut s: Sess, i: str) -> Result<str, str> needs { t3.World } {
+    let native = t3.core.uuid()
+    let title = clean_title(text(i, "title"))
+    if title.len > 0 { s.titles.insert(native.clone(), title.clone()) }
+    .Ok(provider_thread(s, raw(i, "threadId"), "", native, "", if title.len > 0 { o([("title", q(title))]) } else { "" }))
+}
+
+/// The native session of a provider thread, "" when it has none.
+priv fn native_of(s: Sess, pt: str) -> str { let n = text(pt, "nativeThreadRef.nativeId"); s.adopted.lookup(n) ?? n }
+
+priv fn no_native(pt: str) -> str { protocol("Provider thread ${text(pt, "id")} is missing a native Claude session id.", "") }
+
+priv fn resume(mut s: Sess, i: str) -> Result<str, str> needs { t3.World } {
+    let pt = raw(i, "providerThread")
+    let native = native_of(s, pt)
+    if native.len == 0 { return .Err(no_native(pt)) }
+    let title = or(s.titles.lookup(native) ?? "", text(pt, "nativeMetadata.title"))
+    if title.len > 0 { s.titles.insert(native.clone(), title.clone()) }
+    if !(s.live.on && !s.live.stopping && s.live.native == native) {
+        // The transcript may be there and Claude still not find it.
+        if s.lost.contains(native) { return .Err(protocol("Claude Code has no conversation $native to resume.", "")) }
+        let state = transcript_state(s.dir, native)
+        if state == "empty" || state == "missing" || (state == "unreadable" && flag(i, "importedNativeSession")) { return .Err(protocol("Claude session $native has no conversation to resume.", "")) }
+        if state == "conversation" { s.opened.insert(native.clone(), "") }
+    }
+    .Ok(with(pt, [("providerSessionId", q(s.id)), ("status", "\"idle\""), ("nativeMetadata", if title.len > 0 { with(raw(pt, "nativeMetadata"), [("title", q(title))]) } else { "" }), ("updatedAt", now_q())]))
+}
+
+// Starting the CLI.
+
+priv fn continuation(i: str) -> bool { text(i, "message.createdBy") == "agent" && text(i, "message.creationSource") == "provider" }
+
+/// An error whose words are for the person (`t3.failures`).
+priv fn told(tag: str, words: str) -> str { o([("_tag", q(tag)), ("message", q(words))]) }
+
+/// The launch arguments' `--settings` and appended prompts, or what is wrong with them.
+priv fn launch_files(s: Sess, cwd: str) -> Result<(str, Vec<str>), str> needs { t3.World } {
+    let fs = flags(tokens(text(s.config, "launchArgs")))
+    let settings = ""
+    if has(fs, "settings") || raw(fs, "settings") == "null" {
+        let v = text(fs, "settings").trim().clone()
+        let from = ""
+        if v.len > 0 && !v.starts_with("{") {
+            from = " at $v"
+            v = std.sys.Fs.read_text(resolved(cwd, v)) catch { _ => "" }
+        }
+        settings = v.trim().clone()
+        if !is_obj(raw(settings, "")) || !valid(settings) { return .Err(told("ClaudeSettingsLaunchArgError", "Claude could not read the --settings launch argument$from as a JSON object. Fix it in the Claude launch arguments, then send the message again.")) }
+    }
+    let extra: Vec<str> = []
+    if raw(fs, "append-system-prompt").len > 0 {
+        if text(fs, "append-system-prompt").len == 0 { return .Err(told("ClaudeAppendSystemPromptMissingValueError", "The --append-system-prompt launch argument has no text. Add it after the flag in the Claude launch arguments, then send the message again.")) }
+        extra.push(text(fs, "append-system-prompt"))
+    }
+    if raw(fs, "append-system-prompt-file").len > 0 {
+        let p = text(fs, "append-system-prompt-file")
+        if p.len == 0 { return .Err(told("ClaudeAppendSystemPromptMissingValueError", "The --append-system-prompt-file launch argument has no file path. Add it after the flag in the Claude launch arguments, then send the message again.")) }
+        extra.push(std.sys.Fs.read_text(resolved(cwd, p)) catch { _ => return .Err(told("ClaudeAppendSystemPromptFileError", "Claude could not read the --append-system-prompt-file launch argument at $p. Fix the path in the Claude launch arguments, then send the message again.")) })
+    }
+    .Ok((settings, extra))
+}
+
+priv fn valid(j: str) -> bool { let c = std.json.Cursor.new(std.bytes.of_str(j)); let r = try c.raw(); r is .Ok(_) }
+
+/// The settings files that can switch a permission mode off, broadest first.
+priv fn mode_files(s: Sess, cwd: str, launch: str) -> Vec<(str, str)> needs { t3.World } {
+    let out: Vec<(str, str)> = []
+    for (who, p) in [("managed-settings", "${t3.here.CLAUDE}/managed-settings.json"), ("managed-settings", "${s.dir}/remote-settings.json"), ("user-settings", "${s.dir}/settings.json"), ("project-settings", "$cwd/.claude/settings.json"), ("project-settings", "$cwd/.claude/settings.local.json")] {
+        if cwd.len == 0 && who == "project-settings" { continue }
+        let t = std.sys.Fs.read_text(p) catch { std.sys.IoError { kind, .. } => { if !(kind is .NotFound) && !(kind is .NotDir) { out.push((who.clone(), "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}")) }; continue }, _ => { out.push((who.clone(), "{\"permissions\":{\"disableBypassPermissionsMode\":\"disable\"}}")); continue } }
+        out.push((who.clone(), t))
+    }
+    out.push(("user-settings", launch.clone()))
+    out
+}
+
+/// Claude's own setting for how long a subagent's prompt cache lives, "" when unset.
+priv fn cache_ttl(s: Sess, cwd: str) -> str needs { t3.World } {
+    let found = s.env.lookup("CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL") ?? ""
+    if one_of(found, ["5m", "1h"]) { return found }
+    found = ""
+    for p in ["${s.dir}/settings.json", "$cwd/.claude/settings.json", "$cwd/.claude/settings.local.json"] {
+        let v = text(std.sys.Fs.read_text(p) catch { _ => "{}" }, "subagentPromptCacheTtl")
+        if one_of(v, ["5m", "1h"]) { found = v }
+    }
+    found
+}
+
+/// Makes the live CLI use another model or effort.
+priv fn switch_to(mut s: Sess, c: Choice) needs { t3.World } {
+    if s.live.choice.model != c.model || s.live.moved { let _ = ask_cli(mut s, "set_model", [("model", q(c.model))], STOP_MS) }
+    let _ = ask_cli(mut s, "apply_flag_settings", [("settings", live_settings(c))], STOP_MS)
+    s.live.choice = c.clone()
+    s.live.moved = false
+}
+
+priv fn suggests(s: Sess, i: str) -> bool needs { t3.World } {
+    if flag(i, "resume") || has(i, "restartContinuationOfRunId") || text(i, "message.createdBy") != "user" || !one_of(text(i, "message.creationSource"), ["web", "mobile"]) || has(i, "message.scheduledTaskId") { return false }
+    if delegated(i) || (lower(text(i, "message.text").trim()) == "/compact" && items(raw(i, "message.attachments")).len() == 0) { return false }
+    t3.dom.flag(t3.settings.now(), "promptSuggestionsEnabled")
+}
+
+priv fn delegated(i: str) -> bool { text(i, "appThread.lineage.relationshipToParent") == "subagent" || has(i, "appThread.delegatedFrom") }
+
+/// Whether the conversation's file has messages the running CLI did not write, such as from a terminal.
+priv fn missed(s: Sess, native: str) -> bool needs { t3.World } {
+    if s.live.seen.len() == 0 { return false }
+    let p = transcript(s.dir, native)
+    if p.len == 0 { return false }
+    let ls = entries(p) ?? return false
+    let i = ls.len()
+    while i > 0 {
+        i -= 1
+        if text(ls[i], "type") != "assistant" || flag(ls[i], "isSidechain") { continue }
+        return !s.live.seen.contains(text(ls[i], "uuid"))
+    }
+    false
+}
+
+/// Makes sure a CLI runs that can take this turn. `Err` is the failure's cause.
+priv fn open_cli(mut s: Sess, i: str, native: str) -> Result<(), str> needs { t3.World } {
+    let rp = raw(i, "runtimePolicy")
+    let cwd = text(rp, "cwd")
+    let choice = compile(raw(i, "modelSelection"), s.models)
+    let usable = s.live.on && !s.live.stopping && s.live.native == native
+    let can_change = can_switch(s.live.choice, choice) && (s.live.choice.model == choice.model || s.live.opened == s.live.policy.mode)
+    if usable && continuation(i) {
+        if !same(s.live.choice, choice) && can_change { switch_to(mut s, choice) }
+        return .Ok(())
+    }
+    let (settings, extra) = match launch_files(s, cwd) { .Ok(v) => v.clone(), .Err(e) => return .Err(e.clone()) }
+    let (no_bypass, no_auto, _) = modes_off(mode_files(s, cwd, settings))
+    let pol = policy(rp, no_bypass, no_auto)
+    let mcp = or(raw(i, "mcpSession"), raw(s.input, "mcpSession"))
+    if mcp == "null" { mcp = "" }
+    if mcp == "" { mcp = std.text.from_utf8_lossy((t3.memory.Memory.get("mcp-session:${text(i, "threadId")}") ?? std.bytes.Bytes.new()).view_of()) }
+    let key = "$cwd|${policy_key(pol, mcp, rp, true)}"
+    let plain_key = "$cwd|${policy_key(pol, mcp, rp, false)}"
+    let head = text(i, "providerThread.nativeConversationHeadRef.nativeId")
+    let busy = usable && works(s, false)
+    let suggest = suggests(s, i)
+    // An update replaced the CLI's file: another model than the one it started with needs the new one.
+    let updated = usable && !busy && s.live.first != choice.model && s.live.program.len > 0 && !one_of(program(s), ["", s.live.program.clone()])
+    let rested = false
+    // Only a CLI that starts goes on with an interrupted turn.
+    if usable && !updated && !flag(i, "resume") && head.len == 0 && (key == s.live.key || (busy && plain_key == s.live.plain_key)) {
+        let goal = text(s.goals.lookup(native) ?? "null", "status") == "active"
+        let quiet = !busy && !holds_wake(s, s.wake) && s.wakeup_at == 0 && items(s.crons).len() == 0 && s.held_notes.len() == 0 && owed(s).len() == 0 && !goal
+        rested = quiet && (suggest != s.live.suggest || missed(s, native))
+        if !rested {
+            if same(s.live.choice, choice) && !s.live.moved {
+                if s.live.mode != s.live.opened && s.live.mode == "plan" {
+                    let back = s.live.opened.clone()
+                    if (ask_cli(mut s, "set_permission_mode", [("mode", q(back))], STOP_MS)) is .Err(_) { back = "default"; let _ = ask_cli(mut s, "set_permission_mode", [("mode", "\"default\"")], STOP_MS) }
+                    s.live.mode = back
+                }
+                return .Ok(())
+            }
+            if can_change { switch_to(mut s, choice); return .Ok(()) }
+        }
+    }
+    if busy { return .Err(told("ClaudeBackgroundWorkBlocksQueryReplacementError", "Claude is still running background agents or commands, and this model or setting change would end them. Wait for them to finish, or press Stop, then send the message again.")) }
+    let turns = raw(i, "nativeThreadHasTurns")
+    let again = head.len > 0 || s.opened.contains(native) || (if turns.len > 0 { turns == "true" } else { (num(i, "providerTurnOrdinal") ?? 1) > 1 })
+    let phase = if again { "resume" } else { "launch" }
+    // Only a CLI that is replaced while it rests reports its end before the new one's start.
+    if !rested { set_phase(mut s, phase) }
+    if s.live.on {
+        close_cli(mut s)
+        if !await_exit(mut s, STOP_MS) { t3.child.signal(s.live.pid, t3.child.KILL); let _ = await_exit(mut s, 2000) }
+    }
+    set_phase(mut s, phase)
+    if s.live.native.len > 0 && s.live.native != native { clear_wake(mut s); background_gone(mut s, false, "idle") }
+    let host = settings_env(s, settings_files(s, cwd, settings), "ENABLE_TOOL_SEARCH") ?? ""
+    let l = Launch { native: native.clone(), resume: again, at: head, turn: i.clone(), choice, policy: pol, mcp: mcp.clone(), config: s.config.clone(), attachments: s.attachments.clone(), settings, tool_search: tool_search(host), chrome: chrome(s, cwd, mcp) }
+    let mark = t3.core.uuid()
+    let env = launch_env(s.env, l, mark, cache_ttl(s, cwd))
+    let hooks = "{\"Stop\":[{\"hookCallbackIds\":[\"hook_1\"]}]}"
+    if subagent_prompt(mcp).len > 0 { hooks = "{\"SubagentStart\":[{\"hookCallbackIds\":[\"hook_0\"]}],\"Stop\":[{\"hookCallbackIds\":[\"hook_1\"]}]}" }
+    let title = text(i, "appThread.title")
+    let prompt = system_prompt(i, mcp, extra)
+    let all = mcp_servers(mcp)
+    let own = mcp_servers(without(mcp, ["tools"]))
+    // Claude answers nothing while it retries a server's connect. It starts anew once, and then with T3's own server alone.
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        // A fresh id may have a transcript by now, so a retry takes another; Claude's first message has it adopted.
+        if tries > 1 && !again { l.native = t3.core.uuid() }
+        if start_cli(mut s, l, env, mark) is .Err(e) { set_phase(mut s, ""); clear_wake(mut s); background_gone(mut s, false, "idle"); return .Err(query_error(q(e))) }
+        s.live.native = native.clone()
+        s.live.launch = .Some(l.clone())
+        s.live.key = key.clone()
+        s.live.plain_key = plain_key.clone()
+        s.live.suggest = suggest
+        s.live.ledger_known = !again || ledger(native).len > 0
+        s.live.ledger = or(ledger(native), "{}")
+        s.live.told = prompt.clone()
+        let late = ""
+        let servers = if tries > 2 { own.clone() } else { all.clone() }
+        if (ask_cli(mut s, "initialize", [("hooks", hooks.clone()), ("appendSystemPrompt", q(prompt)), ("title", q(title)), ("promptSuggestions", yes(suggest)), ("supportedDialogKinds", "[\"resume_return\"]")], 300_000)) is .Err(e) {
+            if e != LATE {
+                if servers.len > 0 { set_phase(mut s, "mcp"); set_phase(mut s, if again { "resume" } else { "launch" }) }
+                return .Err(query_error(or(s.live.fault, q(e))))
+            }
+            late = "Claude timed out while starting up. Retry the turn; if it keeps failing, check Claude and the server logs."
+        }
+        if late.len == 0 {
+            if !again { s.titles.insert(native.clone(), title.clone()) }
+            if tries == 1 { background_gone(mut s, false, "active") }
+            if servers.len == 0 { break }
+            set_phase(mut s, "mcp")
+            let r = ask_cli(mut s, "mcp_set_servers", [("servers", servers)], 90_000)
+            set_phase(mut s, if again { "resume" } else { "launch" })
+            if !(r is .Err(e) && e == LATE) { break }
+            late = "Claude timed out while registering its MCP tools. Retry the turn; if it keeps failing, check Claude and the server logs."
+        }
+        std.sys.Stdio.eprintln("Claude did not finish starting (try $tries): $late")
+        close_cli(mut s)
+        t3.child.signal(s.live.pid, t3.child.KILL)
+        let _ = await_exit(mut s, 10_000)
+        if s.done { return .Err(query_error("")) }
+        if tries > 2 || (tries == 2 && (own == all || !late.contains("MCP"))) { return .Err(query_error(told("ClaudeMcpRegistrationTimeoutError", late))) }
+    }
+    if tries > 2 { for v in items(raw(mcp, "tools.servers")) { t3.gateway.report(text(i, "threadId"), s.instance, text(v, "name"), t3.dom.parse("{\"canDisable\":true}")) } }
+    if !s.live.on || s.live.stopping { return .Err(query_error(s.live.fault)) }
+    s.opened.insert(native.clone(), "")
+    .Ok(())
+}
+
+/// `cause` is JSON, "" when Claude ended without an error.
+priv fn query_error(cause: str) -> str { o([("_tag", "\"ProviderAdapterProtocolError\""), ("driver", q(DRIVER)), ("detail", q(GONE)), ("cause", if cause.len > 0 { o([("_tag", "\"ClaudeAgentSdkQueryRunnerError\""), ("message", "\"Claude Agent SDK query failed.\""), ("cause", cause.clone())]) } else { "" })]) }
+
+/// Claude gave the session another id: everything known about it moves there.
+priv fn adopt(mut s: Sess, native: str) needs { t3.World } {
+    let old = s.live.native.clone()
+    s.live.native = native.clone()
+    s.adopted.insert(old.clone(), native.clone())
+    s.opened.insert(native.clone(), "")
+    if s.titles.lookup(old) is .Some(v) { s.titles.insert(native.clone(), v) }
+    if s.contexts.lookup(old) is .Some(v) { s.contexts.insert(native.clone(), v) }
+    if s.goals.lookup(old) is .Some(v) { s.goals.insert(native.clone(), v) }
+    if ledger(old).len > 0 { keep_ledger(native, ledger(old)) }
+    if s.budgets.lookup(old) is .Some(v) { s.budgets.insert(native.clone(), v) }
+    if s.settled == old { s.settled = native.clone() }
+    let pt = s.threads.lookup(old) ?? return
+    s.threads.insert(native.clone(), with(pt, [("nativeThreadRef", ref_of(native, "strong"))]))
+    if s.turn.on { s.turn.pt = s.threads.lookup(native) ?? ""; report_thread(mut s, native, [("updatedAt", now_q())], []) }
+}
+
+// Turns.
+
+priv fn turn(mut s: Sess, i: str) -> Result<str, str> needs { t3.World } {
+    let pt = raw(i, "providerThread")
+    let r = run_turn(mut s, i, pt)
+    if r is .Err(why) {
+        if !s.turn.on { set_phase(mut s, "") }
+        return .Err(wrapped("ProviderAdapterTurnStartError", [("threadId", raw(i, "threadId")), ("providerThreadId", raw(pt, "id")), ("runId", raw(i, "runId"))], why))
+    }
+    .Ok("null")
+}
+
+priv fn run_turn(mut s: Sess, i: str, given: str) -> Result<(), str> needs { t3.World } {
+    let started = now_q()
+    let native = native_of(s, given)
+    if native.len == 0 { return .Err(no_native(given)) }
+    if s.turn.on { return .Err(protocol("Claude provider turn ${s.turn.id} is still active.", "previous_turn_active")) }
+    let own = continuation(i)
+    let again = flag(i, "resume")
+    let pt = given.clone()
+    let due = owed(s)
+    if due.len() > 0 {
+        let known = items(raw(pt, "pendingBackgroundTasks"))
+        for t in due { if !holds_task(known, text(t, "taskId")) { known.push(t.clone()) } }
+        pt = with(pt, [("pendingBackgroundTasks", list(known))])
+    }
+    s.threads.insert(native.clone(), pt.clone())
+    if !s.goals.contains(native) { s.goals.insert(native.clone(), or(raw(pt, "goal"), "null")) }
+    let meta = raw(pt, "nativeMetadata")
+    if !s.budgets.contains(native) { s.budgets.insert(native.clone(), (num(meta, "claudeAttachmentBudget.bytesUsed") ?? 0, num(meta, "claudeAttachmentBudget.pagesUsed") ?? 0)) }
+    if !s.contexts.contains(native) && has(meta, "claudeDeliveredAppContext") { s.contexts.insert(native.clone(), raw(meta, "claudeDeliveredAppContext")) }
+    if !s.titles.contains(native) && text(meta, "title").len > 0 { s.titles.insert(native.clone(), text(meta, "title")) }
+    let words = text(i, "message.text")
+    let files = raw(i, "message.attachments")
+    let cwd = text(i, "runtimePolicy.cwd")
+    let prompt = Prompt { content: "" }
+    if again { prompt.content = "[{\"type\":\"text\",\"text\":\"Continue from where you left off.\"}]" }
+    else if !own {
+        let choice = compile(raw(i, "modelSelection"), s.models)
+        let skills: Map<str, str> = if items(files).len() > 0 || mentions(words).len() > 0 { skills_of(s, cwd) } else { Map.new() }
+        let body = prefixed(words, choice.asked)
+        let mentions_from = if has(i, "inlineContextLength") { body.len - after_utf16(words, num(i, "inlineContextLength") ?? 0).trim_end().len } else { 0 }
+        prompt = match make_prompt(body, files, s.attachments, skills, s.budgets.lookup(native) ?? (0, 0), mentions_from) { .Ok(p) => p.clone(), .Err(e) => return .Err(e.clone()) }
+        prompt = with_context(prompt, raw(i, "appContext"), s.contexts.lookup(native) ?? "{}", !(is_str(prompt.content) && slash(body)))
+    }
+    if open_cli(mut s, i, native) is .Err(e) { return .Err(e.clone()) }
+    title_live(mut s, text(i, "appThread.title"))
+    watch_limit(mut s)
+    if !s.live.on || s.live.stopping { return .Err(query_error(s.live.fault)) }
+    native = s.live.native.clone()
+    let t = new_turn()
+    t.on = true
+    t.input = i.clone()
+    t.thread = text(i, "threadId")
+    t.run = text(i, "runId")
+    t.root = text(i, "rootNodeId")
+    t.pt = s.threads.lookup(native) ?? pt
+    t.pthread = text(pt, "id")
+    t.native_turn = "turn:${text(i, "attemptId")}"
+    t.id = "provider-turn:provider:claudeAgent:native-turn:${enc(t.native_turn)}"
+    t.run_ordinal = num(i, "runOrdinal") ?? 1
+    t.ordinal = num(i, "providerTurnOrdinal") ?? 1
+    t.started = started
+    t.compact_window = compact_window(s, settings_files(s, cwd, s.live.launch_settings), raw(i, "modelSelection"))
+    // Subagents of an earlier turn keep running: their calls stay known.
+    s.turn = t
+    s.settled = ""
+    let uuid = if own { "" } else { t3.core.uuid() }
+    if !own && permission_mode(raw(i, "runtimePolicy")) == "bypassPermissions" && s.live.policy.mode != "bypassPermissions" && !s.downgraded {
+        s.downgraded = true
+        let id = s.turn.id.clone()
+        notice(mut s, "bypass-policy-downgrade:$id", "weak", "T3 could not confirm Claude bypass permissions here, so Full access is running with approval checks.", "T3 could not confirm Claude bypass permissions here, so Full access is running with approval checks.")
+    }
+    auto_notice(mut s)
+    let native_turn = s.turn.native_turn.clone()
+    let shown = o([("providerTurn", turn_json(s.turn, "running", "", native_turn, "weak"))])
+    emit(s.id, "provider_turn.updated", [("providerTurn", raw(shown, "providerTurn"))])
+    if own || again { take_wake(mut s, again) }
+    if own || !s.turn.on { return .Ok(()) }
+    if !again { s.turn.prompt = uuid.clone() }
+    s.turn.context = prompt.context.clone()
+    s.user_turns += 1
+    let turns = s.user_turns
+    s.reports.retain { _, r => r.turn >= turns - 1 }
+    let line = o([("type", "\"user\""), ("message", o([("role", "\"user\""), ("content", prompt.content.clone())])), ("parent_tool_use_id", "null"), ("uuid", q(uuid))])
+    if !send(mut s.live, line) { return .Ok(()) }
+    spend(mut s, native, prompt)
+    .Ok(())
+}
+
+/// `ultrathink` is asked for in the prompt itself, except in a command.
+priv fn prefixed(words: str, asked: str) -> str {
+    let t = words.trim()
+    if asked.len == 0 || t.len == 0 || slash(t) || t.starts_with("Ultrathink:") { return words.clone() }
+    "Ultrathink:\n$t"
+}
+
+/// Counts what a delivered message adds to the conversation, and records it with the thread.
+priv fn spend(mut s: Sess, native: str, p: Prompt) needs { t3.World } {
+    let used = s.budgets.lookup(native) ?? (0, 0)
+    s.budgets.insert(native.clone(), (used.0 + p.bytes, used.1 + p.pages))
+    report_budget(mut s, native)
+}
+
+priv fn report_budget(mut s: Sess, native: str) needs { t3.World } {
+    let meta = budget_json(s, native)
+    report_thread(mut s, native, [("nativeMetadata", meta), ("status", if s.turn.on { "\"active\"" } else { "" }), ("updatedAt", now_q())], [])
+}
+
+/// The thread's `nativeMetadata` with what this session knows.
+priv fn budget_json(s: Sess, native: str) -> str {
+    let meta = raw(s.threads.lookup(native) ?? "{}", "nativeMetadata")
+    if !is_obj(meta) { meta = "{}" }
+    let (bytes, pages) = s.budgets.lookup(native) ?? (0, 0)
+    let seen = s.contexts.lookup(native) ?? "{}"
+    let title = s.titles.lookup(native) ?? ""
+    with(without(meta, ["claudeDeliveredAppContext"]), [("title", if title.len > 0 { q(title) } else { "" }), ("claudeAttachmentBudget", o([("bytesUsed", "$bytes"), ("pagesUsed", "$pages")])), ("claudeDeliveredAppContext", if seen != "{}" { seen } else { "" })])
+}
+
+/// Says once per thread that Claude does not run in auto mode, and why.
+priv fn auto_notice(mut s: Sess) needs { t3.World } {
+    if !s.live.init || s.live.policy.mode != "auto" || s.live.opened == "auto" || s.auto_told || continuation(s.turn.input) || permission_mode(raw(s.turn.input, "runtimePolicy")) != "auto" { return }
+    s.auto_told = true
+    let switch_ = "Switch this thread to Supervised or Auto-accept edits"
+    let (_, _, who) = modes_off(mode_files(s, s.live.cwd, s.live.launch_settings))
+    let words = "Asking about each action: ${match who {
+        "managed-settings" => "your organization's Claude settings turn auto mode off. $switch_.",
+        "user-settings" => "your Claude settings turn auto mode off. $switch_, or change the setting.",
+        "project-settings" => "this project's Claude settings turn auto mode off. $switch_, or change the setting.",
+        _ => "Claude's auto mode is unavailable here, and Claude did not say why. Some models have none. $switch_, or try another model.",
+    }}"
+    let id = s.turn.id.clone()
+    notice(mut s, "auto-mode-unavailable:$id", "weak", words, words)
+}
+
+// Titles and selections.
+
+priv fn title_live(mut s: Sess, given: str) needs { t3.World } {
+    let title = clean_title(given)
+    let native = s.live.native.clone()
+    if title.len == 0 || !s.live.on || s.live.stopping || (s.titles.lookup(native) ?? "") == title { return }
+    if (ask_cli(mut s, "rename_session", [("title", q(title)), ("source", "\"host\"")], STOP_MS)) is .Ok(_) { s.titles.insert(native, title) }
+}
+
+priv fn select(mut s: Sess, i: str) -> Result<str, str> needs { t3.World } {
+    let native = native_of(s, raw(i, "providerThread"))
+    if !s.live.on || s.live.stopping || s.live.native != native { return .Ok("null") }
+    let c = compile(raw(i, "modelSelection"), s.models)
+    s.live.pending = .None
+    if (same(s.live.choice, c) && !s.live.moved) || !can_switch(s.live.choice, c) { return .Ok("null") }
+    if s.live.choice.model != c.model && s.turn.on {
+        if s.live.opened == s.live.policy.mode { s.live.pending = .Some(raw(i, "modelSelection")) }
+        return .Ok("null")
+    }
+    if s.live.choice.model != c.model && s.live.opened != s.live.policy.mode { return .Ok("null") }
+    switch_to(mut s, c)
+    .Ok("null")
+}
+
+// Steering and stopping.
+
+priv fn steer(mut s: Sess, i: str) -> Result<str, str> needs { t3.World } {
+    let pt = raw(i, "providerThread")
+    let id = text(i, "providerTurnId")
+    if !s.live.on { return .Err(protocol("Claude provider thread ${text(pt, "id")} has no live query.", "")) }
+    if !s.turn.on || s.turn.id != id { return .Err(protocol("Claude provider turn $id is not the active turn.", "")) }
+    let words = text(i, "message.text")
+    if mentions(words).len() > 0 {
+        let (_, command) = dispatch(words, skills_of(s, text(s.turn.input, "runtimePolicy.cwd")), 0)
+        if command.len > 0 { return .Err(o([("_tag", "\"ProviderAdapterSteerDeclinedError\""), ("driver", q(DRIVER)), ("providerThreadId", raw(pt, "id")), ("providerTurnId", q(id))])) }
+    }
+    let native = s.live.native.clone()
+    let choice = compile(or(raw(i, "modelSelection"), raw(s.turn.input, "modelSelection")), s.models)
+    let change = has(i, "modelSelection") && !same(s.live.choice, choice) && can_switch(s.live.choice, choice) && (s.live.choice.model == choice.model || s.live.opened == s.live.policy.mode)
+    let body = prefixed(words, choice.asked)
+    let prompt = match make_prompt(body, raw(i, "message.attachments"), s.attachments, Map.new(), s.budgets.lookup(native) ?? (0, 0), 0) { .Ok(p) => p.clone(), .Err(e) => return .Err(e.clone()) }
+    let own = composed(body)
+    let seen = if s.turn.context.len > 0 { s.turn.context.clone() } else { s.contexts.lookup(native) ?? "{}" }
+    prompt = with_context(prompt, raw(i, "appContext"), seen, own || !(is_str(prompt.content) && slash(body)))
+    if change { switch_to(mut s, choice) }
+    if !s.turn.on || s.turn.id != id || !s.live.on || s.live.stopping { return .Err(protocol("Claude provider turn $id ended before the steer was sent.", "")) }
+    let uuid = t3.core.uuid()
+    let message = text(i, "message.messageId")
+    let requeued = flag(i, "requeuedIfUnread")
+    s.turn.steer_ids.push(uuid.clone())
+    s.turn.steers.insert(uuid.clone(), Steer { message: message.clone(), text: words, requeued })
+    s.turn.steered = true
+    steer_status(s, message, "pending", "")
+    let line = o([("type", "\"user\""), ("message", o([("role", "\"user\""), ("content", prompt.content.clone())])), ("parent_tool_use_id", "null"), ("priority", "\"next\""), ("uuid", q(uuid)), ("client_composed", if own { "true" } else { "" })])
+    if !send(mut s.live, line) {
+        let _ = s.turn.steers.shift_remove(uuid)
+        steer_status(s, message, if requeued { "cancelled" } else { "completed" }, "")
+        return .Err(query_error("Claude Code is not running."))
+    }
+    if prompt.context.len > 0 { s.turn.context = prompt.context.clone() }
+    spend(mut s, native, prompt)
+    s.turn.steer_at = t3.core.now_ms()
+    .Ok("null")
+}
+
+/// `at_prompt_start` is raw JSON, "" to leave it out.
+priv fn steer_status(s: Sess, message: str, status: str, at_prompt_start: str) needs { t3.World } {
+    emit(s.id, "steer.updated", [("threadId", q(s.turn.thread)), ("runId", q(s.turn.run)), ("messageId", q(message)), ("status", q(status)), ("atPromptStart", at_prompt_start.clone())])
+}
+
+/// Notes the steers Claude has read, or dropped.
+priv fn steers_seen(mut s: Sess, m: str) needs { t3.World } {
+    let life = text(m, "type") == "command_lifecycle"
+    let ids = if life && one_of(text(m, "state"), ["started", "completed"]) { let v: Vec<str> = [text(m, "command_uuid")]; v } else { echoed(m) }
+    for id in ids {
+        let st = s.turn.steers.shift_remove(id) ?? continue
+        steer_status(s, st.message, "completed", if text(m, "type") != "result" { "true" } else { "" })
+    }
+    if life && one_of(text(m, "state"), ["cancelled", "discarded", "refused"]) {
+        let st = s.turn.steers.shift_remove(text(m, "command_uuid")) ?? return
+        steer_status(s, st.message, if st.requeued { "cancelled" } else { "completed" }, "")
+        if s.turn.steers.len() == 0 && s.turn.held_result.len > 0 { let r = s.turn.held_result.clone(); s.turn.held_result = ""; ended(mut s, r) }
+    }
+}
+
+/// A steer that waits behind a running command or agent moves it to the background.
+priv fn steer_clock(mut s: Sess, now: i64) needs { t3.World } {
+    if s.turn.wake_by > 0 && now > s.turn.wake_by {
+        s.turn.wake_by = 0
+        if !s.turn.wake && !s.turn.interrupted { finish(mut s, End { status: "completed" }) }
+        return
+    }
+    if s.turn.steer_at == 0 || now < s.turn.steer_at + 3000 { return }
+    if s.turn.steers.len() == 0 || now > s.turn.steer_at + 18_000 { s.turn.steer_at = 0; return }
+    let ids: Vec<str> = []
+    for t in s.tools.values() { if t.owner.len == 0 && !t.background && one_of(t.name, ["Bash", "PowerShell", "Task"]) && !flag(t.input, "run_in_background") { ids.push(t.id.clone()) } }
+    for b in s.subs.values() { if text(b.json, "status") == "running" && !b.background && !b.nested && b.run_tool.len > 0 && !has(b.json, "workflow") { ids.push(b.run_tool.clone()) } }
+    for id in ids {
+        if now < (s.turn.moves.lookup(id) ?? 0) + 1000 { continue }
+        s.turn.moves.insert(id.clone(), now)
+        let _ = control(mut s.live, "background_tasks", [("tool_use_id", q(id))])
+    }
+}
+
+priv fn interrupt(mut s: Sess, i: str) -> Result<str, str> needs { t3.World } {
+    let pt = raw(i, "providerThread")
+    let id = text(i, "providerTurnId")
+    let native = native_of(s, pt)
+    if !s.turn.on && flag(i, "requestRuntimeRestart") {
+        if native.len == 0 { return .Ok("null") }
+        if s.live.native == native { shut_live(mut s, native) }
+        clear_wake(mut s)
+        background_gone(mut s, false, "idle")
+        return .Ok("null")
+    }
+    if !s.live.on { return .Err(protocol("Claude provider thread ${text(pt, "id")} has no live query.", "")) }
+    if !s.turn.on || s.turn.id != id { return .Err(protocol("Claude provider turn $id is not the active turn.", "")) }
+    s.turn.interrupted = true
+    let _ = ask_cli(mut s, "interrupt", [], STOP_MS)
+    // What Claude says as it stops still counts: the end of the call it was in, then its result.
+    catch_up(mut s, 2)
+    drop_asks(mut s)
+    catch_up(mut s, 30)
+    close_cli(mut s)
+    if await_exit(mut s, STOP_MS) { return .Ok("null") }
+    .Err(o([("_tag", "\"ProviderAdapterInterruptTimeoutError\""), ("driver", q(DRIVER)), ("providerThreadId", raw(pt, "id")), ("providerTurnId", q(id)), ("timeoutMs", "10000")]))
+}
+
+/// Ends the CLI of a conversation whose file is about to change.
+priv fn shut_live(mut s: Sess, native: str) needs { t3.World } {
+    if !s.live.on || s.live.native != native { return }
+    close_cli(mut s)
+    if !await_exit(mut s, STOP_MS) { t3.child.signal(s.live.pid, t3.child.KILL); let _ = await_exit(mut s, 2000) }
+}
+
+// Rolling back and forking.
+
+/// The message a provider turn ended with, "" when none was recorded.
+priv fn cursor_of(turn: str) -> str {
+    let n = text(turn, "nativeTurnRef.nativeId")
+    if text(turn, "nativeTurnRef.driver") != DRIVER || n.starts_with("turn:") { "" } else { n }
+}
+
+/// The cursor of the turn before a `/compact`, "" when `message` is not one.
+priv fn before_compaction(turns: Vec<str>, turn: str, message: str) -> str {
+    if lower(text(message, "text").trim()) != "/compact" || items(raw(message, "attachments")).len() > 0 { return "" }
+    let at = num(turn, "ordinal") ?? 0
+    let best = ""
+    let top: i64 = -1
+    for t in turns { let n = num(t, "ordinal") ?? 0; if n < at && n > top { top = n; best = t.clone() } }
+    cursor_of(best)
+}
+
+priv fn rollback(mut s: Sess, i: str) -> Result<str, str> needs { t3.World } {
+    let pt = raw(i, "providerThread")
+    let id = text(pt, "id")
+    if s.turn.on { return .Err(protocol("Cannot roll back Claude provider thread $id while provider turn ${s.turn.id} is active.", "")) }
+    let native = native_of(s, pt)
+    if native.len == 0 { return .Err(no_native(pt)) }
+    shut_live(mut s, native)
+    s.contexts.insert(native.clone(), "{}")
+    let target = raw(i, "target")
+    let to_start = text(target, "type") == "thread_start"
+    let cursor = ""
+    if to_start { cursor = text(pt, "nativeMetadata.forkHeadMessageId") } else {
+        let t = raw(target, "providerTurn")
+        if text(t, "providerThreadId") != id { return .Err(q("Cannot roll back Claude thread $id to provider turn ${text(t, "id")}: target turn belongs to provider thread ${text(t, "providerThreadId")}.")) }
+        cursor = cursor_of(t)
+        if cursor.len == 0 {
+            let turns = items(raw(i, "providerThreadTurns"))
+            let later_ = false
+            for x in turns { if (num(x, "ordinal") ?? 0) > (num(t, "ordinal") ?? 0) && !one_of(text(x, "status"), ["pending", "running", "waiting"]) { later_ = true } }
+            if later_ {
+                cursor = before_compaction(turns, t, raw(target, "message"))
+                if cursor.len == 0 { return .Err(q("Cannot roll back Claude thread $id to provider turn ${text(t, "id")}: no SDK assistant message cursor was recorded for that turn.")) }
+            }
+        }
+    }
+    if cursor.len > 0 { cursor = or(copied_cursor(s.dir, native, cursor, 0), cursor) }
+    if to_start || cursor.len > 0 { undo_memory(s.dir, native, text(pt, "nativeConversationHeadRef.nativeId"), cursor) }
+    let next = if to_start && cursor.len == 0 {
+        with(provider_thread(s, raw(pt, "appThreadId"), raw(pt, "ownerNodeId"), t3.core.uuid(), raw(pt, "forkedFrom"), ""), [("handoffIds", raw(pt, "handoffIds"))])
+    } else {
+        with(pt, [("nativeMetadata", if is_obj(raw(pt, "nativeMetadata")) { without(raw(pt, "nativeMetadata"), ["claudeDeliveredAppContext"]) } else { "" }), ("providerSessionId", q(s.id)), ("nativeConversationHeadRef", if cursor.len > 0 { ref_of(cursor, "weak") } else { "null" }), ("status", "\"idle\""), ("lastRunOrdinal", nul(raw(target, "appRunOrdinal"))), ("updatedAt", now_q())])
+    }
+    .Ok(o([("providerThread", next), ("messages", "[]"), ("runtimeRequests", "[]")]))
+}
+
+priv fn fork_thread(mut s: Sess, i: str) -> Result<str, str> needs { t3.World } {
+    let pt = raw(i, "sourceProviderThread")
+    let id = text(pt, "id")
+    if s.turn.on { return .Err(protocol("Cannot fork Claude provider thread $id while provider turn ${s.turn.id} is active.", "")) }
+    let native = native_of(s, pt)
+    if native.len == 0 { return .Err(no_native(pt)) }
+    shut_live(mut s, native)
+    let wanted = text(i, "providerTurnId")
+    let cursor = ""
+    if wanted.len > 0 && has(i, "sourceProviderTurns") {
+        let turns: Vec<str> = []
+        for t in items(raw(i, "sourceProviderTurns")) { if text(t, "providerThreadId") == id { turns.push(t.clone()) } }
+        turns.sort_by_key { t => num(t, "ordinal") ?? 0 }
+        let at: Option<u64> = .None
+        for k in 0..turns.len() { if text(turns[k], "id") == wanted { at = .Some(k) } }
+        let k = at ?? return .Err(wrapped("ProviderAdapterForkThreadError", [("providerThreadId", q(id))], q("Cannot fork Claude thread from provider turn $wanted: source turn was not found in provider thread $id.")))
+        cursor = cursor_of(turns[k])
+        if cursor.len == 0 && k + 1 == turns.len() { cursor = text(pt, "nativeConversationHeadRef.nativeId") }
+        else if cursor.len == 0 {
+            cursor = before_compaction(turns, turns[k], raw(i, "message"))
+            if cursor.len == 0 { return .Err(wrapped("ProviderAdapterForkThreadError", [("providerThreadId", q(id))], q("Cannot fork Claude thread from prior provider turn $wanted: no SDK assistant message cursor was recorded for that turn."))) }
+        }
+    }
+    if cursor.len > 0 { cursor = or(copied_cursor(s.dir, native, cursor, 0), cursor) }
+    let (made, last) = match fork_transcript(s.dir, native, cursor) { .Ok(v) => v.clone(), .Err(why) => return .Err(o([("_tag", "\"ClaudeAgentSdkQueryRunnerError\""), ("message", "\"Claude Agent SDK query failed.\""), ("method", "\"forkSession\""), ("cause", q(why))])) }
+    s.opened.insert(made.clone(), "")
+    let meta = o([("forkHeadMessageId", if last.len > 0 { q(last) } else { "" }), ("claudeAttachmentBudget", raw(pt, "nativeMetadata.claudeAttachmentBudget"))])
+    .Ok(provider_thread(s, raw(i, "targetThreadId"), raw(i, "ownerNodeId"), made, o([("providerThreadId", q(id)), ("providerTurnId", raw(i, "providerTurnId"))]), if meta == "{}" { "" } else { meta }))
+}
+
+// Tasks.
+
+priv fn stop_task(mut s: Sess, i: str) -> Result<str, str> needs { t3.World } {
+    let id = text(i, "taskId")
+    let b = s.subs.lookup(id)
+    let mine = if b is .Some(x) { text(x.json, "status") == "running" && has(x.json, "workflow") } else { false }
+    if !mine || !s.live.on || s.live.stopping || s.live.native != native_of(s, raw(i, "providerThread")) { return .Err(protocol("No running workflow task belongs to this provider thread", "")) }
+    let flow = if s.subs.lookup(id) is .Some(x) { raw(x.json, "workflow") } else { "" }
+    if !s.stops.contains(id) { s.stops.insert(id.clone(), Stop { at: t3.core.now_ms(), failed: failed_attempts(flow) }) }
+    let asked = ask_cli(mut s, "stop_task", [("task_id", q(id))], STOP_MS)
+    if asked is .Ok(_) { s.stops.modify(id) { mut x => x.accepted = true } }
+    else if s.stops.lookup(id) is .Some(x) { if !x.accepted { let _ = s.stops.shift_remove(id) } }
+    if asked is .Err(e) { return .Err(with(protocol("Workflow stop request failed", ""), [("cause", q(e))])) }
+    .Ok("null")
+}
+
+priv fn stop_subagent(mut s: Sess, i: str) -> Result<str, str> needs { t3.World } {
+    let id = text(i, "nativeTaskId")
+    let b = s.subs.lookup(id) ?? return .Err(protocol("Claude subagent has no known owning task to confirm its outcome.", ""))
+    if has(i, "requestedAt") && has(b.json, "startedAt") && later(text(b.json, "startedAt"), text(i, "requestedAt")) { return .Ok("null") }
+    if text(b.json, "status") != "running" { return .Ok(outcome_json(b)) }
+    if !s.live.on || s.live.stopping || s.live.native != native_of(s, raw(i, "providerThread")) { return .Err(protocol("Claude subagent has no live owning query with task stopping support.", "")) }
+    if (ask_cli(mut s, "stop_task", [("task_id", q(id))], STOP_MS)) is .Err(e) { return .Err(with(protocol("Claude subagent Stop request failed.", ""), [("cause", q(e))])) }
+    let end = t3.core.now_ms() + 2000
+    loop {
+        if s.subs.lookup(id) is .Some(x) { if text(x.json, "status") != "running" { return .Ok(outcome_json(x)) } }
+        if s.done || !s.live.on || t3.core.now_ms() > end { return .Err(protocol("Claude subagent Stop was not confirmed by a native outcome.", "")) }
+        park(mut s)
+    }
+}
+
+priv fn outcome_json(b: Sub) -> str { o([("status", raw(b.json, "status")), ("completedAt", raw(b.json, "completedAt")), ("result", raw(b.json, "result"))]) }
+
+priv fn await_tasks(mut s: Sess, i: str) -> str needs { t3.World } {
+    let matched: Vec<str> = []
+    let ever = false
+    let on = flag(i, "awaited")
+    for x in items(raw(i, "taskIds")) {
+        let id = unq(x)
+        if s.listed.contains(id) { ever = true }
+        let t = s.background.lookup(id) ?? continue
+        let next = without(t, ["awaited", "needsUserAction"])
+        if on { next = with(next, [("awaited", "true"), ("needsUserAction", if flag(i, "needsUserAction") { "true" } else { "" })]) }
+        s.background.insert(id.clone(), next)
+        matched.push(q(id))
+    }
+    if matched.len() == 0 { return o([("matched", "[]"), ("unmatchedKind", if ever { "\"finished\"" } else { "\"never_listed\"" })]) }
+    show_roster(mut s)
+    o([("matched", list(matched))])
+}
+
+// Signing in to MCP servers.
+
+priv fn no_sign_in(name: str, why: str) -> str { o([("_tag", "\"ProviderMcpSignInError\""), ("server", q(name)), ("detail", q(why))]) }
+
+/// {"action": "start" | "reconnect" | "complete", server, callbackUrl?}
+priv fn sign_in(mut s: Sess, action: str, i: str) -> Result<str, str> needs { t3.World } {
+    let name = text(i, "server")
+    if !s.live.on || s.live.stopping { return .Err(o([("_tag", "\"ProviderAdapterSessionStoppedError\""), ("driver", q(DRIVER))])) }
+    let who = [("serverName", q(name))]
+    match action {
+        "start" => {
+            let r = ask_cli(mut s, "mcp_authenticate", who, 60_000)
+            if r is .Ok(v) { if text(v, "authUrl").len > 0 || raw(v, "requiresUserAction") == "false" { return .Ok(o([("authorizationUrl", raw(v, "authUrl"))])) } }
+            .Err(no_sign_in(name, "Claude couldn't start the sign-in to $name."))
+        }
+        "reconnect" => {
+            if (ask_cli(mut s, "mcp_reconnect", who, 60_000)) is .Ok(_) { .Ok("null") } else { .Err(no_sign_in(name, "Signed in, but $name didn't reconnect. Restart the agent session to use it.")) }
+        }
+        _ => {
+            let status = ask_cli(mut s, "mcp_status", [], 60_000)
+            let servers = if status is .Ok(v) { items(raw(v, "mcpServers")) } else { return .Err(no_sign_in(name, "Claude couldn't finish the sign-in to $name.")) }
+            // A browser on this machine may already have finished it on Claude's own page.
+            for v in servers { if text(v, "name") == name && text(v, "status") == "connected" { return .Ok("null") } }
+            let url = t3.mcp_oauth.pasted_url(text(i, "callbackUrl")) ?? return .Err(no_sign_in(name, "That isn't an address. Paste the whole address from your browser."))
+            if (ask_cli(mut s, "mcp_oauth_callback_url", [("serverName", q(name)), ("callbackUrl", q(url))], 60_000)) is .Err(_) { return .Err(no_sign_in(name, "Claude didn't accept that address. Paste the address your browser went to after you approved, or start again.")) }
+            // Claude reconnects after its own page, but not after a pasted address.
+            sign_in(mut s, "reconnect", i)
+        }
+    }
+}
+
+// Suggestions.
+
+/// Offers Claude's guess at the next message once a turn has ended.
+priv fn suggestion(mut s: Sess, m: str) needs { t3.World } {
+    if s.turn.on || s.settled.len == 0 || s.settled != s.live.native || !s.live.suggest || !suggests(s, s.turn.input) { return }
+    let words = text(m, "suggestion").trim().clone()
+    let low = lower(words)
+    let body = text(s.turn.input, "message.text")
+    let some = false
+    for k in 0..words.len { let c = words.byte(k); if digit(c) || c >= 128 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { some = true } }
+    let bare = if low.starts_with("ultrathink:") { cut_from(low, 11).trim().clone() } else { low.clone() }
+    body = after_utf16(body, num(s.turn.input, "inlineContextLength") ?? 0)
+    let repeats = bare.starts_with("[user attached one or more files without additional text") || (items(raw(s.turn.input, "message.attachments")).len() > 0 && lower(body.trim()) == low)
+    if !some || repeats || words.starts_with("Delegated task") || pull_note(low) { return }
+    emit(s.id, "prompt_suggestion.updated", [("threadId", q(s.turn.thread)), ("runId", q(s.turn.run)), ("text", q(words))])
+}
+
+/// `Update on pull request #12: ...`, which T3 writes itself.
+priv fn pull_note(low: str) -> bool {
+    let start = "update on pull request #"
+    if !low.starts_with(start) { return false }
+    let i = start.len
+    while i < low.len && digit(low.byte(i)) { i += 1 }
+    i > start.len && i < low.len && (low.byte(i) == 44 || low.byte(i) == 58 || low[t3.cut.at(low, i)..low.len].starts_with(" ("))
+}

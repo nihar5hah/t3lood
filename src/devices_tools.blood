@@ -1,0 +1,242 @@
+/// Running commands, finding node, and the two node tools device support is built on: expo-device-hub and agent-device.
+namespace t3.devices
+
+priv const NPM_MISSING: str = "Device support needs npm, which is not on the T3 server's PATH. Install npm (it comes with Node.js from nodejs.org), restart T3 Code, then retry."
+
+/// What a command did. 124: it took too long; 127: it could not start.
+pub struct Ran {
+    out: std.bytes.Bytes,
+    err: std.bytes.Bytes,
+    code: i64,
+    missing: bool = false,
+}
+
+pub fn Ran.text(r: Ran) -> str { std.text.from_utf8_lossy(r.out.view_of()) }
+pub fn Ran.complaint(r: Ran) -> str { std.text.from_utf8_lossy(r.err.view_of()) }
+pub fn Ran.timed_out(r: Ran) -> bool { r.code == 124 }
+/// As a command's result travels inside an error. Of one that took too long nothing is told.
+pub fn Ran.json(r: Ran) -> t3.V {
+    let v = t3.js("{}")
+    v.sets("stdout", if r.timed_out() { "" } else { r.text() })
+    v.sets("stderr", if r.timed_out() { "" } else { r.complaint() })
+    v.seti("code", r.code)
+    v
+}
+/// As the original's process runner reports it.
+pub fn Ran.full(r: Ran) -> t3.V {
+    let v = r.json()
+    if r.timed_out() { v.setn("code") }
+    v.setb("timedOut", r.timed_out())
+    for key in ["stdoutTruncated", "stderrTruncated", "stdoutInvalidUtf8", "stderrInvalidUtf8"] { v.setb(key, false) }
+    v
+}
+
+/// Output past this is not a command's answer but a runaway.
+priv const MOST: u64 = 64 << 20
+
+/// Runs `argv` with exactly `env`, `stdin` on its input, for at most `ms`. The program is looked up on `env`'s PATH.
+/// A server that is asked to stop does not wait for it.
+priv fn exec(argv: Vec<str>, cwd: str, env: Vec<str>, stdin: str, ms: i64) -> Ran needs { t3.World } {
+    let program = t3.program.located(argv[0], env)
+    let words = argv.clone()
+    words[0] = program.clone()
+    let ran = Ran { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), code: 127, missing: true }
+    let started: Option<t3.child.Child> = if program.len == 0 { .None } else { try t3.child.spawn(words, cwd, env) }
+    let c = started ?? {
+        ran.err.push_bytes(std.bytes.of_str("ProcessSpawnError: Failed to spawn process ${argv[0]}"))
+        return ran
+    }
+    ran.missing = false
+    // What the stop itself runs may still take its time.
+    let stopping = t3.jobs.Jobs.stopped()
+    let until = t3.core.now_ms() + ms
+    let input = std.bytes.of_str(stdin)
+    let sent: u64 = 0
+    // stdin, stdout and stderr, -1 once closed.
+    let fds: [i32; 3] = [c.stdin, c.stdout, c.stderr]
+    let late = false
+    while fds[1] >= 0 || fds[2] >= 0 {
+        if fds[0] >= 0 && sent == input.len() { t3.child.close(fds[0]); fds[0] = -1 }
+        let left = until - t3.core.now_ms()
+        if left <= 0 || ran.out.len() > MOST || ran.err.len() > MOST || (!stopping && t3.jobs.Jobs.stopped()) { late = true; break }
+        let p = std.os.poll_batch(fds[0], std.os.POLLOUT)
+        for i in 1..3 { p.items[i] = std.os.PollFd { fd: fds[i], events: std.os.POLLIN, revents: 0 } }
+        let _ = t3.child.ready(mut p, 3, std.num.min<i64>(left, 500).to_i32())
+        if p.items[0].revents != 0 {
+            let n = std.os.Libc.write(fds[0], input[sent..input.len()]) catch {
+                // It stopped reading.
+                std.os.Errno { code } => if code == std.os.EAGAIN || code == 4 { 0 } else { (input.len() - sent).to_i64() }
+            }
+            sent += n.to_u64()
+        }
+        if p.items[1].revents != 0 && t3.child.read(c.stdout, mut ran.out) == 0 { t3.child.close(c.stdout); fds[1] = -1 }
+        if p.items[2].revents != 0 && t3.child.read(c.stderr, mut ran.err) == 0 { t3.child.close(c.stderr); fds[2] = -1 }
+    }
+    for fd in fds { if fd >= 0 { t3.child.close(fd) } }
+    // It may close its output and run on.
+    let code: Option<i64> = .None
+    while !late {
+        code = ended(c.pid)
+        if code is .Some(_) { break }
+        late = t3.core.now_ms() >= until || (!stopping && t3.jobs.Jobs.stopped())
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    if late {
+        t3.child.signal(c.pid, t3.child.KILL)
+        let _ = t3.child.wait(c.pid)
+        ran.code = 124
+    } else { ran.code = code ?? -1 }
+    ran
+}
+
+/// A child's exit code, or 128 plus the signal that ended it; `None` while it runs.
+priv fn ended(pid: i32) -> Option<i64> needs { t3.World } {
+    let st = std.sys.SpawnStatus { value: 0 }
+    let done = std.sys.ProcSys.wait(pid, mut st, 1) catch { std.os.Errno { code } => return if code == 4 { .None } else { .Some(-1) } }
+    if done == 0 { return .None }
+    let sig = st.value & 127
+    .Some((if sig == 0 { (st.value >> 8) & 255 } else { 128 + sig }).to_i64())
+}
+
+/// Whether process `pid` is there.
+priv fn alive(pid: i64) -> bool needs { t3.World } {
+    if pid <= 0 { return false }
+    std.sys.ProcSys.kill(pid.to_i32(), 0) == 0
+}
+
+/// Node, by its path; "" when it is not installed.
+priv fn node(env: Vec<str>) -> str needs { t3.World } { t3.program.located("node", env) }
+priv fn no_node(feature: str) -> str { "$feature requires Node.js. Install Node.js and make sure node is on PATH, then retry." }
+priv fn nodeless(feature: str) -> Unready {
+    let m = no_node(feature)
+    Unready { name: "NodeRuntimeUnavailableError", message: m.clone(), cause: t3.js_null(), reason: m.clone(), shown: m }
+}
+
+/// Makes a folder of the server's device state, and every folder above it there, for this user alone. Whatever else
+/// is in the way stays, a link too.
+priv fn private_dir(path: str) needs { t3.World } fails { std.sys.IoError } {
+    let at = t3.core.Cfg.get().state.clone()
+    std.sys.Fs.make_dir_all(at)?
+    for part in std.text.split(path[t3.cut.at(path, at.len + 1)..path.len].clone(), "/") {
+        at = "$at/$part"
+        let have: Option<std.sys.Stat> = try std.sys.Fs.lstat(at)
+        let s = have ?? { std.sys.Fs.create_dir_mode(at, 0o700)?; continue }
+        if !(s.kind is .Dir) { fail std.sys.io(.Exists, at) }
+        if s.mode.to_u32() & 0o777 != 0o700 { let _ = exec(["/bin/chmod", "700", at.clone()], "", [], "", 5000) }
+    }
+}
+
+priv fn device_dir(name: str) -> str needs { t3.core.Cfg } { "${t3.core.Cfg.get().state}/device/$name" }
+
+// The tools.
+
+pub struct Tool { name: str, version: str, entry: str }
+
+priv fn hub_tool() -> Tool { Tool { name: "expo-device-hub", version: HUB_VERSION, entry: "dist/server/cli.mjs" } }
+priv fn agent_tool(version: str) -> Tool { Tool { name: "agent-device", version: version.clone(), entry: "bin/agent-device.mjs" } }
+
+pub fn Tool.dir(t: Tool) -> str needs { t3.core.Cfg } { "${t3.core.Cfg.get().base}/tools/${t.name}/${t.version}" }
+pub fn Tool.path(t: Tool) -> str needs { t3.core.Cfg } { "${t.dir()}/node_modules/${t.name}/${t.entry}" }
+/// npm puts entry files in place before it is done, so only the marker written afterwards counts.
+pub fn Tool.installed(t: Tool) -> bool needs { t3.World } {
+    let mark: Option<str> = try std.sys.Fs.read_text("${t.dir()}/.install-complete")
+    (mark ?? "").trim() == t.version && (std.sys.Fs.exists(t.path()) ?? false)
+}
+
+priv fn is_version(s: str) -> bool {
+    let cut = s.find("-") ?? s.len
+    let parts = std.text.split(s[0..t3.cut.at(s, cut)].clone(), ".")
+    if parts.len() != 3 || cut + 1 == s.len { return false }
+    for p in parts { if p.len == 0 || !digits(p) { return false } }
+    if cut < s.len { for c in std.bytes.of_str(s[t3.cut.at(s, cut + 1)..s.len]) { if !(std.text.is_ascii_alnum(c) || c == 45 || c == 46) { return false } } }
+    true
+}
+priv fn digits(s: str) -> bool {
+    for c in std.bytes.of_str(s) { if c < 48 || c > 57 { return false } }
+    s.len > 0
+}
+
+/// What is installed of a tool, and which version runs ("" for none).
+pub fn Tool.versions(t: Tool, running: str) -> t3.V needs { t3.World } {
+    let found: Vec<str> = []
+    let all: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${t3.core.Cfg.get().base}/tools/${t.name}")
+    for e in all ?? [] { if is_version(e.name) && (Tool { name: t.name.clone(), version: e.name.clone(), entry: t.entry.clone() }).installed() { found.push(e.name.clone()) } }
+    found.sort()
+    let v = t3.js("{}")
+    v.sets("requiredVersion", t.version)
+    v.set("installedVersions", strings(found))
+    v.setq("runningVersion", running)
+    v
+}
+
+/// "Installing X 1.2…" or "Updating X from 1.1 to 1.2…". `tool` is what `versions` found, `null` when nothing is known.
+priv fn installing(name: str, tool: t3.V) -> str {
+    if tool.is_null() { return "Installing $name\u{2026}" }
+    let last = tool.str("runningVersion")
+    let have = tool.get("installedVersions")
+    let need = tool.str("requiredVersion")
+    if last.len == 0 { for v in each(have) { if last.len == 0 || !older(v.text(), last) { last = v.text() } } }
+    if last.len > 0 && !have.holds(need) { "Updating $name from $last to $need\u{2026}" } else { "Installing $name $need\u{2026}" }
+}
+priv fn older(a: str, b: str) -> bool {
+    let x = std.text.split(a, ".")
+    let y = std.text.split(b, ".")
+    for i in 0..3 {
+        let m = std.text.parse_u64(x[i]) ?? 0
+        let n = std.text.parse_u64(y[i]) ?? 0
+        if m != n { return m < n }
+    }
+    a < b
+}
+
+/// A failed install, as the original's error.
+pub struct Uninstalled {
+    message: str,
+    cause: t3.V,
+    exit: i64 = -1,
+    npm: bool = false,
+}
+
+pub fn Uninstalled.wrap(e: Uninstalled) -> t3.V { caused("DeviceToolchainInstallError", e.message, e.cause) }
+
+priv fn uninstalled(t: Tool, step: str, exit: i64, cause: t3.V) -> Uninstalled {
+    Uninstalled { message: "Installing ${t.name} failed while $step${if exit >= 0 { " (exit code $exit)" } else { "" }}.", cause: cause.clone(), exit }
+}
+
+/// Installs a tool unless it is there, one at a time, and returns its entry.
+priv fn install(t: Tool) -> str needs { t3.World } fails { Uninstalled } {
+    hold("install")
+    defer free("install")
+    if t.installed() { return t.path() }
+    let parent = "${t3.core.Cfg.get().base}/tools/${t.name}"
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat(t.dir())
+    if there is .Some(_) { std.sys.Fs.remove_tree(t.dir()) catch { std.sys.IoError { .. } => fail uninstalled(t, "removing an incomplete install", -1, t3.js_null()) } }
+    let staging = "$parent/.staging-${t3.core.uuid()}"
+    std.sys.Fs.make_dir_all(staging) catch { std.sys.IoError { .. } => fail uninstalled(t, "preparing the install directory", -1, t3.js_null()) }
+    defer { let _ = try std.sys.Fs.remove_tree(staging) }
+    let cfg = t3.core.Cfg.get()
+    let args: Vec<str> = ["install", "--prefix", staging.clone(), "--no-fund", "--no-audit", "${t.name}@${t.version}"]
+    let argv: Vec<str> = ["npm"]
+    for a in args { argv.push(a.clone()) }
+    let r = exec(argv, "", cfg.env, "", 600_000)
+    if r.missing {
+        argv = ["pnpm", "--package=npm@11", "dlx", "npm"]
+        for a in args { argv.push(a.clone()) }
+        r = exec(argv, "", cfg.env, "", 600_000)
+    }
+    if r.missing { fail Uninstalled { message: NPM_MISSING, cause: caused("ProcessSpawnError", "Failed to spawn process pnpm", t3.js_null()), npm: true } }
+    if r.timed_out() { fail uninstalled(t, "running npm install", -1, caused("ProcessTimeoutError", "Process npm timed out after 600000ms", t3.js_null())) }
+    if r.code != 0 { fail uninstalled(t, "running npm install", r.code, r.full()) }
+    if !(std.sys.Fs.exists("$staging/node_modules/${t.name}/${t.entry}") ?? false) { fail uninstalled(t, "verifying the installed entry point", -1, t3.js_null()) }
+    let done = try std.sys.Fs.write_atomic("$staging/.install-complete", std.bytes.of_str("${t.version}\n"))
+    if done is .Err(_) { fail uninstalled(t, "recording the completed install", -1, t3.js_null()) }
+    if (try std.sys.Fs.rename(staging, t.dir())) is .Err(_) && !t.installed() { fail uninstalled(t, "publishing the install", -1, t3.js_null()) }
+    t.path()
+}
+
+/// Removes old installs of a tool that nothing runs.
+priv fn prune(t: Tool, node: str) needs { t3.World } {
+    let cfg = t3.core.Cfg.get()
+    let script = "$MAINTENANCE\npruneTools(${t3.q("${cfg.base}/tools")}, [[${t3.q(t.name)},${t3.q(t.version)}]], false).catch(error => { console.error(error.message); process.exitCode = 1; });"
+    let _ = exec([node.clone(), "-e", script], "", cfg.env, "", 60_000)
+}

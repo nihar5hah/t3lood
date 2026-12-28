@@ -1,0 +1,210 @@
+/// What a shell command an agent ran did to pull requests: opened, merged or closed one, or pushed.
+/// The original's half of `PullRequestSyncReactor` that reads shell scripts.
+namespace t3.forge
+
+// Where a shell starts a command, past `NAME=value` and wrappers like `timeout 60`.
+const START: str = "(?:^|[;&|({`\\n]|\\b(?:do|then|else)\\s)\\s*(?:(?:\\w+=\\S*|env|time|nohup|timeout\\s+\\S+)\\s+)*"
+const STOP: str = "(?=\\z|[\\s;&|)])"
+// The hosts' commands that open one.
+fn creators() -> Vec<(str, str)> { [("github", "\\bgh\\s+pr\\s+(?:create|new)\\b"), ("gitlab", "\\bglab\\s+mr\\s+(?:create|new)\\b"), ("tanstack-source", "\\bsrc\\s+pr\\s+(?:create|new)\\b")] }
+const PUSH: str = "(?:git(?:\\s+-[cC]\\s+\\S+)*\\s+push|gh\\s+stack\\s+(?:push|submit)|cafe\\s+stack\\s+submit|jj\\s+git\\s+push)"
+// Commands that print other pull requests' addresses, so output beside them proves nothing.
+const LISTS: str = "\\b(?:gh\\s+(?:pr\\s+(?:list|status)|search\\s+prs|api)|glab\\s+(?:mr\\s+list|api))\\b"
+
+priv fn creates_in(code: str) -> u64 { let n: u64 = 0; for c in creators() { n += t3.reviews_shell.all("$START${c.1}$STOP", code).len() }; n }
+
+priv fn index_of(s: str, what: str, from: u64) -> u64 { if from > s.len { s.len } else { s.find_from(what, from) ?? s.len } }
+priv fn at_is(s: str, i: u64, what: str) -> bool { if s.get_view(i, i + what.len) is .Some(x) { x == what } else { false } }
+priv fn blank(c: u8) -> bool { c == ' ' || (c >= 9u8 && c <= 13u8) }
+priv fn wordy(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// The script a shell input runs, out of Codex's `/bin/zsh -lc "a "'`b`'" c"`.
+priv fn script_of(input: str) -> str {
+    let found = t3.reviews_shell.all("^\\s*(?:\\S*\\/)?(?:ba|z|da|k)?sh\\s+-l?c\\s+(?=[\"'])", input)
+    if found.len() == 0 { return input.clone() }
+    let from = found[0].end
+    let b = t3.wire.own(input)
+    let v = b.view_of()
+    let out: Vec<u8> = []
+    let i = from
+    while i < v.len {
+        let c = v[i]
+        let end = i + 1
+        if c == '"' { while end < v.len && v[end] != '"' { end += if v[end] == '\\' { 2 } else { 1 } } } else if c == '\'' { end = index_of(input, "'", i + 1) }
+        if (c == '"' || c == '\'') && end < v.len {
+            let j = i + 1
+            while j < end {
+                if c == '"' && v[j] == '\\' && j + 1 < end && (v[j + 1] == '"' || v[j + 1] == '\\' || v[j + 1] == '$' || v[j + 1] == '`') { j += 1 }
+                out.push(v[j])
+                j += 1
+            }
+            i = end + 1
+        } else {
+            if c == '\\' && i + 1 < v.len { i += 1; out.push(v[i]) } else if !blank(c) { out.push(c) }
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `<<TAG`, `<<-'TAG'` at `at`: where it ends and the tag, which is "" for none.
+priv fn heredoc(s: str, v: [u8], at: u64) -> (u64, str) {
+    if !at_is(s, at, "<<") { return (at, "") }
+    let i = at + 2
+    if i < v.len && v[i] == '-' { i += 1 }
+    while i < v.len && (v[i] == ' ' || v[i] == '\t') { i += 1 }
+    let mark: u8 = if i < v.len && (v[i] == '"' || v[i] == '\'') { v[i] } else { 0u8 }
+    if mark != 0u8 { i += 1 }
+    let from = i
+    while i < v.len && wordy(v[i]) { i += 1 }
+    if i == from || (mark != 0u8 && (i >= v.len || v[i] != mark)) { return (at, "") }
+    (if mark != 0u8 { i + 1 } else { i }, s[t3.cut.from(s, from, i)..t3.cut.at(s, i)].clone())
+}
+
+/// Where the body that starts after the newline at `line` ends: its closing line, or the script's end.
+priv fn body_end(s: str, line: u64, tag: str) -> u64 {
+    let at = line
+    while at < s.len {
+        let end = index_of(s, "\n", at + 1)
+        if s[t3.cut.from(s, at + 1, end)..t3.cut.at(s, end)].trim() == tag { return end }
+        at = end
+    }
+    s.len
+}
+
+/// Where a double-quoted string opened at `at` ends. A heredoc that `$$(` opens inside it is read first.
+priv fn quote_end(s: str, v: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < v.len {
+        if v[i] == '"' { return i + 1 }
+        if v[i] == '\\' { i += 2; continue }
+        if !at_is(s, i, "$$(") { i += 1; continue }
+        let o = i + 2
+        while o < v.len && v[o] != '"' && v[o] != '(' && v[o] != ')' && !at_is(s, o, "<<") { o += 1 }
+        let (end, tag) = heredoc(s, v, o)
+        let line = index_of(s, "\n", end)
+        i = if tag.len > 0 && line < s.len { body_end(s, line, tag) } else { i + 2 }
+    }
+    s.len
+}
+
+/// `kind` is `escape`, `text` or `heredoc`, whose opening is at `opener`.
+priv struct Carried { from: u64, to: u64, kind: str, opener: u64 = 0 }
+
+/// What a script carries rather than runs: escapes, quoted strings, comments and heredoc bodies, read left to right as the shell does.
+priv fn carried(s: str) -> Vec<Carried> {
+    let b = t3.wire.own(s)
+    let v = b.view_of()
+    let out: Vec<Carried> = []
+    let waiting: Vec<(u64, str)> = []
+    let fresh = true
+    let i: u64 = 0
+    while i < v.len {
+        let c = v[i]
+        let end: u64 = 0
+        let kind = "text"
+        if c == '\n' && waiting.len() > 0 {
+            for w in waiting {
+                if i >= v.len { break }
+                let (opener, tag) = w
+                let to = body_end(s, i, tag)
+                out.push(Carried { from: i, to, kind: "heredoc", opener })
+                i = to
+            }
+            waiting = []
+            continue
+        } else if c == '\\' { end = i + 2; kind = "escape" } else if at_is(s, i, "$$'") {
+            end = i + 2
+            while end < v.len && v[end] != '\'' { end += if v[end] == '\\' { 2 } else { 1 } }
+            end += 1
+        } else if c == '\'' { end = index_of(s, "'", i + 1) + 1 } else if c == '"' { end = quote_end(s, v, i) } else if c == '#' && fresh { end = index_of(s, "\n", i) }
+        if end > 0 {
+            end = std.num.min(end, v.len)
+            out.push(Carried { from: i, to: end, kind })
+            i = end
+            fresh = false
+            continue
+        }
+        // A here-string, not a heredoc whose tag starts after its second `<`.
+        if at_is(s, i, "<<<") { i += 3; fresh = false; continue }
+        let (after, tag) = heredoc(s, v, i)
+        if tag.len > 0 { waiting.push((i, tag)); i = after; fresh = false; continue }
+        fresh = blank(c) || c == ';' || c == '&' || c == '|' || c == '('
+        i += 1
+    }
+    out
+}
+
+/// The commands a script runs, without the text it carries.
+priv fn code_of(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    for p in carried(s) {
+        out = "$out${s[t3.cut.from(s, at, p.from)..t3.cut.at(s, p.from)]}${if p.kind == "escape" { s[t3.cut.from(s, p.from, p.to)..t3.cut.at(s, p.to)] } else if p.kind == "heredoc" { "" } else { "''" }}"
+        at = p.to
+    }
+    "$out${s[t3.cut.at(s, at)..s.len]}"
+}
+
+/// A script split where its commands end, each heredoc body with the command that opened it.
+priv fn commands_of(s: str) -> Vec<str> {
+    let pieces = carried(s)
+    let masked = ""
+    let at: u64 = 0
+    let bodies: Vec<Carried> = []
+    for p in pieces {
+        masked = "$masked${s[t3.cut.from(s, at, p.from)..t3.cut.at(s, p.from)]}${std.text.repeat("_", p.to - p.from)}"
+        at = p.to
+        if p.kind == "heredoc" { bodies.push(p.clone()) }
+    }
+    masked = "$masked${s[t3.cut.at(s, at)..s.len]}"
+    let cuts = t3.reviews_shell.all("&&|\\|\\||[;|\\n]", masked)
+    cuts.push(t3.reviews_shell.Found { at: s.len, end: s.len, groups: [] })
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for c in cuts {
+        let (to, next) = (c.at, c.end)
+        let text = ""
+        let pos = from
+        for h in bodies { if h.from >= from && h.from < to { text = "$text${s[t3.cut.from(s, pos, h.from)..t3.cut.at(s, h.from)]}"; pos = h.to } }
+        text = "$text${s[t3.cut.from(s, std.num.min(pos, to), to)..t3.cut.at(s, to)]}"
+        for h in bodies { if h.opener >= from && h.opener < to { text = "$text${s[t3.cut.from(s, h.from, h.to)..t3.cut.at(s, h.to)]}" } }
+        out.push(text)
+        from = next
+    }
+    out
+}
+
+/// Whether the command pushes commits, which can start checks.
+pub fn pushes(input: str) -> bool { t3.reviews_shell.has("$START$PUSH$STOP", code_of(script_of(input))) }
+/// The pull requests a command opened, `{host,repository,number,url}`: addresses on lines of their own in the output of a command that opens one.
+/// One the command also names was there before. More addresses than openings mean that something else printed some, so none are taken.
+pub fn opened_by(input: str, output: str) -> Vec<t3.V> {
+    if !creators().any({ c => t3.reviews_shell.has(c.1, input) }) { return [] }
+    let script = script_of(input)
+    let code = code_of(script)
+    let count = creates_in(code)
+    if count == 0 { return [] }
+    let from: u64 = 0
+    let others = ""
+    let cuts = t3.reviews_shell.all("&&|\\|\\||[;|\\n]", code)
+    cuts.push(t3.reviews_shell.Found { at: code.len, end: code.len, groups: [] })
+    for c in cuts { let (to, next) = (c.at, c.end); let part = code[t3.cut.from(code, from, to)..t3.cut.at(code, to)]; if creates_in(part) == 0 { others = "$others$part\n" }; from = next }
+    if t3.reviews_shell.has(LISTS, others) { return [] }
+    let rest = ""
+    for part in commands_of(script) { if creates_in(code_of(part)) == 0 { rest = "$rest$part\n" } }
+    let out: Vec<t3.V> = []
+    let keys: Vec<str> = []
+    for line in std.text.split(output.replace("\r", "\n"), "\n") {
+        let url = line.trim()
+        // Only the host whose command ran can have printed a new one.
+        let t = t3.reviews_target.parse(url) ?? continue
+        if !creators().any({ c => c.0 == t.kind && t3.reviews_shell.has("$START${c.1}$STOP", code) }) { continue }
+        let l = t3.js("{${t.fields()}}")
+        if t3.reviews_shell.has("(?:^|(?<=[\\s#/=(\"']))${l.int("number")}(?=\\z|[\\s);&|/\"'])", rest) { continue }
+        let key = t3.links.key(l)
+        let known: Option<u64> = try keys.index_of(key)
+        if known is .Some(at) { out[at] = l } else { keys.push(key); out.push(l) }
+    }
+    if out.len() > count { [] } else { out }
+}

@@ -1,0 +1,251 @@
+/// Questions the settings pages ask about the world outside: is a telemetry address reachable, can
+/// a secret be read from its store, which release does npm have.
+namespace t3.checks
+
+priv fn at(v: std.json.Value, key: str) -> std.json.Value { t3.shape.at(v, key) }
+
+priv fn tagged(tag: str, rest: str) -> t3.rpc.Reply { .Ok(t3.json.bytes("{\"_tag\":\"$tag\"$rest}")) }
+
+/// Sends an empty export. Addresses come back from a client with their password masked, so the one meant is looked up.
+pub fn endpoint(signal: str, url: str) -> t3.rpc.Reply needs { t3.World } {
+    let key = match signal { "traces" => "otlpTracesUrl", "metrics" => "otlpMetricsUrl", _ => "otlpLogsUrl" }
+    let running = t3.otlp.running(signal)
+    let used = if running is .Some(e) { e.url.clone() } else { "" }
+    let saved = if used == url { "" } else { t3.shape.str_at(at(t3.settings.now(), "observability"), key) }
+    let is_saved = saved.len > 0 && t3.settings.redacted_url(saved) == url
+    let is_used = used.len > 0 && (used == url || (if is_saved { saved == used } else { t3.settings.redacted_url(used) == url }))
+    let to = if is_used { used } else if is_saved { saved } else { url.clone() }
+    let from = (to.find("://") ?? 0) + 3
+    let host = to[t3.cut.from(to, from, (to.find_from("/", from) ?? to.len))..t3.cut.at(to, (to.find_from("/", from) ?? to.len))]
+    // Like a browser's fetch, no address with a name and password in it is opened.
+    if host.contains("@") { return tagged("Unreachable", ",\"timedOut\":false") }
+    // Only the collector in use gets the operator's headers.
+    let e = t3.otlp.Endpoint { url: to, headers: [], protobuf: t3.otlp.protobuf(), source: "" }
+    if running is .Some(r) { e.protobuf = r.protobuf; if is_used { e.headers = r.headers.clone() } }
+    let (status, took) = t3.otlp.probe(signal, e)
+    if status == 0 { return tagged("Unreachable", ",\"timedOut\":${took >= 5000}") }
+    if status < 200 || status >= 300 { return tagged("Rejected", ",\"status\":$status") }
+    tagged("Accepted", ",\"latencyMs\":$took")
+}
+
+// Secrets kept in a password manager.
+
+/// `op://vault/item/field`, with a section and one query at most.
+pub fn is_one_password(reference: str) -> bool {
+    if !reference.starts_with("op://") || reference.len > 1024 { return false }
+    let mark = reference.find("?") ?? reference.len
+    let path = reference[t3.cut.from(reference, 5, mark)..t3.cut.at(reference, mark)].clone()
+    let parts = path.split("/")
+    if parts.len() != 3 && parts.len() != 4 { return false }
+    for p in parts { if p.len == 0 || p.trim().len != p.len || !t3.schemas.all(p, { c => word(c) || c == '.' || c == ' ' }) { return false } }
+    if mark == reference.len { return true }
+    let q = reference[t3.cut.at(reference, mark + 1)..reference.len].clone()
+    let eq = q.find("=") ?? return false
+    eq > 0 && eq + 1 < q.len && t3.schemas.all(q[0..t3.cut.at(q, eq)], { c => std.text.is_ascii_lower(c) || c == '-' }) && t3.schemas.all(q[t3.cut.at(q, eq + 1)..q.len], { c => word(c) })
+}
+
+priv fn word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' }
+
+/// Where a secret's value is kept once read, "" when nothing here can read it.
+priv fn slot(source: std.json.Value) -> str needs { t3.World } {
+    let reference = t3.shape.str_at(source, "reference")
+    let store = at(at(t3.settings.now(), "secretProviders"), t3.shape.str_at(source, "provider"))
+    let account = t3.shape.str_at(at(store, "config"), "account")
+    if t3.shape.str_at(store, "kind") != "one_password" || account.len == 0 || !is_one_password(reference) { "" } else { "checks:secret:$account\t$reference" }
+}
+
+/// What reading a secret gave so far: `None` before the first try, "" when it could not be read.
+pub fn held(source: std.json.Value) -> Option<str> needs { t3.World } {
+    let key = slot(source)
+    if key.len == 0 { return .Some("") }
+    .Some(std.text.from_utf8_lossy((t3.memory.Memory.get(key) ?? return .None).view_of()))
+}
+
+/// The secret a `{provider, reference}` stands for, remembered until `fresh`. `None` when it cannot be read.
+pub fn secret(source: std.json.Value, fresh: bool) -> Option<str> needs { t3.World } {
+    let v = secrets([source.clone()], fresh)
+    if v[0].len > 0 { .Some(v[0].clone()) } else { .None }
+}
+
+/// The same for several at once, "" for each that cannot be read. One account is unlocked once for all of them.
+/// A failed second read does not replace a value already held.
+pub fn secrets(sources: Vec<std.json.Value>, fresh: bool) -> Vec<str> needs { t3.World } {
+    let keys: Vec<str> = []
+    let wanted: Map<str, Vec<str>> = Map.new()
+    for x in sources {
+        let key = slot(x)
+        keys.push(key.clone())
+        if key.len == 0 || (!fresh && t3.memory.Memory.get(key) is .Some(_)) { continue }
+        let cut = key.find("\t") ?? 0
+        let account = key[t3.cut.from(key, 14, cut)..t3.cut.at(key, cut)].clone()
+        let list = wanted.lookup(account) ?? []
+        if !list.contains(key) { list.push(key) }
+        wanted.insert(account, list)
+    }
+    let found: Map<str, str> = Map.new()
+    for account in wanted.keys() {
+        let list = wanted.lookup(account) ?? []
+        let refs: Vec<str> = []
+        for k in list { refs.push(k[t3.cut.at(k, (k.find("\t") ?? 0) + 1)..k.len].clone()) }
+        let values = one_password(account, refs)
+        for i in 0..list.len() {
+            if values[i].len > 0 || t3.memory.Memory.get(list[i]) is .None { t3.memory.Memory.put(list[i], std.bytes.of_str(values[i])) }
+            found.insert(list[i].clone(), values[i].clone())
+        }
+    }
+    let out: Vec<str> = []
+    for k in keys {
+        out.push(if k.len == 0 { "" } else if found.lookup(k) is .Some(v) { v.clone() } else { std.text.from_utf8_lossy((t3.memory.Memory.get(k) ?? std.bytes.Bytes.new()).view_of()) })
+    }
+    out
+}
+
+/// Runs `op`; 45 seconds are enough to reach for a fingerprint reader.
+priv fn op(account: str, args: Vec<str>) -> str needs { t3.World } {
+    let c = std.sys.command("op")
+    c.args = ["--cache=false", args[0].clone(), "--account=$account"]
+    for i in 1..args.len() { c.args.push(args[i].clone()) }
+    c.stderr = .Null
+    c.timeout_ns = 45_000_000_000
+    let o: Option<std.sys.Output> = try std.sys.Process.run(c)
+    if o is .Some(x) { return x.stdout.clone() }
+    t3.spans.say("OnePasswordDriver.read", "Warn", "Could not read from 1Password (${args[0]})")
+    ""
+}
+
+priv fn one_password(account: str, refs: Vec<str>) -> Vec<str> needs { t3.World } {
+    let out: Vec<str> = []
+    if refs.len() > 1 {
+        // One template costs one unlock. A random mark after each value keeps them apart.
+        let mark = "__t3-secret-${t3.core.uuid()}__"
+        let path = "${t3.core.Cfg.get().state}/op-inject-${t3.core.uuid()}"
+        let text = ""
+        for r in refs { text.push("{{ $r }}$mark") }
+        if (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Ok(_) {
+            let parts = std.text.split(op(account, ["inject", "-i", path.clone()]), mark)
+            let _ = try std.sys.Fs.remove(path)
+            if parts.len() == refs.len() + 1 && parts[refs.len()].trim().len == 0 {
+                for i in 0..refs.len() { out.push(if parts[i].trim().len > 0 { parts[i].clone() } else { "" }) }
+                return out
+            }
+        }
+    }
+    for r in refs {
+        let v = op(account, ["read", "--no-newline", r.clone()])
+        out.push(if v.trim().len > 0 { v } else { "" })
+    }
+    out
+}
+
+/// The name the user gave a secret's store.
+pub fn store_label(source: std.json.Value) -> str needs { t3.World } {
+    let id = t3.shape.str_at(source, "provider")
+    let label = t3.shape.str_at(at(at(t3.settings.now(), "secretProviders"), id), "label").trim().clone()
+    if label.len > 0 { label } else { id }
+}
+
+pub fn source(source: std.json.Value) -> t3.rpc.Reply needs { t3.World } {
+    if secret(source, true) is .Some(_) {
+        // The agents that read this secret start again with what was just read.
+        t3.provider_store.secret_read(source)
+        return tagged("Resolved", "")
+    }
+    let why = "Could not read this secret from \"${store_label(source)}\". Check the provider's settings and that its store is unlocked."
+    tagged("Failed", ",\"detail\":${std.json.encode(why)}")
+}
+
+// npm.
+
+/// `latest`, `nightly` or one exact version.
+pub fn is_spec(s: str) -> bool { s == "latest" || s == "nightly" || is_version(s) }
+
+priv fn is_version(s: str) -> bool {
+    let dash = s.find("-") ?? s.len
+    let numbers = s[0..t3.cut.at(s, dash)].clone()
+    let parts = numbers.split(".")
+    if parts.len() != 3 { return false }
+    for p in parts { if p.len == 0 || !t3.schemas.all(p, { c => std.text.is_ascii_digit(c) }) { return false } }
+    dash == s.len || (dash + 1 < s.len && t3.schemas.all(s[t3.cut.at(s, dash + 1)..s.len], { c => std.text.is_ascii_alnum(c) || c == '.' || c == '-' }))
+}
+
+/// The answer npm printed for `spec`, or `None` when it makes no sense.
+pub fn release(spec: str, printed: str) -> Option<str> {
+    let v = t3.shape.parse(printed)
+    if t3.shape.elements(v) is .Some(list) { v = if list.len() == 1 && t3.shape.has(list[0], "version") { list[0].clone() } else { .Null } }
+    let version = if v is .Str(s) { s.clone() } else { t3.shape.str_at(v, "version") }
+    if !is_version(version) || (spec != "latest" && spec != "nightly" && version != spec) { return .None }
+    let level = at(at(v, "t3code"), "databaseMigration")
+    let more = if level is .Number(_) && level.as_i64() is .Some(n) { ",\"databaseMigration\":$n" } else { "" }
+    .Some("{\"version\":\"$version\"$more}")
+}
+
+priv fn npm_failed(reason: str) -> t3.rpc.Reply { .Fail(t3.json.bytes("{\"_tag\":\"ServerNpmReleaseError\",\"reason\":\"$reason\"}")) }
+
+pub fn npm(spec: str) -> t3.rpc.Reply needs { t3.World } {
+    let key = "checks:npm:$spec"
+    if t3.memory.Memory.get(key) is .Some(b) {
+        let held = t3.shape.parse(std.text.from_utf8_lossy(b.view_of()))
+        if (at(held, "until").as_i64() ?? 0) > t3.core.now_ms() { return .Ok(t3.json.bytes(at(held, "answer").encode())) }
+    }
+    let found = t3.editors.on_path("npm")
+    let answer = "null"
+    if found.len() == 0 {
+        let a = t3.curl.fetch("GET", "https://registry.npmjs.org/t3/$spec", [], "", 15)
+        if a.status != 404 {
+            if a.status < 200 || a.status >= 300 { return npm_failed("npm is not installed and the public npm registry could not be reached.") }
+            answer = release(spec, a.body) ?? return npm_failed("npm returned invalid release metadata.")
+        }
+    } else {
+        let c = std.sys.command(found[0])
+        c.args = ["view", "--global", "--json", "t3@$spec", "version", "t3code"]
+        c.stderr = .Null
+        c.timeout_ns = 15_000_000_000
+        let o = std.sys.Process.run_status(c) catch {
+            std.sys.IoError { kind, .. } => return npm_failed(if kind is .TimedOut { "npm returned an incomplete response." } else { "npm could not complete the lookup." })
+        }
+        if o.timed_out || o.stdout.len > 262_144 { return npm_failed("npm returned an incomplete response.") }
+        if o.status is .Code { code: 0 } { answer = release(spec, o.stdout) ?? return npm_failed("npm returned invalid release metadata.") }
+        else if t3.shape.str_at(at(t3.shape.parse(o.stdout), "error"), "code") != "E404" { return npm_failed("npm could not read release metadata.") }
+    }
+    t3.memory.Memory.put(key, std.bytes.of_str("{\"until\":${t3.core.now_ms() + 60_000},\"answer\":$answer}"))
+    .Ok(t3.json.bytes(answer))
+}
+
+// Computers for devices.
+
+/// Whether `ssh` to this host comes back to this very computer.
+priv fn is_here(host: std.json.Value) -> bool needs { t3.World } {
+    let argv: Vec<str> = ["ssh", "-G"]
+    let id = t3.shape.str_at(host, "identityFile")
+    if id.len > 0 { argv.push("-i"); argv.push(id) }
+    if at(host, "port") is .Number(n) { argv.push("-p"); argv.push(at(host, "port").encode()) }
+    argv.push("--")
+    argv.push(t3.shape.str_at(host, "target"))
+    let name = ""
+    let port = ""
+    for l in std.text.split(t3.environment.ask(argv, 5) ?? return false, "\n") {
+        let line = l.clone()
+        let cut = line.find(" ") ?? continue
+        let value = line[t3.cut.at(line, cut + 1)..line.len].trim()
+        match line[0..t3.cut.at(line, cut)] {
+            "hostname" => name = value.replace("[", "").replace("]", "")
+            "port" => port = value.clone()
+            "proxycommand" | "proxyjump" => if value != "none" { return false }
+            _ => {}
+        }
+    }
+    if port != "22" || name.len == 0 { return false }
+    let found: Option<Vec<str>> = try std.sys.Dns.resolve(name)
+    let own: Vec<str> = []
+    for i in t3.environment.near() { for a in i.addresses { own.push(a.clone()) } }
+    let all = found ?? []
+    all.len() > 0 && all.all({ a => own.contains(a) || a == "::1" || a.starts_with("127.") })
+}
+
+/// A patch without SSH device hosts that are this computer.
+pub fn remote_hosts(patch: std.json.Value) -> std.json.Value needs { t3.World } {
+    let all = t3.shape.elements(at(patch, "deviceHosts")) ?? return patch.clone()
+    let kept: Vec<std.json.Value> = []
+    for h in all { if !is_here(h) { kept.push(h.clone()) } }
+    t3.shape.put(patch, "deviceHosts", t3.shape.list_of(kept))
+}

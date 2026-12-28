@@ -1,0 +1,282 @@
+/// The tools agents use on scheduled tasks. `t3.mcp` has checked who may change what in general; what a
+/// caller may do to one task depends on the modes that task runs in, so that is checked here.
+namespace t3.tasks_tools
+
+const SAVE: str = "(projectId?:n,prompt?:n<120000,schedule?:any,title?:n<512,enabled?:bool,bindToCurrentThread?:bool,freshSession?:bool,sendMode?:'queue|'auto,clientRequestId?:n<256,scheduledTaskId?:n)"
+const PICK: str = "(projectId?:n,scheduledTaskId?:n,taskId?:n)"
+
+struct Refused { code: str, message: str }
+
+pub fn tool(who: t3.tools.Caller, name: str, given: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    match name { "schedule_task" | "list_scheduled_tasks" | "delete_scheduled_task" | "run_scheduled_task_now" => {}, _ => return .Unknown }
+    let read: Option<std.json.Value> = try t3.shape.decode(if name == "schedule_task" { SAVE } else { PICK }, given.raw)
+    let i = t3.V { raw: read ?? return t3.tools.failed("invalid_request", "The arguments of $name are not valid.") }
+    let out = try {
+        match name {
+            "schedule_task" => if i.has("scheduledTaskId") { change(who, i)? } else { create(who, i)? }
+            "list_scheduled_tasks" => list(who, i)?
+            "delete_scheduled_task" => remove(who, i)?
+            _ => now(who, i)?
+        }
+    } catch {
+        Refused { code, message } => return t3.tools.failed(code, message)
+        _ => ?
+    }
+    .Ok(out.bytes())
+}
+
+/// The original's `loadCaller`: the calling agent's thread, or `null` for an outside client, and the modes it may use.
+struct Limits { thread: t3.V, runtime: str, interaction: str }
+priv fn caller(who: t3.tools.Caller) -> Limits needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    if !t3.tools.has(who.capabilities, "orchestration") { fail Refused { code: "capability_denied", message: "This MCP credential does not grant orchestration capabilities." } }
+    if who.thread.len > 0 {
+        let t = t3.orch.thread(who.thread)?
+        return Limits { thread: t, runtime: t.str("runtimeMode"), interaction: t.str("interactionMode") }
+    }
+    let own = if who.access == "read-only" || who.access.len == 0 { "approval-required" } else { who.access.clone() }
+    Limits { thread: t3.js_null(), runtime: if who.runtime.len > 0 && rank(who.runtime) < rank(own) { who.runtime.clone() } else { own }, interaction: if who.interaction == "plan" { "plan" } else { "default" } }
+}
+priv fn rank(mode: str) -> i64 { match mode { "approval-required" => 0, "auto-accept-edits" => 1, "auto" => 2, "full-access" => 3, _ => 4 } }
+priv fn wide(mode: str) -> i64 { if mode == "plan" { 0 } else { 1 } }
+
+/// Whether the calling agent still works in its thread, itself or through a subagent in the background.
+priv fn live(who: t3.tools.Caller, thread: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    if thread.has("archivedAt") { return false }
+    let run = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? and status in ('preparing', 'starting', 'running', 'waiting') order by ordinal desc limit 1", [.Text(who.thread.clone())])?
+    if !run.is_null() { return run.str("providerInstanceId") == who.instance }
+    for p in t3.orch.all("provider_threads", who.thread)? {
+        let work = p.get("pendingBackgroundTasks")
+        for i in 0..work.len() { if work.item(i).str("kind") == "subagent" && p.str("providerInstanceId") == who.instance { return true } }
+    }
+    false
+}
+/// Work in another project than the caller's needs a caller that is still at work.
+priv fn elsewhere(who: t3.tools.Caller, me: Limits, project: str) needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    if me.thread.is_null() || me.thread.str("projectId") == project || live(who, me.thread)? { return }
+    fail Refused { code: "parent_not_active", message: "The calling provider no longer owns an active thread run." }
+}
+
+/// The modes a task runs in: its own, and those of the thread it keeps to.
+priv fn modes(t: t3.V) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.V> = [t.clone()]
+    if t.has("threadId") { let on = t3.orch.thread(t.str("threadId"))?; if !on.is_null() && !on.has("deletedAt") { out.push(on) } }
+    out
+}
+priv fn within(t: t3.V, me: Limits) needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    for m in modes(t)? {
+        let (r, i) = (m.str("runtimeMode"), m.str("interactionMode"))
+        if rank(r) > rank(me.runtime) { fail Refused { code: "runtime_mode_escalation_denied", message: "Child runtime mode $r is broader than parent mode ${me.runtime}." } }
+        if wide(i) > wide(me.interaction) { fail Refused { code: "interaction_mode_escalation_denied", message: "Child interaction mode $i is broader than parent mode ${me.interaction}." } }
+    }
+}
+
+priv fn tasks(verb: str) -> t3.V needs { t3.World } fails { Refused } {
+    t3.tasks_store.list(true) catch {
+        t3.tasks_store.Failed { message, .. } => fail Refused { code: "orchestration_error", message: "Could not $verb: $message" }
+        t3.sqlite.SqlError { .. } => fail Refused { code: "orchestration_error", message: "Could not $verb: Could not list schedule tasks." }
+    }
+}
+priv fn find(l: t3.V, id: str) -> t3.V {
+    let all = l.get("tasks")
+    for i in 0..all.len() { if all.item(i).str("id") == id { return all.item(i) } }
+    t3.js_null()
+}
+/// A task the caller may change: none of its runs is allowed more than the caller.
+priv fn mine(id: str, me: Limits) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let t = find(tasks("load scheduled task")?, id)
+    if t.is_null() { fail Refused { code: "task_not_found", message: "Scheduled task $id was not found." } }
+    within(t, me)?
+    t
+}
+priv fn save(v: t3.V, verb: str) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let i = t3.tasks_store.request(v) ?? fail Refused { code: "invalid_request", message: "The schedule is not valid." }
+    t3.tasks_store.upsert(i) catch {
+        t3.tasks_store.Failed { message, .. } => fail Refused { code: "orchestration_error", message: "Could not $verb: $message" }
+        _ => ?
+    }
+}
+/// Some agents send the schedule as JSON text.
+priv fn schedule(v: t3.V) -> t3.V { if v.raw is .Str(s) { t3.js(s) } else { v.clone() } }
+priv fn first_line(s: str) -> str {
+    for l in std.text.split(s.replace("\r", "\n").replace("\u{2028}", "\n").replace("\u{2029}", "\n"), "\n") { if t3.shape.trim(l).len > 0 { return t3.shape.trim(l) } }
+    ""
+}
+
+/// The original's `scheduledTaskWorkspaceStrategy`: a task with its own thread works in the project folder,
+/// any other in a new worktree from the default branch.
+priv fn workspace(bound: bool, root: str) -> t3.V needs { t3.World } {
+    if bound { return t3.js(r#"{"type":"root"}"#) }
+    let v = t3.js(r#"{"type":"worktree"}"#)
+    v.sets("baseRef", base(root))
+    v.setb("startFromOrigin", true)
+    v
+}
+priv fn base(root: str) -> str needs { t3.World } {
+    let remotes = std.text.split(t3.git.ask(root, ["remote"]), "\n")
+    let remote = remotes[0].trim().clone()
+    for r in remotes { if r.trim() == "origin" { remote = "origin" } }
+    if remote.len > 0 {
+        let names: Vec<str> = ["main", "master"]
+        let head = t3.git.ask(root, ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", "refs/remotes/$remote/HEAD"])
+        if head.starts_with("refs/remotes/$remote/") { names = [head[t3.cut.at(head, "refs/remotes/$remote/".len)..head.len].clone(), "main", "master"] }
+        for n in names { if t3.git.holds(root, ["show-ref", "--verify", "--quiet", "refs/remotes/$remote/$n"]) { return "$remote/$n" } }
+    }
+    for n in ["main", "master"] { if t3.git.holds(root, ["show-ref", "--verify", "--quiet", "refs/heads/$n"]) { return n.clone() } }
+    "main"
+}
+priv fn project(id: str) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let p = t3.projects.row(id)?
+    if p.is_null() || p.has("deletedAt") { fail Refused { code: "invalid_request", message: "Project $id was not found." } }
+    p
+}
+priv fn bindable(me: Limits, project: str) fails { Refused } {
+    if me.thread.is_null() { fail Refused { code: "invalid_request", message: "bindToCurrentThread needs an agent running inside a T3 thread." } }
+    if me.thread.str("projectId") != project { fail Refused { code: "invalid_request", message: "bindToCurrentThread binds to this thread, which belongs to a different project." } }
+}
+
+priv fn create(who: t3.tools.Caller, i: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    if !i.has("prompt") || !i.has("schedule") { fail Refused { code: "invalid_request", message: "A new scheduled task needs `prompt` and `schedule`." } }
+    let me = caller(who)?
+    let id = i.str("projectId")
+    if id.len == 0 { id = me.thread.str("projectId") }
+    if id.len == 0 { fail Refused { code: "target_required", message: "Pass projectId: this MCP client is not running inside a T3 thread." } }
+    elsewhere(who, me, id)?
+    let p = project(id)?
+    let bind = if i.has("bindToCurrentThread") { i.bool("bindToCurrentThread") } else { me.thread.str("projectId") == id }
+    if bind { bindable(me, id)? }
+    let model = me.thread.get("modelSelection")
+    if me.thread.is_null() {
+        let s = t3.orch.settings()
+        let own = s.get("projectSettingsOverrides").get_key(id)
+        model = if own.has("defaultModelSelection") { own.get("defaultModelSelection") } else if !s.bool("projectSettingsFolded") && p.has("defaultModelSelection") { p.get("defaultModelSelection") } else { s.get("defaultModelSelection") }
+        if model.is_null() { fail Refused { code: "invalid_request", message: "Project $id has no default model, so this caller cannot pick one for it." } }
+    }
+    let line = first_line(i.str(if first_line(i.str("title")).len > 0 { "title" } else { "prompt" }))
+    let v = t3.js(r#"{"createdBy":"agent","creationSource":"mcp"}"#)
+    if line.len == 0 { line = "Scheduled task" }
+    if !i.has("title") { line = t3.wire.graphemes_within(line, 80).clone() }
+    v.sets("title", line)
+    v.sets("prompt", i.str("prompt"))
+    v.setb("enabled", !i.has("enabled") || i.bool("enabled"))
+    v.set("schedule", schedule(i.get("schedule")))
+    v.sets("projectId", id)
+    v.setq("threadId", if bind { who.thread } else { "" })
+    v.sets("threadMode", if i.bool("freshSession") { "fresh_session" } else if bind { "continue" } else { "new_thread" })
+    v.set("workspaceStrategy", workspace(bind, p.str("workspaceRoot")))
+    v.set("modelSelection", model)
+    v.sets("runtimeMode", me.runtime)
+    v.sets("interactionMode", me.interaction)
+    if i.has("sendMode") { v.set("sendMode", i.get("sendMode")) }
+    if i.has("clientRequestId") {
+        // Names the caller's session too, so two callers with the same key do not share a task.
+        let command = "command:mcp:${t3.ids.enc(who.session)}:schedule-task:${t3.ids.enc(i.str("clientRequestId"))}"
+        v.sets("commandId", command)
+        // A repeat rewrites the task it made, which its user may have allowed more since.
+        let old = find(tasks("load scheduled task")?, "scheduled-task:$command")
+        if !old.is_null() { within(old, me)? }
+    }
+    let t = save(v, "schedule task")?
+    // The address starts runs, so only a caller that could start them itself learns it.
+    let may = if me.thread.is_null() { who.access != "read-only" } else { live(who, me.thread)? }
+    for m in modes(t)? { if rank(m.str("runtimeMode")) > rank(me.runtime) || wide(m.str("interactionMode")) > wide(me.interaction) { may = false } }
+    summary(t, may)
+}
+
+priv fn change(who: t3.tools.Caller, i: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let me = caller(who)?
+    let t = mine(i.str("scheduledTaskId"), me)?
+    let id = t.str("projectId")
+    elsewhere(who, me, id)?
+    let (says, bind, fresh) = (i.has("bindToCurrentThread"), i.bool("bindToCurrentThread"), i.bool("freshSession"))
+    if bind { bindable(me, id)? }
+    if says && !bind && fresh && t.has("threadId") { fail Refused { code: "invalid_request", message: "To move this task to a new thread with fresh sessions, first unbind it with bindToCurrentThread: false, then set freshSession: true in a second call." } }
+    let thread = if !says { t.str("threadId") } else if bind { who.thread.clone() } else { "" }
+    let mode = t3.tasks_store.thread_mode(t)
+    let v = t3.js(r#"{"requireExisting":true}"#)
+    for k in ["id", "projectId", "modelSelection", "runtimeMode", "interactionMode", "createdBy", "creationSource"] { v.set(k, t.get(k)) }
+    let title = first_line(i.str("title"))
+    v.sets("title", if title.len > 0 { title } else { t.str("title") })
+    for k in ["prompt", "enabled"] { v.set(k, if i.has(k) { i.get(k) } else { t.get(k) }) }
+    v.set("schedule", if i.has("schedule") { schedule(i.get("schedule")) } else { t.get("schedule") })
+    v.setq("threadId", thread)
+    v.sets("threadMode", if !i.has("freshSession") && !says { mode.clone() }
+        else if if i.has("freshSession") { fresh } else { (!says || bind) && mode == "fresh_session" } { "fresh_session" }
+        else if thread.len == 0 && ((says && !bind) || mode == "new_thread") { "new_thread" } else { "continue" })
+    // Only a change of thread moves the work, so letting go of one cannot leave runs in the shared folder.
+    v.set("workspaceStrategy", if (thread.len == 0) == !t.has("threadId") { t.get("workspaceStrategy") } else { workspace(thread.len > 0, project(id)?.str("workspaceRoot")) })
+    if i.has("sendMode") { v.set("sendMode", i.get("sendMode")) }
+    summary(save(v, "update scheduled task")?, false)
+}
+
+priv fn list(who: t3.tools.Caller, i: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let project = if i.has("projectId") { i.str("projectId") } else { caller(who)?.thread.str("projectId") }
+    let _ = caller(who)?
+    let all = tasks("list scheduled tasks")?.get("tasks")
+    let out = t3.js("[]")
+    for n in 0..all.len() {
+        let t = all.item(n)
+        if (project.len > 0 && t.str("projectId") != project) || (i.has("scheduledTaskId") && t.str("id") != i.str("scheduledTaskId")) { continue }
+        let s = summary(t, false)
+        if !i.has("scheduledTaskId") { s.del("prompt") }
+        out.push(s)
+    }
+    let v = t3.js("{}")
+    v.set("tasks", out)
+    v
+}
+
+priv fn remove(who: t3.tools.Caller, i: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let me = caller(who)?
+    let t = mine(i.str("scheduledTaskId"), me)?
+    elsewhere(who, me, t.str("projectId"))?
+    t3.tasks_store.remove(t.str("id")) catch { _ => fail Refused { code: "orchestration_error", message: "Could not delete scheduled task: Could not delete schedule task." } }
+    let v = t3.js("{}")
+    v.set("scheduledTaskId", t.get("id"))
+    v.setb("deleted", true)
+    v
+}
+
+priv fn now(who: t3.tools.Caller, i: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    if find(tasks("list scheduled tasks")?, i.str("taskId")).is_null() { fail Refused { code: "invalid_request", message: "The scheduled task was not found." } }
+    let r = t3.tasks.run_now(i.str("taskId")) catch {
+        t3.tasks_store.Failed { message, .. } => fail Refused { code: "orchestration_error", message }
+        _ => ?
+    }
+    let v = t3.js("{}")
+    v.set("taskId", r.task.get("id"))
+    v.setq("threadId", r.thread)
+    if r.thread.len > 0 { v.sets("link", link(who, r.thread)) }
+    v.sets("lastRunStatus", status(r.task))
+    if r.task.bool("lastRunQueued") { v.setb("lastRunQueued", true) }
+    for k in ["lastRunError", "runCount", "nextRunAt"] { v.set(k, r.task.get(k)) }
+    v
+}
+
+/// The original's `threadLinkFor`: agents get a link the app opens, outside clients one for a browser.
+priv fn link(who: t3.tools.Caller, thread: str) -> str needs { t3.World } {
+    let env = t3.core.Cfg.get().environment_id
+    if who.client.len == 0 || who.linked { return "<t3-thread://v2/$env/$thread>" }
+    "https://app.t3.codes/threads/${part(env)}/${part(thread)}"
+}
+priv fn part(s: str) -> str { t3.ids.enc(s).replace(".", "%2E").replace("!", "%21").replace("~", "%7E").replace("*", "%2A").replace("'", "%27").replace("(", "%28").replace(")", "%29") }
+
+priv fn status(t: t3.V) -> str { if t.str("lastRunStatus") == "succeeded" && (t.bool("lastRunQueued") || t.bool("lastRunInProgress")) { "running" } else { t.str("lastRunStatus") } }
+
+priv fn summary(t: t3.V, may: bool) -> t3.V {
+    let v = t3.js("{}")
+    v.set("scheduledTaskId", t.get("id"))
+    for k in ["title", "prompt", "enabled", "projectId"] { v.set(k, t.get(k)) }
+    v.set("boundThreadId", t.get("threadId"))
+    v.setb("freshSession", t3.tasks_store.thread_mode(t) == "fresh_session")
+    v.sets("sendMode", t3.tasks_store.send_mode(t))
+    v.set("schedule", t.get("schedule"))
+    v.set("nextRunAt", t.get("nextRunAt"))
+    v.sets("lastRunStatus", status(t))
+    if t.bool("lastRunQueued") { v.setb("lastRunQueued", true) }
+    if t.has("webhook") {
+        if t.has("webhook.url") && may && !t.has("blockedByPolicy") { v.set("webhookUrl", t.get("webhook.url")) }
+        v.sets("webhookSignature", if t.bool("webhook.hasSecret") { "set" } else { "none" })
+    }
+    if t.has("blockedByPolicy") { v.set("blockedByPolicy", t.get("blockedByPolicy")) }
+    v
+}

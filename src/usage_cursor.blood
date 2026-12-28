@@ -1,0 +1,376 @@
+/// What a Cursor account used. No file holds it, so the account's own history is asked for with the key of the sign-in and
+/// kept: `provider-cursor/src/server/{accountUsage,accountCache,CursorUsageAccounts}.ts`.
+namespace t3.usage_cursor
+
+const API: str = "https://api2.cursor.sh"
+const FAILED: str = "Cursor account usage could not be read."
+const SIGN_IN: str = "Sign in to Cursor again to read account usage."
+const FRESH: i64 = 60_000
+const PAGE: u64 = 1000
+/// Requests can still change for a while after they were made.
+const AGAIN: f64 = 3_600_000.0
+const FAR: f64 = 1.0e18
+
+/// The public name the price table has for a model.
+pub fn rate(model: str) -> str {
+    let m = if model.starts_with("cursor-") { model[t3.cut.at(model, 7)..model.len].clone() } else { model.clone() }
+    if m.ends_with("-fast") { m = m[0..t3.cut.at(m, t3.cut.less(m.len, 5))].clone() }
+    for end in ["-none", "-minimal", "-low", "-medium", "-high", "-xhigh", "-max"] { if m.ends_with(end) { m = m[0..t3.cut.at(m, t3.cut.less(m.len, end.len))].clone(); break } }
+    if m.ends_with("-thinking") { m = m[0..t3.cut.at(m, t3.cut.less(m.len, 9))].clone() }
+    if m.starts_with("grok-") { "xai/$m" } else { m }
+}
+
+// ---- what is kept ----
+
+/// An account's history from `since` to `until`; its records are the store's.
+priv struct Kept { account: str, since: f64, until: f64, fetched: i64 }
+priv fn kept(s: t3.usage_scan.Store) -> Kept {
+    let p = std.text.split(s.note, " ")
+    Kept { account: s.stamp.clone(), since: s.since, until: (std.num.parse_f64(p[0]) catch { _ => 0.0 }), fetched: std.text.parse_i64(p[1]) ?? 0 }
+}
+priv fn fresh(s: Option<t3.usage_scan.Store>, now: i64, retained: f64) -> bool { if s is .Some(x) { let k = kept(x); k.since <= retained && now - k.fetched < FRESH } else { false } }
+/// When the last look failed and why.
+priv fn failure(id: str) -> Option<(i64, str)> needs { t3.World } {
+    let b = t3.memory.Memory.get("usage.cursor-failed:$id") ?? return .None
+    let s = std.text.from_utf8_lossy(b.view_of())
+    let at = s.find("\n") ?? return .None
+    .Some((std.text.parse_i64(s[0..t3.cut.at(s, at)]) ?? 0, s[t3.cut.at(s, at + 1)..s.len].clone()))
+}
+/// The keys of the allowed instances, each once, by what they are kept under.
+priv fn keys() -> Vec<(str, str)> needs { t3.World } {
+    let out: Vec<(str, str)> = []
+    let been = Set.new<str>()
+    for i in t3.usage_places.instances("cursor", "allowed") { let k = t3.cursor.key(i); if k.len > 0 && been.insert(k.clone()) { out.push((std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(k))), k)) } }
+    out
+}
+priv fn due(db: t3.sqlite.Db, id: str, now: i64, retained: f64) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    if failure(id) is .Some(f) { if now - f.0 < FRESH { return false } }
+    !fresh(t3.usage_scan.store(db, "cursor", id)?, now, retained)
+}
+
+/// Starts asking for what is not fresh; with `wait` it is there, or has failed, afterwards.
+pub fn refresh(db: t3.sqlite.Db, now: i64, retained: f64, wait: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let turns: u64 = if wait { 2 } else { 1 }
+    for turn in 0..turns {
+        let asked: Vec<str> = []
+        for (id, _) in keys() {
+            if !due(db, id, now, retained)? || (turn > 0 && failure(id) is .Some(_)) { continue }
+            t3.jobs.Jobs.start("usage.cursor", "$id ${t3.tasks_template.float(retained)}")
+            asked.push(id.clone())
+        }
+        if !wait { return }
+        // ponytail: what takes longer than ten minutes is answered without; the original waits for as long as it takes.
+        let end = t3.core.now_ms() + 600_000
+        for id in asked { while due(db, id, now, retained)? && t3.core.now_ms() < end && !t3.jobs.Jobs.stopped() { std.sys.Clock.sleep(std.time.millis(20)) } }
+    }
+}
+/// The accounts' histories as they are now.
+pub fn scan(db: t3.sqlite.Db, since: f64, now: i64, retained: f64, wait: bool) -> Vec<t3.usage_scan.Dir> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.usage_scan.Dir> = []
+    for (id, _) in keys() {
+        let s = t3.usage_scan.store(db, "cursor", id)?
+        let refreshing = !wait && due(db, id, now, retained)?
+        let why = if refreshing { "" } else if failure(id) is .Some(f) { f.1 } else { "" }
+        let d = t3.usage_scan.Dir { provider: "cursor", dir: "cursor-account", roots: [], lines: false, refreshing }
+        if s is .Some(x) {
+            // The history is the account's, whichever machine asks for it.
+            d.dir = "cursor-account:${x.stamp}"
+            d.host = "cursor.com"
+            d.volume = x.stamp.clone()
+            let all: Vec<t3.usage_records.Rec> = []
+            for r in t3.usage_records.unpack(std.bytes.of_str(x.data)) { if r.at >= since { all.push(r.clone()) } }
+            d.files = [t3.usage_scan.File { path: d.dir.clone(), all, bad: [] }]
+            if why.len > 0 { d.status = "partial"; d.message = why }
+        } else if !refreshing { d.none = true; d.message = if why.len > 0 { why } else { FAILED } }
+        // Two keys of one account are one history: the one that is up to date.
+        let twin: Option<u64> = .None
+        for k in 0..out.len() { if out[k].dir == d.dir { twin = .Some(k) } }
+        if twin is .Some(k) { if rank(d) > rank(out[k]) { out[k] = d } } else { out.push(d) }
+    }
+    out
+}
+priv fn rank(d: t3.usage_scan.Dir) -> u8 { if d.host.len > 0 && d.status.len == 0 { 2 } else if d.refreshing { 1 } else { 0 } }
+
+// ---- asking ----
+
+/// The background half of `refresh`: the newest history first, then the older. A history too large for one answer is asked
+/// for in ever smaller parts, and in larger ones again once they work.
+pub fn ask(arg: str) needs { t3.World } {
+    let cut = arg.find(" ") ?? return
+    let id = arg[0..t3.cut.at(arg, cut)].clone()
+    let retained = std.num.parse_f64(arg[t3.cut.at(arg, cut + 1)..arg.len]) catch { _ => return }
+    if !t3.memory.Memory.claim("usage.cursor-asking:$id", []) { return }
+    defer { let _ = t3.memory.Memory.remove("usage.cursor-asking:$id") }
+    for (k, key) in keys() {
+        if k != id { continue }
+        let done: Result<(), t3.sqlite.SqlError> = try fetch(id, key, retained)
+        if done is .Err(_) { fail_with(id, t3.core.now_ms(), FAILED) }
+    }
+}
+priv fn fail_with(id: str, at: i64, why: str) needs { t3.World } { t3.memory.Memory.put("usage.cursor-failed:$id", std.bytes.of_str("$at\n$why").view_of()) }
+priv fn fetch(id: str, key: str, retained: f64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.usage_scan.open()?
+    defer db.close()
+    let now = t3.core.now_ms()
+    if fresh(t3.usage_scan.store(db, "cursor", id)?, now, retained) { return }
+    let span_key = "usage.cursor-span:$id"
+    let span = FAR
+    if t3.memory.Memory.get(span_key) is .Some(b) { span = std.num.parse_f64(std.text.from_utf8_lossy(b.view_of())) catch { _ => FAR } }
+    let widening = true
+    let widened = false
+    let checked = false
+    while !t3.jobs.Jobs.stopped() {
+        let s = t3.usage_scan.store(db, "cursor", id)?
+        let base: Option<Kept> = if s is .Some(x) { .Some(kept(x)) } else { .None }
+        let (from, to) = range(base, retained, now.to_f64(), span)
+        let r = read(id, key, from, to)
+        if !checked && base is .Some(b) && r.account.len > 0 && r.account != b.account {
+            // The key belongs to another account now.
+            t3.usage_scan.drop_store(db, "cursor", id)?
+            t3.usage_scan.changed(db)?
+            checked = true
+            continue
+        }
+        checked = true
+        if r.error.len > 0 {
+            span = std.num.max(60_000.0, ((to - from) / 2.0).floor())
+            t3.memory.Memory.put(span_key, std.bytes.of_str("$span").view_of())
+            if widened { widened = false; widening = false; continue }
+            fail_with(id, now, r.error)
+            return
+        }
+        let k = merge(db, id, s, base, r, from, to, now, retained)?
+        let _ = t3.memory.Memory.remove("usage.cursor-failed:$id")
+        if k.since <= retained && k.until >= now.to_f64() { break }
+        widened = widening && span < FAR
+        if widened { span *= 2.0; t3.memory.Memory.put(span_key, std.bytes.of_str("$span").view_of()) }
+    }
+    let _ = t3.memory.Memory.remove(span_key)
+}
+/// The part to ask for next.
+priv fn range(base: Option<Kept>, retained: f64, now: f64, span: f64) -> (f64, f64) {
+    let k = base ?? return (std.num.max(retained, now - span), now)
+    if k.until - AGAIN < retained { return (std.num.max(retained, now - span), now) }
+    if k.until < now || k.since <= retained {
+        let from = k.until - std.num.min(AGAIN, span / 2.0)
+        return (from, std.num.min(now, from + span))
+    }
+    (std.num.max(retained, k.since - span), k.since)
+}
+/// Puts a part in the place of what was kept of it. Equal requests are told apart by their order, so it goes in whole.
+priv fn merge(db: t3.sqlite.Db, id: str, s: Option<t3.usage_scan.Store>, base0: Option<Kept>, r: Got, from: f64, to: f64, now: i64, retained: f64) -> Kept needs { t3.World } fails { t3.sqlite.SqlError } {
+    // What does not touch the new part leaves a gap, so it goes.
+    let base: Option<Kept> = if base0 is .Some(k) { if from > k.until || to < k.since { .None } else { .Some(k.clone()) } } else { .None }
+    let before: Vec<t3.usage_records.Rec> = if base is .Some(_) { if s is .Some(x) { t3.usage_records.unpack(std.bytes.of_str(x.data)) } else { [] } } else { [] }
+    let older = if base is .Some(k) { to <= k.since } else { false }
+    let same = Set.new<str>()
+    let rest: Vec<t3.usage_records.Rec> = []
+    let pruned = false
+    for x in before { if x.at >= from && x.at <= to { let _ = same.insert(x.key.clone()) } else if x.at < retained { pruned = true } else { rest.push(x.clone()) } }
+    let changed = base is .None || pruned || same.len() != r.all.len()
+    if base is .Some(k) { if k.since > retained { changed = true } }
+    for x in r.all { if !same.contains(x.key) { changed = true; break } }
+    let out = Kept { account: r.account.clone(), fetched: now, since: std.num.max(retained, from), until: to }
+    if base is .Some(k) { out.since = std.num.max(retained, std.num.min(k.since, from)); if older { out.until = k.until } }
+    let data = if s is .Some(x) { x.data.clone() } else { "" }
+    if changed {
+        let all: Vec<t3.usage_records.Rec> = []
+        for part in if older { [r.all.clone(), rest] } else { [rest, r.all.clone()] } { for x in part { all.push(x.clone()) } }
+        data = t3.usage_records.pack(all)
+    }
+    t3.usage_scan.put_store(db, "cursor", id, t3.usage_scan.Store { stamp: out.account.clone(), since: out.since, note: "${out.until} $now", data })?
+    if changed { t3.usage_scan.changed(db)? }
+    out
+}
+
+/// An account's requests; `account` is known also when they could not be read.
+priv struct Got { account: str = "", all: Vec<t3.usage_records.Rec> = [], error: str = "" }
+priv struct Session { token: str, account: str, teams: Vec<f64>, user: f64 }
+priv struct Page { events: Vec<std.json.Value>, count: Option<f64> }
+
+priv fn post(url: str, token: str, body: str) -> Option<t3.web.Answer> needs { t3.World } {
+    t3.web.ask(.Post, url, [("Authorization", "Bearer $token"), ("Content-Type", "application/json"), ("connect-protocol-version", "1")], body, 10, 64_000_000)
+}
+priv fn good(a: t3.web.Answer) -> Option<std.json.Value> {
+    if a.status < 200 || a.status >= 300 { return .None }
+    let v = std.json.Value.parse_bytes(a.body.view_of()) catch { _ => return .None }
+    if !v.is_object() { return .None }
+    for k in ["error", "message", "code"] { if t3.dom.has(v, k) { return .None } }
+    .Some(v)
+}
+priv fn whole(x: f64) -> bool { x == x.trunc() && x > 0.0 && x <= 9007199254740991.0 }
+/// The account behind a key and its teams, asked for once in five minutes.
+priv fn session(id: str, key: str) -> Option<Session> needs { t3.World } {
+    let slot = "usage.cursor-session:$id"
+    let now = t3.core.now_ms().to_f64()
+    if t3.memory.Memory.get(slot) is .Some(b) {
+        let v = t3.dom.parse(std.text.from_utf8_lossy(b.view_of()))
+        if (t3.dom.num(v, "until") ?? 0.0) > now {
+            let teams: Vec<f64> = []
+            for t in t3.dom.items(v, "teams") { teams.push(t.as_f64() ?? 0.0) }
+            return .Some(Session { token: t3.dom.text(v, "token"), account: t3.dom.text(v, "account"), teams, user: t3.dom.num(v, "user") ?? 0.0 })
+        }
+    }
+    let a = post("$API/auth/exchange_user_api_key", key, "{}")?
+    if a.status < 200 || a.status >= 300 { return .None }
+    let token = t3.dom.text(t3.dom.parse(std.text.from_utf8_lossy(a.body.view_of())), "accessToken")
+    let parts = std.text.split(token, ".")
+    if parts.len() < 2 { return .None }
+    let raw: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad)
+    let claims = t3.dom.parse(std.text.from_utf8_lossy(raw?))
+    let subject = t3.dom.text(claims, "sub")
+    if subject.len == 0 { return .None }
+    let said = std.tasks.par_map_dynamic(["GetTeams", "GetMe"], 1) { m => let r: Option<std.json.Value> = if post("$API/aiserver.v1.DashboardService/$m", token, "{}") is .Some(x) { good(x) } else { .None }; r }
+    let mine = said[0].clone()?
+    let user = t3.dom.num(said[1].clone()?, "userId")?
+    if !whole(user) || (t3.dom.has(mine, "teams") && !t3.dom.get(mine, "teams").is_array()) { return .None }
+    let teams: Vec<f64> = []
+    for t in t3.dom.items(mine, "teams") { let n = t3.dom.num(t, "id")?; if !whole(n) { return .None }; if !teams.contains(n) { teams.push(n) } }
+    let ttl: f64 = 300_000.0
+    if t3.dom.num(claims, "exp") is .Some(end) { ttl = std.num.max(0.0, std.num.min(ttl, end * 1000.0 - t3.core.now_ms().to_f64() - 30_000.0)) }
+    let list: Vec<std.json.Value> = []
+    for t in teams { list.push(t3.dom.of_num(t)) }
+    let account = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(subject)))
+    t3.memory.Memory.put(slot, t3.dom.bytes(t3.dom.of([("token", .Some(t3.dom.of_str(token))), ("account", .Some(t3.dom.of_str(account))), ("teams", .Some(t3.dom.of_list(list))), ("user", .Some(t3.dom.of_num(user))), ("until", .Some(t3.dom.of_num(t3.core.now_ms().to_f64() + ttl)))])).view_of())
+    .Some(Session { token, account, teams, user })
+}
+
+priv fn read(id: str, key: str, from: f64, to: f64) -> Got needs { t3.World } {
+    let end = t3.core.now_ms() + 60_000
+    let s = session(id, key) ?? return Got { error: FAILED }
+    let out = Got { account: s.account.clone() }
+    // Without a team it is the personal history.
+    let scopes: Vec<f64> = [0.0]
+    for t in s.teams { scopes.push(t) }
+    let got = std.tasks.par_map_dynamic(scopes, 1) { team => events_of(s, team, from, to, end) }
+    for g in got { if g is .Err(e) { if e.len == 0 { return Got { account: s.account.clone(), error: FAILED } }; out.error = e.clone() } }
+    if out.error.len > 0 { let _ = t3.memory.Memory.remove("usage.cursor-session:$id"); return out }
+    for g in got { if g is .Ok(all) { for r in all { out.all.push(r.clone()) } } }
+    out
+}
+
+/// One page of requests. Fails with what to tell the user, "" for the usual words.
+priv fn page(s: Session, team: f64, n: u64, from: f64, to: f64) -> Result<Page, str> needs { t3.World } {
+    let of = if team > 0.0 { ",\"teamId\":${t3.tasks_template.float(team)},\"userId\":${t3.tasks_template.float(s.user)}" } else { "" }
+    let a = post("$API/aiserver.v1.DashboardService/GetFilteredUsageEvents", s.token, "{\"page\":$n,\"pageSize\":$PAGE,\"startDate\":\"${from.floor().to_i64()}\",\"endDate\":\"${to.ceil().to_i64()}\"$of}") ?? return .Err("")
+    if a.status == 401 || a.status == 403 { return .Err(SIGN_IN) }
+    let v = good(a) ?? return .Err("")
+    let names = t3.dom.keys(v)
+    if names.len() == 0 { return .Ok(Page { events: [], count: .Some(0.0) }) }
+    let count: Option<f64> = .None
+    if v.get_view("totalUsageEventsCount") is .Some(x) { let c = x.as_f64() ?? return .Err(""); if !(whole(c) || c == 0.0) { return .Err("") }; count = .Some(c) }
+    let list = t3.dom.get(v, "usageEventsDisplay")
+    if !list.is_array() && !(names.len() == 1 && count is .Some(_)) { return .Err("") }
+    let events = t3.dom.list(list)
+    if events.len() > PAGE { .Err("") } else { .Ok(Page { events, count }) }
+}
+
+priv struct Turn { start: u64, end: u64, twice: u64 }
+/// Every request of a scope. Pages can overlap when requests are made meanwhile; the total says how many copies there are.
+priv fn events_of(s: Session, team: f64, from: f64, to: f64, end: i64) -> Result<Vec<t3.usage_records.Rec>, str> needs { t3.World } {
+    let all: Vec<Option<t3.usage_records.Rec>> = []
+    let pages: Vec<Turn> = []
+    let total: Option<f64> = .None
+    let last: Vec<std.json.Value> = []
+    let n: u64 = 1
+    let more = true
+    while more {
+        if t3.core.now_ms() > end || t3.jobs.Jobs.stopped() { return .Err("") }
+        let known = ((total ?? 0.0) / PAGE.to_f64()).ceil().to_u64()
+        if n > (if total is .None { 1000 } else { known * 2 + 1 }) { return .Err("") }
+        // A page takes about a second, so those that must be there are asked for together.
+        let next: Vec<u64> = [n]
+        while next.len() < 6 && n + next.len() <= known { next.push(n + next.len()) }
+        let answers = std.tasks.par_map_dynamic(next, 1) { k => page(s, team, k, from, to) }
+        for got in answers {
+            let p = match got { .Ok(p) => p.clone(), .Err(e) => return .Err(e.clone()) }
+            if p.count is .Some(c) { if total is .Some(t) { if t != c { return .Err("") } }; total = .Some(c) }
+            let start = all.len()
+            let twice = if p.events.len() > 0 && last.len() > 0 { overlap(last, p.events) } else { 0 }
+            for e in p.events { all.push(request(e, s, team, from, to) ?? return .Err("")) }
+            pages.push(Turn { start, end: all.len(), twice })
+            n += 1
+            last = p.events.clone()
+            if p.events.len() < PAGE { more = false; break }
+        }
+    }
+    let extra: u64 = 0
+    if total is .Some(t) { if all.len().to_f64() < t { return .Err("") }; extra = all.len() - t.to_u64() }
+    let out: Vec<t3.usage_records.Rec> = []
+    let times = Map.new<str, u64>()
+    for p in pages {
+        let drop = std.num.min(extra, p.twice)
+        extra -= drop
+        for i in p.start + drop..p.end {
+            if all[i] is .Some(r0) {
+                let r = r0.clone()
+                let k = times.lookup(r.key) ?? 0
+                let _ = times.insert(r.key.clone(), k + 1)
+                r.key = "cursor-account:${s.account}:${r.key}:$k"
+                out.push(r)
+            }
+        }
+    }
+    if extra > 0 { .Err("") } else { .Ok(out) }
+}
+/// `None` when it makes no sense, `Some(None)` when it used no tokens or is not of this window.
+priv fn request(e: std.json.Value, s: Session, team: f64, from: f64, to: f64) -> Option<Option<t3.usage_records.Rec>> {
+    let u = t3.dom.get(e, "tokenUsage")
+    if u.is_null() { return .Some(.None) }
+    for k in ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "totalCents"] { if u.get_view(k) is .Some(x) { let n = x.as_f64()?; if !(n >= 0.0 && n < 1.0e308) { return .None } } }
+    let at: Option<f64> = .None
+    if e.get_view("timestamp") is .Some(x) { if x.is_str() { at = try std.num.parse_f64((x.as_str() ?? "").trim()) } else { at = x.as_f64() } }
+    let when = at?
+    if !(when > -1.0e308 && when < 1.0e308) { return .None }
+    let model = t3.dom.text(e, "model")
+    if model.len == 0 { return .None }
+    if when < from || when > to { return .Some(.None) }
+    let t = t3.usage_records.Totals { input: t3.usage_records.count(u, "inputTokens"), cached: t3.usage_records.count(u, "cacheReadTokens"), written: t3.usage_records.count(u, "cacheWriteTokens"), output: t3.usage_records.count(u, "outputTokens") }
+    let cost: Option<f64> = if t3.dom.num(u, "totalCents") is .Some(c) { .Some(c / 100.0) } else { .None }
+    let session = t3.dom.text(e, "conversationId")
+    let r = t3.usage_records.Rec { at: when, model: model.clone(), rate: rate(model), session, t, cost }
+    r.key = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str("$team ${t3.usage_records.identity(r)}")), .UrlNoPad)
+    .Some(.Some(r))
+}
+/// How many requests at the start of a page also end the one before.
+priv fn overlap(before: Vec<std.json.Value>, page: Vec<std.json.Value>) -> u64 {
+    let first = t3.dom.get(page[0], "timestamp").encode()
+    let maybe = false
+    for e in before { if t3.dom.get(e, "timestamp").encode() == first { maybe = true; break } }
+    if !maybe { return 0 }
+    let all: Vec<str> = []
+    for e in page { all.push(plain(e)) }
+    all.push("")
+    for e in before { all.push(plain(e)) }
+    let same: Vec<u64> = [0]
+    for i in 1..all.len() {
+        let n = same[i - 1]
+        while n > 0 && all[i] != all[n] { n = same[n - 1] }
+        if all[i] == all[n] { n += 1 }
+        same.push(n)
+    }
+    same[same.len() - 1]
+}
+/// The same text for the same value, whatever the order of its fields.
+priv fn plain(v: std.json.Value) -> str {
+    let out = ""
+    if v.is_object() {
+        let names = t3.dom.keys(v)
+        names.sort_by { a, b => a.cmp(b) }
+        for k in names { out = "$out,${t3.q(k)}:${plain(t3.dom.get(v, k))}" }
+        return "{$out}"
+    }
+    if v.is_array() { for x in t3.dom.list(v) { out = "$out,${plain(x)}" }; return "[$out]" }
+    v.encode()
+}
+
+test "a Cursor request needs a time that is a number" {
+    let s = Session { token: "", account: "a", teams: [], user: 0.0 }
+    for (at, kind) in [("nan", "bad"), ("inf", "bad"), ("5", "in"), ("500", "out")] {
+        let got = match request(t3.dom.parse("{\"timestamp\":\"$at\",\"model\":\"m\",\"tokenUsage\":{\"inputTokens\":1}}"), s, 0.0, 0.0, 100.0) { .None => "bad", .Some(.None) => "out", .Some(.Some(_)) => "in" }
+        assert got == kind
+    }
+}
+test "a Cursor model leads to its public name" {
+    assert rate("claude-opus-4-8-thinking-high-fast") == "claude-opus-4-8" && rate("cursor-grok-4-high") == "xai/grok-4" && rate("gpt-5.4-mini") == "gpt-5.4-mini"
+}

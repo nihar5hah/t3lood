@@ -1,0 +1,305 @@
+/// Hosted speech services: OpenAI, xAI, OpenRouter and ElevenLabs. Dictation goes out as one WAV file;
+/// read-aloud text comes back as sound, a piece at a time. A failure carries only the reason clients show.
+namespace t3.voice_cloud
+
+pub struct Failed { reason: str }
+
+pub const PROVIDERS: [str; 4] = ["openai", "xai", "openrouter", "elevenlabs"]
+priv const LANGUAGES: str = " ar bg ca cs da de el en es fa fi fr hi hr hu id it ja ko mk ms nl pl pt ro ru sk sv th tr uk ur vi zh "
+priv const DEFAULT_SPEECH: str = "qwen/qwen-audio-3.0-tts-flash"
+/// What is read aloud goes out in pieces this long, which every service takes.
+pub const PIECE: u64 = 1000
+pub const MOST_SOUND: u64 = 32 << 20
+const TTL: i64 = 600_000
+
+pub fn is_provider(name: str) -> bool { PROVIDERS.any({ p => p == name }) }
+
+/// The saved key or the reference to one; null when there is none.
+pub fn credential(provider: str) -> std.json.Value needs { t3.World } {
+    let v = t3.dom.path(t3.settings.now(), "cloudSpeechCredentials.$provider")
+    if v.as_str() is .Some("") { .Null } else { v }
+}
+
+pub fn is_key(s: str) -> bool {
+    if s.len == 0 || s.len > 4096 { return false }
+    for i in 0..s.len { if s.byte(i) < '!' || s.byte(i) > '~' { return false } }
+    let at = s.find("://") ?? return true
+    !(std.text.is_ascii_alpha(s.byte(0)) && t3.schemas.all(s[0..t3.cut.at(s, at)], { c => std.text.is_ascii_alnum(c) || c == '+' || c == '.' || c == '-' }))
+}
+
+/// The key itself, read from its vault anew when it is a reference.
+priv fn key_of(source: std.json.Value) -> str needs { t3.World } fails { Failed } {
+    if source is .Null { fail Failed { reason: "missing-key" } }
+    let key = source.as_str() ?? (t3.checks.secret(source, true) ?? "")
+    if !is_key(key) { fail Failed { reason: "unreadable-key" } }
+    key
+}
+
+/// An exact `author/model`; OpenRouter's own shortcuts are not models.
+pub fn is_model(id: str) -> bool {
+    if id.len < 3 || id.len > 160 || std.text.ascii_lower_str(id).starts_with("openrouter/") { return false }
+    let cut = id.find("/") ?? return false
+    let author = id[0..t3.cut.at(id, cut)].clone()
+    let name = id[t3.cut.at(id, cut + 1)..id.len].clone()
+    author.len > 0 && name.len > 0 && std.text.is_ascii_alnum(author.byte(0)) && std.text.is_ascii_alnum(name.byte(0))
+        && t3.schemas.all(author, { c => std.text.is_ascii_alnum(c) || c == '.' || c == '-' }) && t3.schemas.all(name, { c => std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == '_' })
+}
+
+priv fn authorization(provider: str, key: str) -> (str, str) { if provider == "elevenlabs" { ("xi-api-key", key.clone()) } else { ("authorization", "Bearer $key") } }
+
+/// A request with the address it really goes to; see `t3.web.route`.
+pub fn request(method: http.Method, url: str, headers: Vec<(str, str)>, body: http.ClientBody, timeout: http.ClientTimeout) -> Option<http.ClientRequest> needs { t3.World } {
+    let (to, host) = t3.web.route(url)
+    let q = http.ClientRequest.new(method, to)
+    q.timeout = timeout
+    // Sound and models are read bit by bit; `ask` keeps a whole answer and says how much.
+    q.max_response_bytes = 1 << 40
+    q.body = body.clone()
+    let _ = try q.headers.set("user-agent", "t3code")
+    if host.len > 0 { let _ = try q.headers.set("x-lab-host", host) }
+    for (name, value) in headers { if (try q.headers.set(name, value)) is .Err(_) { return .None } }
+    .Some(q)
+}
+
+pub fn ask(method: http.Method, url: str, headers: Vec<(str, str)>, body: http.ClientBody, seconds: u64, most: u64) -> Option<http.ClientResponse> needs { t3.World } {
+    let q = request(method, url, headers, body, http.ClientTimeout { headers_ms: seconds * 1000, idle_ms: seconds * 1000, total_ms: seconds * 1000 }) ?? return .None
+    q.max_response_bytes = most
+    let r = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { try http.Client.execute(q) }
+    match move r { .Ok(a) => .Some(move a), .Err(_) => .None }
+}
+
+/// The JSON of a 200 answer that fits `shape`.
+priv fn read(url: str, headers: Vec<(str, str)>, shape: str, most: u64) -> Result<std.json.Value, Failed> needs { t3.World } {
+    let a = ask(.Get, url, headers, .Empty, 10, most) ?? return .Err(Failed { reason: "unavailable" })
+    if a.status != 200 { return .Err(Failed { reason: refusal(a.status) }) }
+    let v = t3.dom.parse(std.text.from_utf8_lossy(a.body))
+    let good: Option<std.json.Value> = try t3.shape.decode(shape, v)
+    match good { .Some(x) => .Ok(x), .None => .Err(Failed { reason: "unavailable" }) }
+}
+
+pub fn refusal(status: u16) -> str { if status == 401 || status == 403 { "rejected-key" } else if status == 429 { "rate-limit" } else { "unavailable" } }
+
+/// Reads a public list at most once in ten minutes.
+priv fn kept(name: str) -> Option<std.json.Value> needs { t3.World } {
+    let v = t3.dom.parse(std.text.from_utf8_lossy((t3.memory.Memory.get("voice:list:$name") ?? return .None).view_of()))
+    if (t3.dom.get(v, "at").as_i64() ?? 0) + TTL > t3.core.now_ms() { .Some(t3.dom.get(v, "list")) } else { .None }
+}
+priv fn keep(name: str, list: std.json.Value) needs { t3.World } { t3.memory.Memory.put("voice:list:$name", std.bytes.of_str("{\"at\":${t3.core.now_ms()},\"list\":${list.encode()}}")) }
+
+/// OpenRouter's transcription models that keep no data, as `[{id,name}]`.
+pub fn models() -> std.json.Value needs { t3.World } fails { Failed } {
+    if kept("transcription") is .Some(v) { return v }
+    let a = ask(.Get, "https://openrouter.ai/api/v1/models?output_modalities=transcription&zdr=true", [], .Empty, 10, 64 << 20) ?? fail Failed { reason: "unavailable" }
+    let v: Option<std.json.Value> = try t3.shape.decode("(data:[(id:s,name?:s)])", t3.dom.parse(std.text.from_utf8_lossy(a.body)))
+    if a.status < 200 || a.status >= 300 { fail Failed { reason: "unavailable" } }
+    let out: Vec<std.json.Value> = []
+    for m in t3.dom.items(v ?? fail Failed { reason: "unavailable" }, "data") {
+        let id = t3.dom.text(m, "id")
+        let name = t3.voice_text.trim(t3.dom.text(m, "name"))
+        if is_model(id) { out.push(t3.dom.of([("id", .Some(t3.dom.of_str(id))), ("name", .Some(t3.dom.of_str(if name.len > 0 { name } else { id })))])) }
+    }
+    let list = t3.dom.of_list(out)
+    keep("transcription", list)
+    list
+}
+
+/// The speech models and voices of a service, as its catalog's `models`.
+priv fn voices(provider: str) -> std.json.Value needs { t3.World } fails { Failed } {
+    let out: Vec<std.json.Value> = []
+    if provider == "openrouter" {
+        if kept("speech") is .Some(v) { return v }
+        let v = read("https://openrouter.ai/api/v1/models?output_modalities=speech", [], "(data:[(id:s,name?:s,supported_voices?:null|[s])])", 1 << 20) catch { Failed { .. } => fail Failed { reason: "unavailable" } }
+        for m in t3.dom.items(v, "data") { out.push(model(t3.dom.text(m, "id"), t3.dom.text(m, "name"), t3.dom.items(m, "supported_voices"))) }
+        let list = t3.dom.of_list(out)
+        keep("speech", list)
+        return list
+    }
+    let source = credential(provider)
+    let headers: Vec<(str, str)> = [authorization(provider, key_of(source)?)]
+    if !t3.shape.same(source, credential(provider)) { fail Failed { reason: "key-changed" } }
+    if provider == "xai" {
+        let v = read("https://api.x.ai/v1/tts/voices", headers, "(voices:[(voice_id:s)])", 1 << 20) catch { Failed { .. } => fail Failed { reason: "unavailable" } }
+        let ids: Vec<std.json.Value> = []
+        for x in t3.dom.items(v, "voices") { ids.push(t3.dom.get(x, "voice_id")) }
+        out.push(model("grok-tts", "Grok TTS", ids))
+        return t3.dom.of_list(out)
+    }
+    // Library voices list every verified language, so a hundred of them can pass 1 MiB.
+    let v = read("https://api.elevenlabs.io/v1/models", headers, "[(model_id:s,name?:s,can_do_text_to_speech?:bool)]", 4 << 20)?
+    let known = read("https://api.elevenlabs.io/v2/voices?page_size=100", headers, "(voices:[(voice_id:s,name:s)])", 4 << 20)?
+    let ids: Vec<std.json.Value> = []
+    let names = std.json.object().finish()
+    for x in t3.dom.items(known, "voices") {
+        ids.push(t3.dom.get(x, "voice_id"))
+        t3.dom.set(mut names, t3.dom.text(x, "voice_id"), t3.dom.get(x, "name"))
+    }
+    for m in t3.dom.list(v) {
+        if t3.dom.get(m, "can_do_text_to_speech").as_bool() is .Some(false) { continue }
+        let x = model(t3.dom.text(m, "model_id"), t3.dom.text(m, "name"), ids)
+        t3.dom.set(mut x, "voiceNames", names)
+        out.push(x)
+    }
+    t3.dom.of_list(out)
+}
+
+priv fn model(id: str, name: str, voices: Vec<std.json.Value>) -> std.json.Value {
+    t3.dom.of([("id", .Some(t3.dom.of_str(id))), ("name", .Some(t3.dom.of_str(if name.len > 0 { name } else { id }))), ("voices", .Some(t3.dom.of_list(voices)))])
+}
+
+/// What clients choose from. A service that cannot be read has no models and says why.
+pub fn catalog(provider: str) -> std.json.Value needs { t3.World } {
+    let why = ""
+    let list = voices(provider) catch { Failed { reason } => { why = reason; t3.dom.of_list([]) } }
+    let first = match provider { "xai" => "grok-tts", "elevenlabs" => "eleven_multilingual_v2", _ => "" }
+    if provider == "openrouter" && why.len == 0 {
+        for m in t3.dom.list(list) { if first.len == 0 { first = t3.dom.text(m, "id") } }
+        for m in t3.dom.list(list) { if t3.dom.text(m, "id") == DEFAULT_SPEECH { first = DEFAULT_SPEECH } }
+    }
+    t3.dom.of([
+        ("defaultModel", .Some(t3.dom.of_str(first))), ("apiKeyProvider", .Some(t3.dom.of_str(provider))),
+        ("supportsModelSelection", .Some(t3.dom.of_bool(true))), ("supportsVoiceSelection", .Some(t3.dom.of_bool(true))),
+        ("speedAppliedByProvider", .Some(t3.dom.of_bool(provider == "xai"))),
+        ("wordTimings", if provider == "elevenlabs" { .Some(t3.dom.of_str("provider")) } else { .None }),
+        ("error", if why.len > 0 { .Some(t3.dom.of_str(complaint(provider, why))) } else { .None }), ("models", .Some(list)),
+    ])
+}
+
+pub fn label(provider: str) -> str { match provider { "xai" => "Grok TTS", "openrouter" => "OpenRouter", "elevenlabs" => "ElevenLabs", "local" => "Local model", _ => "OpenAI" } }
+
+/// What a failed read-aloud says.
+pub fn complaint(provider: str, reason: str) -> str {
+    let name = label(provider)
+    match reason {
+        "missing-key" => "Add your $name API key in Settings → Voice."
+        "unreadable-key" => "Unlock the API key vault on the selected environment. No text was sent to $name."
+        "key-changed" => "The $name API key changed. Start reading again."
+        "rejected-key" => "$name rejected the API key. Check its permissions and billing."
+        "rate-limit" => "$name reached a usage limit. Try again later."
+        "model-unavailable" => "Choose an available $name speech model in Settings → Voice."
+        "missing-model" => "Download a local speech model in Settings → Voice."
+        _ => "$name could not generate speech. Try again later."
+    }
+}
+
+/// The request for one piece of text, signed. The key is read last, so it is never older than it must be.
+pub fn speech(provider: str, text: str, asked: std.json.Value) -> http.ClientRequest needs { t3.World } fails { Failed } {
+    let source = credential(provider)
+    let (wanted, voice) = (t3.dom.text(asked, "model"), t3.dom.text(asked, "voice"))
+    let (url, body) = match provider {
+        "xai" => ("https://api.x.ai/v1/tts", "{\"text\":${std.json.encode(text)},\"voice_id\":${std.json.encode(if voice.len > 0 { voice } else { "eve" })},\"language\":${t3.dom.get(asked, "language").encode()},\"speed\":${t3.dom.of_num(t3.dom.num(asked, "speed") ?? 1.0).encode()},\"output_format\":{\"codec\":\"pcm\",\"sample_rate\":24000}}")
+        "openrouter" => {
+            if wanted.len == 0 { fail Failed { reason: "model-unavailable" } }
+            if voice.len == 0 { for m in t3.dom.list(voices(provider)?) { if t3.dom.text(m, "id") == wanted && voice.len == 0 { for v in t3.dom.items(m, "voices") { voice = v.as_str() ?? ""; break } } } }
+            ("https://openrouter.ai/api/v1/audio/speech", "{\"input\":${std.json.encode(text)},\"model\":${std.json.encode(wanted)}${if voice.len > 0 { ",\"voice\":${std.json.encode(voice)}" } else { "" }},\"response_format\":\"pcm\"}")
+        }
+        _ => (
+            "https://api.elevenlabs.io/v1/text-to-speech/${component(if voice.len > 0 { voice } else { "JBFqnCBsd6RMkjVDRZzb" })}/stream/with-timestamps?output_format=mp3_44100_64",
+            "{\"text\":${std.json.encode(text)},\"model_id\":${std.json.encode(if wanted.len > 0 { wanted } else { "eleven_multilingual_v2" })}}",
+        )
+    }
+    let headers: Vec<(str, str)> = [authorization(provider, key_of(source)?), ("content-type", "application/json")]
+    if !t3.shape.same(source, credential(provider)) { fail Failed { reason: "key-changed" } }
+    // A body that stalls for half a minute has failed; the whole of it may take as long as it speaks.
+    request(.Post, url, headers, .Text { data: body }, http.ClientTimeout { headers_ms: 120_000, idle_ms: 30_000, total_ms: 0 }) ?? fail Failed { reason: "unavailable" }
+}
+
+/// `encodeURIComponent`.
+priv fn component(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len {
+        let c = s.byte(i)
+        if std.text.is_ascii_alnum(c) || "-_.!~*'()".contains(s[t3.cut.from(s, i, i + (if c < 128 { 1u64 } else { 0u64 }))..t3.cut.at(s, i + (if c < 128 { 1u64 } else { 0u64 }))]) && c < 128 { out.push_byte(c) } else { out.push_byte('%'); out.push_hex(c.to_u64(), 2, .Upper) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The rate and channels of a raw answer; `None` when it is encoded sound, which plays as it is.
+pub fn raw_format(provider: str, content_type: str) -> Option<(f64, f64)> {
+    if provider == "xai" { return .Some((24_000.0, 1.0)) }
+    let t = std.text.ascii_lower_str(content_type)
+    if provider != "openrouter" { return .None }
+    let rest = if t.starts_with("audio/pcm") || t.starts_with("audio/l16") { t[t3.cut.at(t, 9)..t.len].clone() } else { return .None }
+    if rest.len > 0 && (std.text.is_ascii_alnum(rest.byte(0)) || rest.byte(0) == '_') { return .None }
+    .Some((parameter(t, "rate", 24_000.0), parameter(t, "channels", 1.0)))
+}
+
+priv fn parameter(t: str, name: str, or: f64) -> f64 {
+    for p in std.text.split(t, ";") {
+        let eq = p.find("=") ?? continue
+        if t3.voice_text.trim(p[0..t3.cut.at(p, eq)]) == name && p.len != t.len { return std.num.parse_f64(t3.voice_text.trim(p[t3.cut.at(p, eq + 1)..p.len])) ?? 0.0 }
+    }
+    or
+}
+
+pub fn language_of(options: std.json.Value) -> str { let l = t3.dom.text(options, "speechLanguage"); if l != "auto" && LANGUAGES.contains(" $l ") { l } else { "auto" } }
+
+/// The text of 16-bit 16 kHz samples.
+pub fn transcribe(provider: str, sound: [u8], wide: bool, options: std.json.Value, wanted: str) -> str needs { t3.World } fails { Failed } {
+    let source = credential(provider)
+    if source is .Null { fail Failed { reason: "missing-key" } }
+    if provider == "openrouter" && !is_model(wanted) { fail Failed { reason: "model-unavailable" } }
+    if if wide { !t3.voice_audio.is_float(sound) } else { sound.len == 0 || sound.len % 2 != 0 } { fail Failed { reason: "invalid_audio" } }
+    let language = language_of(options)
+    if provider == "openrouter" && !t3.dom.list(models()?).any({ m => t3.dom.text(m, "id") == wanted }) { fail Failed { reason: "model-unavailable" } }
+    let key = key_of(source)?
+    let file = if wide { t3.voice_audio.wav(t3.voice_audio.narrow(sound)) } else { t3.voice_audio.wav(sound) }
+    let words = t3.voice_text.terms(t3.dom.get(options, "speechCustomWords"))
+    let headers: Vec<(str, str)> = [authorization(provider, key)]
+    let body: http.ClientBody = if provider == "openrouter" {
+        headers.push(("content-type", "application/json"))
+        .Text { data: "{\"model\":${std.json.encode(wanted)},\"input_audio\":{\"data\":\"${std.enc.base64_str(file, .Standard)}\",\"format\":\"wav\"}${if language != "auto" { ",\"language\":${std.json.encode(language)}" } else { "" }},\"provider\":{\"zdr\":true}}" }
+    } else {
+        let mark = "----t3code-${t3.core.uuid()}"
+        headers.push(("content-type", "multipart/form-data; boundary=$mark"))
+        .Bytes { data: form(mark, fields(provider, options, language, words), file) }
+    }
+    let now = credential(provider)
+    if !t3.shape.same(source, now) { fail Failed { reason: if now is .Null { "missing-key" } else { "key-changed" } } }
+    let url = match provider { "openai" => "https://api.openai.com/v1/audio/transcriptions", "xai" => "https://api.x.ai/v1/stt", "openrouter" => "https://openrouter.ai/api/v1/audio/transcriptions", _ => "https://api.elevenlabs.io/v1/speech-to-text" }
+    let a = ask(.Post, url, headers, body, 120, 64 << 20) ?? fail Failed { reason: "unavailable" }
+    if a.status < 200 || a.status >= 300 {
+        fail Failed { reason: match a.status { 429 => "rate-limit", 401 | 402 | 403 => "rejected-key", 404 => if provider == "openrouter" { "model-unavailable" } else { "unavailable" }, _ => "unavailable" } }
+    }
+    let text = t3.dom.opt(t3.dom.parse(std.text.from_utf8_lossy(a.body)), "text") ?? fail Failed { reason: "unavailable" }
+    let out = t3.voice_text.aliases(text, words)
+    if t3.dom.flag(options, "speechRemoveFillerWords") { out = t3.voice_text.without_fillers(out, language, t3.dom.text(options, "speechCorrectionWord")) }
+    t3.voice_text.trim(out)
+}
+
+/// The form's fields before the file; xAI ignores those after it.
+priv fn fields(provider: str, options: std.json.Value, language: str, words: Vec<t3.voice_text.Term>) -> Vec<(str, str)> {
+    let spoken = language != "auto"
+    let out: Vec<(str, str)> = [(if provider == "elevenlabs" { "model_id" } else { "model" }, match provider { "openai" => "gpt-transcribe", "xai" => "grok-voice-transcribe-2.0", _ => "scribe_v3" })]
+    if spoken { out.push((match provider { "openai" => "languages[]", "xai" => "language", _ => "language_code" }, language.clone())) }
+    let hints: Vec<str> = []
+    for h in t3.dom.items(options, "speechHints") { hints.push(h.as_str() ?? "") }
+    for t in t3.voice_text.expected(hints, words, provider) { out.push((match provider { "openai" => "keywords[]", "xai" => "keyterm", _ => "keyterms" }, t.clone())) }
+    if provider == "xai" {
+        if spoken { out.push(("format", "true")) }
+        out.push(("filler_words", if !t3.dom.flag(options, "speechRemoveFillerWords") || t3.dom.text(options, "speechCorrectionWord").len > 0 { "true" } else { "false" }))
+        if !t3.dom.flag(options, "speechSilenceFiltering") { out.push(("vad_threshold", "0")) }
+    }
+    if provider == "elevenlabs" { out.push(("tag_audio_events", "false")) }
+    out
+}
+
+priv fn form(mark: str, fields: Vec<(str, str)>, file: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(file.len + 4096)
+    // A form sends its line breaks as CRLF.
+    for (name, value) in fields { b.push_str("--$mark\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n${value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")}\r\n") }
+    b.push_str("--$mark\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictation.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    b.push_bytes(file)
+    b.push_str("\r\n--$mark--\r\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Saves a key, the reference to one, or null for none.
+pub fn save(provider: str, key: std.json.Value) -> bool needs { t3.World } { (try t3.settings.update(key_patch(provider, key), .Null)) is .Ok(_) }
+
+pub fn key_patch(provider: str, key: std.json.Value) -> std.json.Value {
+    let inner = std.json.object().finish()
+    t3.dom.set(mut inner, provider, if key is .Null { t3.dom.of_str("") } else { key })
+    let out = std.json.object().finish()
+    t3.dom.set(mut out, "cloudSpeechCredentials", inner)
+    out
+}

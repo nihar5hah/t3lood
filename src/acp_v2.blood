@@ -1,0 +1,471 @@
+/// Protocol version 2 of ACP: what differs on the wire, and following the account an agent gives of its own work.
+///
+/// Such an agent answers a prompt at once and reports later that it is idle. It may go on by itself after a turn, and announces the sessions of its subagents.
+namespace t3.acp
+
+/// A session the agent works in below another.
+priv struct Kin {
+    session: str,
+    parent: str = "",
+    status: str = "running",
+    /// JSON, "" for none.
+    result: str = "",
+    /// The message that gave it work, and what it said.
+    task: str = "",
+    prompt: str = "",
+    title: Option<str> = .None,
+    /// Announced without a state, which only its traffic tells.
+    unset: bool = false,
+    /// Its subagent and the turn that owns it.
+    sub: i64 = -1,
+    turn: str = "",
+    pending: Vec<str> = [],
+}
+
+/// A terminal of the agent's own.
+priv struct Shell { key: str, command: str = "", out: str = "", rest: Vec<u8> = [], ended: str = "" }
+
+// ---- the wire
+
+priv fn offers(of: str, key: str) -> bool { let v = peek_raw(of, key); v.len > 0 && v != "null" }
+
+/// What version 2 calls its capabilities and sign-in methods, in the words of version 1.
+priv fn v2_hello(v: str) -> (str, Vec<str>) {
+    let session = peek_raw(peek_raw(v, "capabilities"), "session")
+    let prompt = peek_raw(session, "prompt")
+    let mcp = peek_raw(session, "mcp")
+    let some = is_object(session)
+    let methods: Vec<str> = []
+    for m in list_of(v, "authMethods") {
+        if !has(["agent", "env_var", "terminal"], peek(m, "type")) { continue }
+        methods.push(t3.wire.with(m, [("id", peek_raw(m, "methodId"))]))
+    }
+    (t3.wire.ob([
+        ("loadSession", "$some"),
+        ("promptCapabilities", t3.wire.ob([("image", "${offers(prompt, "image")}"), ("audio", "${offers(prompt, "audio")}"), ("embeddedContext", "${offers(prompt, "embeddedContext")}")])),
+        ("mcpCapabilities", t3.wire.ob([("stdio", "${offers(mcp, "stdio")}"), ("http", "${offers(mcp, "http")}"), ("acp", "${offers(mcp, "acp")}")])),
+        ("sessionCapabilities", if some { t3.wire.ob([("list", "{}"), ("resume", "{}"), ("close", "{}"), ("delete", if offers(session, "delete") { "{}" } else { "" }), ("fork", if offers(session, "fork") { "{}" } else { "" }), ("additionalDirectories", if offers(session, "additionalDirectories") { "{}" } else { "" })]) } else { "" }),
+    ]), methods)
+}
+
+/// A request of version 1 as version 2 has it.
+priv fn v2_call(method: str, params: str) -> (str, str) {
+    match method {
+        "authenticate" => return ("auth/login", params.clone())
+        "session/set_config_option" => return (method.clone(), if present(params, "type") { params.clone() } else { t3.wire.with(params, [("type", "\"id\"")]) })
+        "session/new" | "session/load" | "session/resume" | "session/fork" => {}
+        _ => return (method.clone(), params.clone())
+    }
+    let servers: Vec<str> = []
+    for m in list_of(params, "mcpServers") { servers.push(if present(m, "type") { m.clone() } else { t3.wire.with(m, [("type", "\"stdio\"")]) }) }
+    let loads = method == "session/load"
+    (if loads { "session/resume" } else { method.clone() }, t3.wire.with(params, [("mcpServers", t3.wire.list(servers)), ("replayFrom", if loads { "{\"type\":\"start\"}" } else { "" })]))
+}
+
+/// The options of a session, in a result or an update, under the names of version 1.
+priv fn v2_options(v: str) -> str {
+    if !is_array(peek_raw(v, "configOptions")) { return v.clone() }
+    let out: Vec<str> = []
+    for o in list_of(v, "configOptions") { if peek(o, "type") == "select" || peek(o, "type") == "boolean" { out.push(t3.wire.with(t3.wire.without(o, ["configId"]), [("id", peek_raw(o, "configId"))])) } }
+    t3.wire.with(v, [("configOptions", t3.wire.list(out))])
+}
+
+/// The tool call a permission of version 2 is about.
+priv fn v2_permission(rpc: str, p: str) -> str {
+    let about = peek_raw(p, "subject")
+    let runs = peek(about, "type") == "command"
+    let known = peek_raw(about, "toolCallId")
+    let id = if runs && is_string(known) { known } else { t3.wire.q(if is_string(rpc) { t3.wire.plain(rpc) ?? "" } else { "$$t3:jsonrpc:number:$rpc" }) }
+    let call = if peek(about, "type") == "tool_call" && present(about, "toolCall") { peek_raw(about, "toolCall") } else { t3.wire.ob([("toolCallId", id), ("title", peek_raw(p, "title")), ("kind", if runs { "\"execute\"" } else { "\"other\"" })]) }
+    t3.wire.with(p, [("toolCall", call)])
+}
+
+// ---- the agent's own terminals
+
+/// Adds base64 output to a terminal, holding back a character that is not whole yet.
+priv fn shell_adds(mut t: Shell, data: str) {
+    let more = std.enc.base64_decode_vec(data, .Standard) catch { std.Malformed { .. } => return }
+    let all = t.rest.clone()
+    for b in more { all.push(b) }
+    let v = all.view_of()
+    let end = v.len
+    for back in 1..4u64 {
+        if back > v.len { break }
+        let c = v[v.len - back]
+        if c >= 0xC0 { let want: u64 = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 }; if want > back { end = v.len - back }; break }
+        if c < 0x80 { break }
+    }
+    t.out.push(std.text.from_utf8_lossy(v[0..end]))
+    let rest: Vec<u8> = []
+    for b in v[end..v.len] { rest.push(b) }
+    t.rest = rest
+}
+
+priv const SHOWN_UNITS: u64 = 327_680
+
+/// `terminal_update` and `terminal_output_chunk`.
+priv fn shell_heard(mut s: Session, native: str, kind: str, u: str) needs { t3.World } {
+    let id = peek(u, "terminalId")
+    let key = "$native\0$id"
+    let at = s.shells.len()
+    for i in 0..s.shells.len() { if s.shells[i].key == key { at = i } }
+    let t = if at < s.shells.len() { s.shells[at].clone() } else { Shell { key: key.clone() } }
+    if kind == "terminal_output_chunk" { shell_adds(mut t, peek(u, "data")) } else {
+        if present(u, "command") { t.command = peek(u, "command") }
+        if present(u, "output") { t.out = ""; t.rest = []; let o = peek_raw(u, "output"); if o != "null" { shell_adds(mut t, peek(o, "data")) } }
+        if present(u, "exitStatus") { let e = peek_raw(u, "exitStatus"); t.ended = if e == "null" { "" } else { e } }
+    }
+    // The end is what is shown.
+    if t.out.len > 4 * SHOWN_UNITS { let from = t.out.len - 3 * SHOWN_UNITS; while from < t.out.len && (t.out.byte(from) & 0xC0) == 0x80 { from += 1 }; t.out = t.out[t3.cut.at(t.out, from)..t.out.len].clone() }
+    if at < s.shells.len() { s.shells[at] = t.clone() } else { s.shells.push(t.clone()) }
+    if t.ended.len > 0 && s.background.len > 0 { roster_changed(mut s, native) }
+    if !s.on || s.t.session != native { return }
+    let state = if t.ended.len == 0 { "inProgress" } else if int_of(t.ended, "exitCode") == .Some(0) { "completed" } else { "failed" }
+    let out = t3.wire.tail_units(t.out, SHOWN_UNITS)
+    let linked = false
+    for tool in s.t.tools.clone() {
+        let shows = false
+        for e in list_of(tool.data, "content") { if peek(e, "type") == "terminal" && peek(e, "terminalId") == id { shows = true } }
+        if !shows { continue }
+        linked = true
+        let next = with_output(tool, out)
+        if t.command.len > 0 { next.command = t.command.clone() }
+        emit_tool(mut s, next, "")
+    }
+    if linked { return }
+    let own = "acp-agent-terminal:$id"
+    let next = with_output(known_tool(s, own) ?? Tool { id: own.clone(), kind: "execute", title: if t.command.len > 0 { t.command.clone() } else { "Terminal" }, data: t3.wire.ob([("toolCallId", t3.wire.q(own))]) }, out)
+    next.status = state
+    if t.command.len > 0 { next.command = t.command.clone() }
+    emit_tool(mut s, next, "")
+}
+
+/// The work the agent lists that is still going on; a terminal is until it reports its end.
+priv fn listed_work(s: Session, native: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in array_of(s.background) {
+        let over_ = false
+        if peek(w, "type") == "terminal" { for t in s.shells { if t.key == "$native\0${peek(w, "terminalId")}" && t.ended.len > 0 { over_ = true } } }
+        if !over_ { out.push(w.clone()) }
+    }
+    out
+}
+
+/// The commands the agent left running, as a thread shows them.
+priv fn roster(s: Session, native: str) -> str {
+    let out: Vec<str> = []
+    for l in s.loose {
+        let t = tool_in(l) ?? continue
+        if l.how != "awaited" || l.turn.session != native || ends(shown_status(t.status)) { continue }
+        let about = either(t.command.trim(), t.title.trim())
+        out.push(t3.wire.ob([("taskId", t3.wire.q(l.id)), ("kind", "\"command\""), ("description", if about.len > 0 { t3.wire.q(about) } else { "" }), ("awaited", "true")]))
+    }
+    for w in listed_work(s, native) {
+        let id = peek(w, "terminalId").trim().clone()
+        if peek(w, "type") != "terminal" || id.len == 0 { continue }
+        let command = ""
+        for t in s.shells { if t.key == "$native\0${peek(w, "terminalId")}" { command = t.command.trim().clone() } }
+        out.push(t3.wire.ob([("taskId", t3.wire.q(id)), ("kind", "\"command\""), ("description", if command.len > 0 { t3.wire.q(command) } else { "" })]))
+    }
+    t3.wire.list(out)
+}
+
+/// Shows the work that goes on between two turns.
+priv fn roster_changed(mut s: Session, native: str) needs { t3.World } {
+    if s.on || native != s.active { return }
+    let known = get(s.threads, native) ?? return
+    let before = peek_raw(known, "pendingBackgroundTasks")
+    let now = roster(s, native)
+    if now == (if before.len > 0 { before } else { "[]" }) { return }
+    emit_thread(mut s, native, t3.wire.with(known, [("status", if peek(known, "status") == "active" { "\"idle\"" } else { "" }), ("pendingBackgroundTasks", now.clone()), ("updatedAt", t3.wire.q(t3.core.now_iso()))]), false)
+}
+
+// ---- the agent's own account of its work
+
+/// The root session's part in it: whether the update was about nothing else.
+priv fn root_heard(mut s: Session, native: str, kind: str, u: str) -> bool needs { t3.World } {
+    if s.quiet { return false }
+    if kind == "state_update" {
+        s.work = u.clone()
+        let b = peek_raw(u, "background")
+        s.background = if is_array(b) { b } else { "" }
+        roster_changed(mut s, native)
+    }
+    let spoken = kind == "user_message" || kind == "user_message_chunk"
+    if spoken {
+        s.work = "{\"sessionUpdate\":\"state_update\",\"state\":\"running\"}"
+        if s.on { s.t.accepted = true; return true }
+    }
+    if s.on { if kind == "state_update" && peek(u, "state") == "idle" { settle_work(mut s) }; return false }
+    if spoken || shows_output(kind, u) || (kind == "state_update" && peek(u, "state") == "running") {
+        s.wake.push((native.clone(), u.clone()))
+        offer(mut s)
+        return true
+    }
+    false
+}
+
+/// Whether an update of the root session is something it made.
+priv fn shows_output(kind: str, u: str) -> bool {
+    match kind {
+        "agent_message_chunk" | "agent_thought_chunk" => (display(peek_raw(u, "content")) ?? "").len > 0
+        "agent_message" | "agent_thought" => blocks_text(u, false).len > 0
+        "tool_call" | "tool_call_update" | "plan" | "plan_update" | "plan_removed" | "compaction_update" | "compaction_summary_chunk" => true
+        _ => false
+    }
+}
+
+/// Asks for a turn to put what the agent does by itself in.
+priv fn offer(mut s: Session) needs { t3.World } {
+    if s.quiet || s.offered || s.t.input.thread.len == 0 { return }
+    s.offered = true
+    emit(s, "continuation.requested", [("threadId", t3.wire.q(s.t.input.thread)), ("providerThreadId", t3.wire.q(s.t.input.provider)), ("detail", "null"), ("delivery", "\"adapter_buffered\"")])
+}
+
+priv fn continues(input: In) -> bool { peek(input.message_json, "createdBy") == "agent" && peek(input.message_json, "creationSource") == "provider" }
+
+/// The turn the agent asked for: it takes what was kept for it and sends no prompt.
+priv fn go_on(mut s: Session) needs { t3.World } {
+    let work = s.work.clone()
+    let background = s.background.clone()
+    let kept = s.wake.clone()
+    s.wake = []
+    for (n, u) in kept { heard_update(mut s, n, u) }
+    s.work = work
+    s.background = background
+    s.t.accepted = true
+    settle_work(mut s)
+}
+
+/// Ends the turn when the agent says it is idle.
+priv fn settle_work(mut s: Session) needs { t3.World } {
+    if !s.follows || !s.on || (!s.t.accepted && !s.t.interrupted) || peek(s.work, "state") != "idle" || s.asks.len() > 0 { return }
+    let w = s.work.clone()
+    let u = peek_raw(w, "usage")
+    if s.t.accepted && is_object(u) { used(mut s, u); s.t.counted = s.t.prompts.len(); s.work = t3.wire.with(w, [("usage", "null")]) }
+    let reason = peek(w, "stopReason")
+    if !s.t.interrupted && (reason == "error" || stopped_for(reason).len > 0) {
+        let e = peek_raw(w, "error")
+        let said = peek(e, "message")
+        let code = peek_raw(e, "code")
+        let why = if reason == "error" { t3.wire.failure(if said.len > 0 { said } else { "Provider turn failed." }, .Some(if code.len > 0 { code } else { "-32603" }), "provider_error", "", "") } else { t3.wire.failure(stopped_for(reason), .Some(reason), "provider_error", "", "") }
+        end_tools(mut s, "failed", false)
+        finalize(mut s, "failed", why)
+        return
+    }
+    finalize(mut s, if reason == "cancelled" { "cancelled" } else { "completed" }, "")
+}
+
+// ---- subagents in sessions of their own
+
+priv fn kin_at(s: Session, session: str) -> Option<u64> {
+    for i in 0..s.kin.len() { if s.kin[i].session == session { return .Some(i) } }
+    .None
+}
+
+/// The nearest session at or above this one that is shown as a subagent.
+priv fn kin_owner(s: Session, from: u64) -> Option<u64> {
+    let i = from
+    for _ in 0..32 {
+        if s.kin[i].sub >= 0 { return .Some(i) }
+        i = kin_at(s, s.kin[i].parent) ?? return .None
+    }
+    .None
+}
+
+/// Whether anything below `session` works.
+priv fn works_below(s: Session, session: str) -> bool {
+    for k in s.kin {
+        if k.session == session || k.status != "running" { continue }
+        let up = k.parent.clone()
+        for _ in 0..32 {
+            if up == session { return true }
+            let at = kin_at(s, up) ?? break
+            up = s.kin[at].parent.clone()
+        }
+    }
+    false
+}
+
+priv fn sub_of(s: Session, i: u64) -> Option<u64> { if s.kin[i].sub >= 0 { .Some(s.kin[i].sub.to_u64()) } else { .None } }
+
+/// Whether the turn `id` is over without having completed.
+priv fn spoiled(s: Session, id: str) -> bool { get(s.ends, id) is .Some(e) && e != "completed" }
+
+priv fn kin_state(mut s: Session, i: u64, status: str, result: str) {
+    if s.kin[i].status != "running" && status == "running" && sub_of(s, i) is .Some(n) {
+        s.subs[n].task = t3.wire.with(s.subs[n].task, [("result", "null")])
+        s.subs[n].said = ""
+        s.subs[n].texts = []
+        s.subs[n].waiting = []
+    }
+    s.kin[i].status = status.clone()
+    s.kin[i].result = result.clone()
+}
+
+/// Shows the state of the subagent that owns this session, once nothing below it works any more.
+priv fn kin_rests(mut s: Session, i: u64) needs { t3.World } {
+    let o = kin_owner(s, i) ?? return
+    let n = sub_of(s, o) ?? return
+    if s.kin[o].status != "running" && !works_below(s, s.kin[o].session) { sub_state(mut s, n, s.kin[o].status.clone(), s.kin[o].result.clone()) }
+}
+
+/// Brings the subagents of the root session in line with what the agent said, for the turn under way.
+priv fn kin_sync(mut s: Session) needs { t3.World } {
+    for i in 0..s.kin.len() {
+        if s.kin[i].parent != s.active { continue }
+        let k = s.kin[i].clone()
+        if k.sub < 0 && k.task.len > 0 {
+            let known = sub_at(s, k.task, "")
+            let prompt = if known is .Some(n) { peek(s.subs[n].task, "prompt") } else { k.prompt.clone() }
+            sub_told(mut s, News { task: k.task.clone(), session: k.session.clone(), prompt, title: if known is .Some(n) { t3.wire.plain(peek_raw(s.subs[n].task, "title")) } else { k.title.clone() }, result: k.result.clone() })
+            if sub_at(s, k.task, "") is .Some(n) { s.kin[i].sub = n.to_i64(); s.kin[i].turn = s.t.id.clone() }
+        }
+        let n = sub_of(s, i) ?? continue
+        let first = s.subs[n].native.clone()
+        let told = "${k.session}:prompt:${k.task}"
+        let more = k.task.len > 0 && k.task != first && !sub_knows(s, n, told)
+        if more && s.kin[i].status != "running" { kin_state(mut s, i, "running", "") }
+        let busy = s.kin[i].status == "running" || works_below(s, k.session)
+        let rested = sub_over(sub_status(s, n))
+        if (busy && rested) || (s.kin[i].turn != s.t.id && (spoiled(s, s.kin[i].turn) || more) && (busy || k.pending.len() > 0)) {
+            s.kin[i].turn = s.t.id.clone()
+            s.subs[n].turn = s.t.id.clone()
+            s.subs[n].parent = s.t.input.provider.clone()
+            s.subs[n].ordinal = ordinal(mut s, first)
+            s.subs[n].task = t3.wire.with(s.subs[n].task, [("runId", t3.wire.q(s.t.input.run)), ("parentNodeId", t3.wire.q(s.t.input.root)), ("status", "\"running\""), ("startedAt", if rested { t3.wire.q(t3.core.now_iso()) } else { "" }), ("completedAt", "null")])
+            sub_state(mut s, n, "running", s.kin[i].result.clone())
+        }
+        if more {
+            let at = sub_ordinal(mut s, n, told)
+            let p = t3.wire.Place { thread: s.subs[n].child.clone(), node: t3.wire.q(s.subs[n].root), provider_thread: peek(s.subs[n].task, "providerThreadId"), provider_turn: "" }
+            let (message, item) = t3.wire.conversation(p, message_id(s, told), item_id(s, told), ref_of(s, told, "weak"), true, peek(s.subs[n].task, "threadId"), k.prompt, at, t3.core.now_iso())
+            emit(s, "message.updated", [("message", message.clone())])
+            emit_item(s, item)
+        }
+    }
+    for i in 0..s.kin.len() {
+        let o = kin_owner(s, i) ?? continue
+        if s.kin[o].turn != s.t.id && (get(s.ends, s.kin[o].turn) ?? "") != "completed" { continue }
+        let waiting = s.kin[i].pending.clone()
+        s.kin[i].pending = []
+        for u in waiting { kin_frame(mut s, i, u) }
+        if s.kin[i].sub >= 0 { kin_rests(mut s, i) }
+    }
+}
+
+priv fn sub_knows(s: Session, n: u64, key: str) -> bool {
+    for (k, at) in s.subs[n].keys { let _ = at; if k == key { return true } }
+    false
+}
+
+/// Shows an update of a subagent's session, or keeps it until a turn can.
+priv fn kin_frame(mut s: Session, i: u64, u: str) needs { t3.World } {
+    let o = kin_owner(s, i)
+    let n: Option<u64> = if o is .Some(x) { sub_of(s, x) } else { .None }
+    let held = o is .None || (o is .Some(x) && spoiled(s, s.kin[x].turn)) || (n is .Some(m) && sub_over(sub_status(s, m)) && s.kin[i].status == "running")
+    if held {
+        if s.kin[i].pending.len() < 256 { s.kin[i].pending.push(u.clone()) }
+        if o is .Some(_) { offer(mut s) }
+        return
+    }
+    if n is .Some(m) { sub_update(mut s, m, u, s.kin[i].session.clone()) }
+}
+
+/// An announcement of a subagent's session, or something from it. Answers whether that is all it was.
+priv fn kin_heard(mut s: Session, native: str, kind: str, u: str) -> bool needs { t3.World } {
+    let root = native == s.active || s.loading.len > 0
+    if kind == "subagent_update" && is_string(peek_raw(u, "sessionId")) {
+        if s.quiet { return true }
+        let id = peek(u, "sessionId")
+        let known = kin_at(s, id)
+        if known is .None { s.kin.push(Kin { session: id.clone() }) }
+        let i = known ?? (s.kin.len() - 1)
+        s.kin[i].parent = native.clone()
+        if present(u, "title") || present(u, "description") { s.kin[i].title = if is_string(peek_raw(u, "title")) { .Some(peek(u, "title")) } else { text_or_none(u, "description") } }
+        let state = peek_raw(u, "state")
+        if is_object(state) {
+            s.kin[i].unset = false
+            let (status, result) = rest_of(state)
+            kin_state(mut s, i, status, result)
+        } else if known is .None { s.kin[i].unset = true; s.kin[i].status = "completed" }
+        kin_news(mut s, i)
+        return true
+    }
+    if kind == "session_message" && is_string(peek_raw(u, "messageId")) && is_array(peek_raw(u, "content")) {
+        let from = peek(u, "senderSessionId")
+        let to = peek(u, "recipientSessionId")
+        let said = from == native || (to.len > 0 && to != native)
+        let at = kin_at(s, native)
+        if !said && at is .Some(i) && (from.len == 0 || from == s.kin[i].parent) {
+            if s.quiet { return true }
+            let words: Vec<str> = []
+            for c in list_of(u, "content") { if peek(c, "type") == "text" { words.push(peek(c, "text")) } }
+            s.kin[i].task = peek(u, "messageId")
+            s.kin[i].prompt = std.text.join(words, "\n")
+            if s.kin[i].unset { s.kin[i].unset = false; s.kin[i].status = "running" }
+            kin_news(mut s, i)
+            return true
+        }
+        if root {
+            let a = from
+            let b = if said { to } else { native.clone() }
+            return (kin_at(s, a) is .Some(i) && s.kin[i].parent == b) || (kin_at(s, b) is .Some(j) && s.kin[j].parent == a)
+        }
+    }
+    if root { return false }
+    let i = kin_at(s, native) ?? return false
+    if s.quiet { return true }
+    if s.kin[i].unset { s.kin[i].unset = false; s.kin[i].status = "running" }
+    if kind == "state_update" { let (status, result) = rest_of(u); kin_state(mut s, i, status, result) }
+    if s.on { kin_sync(mut s) }
+    kin_frame(mut s, i, u)
+    kin_rests(mut s, i)
+    true
+}
+
+/// The status and result a session's state stands for.
+priv fn rest_of(state: str) -> (str, str) {
+    let now = peek(state, "state")
+    if now == "running" || now == "requires_action" { return ("running", "") }
+    let reason = peek(state, "stopReason")
+    let less = stopped_for(reason)
+    let error = peek_raw(peek_raw(state, "error"), "message")
+    (if reason == "error" || less.len > 0 { "failed" } else if reason == "cancelled" || now == "unknown" { "cancelled" } else { "completed" }, if is_string(error) { error } else if less.len > 0 { t3.wire.q(less) } else { "" })
+}
+
+/// Shows what an announcement changed.
+priv fn kin_news(mut s: Session, i: u64) needs { t3.World } {
+    if s.on { kin_sync(mut s) }
+    let o = kin_owner(s, i) ?? return
+    let n = sub_of(s, o) ?? return
+    if s.kin[o].status != "running" && !works_below(s, s.kin[o].session) { kin_rests(mut s, i) } else if sub_over(sub_status(s, n)) { if s.on { kin_sync(mut s) } else { offer(mut s) } }
+}
+
+/// The process is gone, and every subagent with it.
+priv fn kin_lost(mut s: Session) needs { t3.World } {
+    s.work = "{\"sessionUpdate\":\"state_update\",\"state\":\"idle\",\"stopReason\":\"error\"}"
+    s.background = ""
+    s.wake = []
+    s.offered = false
+    for i in 0..s.kin.len() { if s.kin[i].status == "running" { s.kin[i].status = "failed" }; s.kin[i].result = "" }
+    for i in 0..s.kin.len() { if sub_of(s, i) is .Some(n) && !sub_over(sub_status(s, n)) { sub_state(mut s, n, "failed", "") } }
+}
+
+/// Forgets what the last process said of its work.
+priv fn kin_forget(mut s: Session) {
+    s.work = ""
+    s.background = ""
+    s.kin = []
+    s.shells = []
+    s.wake = []
+    s.offered = false
+    s.quiet = false
+}
+
+/// Whether the agent does anything outside a turn.
+priv fn works_on(s: Session) -> bool {
+    if !s.follows { return s.wake.len() > 0 || s.offered || loose_runs(s, false) }
+    let now = peek(s.work, "state")
+    works_below(s, s.active) || (now == "running" && !s.on) || now == "requires_action" || s.held.len() > 0 || s.asks.len() > 0 || s.wake.len() > 0 || s.offered || listed_work(s, s.active).len() > 0
+}

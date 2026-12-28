@@ -1,0 +1,115 @@
+/// Stops that do not wait for an agent to agree: `orchestration.forceStopThread` and `orchestration.stopWorkflow`.
+namespace t3.force
+
+const WHY: str = "Force stopped by user"
+
+priv fn error(tag: str, v: t3.V, reason: str, cause: str = "") -> t3.rpc.Reply {
+    let e = t3.js("{\"_tag\":${t3.q(tag)}}")
+    for k in ["threadId", "subagentId"] { if v.defined(k) { e.set(k, v.get(k)) } }
+    if reason.len > 0 { e.sets("reason", reason) }
+    if cause.len > 0 { e.set("cause", t3.js("{\"name\":\"Error\",\"message\":${t3.q(cause)}}")) }
+    .Fail(e.bytes())
+}
+
+/// The answer for a thread that does not exist.
+priv fn gone(tag: str, v: t3.V, reason: str) -> t3.rpc.Reply {
+    let e = t3.js("{\"_tag\":${t3.q(tag)}}")
+    for k in ["threadId", "subagentId"] { if v.defined(k) { e.set(k, v.get(k)) } }
+    if reason.len > 0 { e.sets("reason", reason) }
+    e.set("cause", t3.js(t3.threads.gone(v.str("threadId"))))
+    .Fail(e.bytes())
+}
+
+/// Ends a thread's run and its agent's process.
+pub fn stop(v: t3.V) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let thread = v.str("threadId")
+    let tag = "OrchestrationV2ForceStopThreadError"
+    if thread.trim().len == 0 { return .Die("Missing key at [\"threadId\"]") }
+    if t3.orch.thread(thread)?.is_null() { return gone(tag, v, "") }
+    let runs = t3.orch.all("runs", thread)?
+    let run = t3.js_null()
+    for r in runs { if t3.orch.active(r.str("status")) { run = r.clone() } }
+    if run.is_null() { run = t3.orch.latest_run(runs) }
+    if v.has("runId") && v.str("runId") != run.str("id") { return error(tag, v, "superseded") }
+    let busy = t3.orch.active(run.str("status"))
+    let turn = t3.orch.row("select payload_json from orchestration_v2_projection_provider_turns where run_attempt_id = ?1 and (?2 = 0 or status = 'running') order by ordinal desc limit 1", [.Text(run.str("activeAttemptId")), .Int(if busy { 1 } else { 0 })])?
+    let homes = t3.orch.rows("select distinct json_quote(provider_session_id) from orchestration_v2_projection_provider_threads where json_extract(payload_json,'$.appThreadId') = ? and provider_session_id is not null", [.Text(thread.clone())])?
+    // The follow-up this lets go opens its agent only after the stopped one ended, else it is refused by the old turn.
+    // Not waited for: `turns.open` has the lock while an agent starts, and that may be what hangs.
+    let held: Vec<str> = []
+    for h in homes { if t3.memory.Memory.claim("orch:lock:session:${h.text()}", []) { held.push("session:${h.text()}") } }
+    defer t3.orch.release(held)
+    // A follow-up that has started on this agent since is not ours to end.
+    let kept: Vec<str> = []
+    for h in homes {
+        let session = h.text()
+        if t3.orch.count("select count(*) from orchestration_v2_projection_provider_threads h join orchestration_v2_projection_runs r on json_extract(r.payload_json,'$.providerThreadId') = h.provider_thread_id where h.provider_session_id = ? and r.thread_id = ? and r.ordinal > ? and r.status in ('starting','running','waiting')", [.Text(session.clone()), .Text(thread.clone()), .Int(run.int("ordinal"))])? > 0 { kept.push(session) }
+    }
+    let killed = t3.agent_scopes.kill(thread)
+    if !run.is_null() && (busy || !turn.is_null()) {
+        let c = t3.js("{}")
+        c.sets("commandId", "server:force-stop:${run.str("id")}:${t3.core.now_ms()}")
+        c.sets("threadId", thread)
+        c.sets("reason", WHY)
+        if turn.is_null() {
+            c.sets("type", "run.interrupt")
+            c.set("runId", run.get("id"))
+            c.setb("allowAlreadySettled", true)
+        } else {
+            c.sets("type", "thread.background-work.settle")
+            c.set("providerThreadId", turn.get("providerThreadId"))
+            c.set("providerTurnId", turn.get("id"))
+        }
+        if t3.commands.dispatch(c)? is .Err(e) { return error(tag, v, "", e.text()) }
+    }
+    let shared = t3.js("[]")
+    let outcome = "released"
+    for h in homes {
+        let session = h.text()
+        if !t3.send.alive(session) { continue }
+        let others = t3.orch.rows("select distinct json_quote(r.thread_id) from orchestration_v2_projection_provider_threads h join orchestration_v2_projection_runs r on json_extract(r.payload_json,'$.providerThreadId') = h.provider_thread_id where h.provider_session_id = ? and r.thread_id <> ? and r.status in ('starting','running','waiting')", [.Text(session.clone()), .Text(thread.clone())])?
+        for o in others { if !shared.holds(o.text()) { shared.push(o.clone()) } }
+        if others.len() > 0 {
+            outcome = "shared"
+            // The agent may take its time to agree, or never do.
+            t3.jobs.Jobs.start("runs.detach", "{\"session\":${t3.q(session)},\"thread\":${t3.q(thread)},\"why\":${t3.q(WHY)}}")
+            continue
+        }
+        if kept.contains(session) { continue }
+        // An agent that was killed says so itself, and what it had said until then.
+        if killed { for _ in 0..20 { if t3.send.alive(session) { std.sys.Clock.sleep(std.time.millis(50)) } } }
+        if !t3.send.alive(session) { continue }
+        let j = t3.js(r#"{"how":"manual_shutdown"}"#)
+        j.sets("session", session)
+        j.sets("detail", WHY)
+        t3.jobs.Jobs.start("runs.release", j.json())
+        let left: i64 = 100
+        while left > 0 && t3.send.alive(session) { left -= 1; std.sys.Clock.sleep(std.time.millis(50)) }
+        if t3.send.alive(session) && outcome != "shared" { outcome = "releasing" }
+    }
+    .Ok(t3.json.bytes("{\"outcome\":${t3.q(if killed { "killed" } else { outcome })},\"sharedWithThreadIds\":${shared.json()}}"))
+}
+
+/// Asks an agent to end one of its own workflows.
+pub fn workflow(v: t3.V) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let tag = "OrchestrationV2StopWorkflowError"
+    let thread = v.str("threadId")
+    for k in ["threadId", "subagentId"] { if v.str(k).trim().len == 0 { return .Die("Missing key at [\"$k\"]") } }
+    let t = t3.orch.thread(thread)?
+    if t.is_null() { return gone(tag, v, "unavailable") }
+    if t.has("deletedAt") { return error(tag, v, "unavailable") }
+    let s = t3.orch.one("subagents", "subagent_id", v.str("subagentId"))?
+    if s.str("threadId") != thread || !s.defined("workflow") || s.str("status") != "running" { return error(tag, v, "not-running") }
+    if s.str("origin") != "provider_native" || s.str("driver") != "claudeAgent" { return error(tag, v, "unsupported") }
+    let home = t3.orch.one("provider_threads", "provider_thread_id", if s.has("providerThreadId") { s.str("providerThreadId") } else { t3.orch.one("runs", "run_id", s.str("runId"))?.str("providerThreadId") })?
+    let session = home.str("providerSessionId")
+    let task = s.str("nativeTaskRef.nativeId")
+    if home.str("appThreadId") != thread || home.str("providerInstanceId") != s.str("providerInstanceId") || task.len == 0 || !t3.send.alive(session) { return error(tag, v, "unavailable") }
+    let i = t3.js("{}")
+    i.set("providerThread", home)
+    i.sets("taskId", task)
+    match t3.adapter.call(session, "stopTask", i.bytes().view_of()) {
+        .Ok(_) => .Done
+        .Err(b) => error(tag, v, "stop-failed", t3.js_bytes(b.view_of()).str("message"))
+    }
+}

@@ -1,0 +1,105 @@
+/// Pairing a client of this environment, or a link for another one, with an environment it links to,
+/// without typing a code (`peer/PeerClientPairing.ts`).
+namespace t3.peers_pairing
+
+/// Long enough for the client to reach the linked environment and redeem it, and no longer.
+priv const TTL: i64 = 180_000
+
+// The linking side
+
+/// What this environment's Connections calls the client that asked.
+priv fn label_of(session: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.text(t3.store.Store.reader(), "select coalesce(nullif(client_label, ''), nullif(concat_ws(' on ', nullif(client_browser, ''), nullif(client_os, '')), '')) from auth_sessions where session_id = ?", [.Text(session.clone())])? ?? "T3 Code client"
+}
+
+/// Asks the linked environment for a pairing code: for the client itself, or for a link at `access`.
+pub fn ask(c: t3.rpc.Call, id: str, access: str) -> t3.V needs { t3.World } fails { t3.peers_links.Failed, t3.sqlite.SqlError } {
+    let off = t3.peers_links.disabled()
+    if off.len > 0 { fail t3.peers_links.Failed { reason: "disabled", message: off } }
+    let link = t3.peers_links.get(id)?
+    if link.is_null() { fail t3.peers_links.Failed { reason: "unknown_link", message: "This environment is no longer linked to that one." } }
+    let name = link.str("label")
+    if t3.peers_links.expired(link) { fail t3.peers_links.Failed { reason: "expired", message: "The link to $name expired. Link it again with a new pairing code from $name." } }
+    let v = t3.js("{\"type\":\"unsupported\"}")
+    v.sets("environmentId", id)
+    v.sets("label", name)
+    v.set("urls", link.get("urls"))
+    // The linked environment refuses this too; asking would only spend a round trip.
+    if link.str("access") != "full-access" { v.sets("reason", "link_access"); return v }
+    let peer = (try t3.peers_links.resolve(id)).ok() ?? { v.sets("reason", "unreachable"); return v }
+    v.sets("label", peer.link.str("label"))
+    // One from before links could be paired would read the request as a client's.
+    if !peer.capabilities.bool("linkClientPairing") || (access.len > 0 && !peer.capabilities.bool("linkPairingForLink")) { v.sets("reason", "version"); return v }
+    let body = t3.js("{}")
+    body.set("scopes", if access.len > 0 { t3.js("[]") } else { t3.js(c.session.scopes) })
+    body.sets("clientLabel", label_of(c.session.id)?)
+    if access.len > 0 { body.set("link", t3.js("{\"access\":${t3.q(access)}}")) }
+    let a = t3.web.ask(.Post, "${peer.url}/api/peer-link/client-pairing", [("content-type", "application/json"), ("authorization", "Bearer ${peer.token}")], body.json(), t3.peers_links.patience(peer.url), 1 << 20) ?? { v.sets("reason", "unreachable"); return v }
+    let got = t3.js_bytes(a.body.view_of())
+    // A refusal of that environment names itself; anything else came from something in front of it.
+    if a.status != 200 && !got.has("_tag") { v.sets("reason", "unreachable"); return v }
+    if a.status != 200 || got.str("credential").trim().len == 0 || t3.core.parse_iso(got.str("expiresAt")) <= 0 { v.sets("reason", "refused"); return v }
+    v.sets("type", "credential")
+    v.sets("credential", got.str("credential"))
+    v.sets("expiresAt", got.str("expiresAt"))
+    v
+}
+
+// The linked side
+
+priv const NO_STORE: str = "cache-control: no-store\r\npragma: no-cache\r\n"
+
+priv fn refuse(status: u16, tag: str, message: str) -> t3.server.Response {
+    t3.server.Response { status, headers: NO_STORE, body: t3.json.bytes("{\"_tag\":\"$tag\",\"message\":${t3.q(message)}}") }
+}
+priv fn forbidden(message: str) -> t3.server.Response { refuse(403, "EnvironmentHttpForbiddenError", message) }
+
+/// `POST /api/peer-link/client-pairing`: a one-time code for a client of the environment that links here.
+pub fn issue(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    if t3.auth.wrong_type(req, "application/json") is .Some(r) { return r }
+    if req.body().len > 1024 * 1024 { return t3.auth.empty(413) }
+    let raw = t3.js_bytes(req.body())
+    let link = raw.get("link")
+    let scopes = t3.auth.checked_scopes(std.json.Cursor.new(raw.get("scopes").bytes().view_of())) ?? return t3.auth.empty(400)
+    let name = t3.shape.trim(raw.str("clientLabel"))
+    if name.len == 0 || (raw.defined("link") && !t3.auth.is_access(link.str("access"))) { return t3.auth.empty(400) }
+    // A browser never holds a link's token; it is refused before credentials are read, as on `/mcp`.
+    if req.header("origin") is .Some(_) { return forbidden("This route does not accept browser requests.") }
+    let who = t3.auth.authenticate_mcp(req) catch {
+        t3.auth.Denied { .. } => return refuse(401, "EnvironmentHttpUnauthorizedError", "Only a linked environment's session is accepted here.")
+        t3.sqlite.SqlError { .. } => return refuse(500, "EnvironmentHttpInternalServerError", "The session could not be checked.")
+    }
+    let off = t3.peers_links.disabled()
+    if off.len > 0 { return forbidden(off) }
+    // A full-access link's agents already run as this machine's user, so this adds no power; a lower one's would gain.
+    if !who.peer || who.access != "full-access" || t3.policy.mode_denial("full-access") is .Some(_) { return forbidden("Only a full-access link may pair a client here.") }
+    let via = if who.label.starts_with(t3.peers_links.PREFIX) { who.label[t3.cut.at(who.label, t3.peers_links.PREFIX.len)..who.label.len].clone() } else { who.label.clone() }
+    let n = if link.is_null() {
+        // Never more than the client holds where it asked, nor more than a pairing code grants.
+        let held = t3.js("[]")
+        let standard = t3.js(t3.auth.STANDARD)
+        for i in 0..standard.len() { for s in scopes { if s == standard.item(i).text() && !held.holds(s) { held.push(t3.js_str(s)) } } }
+        if held.len() == 0 { return forbidden("The client holds no access a pairing could carry.") }
+        t3.auth.NewLink { scopes: held.json(), ttl: TTL, label: .Some("${cut(name, 80)} · via $via") }
+    } else {
+        let access = link.str("access")
+        t3.auth.NewLink { scopes: t3.auth.mcp_scopes(access), subject: "mcp-approval:peer-link:$access", label: .Some("Link · via $via") }
+    }
+    let made = t3.auth.pair(n, .Some(who.id.clone())) catch {
+        t3.auth.Denied { .. } => return refuse(401, "EnvironmentHttpUnauthorizedError", "Only a linked environment's session is accepted here.")
+        t3.sqlite.SqlError { .. } => return refuse(500, "EnvironmentHttpInternalServerError", "The pairing could not be created.")
+        std.os.Errno { .. } => return refuse(500, "EnvironmentHttpInternalServerError", "The pairing could not be created.")
+    }
+    t3.server.Response { headers: NO_STORE, body: t3.json.bytes("{\"credential\":${t3.q(made.code)},\"expiresAt\":${t3.q(made.expires)}}") }
+}
+
+/// The first `n` characters.
+pub fn cut(s: str, n: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..s.len {
+        if (s.byte(i) & 0xc0) == 0x80 { continue }
+        if seen == n { return s[0..t3.cut.at(s, i)].clone() }
+        seen += 1
+    }
+    s.clone()
+}

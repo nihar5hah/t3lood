@@ -1,0 +1,331 @@
+/// The cleanup tagger: a small model that marks fillers, false starts and spoken corrections in English
+/// dictation and fixes its punctuation, casing and numbers. It runs on the ONNX Runtime that comes with the
+/// client's packages, in a worker of its own. Whoever holds the dictation model may talk to it.
+namespace t3.voice_tagger
+
+/// Hex's cleanup tagger 3 (MIT code; weights fine-tuned from ModernBERT-base, Apache-2.0).
+priv const ARCHIVE: str = r#"{"url":"https://github.com/anomalyco/hex/releases/download/model-cleanup-tagger-3/HexCleanupTagger-3-onnx.zip","size":26975342,"sha256":"e8e468e3e36b45a0c62f6aab136a49ecb0de451e43690f02bffe5303140c42ce"}"#
+priv const MODEL: str = "cleanup_tagger_v3.int8.onnx"
+priv const FILES: [str; 3] = ["tokenizer.json", "runtime.json", MODEL]
+/// How long after a failure nothing is tried again.
+priv const RETRY: i64 = 600_000
+/// How long a dictation waits for its cleaned text, how long the model may take to load, and how long one answer.
+priv const PATIENCE: i64 = 1_000
+priv const LOADING: i64 = 30_000
+priv const STALLED: i64 = 10_000
+
+pub fn folder() -> str needs { t3.World } { "${t3.core.Cfg.get().state}/speech/cleanup/tagger-3" }
+priv fn installed() -> bool needs { t3.World } {
+    let pin: Option<str> = try std.sys.Fs.read_text("${folder()}/.pin")
+    if pin != .Some(t3.dom.text(t3.dom.parse(ARCHIVE), "sha256")) { return false }
+    for f in FILES { if !(std.sys.Fs.exists("${folder()}/$f") ?? false) { return false } }
+    true
+}
+
+priv fn memory(key: str) -> std.json.Value needs { t3.World } { t3.dom.parse(std.text.from_utf8_lossy((t3.memory.Memory.get("voice:tagger:$key") ?? return .Null).view_of())) }
+priv fn remember(key: str, v: str) needs { t3.World } { t3.memory.Memory.put("voice:tagger:$key", std.bytes.of_str(v)) }
+priv fn failed() needs { t3.World } { remember("retry", "${t3.core.now_ms() + RETRY}") }
+priv fn resting() -> bool needs { t3.World } { (memory("retry").as_i64() ?? 0) > t3.core.now_ms() }
+
+/// Notes what the worker is at: "loading", "ready" or "busy" with an answer nobody waited for.
+priv fn note(w: t3.voice_worker.Worker, state: str) needs { t3.World } {
+    let v = w.handle()
+    t3.dom.set(mut v, "state", t3.dom.of_str(state))
+    t3.dom.set(mut v, "since", t3.dom.of_int(t3.core.now_ms()))
+    remember("worker", v.encode())
+}
+
+/// Ends the worker; the next text loads the model again.
+pub fn release() needs { t3.World } {
+    let w = memory("worker")
+    if w is .Null || !(t3.memory.Memory.remove("voice:tagger:worker")) { return }
+    t3.voice_worker.held(w).stop()
+}
+
+/// Ends a load that takes too long. For whoever holds the dictation model.
+pub fn give_up(now: i64) needs { t3.World } { if stuck(now) { release(); failed() } }
+pub fn stuck(now: i64) -> bool needs { t3.World } { let w = memory("worker"); t3.dom.text(w, "state") == "loading" && now - (t3.dom.get(w, "since").as_i64() ?? now) > LOADING }
+
+/// The cleaned text; `None` while the model is not here (which fetches it), does not load, or takes too long.
+pub fn clean(text: str, asr: str, terms: Vec<str>) -> Option<str> needs { t3.World } {
+    if !installed() {
+        if !resting() && t3.memory.Memory.claim("voice:tagger:installing", [1u8]) { t3.jobs.Jobs.start("voice.tagger", "") }
+        return .None
+    }
+    let until = t3.core.now_ms() + PATIENCE
+    let v = memory("worker")
+    let w = t3.voice_worker.held(v)
+    let state = t3.dom.text(v, "state")
+    let waited = t3.core.now_ms() - (t3.dom.get(v, "since").as_i64() ?? 0)
+    if state == "busy" {
+        if !w.speaks(0) { if waited > STALLED { release() }; return .None }
+        if w.next() is .None { release(); return .None }
+    }
+    // A worker that waits says nothing until it ends.
+    if state == "ready" && w.speaks(0) { release(); state = "" }
+    let warm = state == "ready" || state == "busy"
+    if !warm {
+        if state != "loading" {
+            if resting() { return .None }
+            let (modules, _) = t3.voice_worker.packages() ?? { failed(); return .None }
+            w = t3.voice_worker.start("tidy") ?? { failed(); return .None }
+            note(w, "loading")
+            if !w.send("{\"op\":\"load\",\"library\":${std.json.encode(library(modules))},\"folder\":${std.json.encode(folder())}}", []) { release(); failed(); return .None }
+        }
+        if !w.speaks(PATIENCE.to_i32()) { return .None }
+        if !answered(w.next()) { release(); failed(); return .None }
+    }
+    let left = until - t3.core.now_ms()
+    let list: Vec<std.json.Value> = []
+    for t in terms { list.push(t3.dom.of_str(t)) }
+    // A model that is loaded has a deadline by the length of the text; the worker keeps it.
+    let q = "{\"op\":\"clean\",\"text\":${std.json.encode(text)},\"asr\":${std.json.encode(asr)},\"terms\":${t3.dom.of_list(list).encode()}${if warm { "" } else { ",\"ms\":$left" }}}"
+    if left <= 0 { note(w, "ready"); return .None }
+    if !w.send(q, []) { release(); return .None }
+    note(w, "busy")
+    if !w.speaks(left.to_i32()) { return .None }
+    let (a, _) = w.next() ?? { release(); return .None }
+    note(w, "ready")
+    t3.dom.opt(a, "text")
+}
+priv fn answered(a: Option<(std.json.Value, Vec<u8>)>) -> bool { if a is .Some((v, _)) { !t3.dom.has(v, "error") } else { false } }
+
+priv fn library(modules: str) -> str {
+    let machine = if std.os.host_cpu() is .Aarch64 { "arm64" } else { "x64" }
+    "$modules/onnxruntime-node/bin/napi-v6/${if std.os.linux() { "linux/$machine/libonnxruntime.so.1" } else { "darwin/$machine/libonnxruntime.1.dylib" }}"
+}
+
+/// The job that gets the model, once.
+pub fn install() needs { t3.World } {
+    defer { let _ = t3.memory.Memory.remove("voice:tagger:installing") }
+    let parent = t3.paths.dir(folder())
+    let staging = "$parent/.install-${t3.core.uuid()}"
+    if (try std.sys.Fs.make_dir_all(staging)) is .Err(_) { failed(); return }
+    defer { let _ = try std.sys.Fs.remove_tree(staging) }
+    if !fetched(staging) { failed(); return }
+    let _ = try std.sys.Fs.remove_tree(folder())
+    if (try std.sys.Fs.rename("$staging/bundle", folder())) is .Err(_) { failed() }
+}
+priv fn fetched(staging: str) -> bool needs { t3.World } {
+    let m = t3.dom.parse(ARCHIVE)
+    let zip = "$staging/bundle.zip"
+    let got = try t3.voice_models.pull(m, t3.dom.text(m, "url"), zip, 0, t3.voice_models.Install { kind: "", job: "", until: t3.core.now_ms() + 600_000 })
+    if got.ok() != .Some(t3.voice_models.size(m)) || !t3.voice_models.matches(t3.dom.text(m, "sha256"), zip) { return false }
+    // Its digest says what is inside: these files, flat or in one folder.
+    let ran = t3.instances.run(["unzip", "-q", "-j", zip, "-d", "$staging/bundle"], staging, t3.core.Cfg.get().env, 600)
+    if !(ran is .Done { code: 0, .. }) { return false }
+    (try t3.settings.replace_file("$staging/bundle/.pin", t3.dom.text(m, "sha256"), 0o600)) is .Ok(_)
+}
+
+// The worker's side.
+
+pub bundle Uses = { t3.voice_native.Native, std.sys.Fs, std.sys.Clock }
+pub struct Refused { message: str }
+
+/// The scores of one token: actions, punctuation left and right, casing, and spans of numbers, addresses and code.
+priv const HEADS: [(str, u64); 5] = [("action_logits", 15), ("left_punct_proj", 64), ("right_punct_proj", 64), ("case_logits", 4), ("span_logits", 11)]
+
+/// What stands around the functions of `voice_tagger_js`: the bundle's settings, one text cut into windows
+/// of tokens, and its decoding from the scores of all of them.
+priv const DRIVER: str = r###"
+var __tidy = (() => {
+  const Buffer = { from: (t) => Uint8Array.from(unescape(encodeURIComponent(t.toWellFormed())), (c) => c.charCodeAt(0)), byteLength: (t) => Buffer.from(t).length };
+  TEXT
+  const need = (ok, what) => { if (!ok) throw new Error("cleanup runtime.json: invalid " + what); };
+  const finite = Number.isFinite, row = (v, n) => Array.isArray(v) && v.length === n && v.every(finite), rows = (v, a, b) => Array.isArray(v) && v.length === a && v.every((r) => row(r, b));
+  const labels = {
+    action: "KEEP B_OPENER I_OPENER S_FILLER B_FILLER I_FILLER E_FILLER S_RESTART B_RESTART I_RESTART E_RESTART B_REPARANDUM I_REPARANDUM B_CUE I_CUE",
+    punct_edit: "KEEP_RAW STRIP_PUNCT SET_COMMA SET_PERIOD SET_QUESTION SET_EXCLAMATION SET_COLON SET_NEWLINE SET_BULLET",
+    case_edit: "KEEP_RAW CAP_FIRST LOWER_FIRST ALL_CAPS",
+    span: "O B_NUMBER I_NUMBER B_EMAIL I_EMAIL B_URL I_URL B_CODE I_CODE B_UNIT I_UNIT",
+  };
+  const settings = (f = {}) => {
+    for (const k of ["min_span_prob", "min_punct_edit_prob", "min_nonseam_punct_edit_prob", "min_case_edit_prob"]) need(f[k] === undefined || (finite(f[k]) && f[k] >= 0 && f[k] <= 1), k);
+    need(f.keep_bias === undefined || finite(f.keep_bias), "keep_bias");
+    for (const k of ["delete_openers", "use_itn"]) need(f[k] === undefined || typeof f[k] === "boolean", k);
+    return { keepBias: f.keep_bias ?? 0.2, minSpanProb: f.min_span_prob ?? 0.5, minPunctEditProb: f.min_punct_edit_prob ?? 0.95, minNonseamPunctEditProb: Math.fround(f.min_nonseam_punct_edit_prob ?? 0.85), minCaseEditProb: f.min_case_edit_prob ?? 0.95, deleteOpeners: f.delete_openers ?? false, useItn: f.use_itn ?? true };
+  };
+  const parse = (json) => {
+    const f = JSON.parse(json), c = f.action_crf, p = f.punct_pair;
+    need(f.schema_version === 3, "schema_version");
+    need(Number.isSafeInteger(f.max_seq_len) && f.max_seq_len >= 5 && f.max_seq_len <= 512, "max_seq_len");
+    need(row(c.start, 15) && row(c.end, 15) && rows(c.trans, 15, 15), "action_crf");
+    need(rows(p.weight, 9, 131) && row(p.bias, 9), "punct_pair");
+    for (const k in labels) need(f.schema.heads[k].join(" ") === labels[k], k);
+    const base = settings(f.decode), own = new Map(Object.entries(f.decode_by_asr ?? {}).map(([k, v]) => [k, settings(v)]));
+    const f32 = (v) => { need(finite(Math.fround(v)), "weight"); return Math.fround(v); };
+    return { maxSeqLen: f.max_seq_len, actionCrf: c, punctPair: { weight: p.weight.map((r) => r.map(f32)), bias: p.bias.map(f32) }, prefixTokens: f.prefix_tokens ?? false, decode: (asr) => own.get(asr) ?? base };
+  };
+  const WIDTHS = [15, 64, 64, 4, 11];
+  let config, bpe, job;
+  return {
+    load(tokenizer, runtime) {
+      config = parse(runtime);
+      bpe = loadBpe(tokenizer);
+      if (config.prefixTokens) for (const t of ["<asr:qwen3>", "<asr:parakeet>", "<asr:apple>", "<style:prose>", "<style:casual>"]) if (bpe.prefixId(t) === undefined) throw new Error("cleanup tokenizer lacks " + t);
+    },
+    // The tokens of each window, in order; null for a text with nothing in it.
+    cut(text, asr) {
+      const lines = text.split("\n");
+      if (lines.every((l) => splitWhitespace(l).length === 0)) return null;
+      const prefix = config.prefixTokens ? [bpe.prefixId(`<asr:${asr}>`), bpe.prefixId("<style:prose>")] : [], all = [];
+      const parts = lines.map((line) => {
+        const atoms = atomize(line), windows = bpe.overlapping(modelWords(atoms), Math.min(config.maxSeqLen, 256), prefix, 16);
+        const length = windows.at(-1)?.end ?? 0, part = { line, atoms, logits: Array.from({ length }), margins: Array.from({ length }, () => 0) };
+        for (const w of windows) all.push([part, w]);
+        return part;
+      });
+      job = { parts, all, asr };
+      return all.map(([, w]) => w.inputIds);
+    },
+    // Takes the scores of window `i`, one head after the other.
+    score(i, scores) {
+      const [part, w] = job.all[i], n = w.inputIds.length, heads = [];
+      if (scores.length !== n * 158 || !scores.every(finite)) throw new Error("cleanup head dimensions or values are invalid");
+      for (let h = 0, at = 0; h < 5; at += n * WIDTHS[h++]) heads.push((t) => scores.subarray(at + t * WIDTHS[h], at + (t + 1) * WIDTHS[h]));
+      w.first.forEach((at, local) => {
+        const k = w.start + local, margin = Math.min(local, w.first.length - 1 - local) + 1;
+        // The score furthest from either window edge wins; ties keep the earlier window.
+        if (margin <= part.margins[k]) return;
+        part.margins[k] = margin;
+        part.logits[k] = { action: heads[0](at), left: heads[1](at), right: heads[2](at), case: heads[3](at), span: heads[4](at) };
+      });
+    },
+    done(terms) {
+      const known = new ProtectedTerms(terms);
+      return job.parts.map((p) => {
+        if (p.atoms.items.length === 0) return p.line;
+        if (p.margins.includes(0)) throw new Error("cleanup atom without scores");
+        return decodeLine(p.atoms, p.logits, config, job.asr, known).text;
+      }).join("\n");
+    },
+  };
+})();
+0"###
+
+/// The loaded model. ONNX Runtime's C interface is one table of functions; the numbers here are places in it.
+pub struct Tagger { priv api: u64 = 0, priv session: u64 = 0, priv place: u64 = 0, priv ins: u64 = 0, priv outs: u64 = 0 }
+pub fn new() -> Tagger { Tagger {} }
+
+priv fn Tagger.fun(t: Tagger, at: u64, args: [u64]) -> u64 needs { t3.voice_native.Native } { t3.voice_native.call(t3.voice_native.word(t.api + 8 * at), args) }
+priv fn Tagger.check(t: Tagger, at: u64, args: [u64]) needs { t3.voice_native.Native } fails { Refused } {
+    let status = t.fun(at, args)
+    if status == 0 { return }
+    let message = t3.voice_native.string(t.fun(2, [status]))
+    let _ = t.fun(93, [status])
+    fail Refused { message }
+}
+/// Calls with a place for an address after the arguments; the address.
+priv fn Tagger.made(t: Tagger, at: u64, args: Vec<u64>) -> u64 needs { t3.voice_native.Native } fails { Refused } {
+    let out = t3.voice_native.alloc(8)
+    defer t3.voice_native.Native.free(out)
+    let all = args.clone()
+    all.push(out)
+    t.check(at, all)?
+    t3.voice_native.word(out)
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? fail Refused { message: "Cannot read $path." }
+}
+
+/// Loads the bundle and lets it clean one sentence, so that the first dictation finds it warm.
+pub fn Tagger.load(mut t: Tagger, js: t3.voice_js.Engine, library: str, folder: str) needs { Uses } fails { Refused, t3.voice_js.Thrown } {
+    let _ = js.run(DRIVER.replace("  TEXT\n", t3.voice_tagger_js.TEXT))?
+    let (tokenizer, runtime) = (read("$folder/tokenizer.json")?, read("$folder/runtime.json")?)
+    let _ = js.run("__tidy.load(${std.json.encode(tokenizer)}, ${std.json.encode(runtime)})")?
+    let lib = t3.voice_native.open(library)
+    let base = if lib == 0 { 0 } else { t3.voice_native.find(lib, "OrtGetApiBase") }
+    if base == 0 { fail Refused { message: "The ONNX runtime is unavailable." } }
+    // Version 17 of the table has every function used here, and later libraries still offer it.
+    t.api = t3.voice_native.call(t3.voice_native.word(t3.voice_native.call(base, [])), [17])
+    if t.api == 0 { fail Refused { message: "The ONNX runtime is too old." } }
+    let env = t.made(3, [3, t3.voice_native.text("t3")])?
+    let options = t.made(10, [])?
+    t.check(23, [options, 99])?
+    t.check(24, [options, 1])?
+    t.check(25, [options, 1])?
+    // x64 processors without VNNI overflow on 8-bit weights, and every score comes back near zero.
+    t.check(130, [options, t3.voice_native.text("session.x64quantprecision"), t3.voice_native.text("1")])?
+    t.session = t.made(7, [env, t3.voice_native.text("$folder/$MODEL"), options])?
+    t.place = t.made(69, [0, 0])?
+    t.ins = t.names(30, 36, ["input_ids", "attention_mask"])?
+    let heads: Vec<str> = []
+    for (name, _) in HEADS { heads.push(name.clone()) }
+    t.outs = t.names(31, 37, heads)?
+    // Thirty seconds are the server's; it ends a worker that takes longer.
+    let _ = t.clean(js, "Warm up the cleanup model.", "qwen3", [], LOADING)?
+}
+
+/// A list of C strings with these names, each of which the model must have.
+priv fn Tagger.names(t: Tagger, count: u64, name: u64, wanted: Vec<str>) -> u64 needs { t3.voice_native.Native } fails { Refused } {
+    let all = t.made(78, [])?
+    let have: Vec<str> = []
+    for i in 0..t.made(count, [t.session])? {
+        let p = t.made(name, [t.session, i, all])?
+        have.push(t3.voice_native.string(p))
+        t.check(76, [all, p])?
+    }
+    let list = t3.voice_native.alloc(8 * wanted.len())
+    for i in 0..wanted.len() {
+        if !have.contains(wanted[i]) { fail Refused { message: "cleanup model inputs or outputs do not match the contract" } }
+        t3.voice_native.put(list + 8 * i, t3.voice_native.text(wanted[i]))
+    }
+    list
+}
+
+/// The scores of one window, head after head.
+priv fn Tagger.run(t: Tagger, ids: Vec<std.json.Value>) -> Vec<u8> needs { t3.voice_native.Native } fails { Refused } {
+    let n = ids.len()
+    let (tokens, mask, shape, given, got) = (t3.voice_native.alloc(8 * n), t3.voice_native.alloc(8 * n), t3.voice_native.alloc(16), t3.voice_native.alloc(16), t3.voice_native.alloc(40))
+    defer {
+        for i in 0..2 { let v = t3.voice_native.word(given + 8 * i); if v != 0 { let _ = t.fun(96, [v]) } }
+        for i in 0..5 { let v = t3.voice_native.word(got + 8 * i); if v != 0 { let _ = t.fun(96, [v]) } }
+        for p in [tokens, mask, shape, given, got] { t3.voice_native.Native.free(p) }
+    }
+    for i in 0..n { t3.voice_native.put(tokens + 8 * i, (ids[i].as_i64() ?? 0).to_u64()); t3.voice_native.put(mask + 8 * i, 1) }
+    t3.voice_native.put(shape, 1)
+    t3.voice_native.put(shape + 8, n)
+    // 7 is a 64-bit integer, 1 a 32-bit float.
+    t3.voice_native.put(given, t.made(49, [t.place, tokens, 8 * n, shape, 2, 7])?)
+    t3.voice_native.put(given + 8, t.made(49, [t.place, mask, 8 * n, shape, 2, 7])?)
+    t.check(9, [t.session, 0, t.ins, given, 2, t.outs, 5, got])?
+    let out = std.bytes.Bytes.new()
+    for i in 0..5 {
+        let v = t3.voice_native.word(got + 8 * i)
+        let info = t.made(65, [v])?
+        defer { let _ = t.fun(99, [info]) }
+        let dims = t3.voice_native.alloc(24)
+        defer t3.voice_native.Native.free(dims)
+        let three = t.made(61, [info])? == 3
+        if three { t.check(62, [info, dims, 3])? }
+        if !three || t.made(60, [info])? != 1 || t3.voice_native.word(dims) != 1 || t3.voice_native.word(dims + 8) != n || t3.voice_native.word(dims + 16) != HEADS[i].1 { fail Refused { message: "cleanup head dimensions or values are invalid" } }
+        out.push_bytes(t3.voice_native.read(t.made(51, [v])?, 4 * n * HEADS[i].1))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The cleaned text; `None` when `ms`, or without it what a text of this length may take, runs out.
+pub fn Tagger.clean(t: Tagger, js: t3.voice_js.Engine, text: str, asr: str, terms: Vec<std.json.Value>, ms: i64) -> Option<str> needs { Uses } fails { Refused, t3.voice_js.Thrown } {
+    let start = t3.core.now_ms()
+    let cut = t3.dom.parse(js.run("JSON.stringify(__tidy.cut(${std.json.encode(text)}, ${std.json.encode(asr)}))")?)
+    if cut is .Null { return .Some(text.clone()) }
+    let windows = t3.dom.list(cut)
+    let until = start + if ms > 0 { ms } else { std.num.min(PATIENCE, 350 + 250 * std.num.max(windows.len().to_i64() - 1, 0)) }
+    for i in 0..windows.len() {
+        if t3.core.now_ms() >= until { return .None }
+        js.give("__scores", t.run(t3.dom.list(windows[i]))?)?
+        let _ = js.run("__tidy.score($i, new Float32Array(__scores.buffer)); 0")?
+    }
+    if t3.core.now_ms() >= until { return .None }
+    let out = t3.dom.parse(js.run("JSON.stringify(__tidy.done(${t3.dom.of_list(terms).encode()}).toWellFormed())")?).as_str()
+    if t3.core.now_ms() < until { out.clone() } else { .None }
+}
+
+/// Answers one request of `t3.voice_worker`; the answer's JSON.
+pub fn Tagger.answer(mut t: Tagger, js: t3.voice_js.Engine, v: std.json.Value) -> str needs { Uses } fails { Refused, t3.voice_js.Thrown } {
+    if t3.dom.text(v, "op") == "load" { t.load(js, t3.dom.text(v, "library"), t3.dom.text(v, "folder"))?; return "{}" }
+    let said = t.clean(js, t3.dom.text(v, "text"), t3.dom.text(v, "asr"), t3.dom.items(v, "terms"), t3.dom.get(v, "ms").as_i64() ?? 0)?
+    t3.dom.of([("text", if said is .Some(s) { .Some(t3.dom.of_str(s)) } else { .None })]).encode()
+}

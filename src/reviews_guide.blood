@@ -1,0 +1,279 @@
+/// Review guides: a tour of a pull request, written by an agent that reads its head in a checkout of its own.
+/// The original's `PullRequestReviewGuideService`.
+namespace t3.reviews_guide
+
+const WRITE: str = "generateReviewGuide"
+
+/// Who `ref` is: its key in the table and in memory, and its project's checkout.
+struct Key { host: str, repository: str, number: i64, home: t3.reviews_target.Home }
+
+fn key(ref: t3.V) -> Key needs { t3.World } fails { t3.forge.Refusal, t3.sqlite.SqlError } {
+    let h = t3.reviews_target.home(ref.str("projectId"))? ?? fail t3.forge.no("reviewGuide", "Could not identify this pull request's host.")
+    let (host, repository) = t3.reviews_target.synced(ref.str("host"), ref.str("repository"), h) ?? ("", "")
+    if host.len == 0 || repository.len == 0 { fail t3.forge.no("reviewGuide", "Could not identify this pull request's host.") }
+    Key { host, repository, number: ref.int("number"), home: h }
+}
+
+fn slot(k: Key) -> str { "reviews:guide:${k.host}/${k.repository}#${k.number}" }
+
+fn stored(k: Key) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = t3.store.text(t3.store.Store.reader(), "select guide_json from pull_request_review_guides where host = ?1 and repository = ?2 and number = ?3", [.Text(k.host.clone()), .Text(k.repository.clone()), .Int(k.number)])?
+    if r is .Some(s) { t3.js(s) } else { t3.js_null() }
+}
+
+/// The run going on or the last that failed, `null` without one.
+fn run_of(k: Key) -> t3.V needs { t3.memory.Memory } { if t3.memory.Memory.get(slot(k)) is .Some(b) { t3.js_bytes(b.view_of()).get("run") } else { t3.js_null() } }
+
+pub fn get(ref: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Refusal, t3.sqlite.SqlError } {
+    let k = key(ref)?
+    let d = t3.reviews_tools.get("detail", ref)?
+    answer(stored(k)?, run_of(k), d)
+}
+
+fn answer(guide: t3.V, run: t3.V, d: t3.V) -> t3.V {
+    let o = t3.js("{}")
+    o.set("guide", guide)
+    o.set("run", run)
+    o.set("currentHeadSha", d.get("headSha"))
+    o
+}
+
+/// Starts writing a guide for the pull request's head; `started` is false when one is being written already.
+pub fn generate(ref: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Refusal, t3.sqlite.SqlError } {
+    if !t3.settings.flag("reviewGuidesEnabled") { fail t3.forge.no(WRITE, "Review guides are off. Turn them on in Settings → Source control & issues.") }
+    let k = key(ref)?
+    if k.home.host != k.host || std.text.ascii_lower_str(k.home.repository) != k.repository { fail t3.forge.no(WRITE, "Guides are written from this project's checkout, and this pull request is in another repository. Write it from a project that is a checkout of that repository.") }
+    t3.forge.refresh(ref, false, false)
+    let d = t3.reviews_tools.get("detail", ref)?
+    let old = stored(k)?
+    let head = d.str("headSha")
+    if head.len == 0 { fail t3.forge.no(WRITE, "This host did not report the pull request's head commit.") }
+    // A stale click must not take over from a newer head's run.
+    if t3.reviews_tools.get("detail", ref)?.str("headSha") != head { fail t3.forge.no(WRITE, "The pull request changed while the guide was starting. Try again.") }
+    let run = t3.js("{\"_tag\":\"Running\",\"headSha\":${t3.q(head)},\"startedAt\":${t3.q(t3.core.now_iso())}}")
+    let mine = t3.js("{}")
+    mine.sets("id", t3.core.uuid())
+    mine.set("run", run)
+    if !t3.memory.Memory.claim(slot(k), mine.bytes()) {
+        let now = run_of(k)
+        let same = now.str("_tag") == "Running" && now.str("headSha") == head
+        // Of two starts in the same moment only one takes the last run's place.
+        let turn = "reviews:guide:turn:${slot(k)}"
+        if !same && !t3.memory.Memory.claim(turn, []) { now = run.clone(); same = true }
+        if same { let o = answer(old, now, d); o.setb("started", false); return o }
+        defer { let _ = t3.memory.Memory.remove(turn) }
+        now = run_of(k)
+        if now.str("_tag") == "Running" && now.str("headSha") == head { let o = answer(old, now, d); o.setb("started", false); return o }
+        t3.memory.Memory.put(slot(k), mine.bytes())
+    }
+    let job = t3.js("{}")
+    job.set("ref", ref)
+    job.set("detail", d)
+    job.set("run", mine)
+    t3.jobs.Jobs.start("reviews.guide", job.json())
+    let o = answer(old, run, d)
+    o.setb("started", true)
+    o
+}
+
+/// The background half of `generate`.
+pub fn work(arg: str) needs { t3.World } {
+    let j = t3.js(arg)
+    let ref = j.get("ref")
+    let k = (try key(ref)).ok() ?? {
+        // Its project went meanwhile, and with it the run.
+        for s in t3.memory.Memory.keys("reviews:guide:") { if t3.memory.Memory.get(s) is .Some(b) { if t3.js_bytes(b.view_of()).str("id") == j.str("run.id") { let _ = t3.memory.Memory.remove(s) } } }
+        return
+    }
+    let owns = j.str("run.id")
+    let failed = "The review guide could not be written."
+    let guide: Option<t3.V> = .None
+    try { guide = .Some(write(k, ref, j.get("detail"))?) } catch {
+        t3.forge.Refusal { wire, failed: why } => { failed = t3.forge.Refusal { wire, failed: why }.detail() }
+        t3.git.Failed { detail, .. } => { failed = detail }
+        _ => {}
+    }
+    if !mine(k, owns) { return }
+    if guide is .Some(g) {
+        let r: Result<(), t3.sqlite.SqlError> = try t3.store.tx { db => let _ = db.exec("insert into pull_request_review_guides (host, repository, number, guide_json) values (?1, ?2, ?3, ?4) on conflict (host, repository, number) do update set guide_json = excluded.guide_json", [.Text(k.host.clone()), .Text(k.repository.clone()), .Int(k.number), .Text(g.json())])? }
+        if r is .Ok(_) { let _ = t3.memory.Memory.remove(slot(k)); return }
+    }
+    let end = t3.js("{}")
+    end.sets("id", owns)
+    end.set("run", t3.js("{\"_tag\":\"Failed\",\"headSha\":${t3.q(j.str("detail.headSha"))},\"failedAt\":${t3.q(t3.core.now_iso())},\"detail\":${t3.q(failed)}}"))
+    t3.memory.Memory.put(slot(k), end.bytes())
+}
+
+/// Whether the run is still this one: a newer head's run may have taken its place.
+fn mine(k: Key, id: str) -> bool needs { t3.memory.Memory } { if t3.memory.Memory.get(slot(k)) is .Some(b) { t3.js_bytes(b.view_of()).str("id") == id } else { false } }
+
+fn write(k: Key, ref: t3.V, d: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Refusal, t3.git.Failed, t3.sqlite.SqlError } {
+    let talk = t3.reviews_tools.get("activity", ref)?
+    let stack: Option<t3.V> = try t3.reviews_tools.get("stack", ref)
+    let model = chosen(k.home.project)
+    let id = t3.core.uuid()
+    let cwd = k.home.root.clone()
+    let ref_name = "refs/t3/review-guide/$id/base"
+    defer { let _: Option<t3.git.Out> = try t3.git.run("PullRequestReviewGuideService.dropBaseRef", cwd, ["update-ref", "-d", ref_name.clone()], t3.git.Options {}) }
+    let spot = place(k, d, stack ?? t3.js_null(), ref_name)?
+    defer {
+        let _: Option<()> = try t3.worktrees.remove(cwd, spot.path, true, true)
+        let _ = try std.sys.Fs.remove_tree(spot.dir)
+    }
+    let ask = t3.js("{}")
+    ask.sets("cwd", spot.path)
+    ask.sets("projectCwd", cwd)
+    ask.set("modelSelection", model)
+    ask.sets("prompt", t3.reviews_prompt.text(d, spot.base, settled(talk), t3.V { raw: t3.settings.project_value(k.home.project, "reviewGuideInstructions") }.text(), spot.layers))
+    ask.set("schema", t3.js(t3.reviews_prompt.SHAPE))
+    let made = t3.js_bytes(t3.textgen.generate("guide", ask.bytes())?.view_of())
+    let g = t3.js("{}")
+    g.set("headSha", d.get("headSha"))
+    g.sets("generatedAt", t3.core.now_iso())
+    g.set("modelSelection", model)
+    g.set("stops", t3.reviews_patch.normal(made, change(spot.path, spot.base)?))
+    g
+}
+
+/// The guide's own model when it can read a checkout, else the source control writer's, else the one for texts.
+fn chosen(project: str) -> t3.V needs { t3.World } {
+    for (name, reads) in [("reviewGuideModelSelection", true), ("sourceControlWriterModelSelection", false)] {
+        let m = t3.V { raw: t3.settings.project_value(project, name) }
+        let id = m.str("instanceId")
+        if id.len == 0 || !t3.settings.provider_enabled(t3.settings.now(), project, id) { continue }
+        let driver = t3.git.setting("$$.providerInstances.\"${id.replace("\"", "")}\".driver")
+        if driver.len == 0 { driver = id }
+        if !reads || driver == "codex" || driver == "claudeAgent" { return m }
+    }
+    t3.V { raw: t3.settings.project_value(project, "textGenerationModelSelection") }
+}
+
+/// What review settled already, one line a thread.
+fn settled(a: t3.V) -> str {
+    let l = a.get("reviewThreads")
+    let out = ""
+    for j in 0..l.len() {
+        let t = l.item(j)
+        let c = t.get("comments").item(0)
+        if !t.bool("isResolved") && !t.bool("isOutdated") || c.is_null() { continue }
+        if out.len > 0 { out.push("\n") }
+        out.push("- ${if t.has("path") { t.str("path") } else { "overview" }} (${if t.bool("isResolved") { "resolved" } else { "outdated" }}, ${if c.has("author.login") { c.str("author.login") } else { "ghost" }}): ${line(c.str("body"))}")
+    }
+    out
+}
+
+/// Without comments, on one line, at most 200 characters.
+fn line(s: str) -> str {
+    let t = s.clone()
+    while (try t.find("<!--")) is .Ok(a) {
+        let rest = t[t3.cut.at(t, a)..t.len].clone()
+        let end = rest.find("-->") ?? break
+        t = "${t[0..t3.cut.at(t, a)]}${rest[t3.cut.at(rest, end + 3)..rest.len]}"
+    }
+    let flat = ""
+    for w in std.text.split_whitespace(t) { if flat.len > 0 { flat.push(" ") }; flat.push(w) }
+    let n = t3.textgen.units(flat, 200)
+    if n == flat.len { flat } else { "${flat[0..t3.cut.at(flat, n)]}…" }
+}
+
+struct Spot { dir: str, path: str, base: str, layers: t3.V }
+
+fn told(op: str, detail: str) -> t3.git.Failed { t3.git.Failed { tag: "PullRequestOperationError", op: op.clone(), detail: detail.clone() } }
+
+/// Checks the head out in a folder of its own.
+fn place(k: Key, d: t3.V, stack: t3.V, base_ref: str) -> Spot needs { t3.World } fails { t3.git.Failed } {
+    let cwd = k.home.root.clone()
+    let parent = t3.worktrees.directory() ?? fail told(WRITE, "The worktree location must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.")
+    let remote = t3.refs.primary(t3.refs.remotes(cwd))
+    let branch = d.str("baseBranch")
+    let _ = t3.git.run("PullRequestReviewGuideService.checkBaseBranch", cwd, ["check-ref-format", "--branch", branch.clone()], t3.git.Options {})?
+    if branch.starts_with("+") || branch.contains(":") { fail told(WRITE, "The pull request's base branch name is not one git can fetch.") }
+    fetch(cwd, remote, "+refs/heads/$branch:$base_ref")?
+    let base = commit(cwd, base_ref)?
+    let head = found(cwd, remote, k.number, d.str("headSha"), d.str("headBranch"))?
+    let layers = t3.js("[]")
+    let all = stack.get("layers")
+    for j in 0..all.len() {
+        let l = all.item(j)
+        let o = t3.js("{}")
+        o.set("number", l.get("number"))
+        o.set("title", l.get("title"))
+        o.set("state", l.get("state"))
+        o.setn("headSha")
+        if l.int("number") == k.number { o.set("headSha", d.get("headSha")) } else if l.has("headSha") {
+            let sha: Option<str> = try found(cwd, remote, l.int("number"), l.str("headSha"), l.str("headBranch"))
+            if sha is .Some(s) { o.sets("headSha", s) }
+        }
+        layers.push(o)
+    }
+    let no_room = told(WRITE, "Could not use the worktree location $parent. Check that its drive is available and writable, or change it in Settings → Worktrees.")
+    let dir = "$parent/review-guide-${t3.core.uuid()[0..8]}"
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail no_room }
+    let path = "$dir/checkout"
+    // Hooks that install things would only slow this down.
+    let r: Result<str, t3.git.Failed> = try {
+        let _ = t3.git.run("PullRequestReviewGuideService.addWorktree", cwd, ["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--quiet", path.clone(), head], t3.git.Options { timeout_ms: 300_000 })?
+        t3.git.line("PullRequestReviewGuideService.mergeBase", path, ["merge-base", base, "HEAD"])?
+    }
+    match r {
+        .Ok(b) => Spot { dir, path, base: b.clone(), layers }
+        .Err(e) => {
+            let _: Option<()> = try t3.worktrees.remove(cwd, path, true, true)
+            let _ = try std.sys.Fs.remove_tree(dir)
+            fail e.clone()
+        }
+    }
+}
+
+fn fetch(cwd: str, remote: str, spec: str) needs { t3.World } fails { t3.git.Failed } {
+    let _ = t3.git.run("PullRequestReviewGuideService.fetch", cwd, ["fetch", "--quiet", "--no-tags", "--", remote.clone(), spec.clone()], t3.git.Options { timeout_ms: 300_000 })?
+}
+
+fn commit(cwd: str, rev: str) -> str needs { t3.World } fails { t3.git.Failed } { t3.git.line("GitVcsDriver.resolveCommit", cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$rev^{commit}"])? }
+
+/// The commit a host calls a pull request's head: here already, or fetched by its id, branch or pull request.
+fn found(cwd: str, remote: str, number: i64, reported: str, branch: str) -> str needs { t3.World } fails { t3.git.Failed } {
+    let sha = std.text.ascii_lower_str(reported)
+    if sha.len < 7 || sha.len > 64 || !hex(sha) { fail told(WRITE, "The host reported a head for #$number that is not a commit hash.") }
+    let tries: Vec<(str, str)> = [("local objects", "")]
+    if sha.len == 40 || sha.len == 64 { tries.push(("the commit", sha.clone())) }
+    tries.push(("branch $branch", "refs/heads/$branch"))
+    tries.push(("refs/pull/$number/head", "refs/pull/$number/head"))
+    let why = ""
+    for (name, spec) in tries {
+        let r: Result<str, t3.git.Failed> = try {
+            if spec.starts_with("refs/heads/") { let _ = t3.git.run("PullRequestReviewGuideService.checkHeadBranch", cwd, ["check-ref-format", spec.clone()], t3.git.Options {})? }
+            if spec.len > 0 { fetch(cwd, remote, spec)? }
+            commit(cwd, sha)?
+        }
+        match r {
+            // Git prefers a branch or tag of that name to a short hash.
+            .Ok(c) => { if c.starts_with(sha) { return c.clone() }; why.push(" $name: $sha names $c here, a branch or tag rather than the commit.") }
+            .Err(e) => why.push(" $name: ${e.detail}")
+        }
+    }
+    fail told(WRITE, "Could not find head $sha of #$number.$why")
+}
+
+fn hex(s: str) -> bool { for b in std.bytes.of_str(s).view_of() { if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false } }; true }
+
+/// The files and hunks between the base and the checked-out head.
+fn change(cwd: str, base: str) -> t3.reviews_patch.Change needs { t3.World } fails { t3.git.Failed } {
+    // The user's own prefixes would hide the headers.
+    let start: Vec<str> = ["-c", "core.quotePath=false", "diff", "--src-prefix=a/", "--dst-prefix=b/"]
+    let texts: Vec<str> = []
+    for more in ["--name-only -z", "--unified=0 --no-color --no-ext-diff --no-textconv"] {
+        let args = start.clone()
+        for a in std.text.split(more, " ") { args.push(a.clone()) }
+        args.push("$base...HEAD")
+        texts.push(t3.git.text(t3.git.run("PullRequestReviewGuideService.readChange", cwd, args, t3.git.Options { timeout_ms: 60_000, max: 67_108_864 })?))
+    }
+    let files: Vec<str> = []
+    for f in std.text.split(texts[0], "\0") { if f.len > 0 { files.push(f.clone()) } }
+    t3.reviews_patch.change(files, texts[1])
+}
+
+test "settled threads in a line each" {
+    let a = t3.js("{\"reviewThreads\":[{\"path\":\"a.ts\",\"isResolved\":true,\"comments\":[{\"author\":{\"login\":\"robin\"},\"body\":\"Why <!-- x -->\\n  two?\"}]},{\"path\":\"b.ts\",\"comments\":[{\"body\":\"open\"}]},{\"isOutdated\":true,\"comments\":[{\"author\":null,\"body\":\"old\"}]}]}")
+    assert settled(a) == "- a.ts (resolved, robin): Why two?\n- overview (outdated, ghost): old"
+}

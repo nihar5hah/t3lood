@@ -1,0 +1,271 @@
+/// Tailscale Serve: publishes a server on the tailnet under HTTPS, through the `tailscale` command.
+namespace t3.cli_tailscale
+
+pub struct Status {
+    /// The machine's name on the tailnet, "" without one.
+    name: str,
+    /// Whether the tailnet may serve HTTPS; `None` when Tailscale does not say.
+    https: Option<bool>,
+}
+
+/// Where a published port leads: this server.
+pub struct Route { https: u16, host: str, port: u16 }
+
+const STATUS_MS: u64 = 3500
+const SERVE_MS: u64 = 10_000
+
+priv fn call(args: Vec<str>, ms: u64) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let c = std.sys.command("tailscale")
+    c.args = args.clone()
+    c.timeout_ns = ms * 1_000_000
+    (try std.sys.Process.run_status(c)).ok()
+}
+
+priv fn fine(o: std.sys.Output) -> bool { !o.timed_out && o.status is .Code { code: 0 } }
+
+/// `None` when Tailscale is not there or does not answer.
+pub fn status() -> Option<Status> needs { std.sys.Process } {
+    let o = call(["status", "--json"], STATUS_MS) ?? return .None
+    if !fine(o) { return .None }
+    let v = t3.js(o.stdout)
+    if v.is_null() { return .None }
+    let name = v.str("Self.DNSName").trim().clone()
+    if name.ends_with(".") { name = name[0..t3.cut.at(name, t3.cut.less(name.len, 1))].clone() }
+    let may = v.get("Self.CapMap")
+    .Some(Status { name, https: if may.raw.is_object() { .Some(may.defined("https")) } else { .None } })
+}
+
+/// The HTTPS origin of a port on this machine's tailnet name.
+pub fn origin(name: str, https: u16) -> str { "https://${std.text.ascii_lower_str(name)}${if https == 443 { "" } else { ":$https" }}" }
+
+/// Who has the root of an HTTPS port: `none`, `ours`, `dead` (a server that is gone), `other`, or "" when it cannot be read.
+pub fn holder(r: Route) -> str needs { std.sys.Process, std.sys.Net } {
+    let v = served() ?? return ""
+    let found = "none"
+    if v.get("TCP").get_key("${r.https}").has("TCPForward") { found = "other" }
+    for site in v.get("Web").keys() {
+        let colon = site.rfind(":") ?? continue
+        let root = v.get("Web").get_key(site).get("Handlers").get_key("/")
+        if site[t3.cut.at(site, colon + 1)..site.len] != "${r.https}" || root.is_null() { continue }
+        let (host, port) = dialed(root.str("Proxy"))
+        if port == r.port && reaches(host, r.host) { return "ours" }
+        let local = t3.hosts.loopback(host) ?? ""
+        if local.len > 0 && !listens(local, port) { if found == "none" { found = "dead" } } else { found = "other" }
+    }
+    found
+}
+
+priv fn served() -> Option<t3.V> needs { std.sys.Process } {
+    let o = call(["serve", "status", "--json"], SERVE_MS) ?? return .None
+    if !fine(o) { return .None }
+    // A machine that never served anything prints `null`.
+    if o.stdout.trim() == "null" { return .Some(t3.js("{}")) }
+    let v = t3.js(o.stdout)
+    if v.is_null() { .None } else { .Some(v) }
+}
+
+/// Host and port of a handler's target: `3773`, `127.0.0.1:3773` or a URL.
+priv fn dialed(proxy: str) -> (str, u16) {
+    if proxy.len == 0 || proxy.starts_with("unix:") { return ("", 0) }
+    let number: Option<u64> = try std.text.parse_u64(proxy)
+    if number is .Some(n) { return ("127.0.0.1", n.to_u16()) }
+    let full = if proxy.starts_with("https+insecure://") { "https://${proxy[t3.cut.at(proxy, 17)..proxy.len]}" } else if proxy.contains("://") { proxy.clone() } else { "http://$proxy" }
+    let u = (try http.parse_url(full)).ok() ?? return ("", 0)
+    (u.host.clone(), u.port)
+}
+
+/// A name may lead to this server, so it counts; an address has to be the one it is bound to.
+priv fn reaches(host: str, bound: str) -> bool {
+    let h = t3.hosts.normal(host)
+    if !t3.hosts.is_ip(h) { return true }
+    if t3.hosts.is_wildcard(h) { return t3.hosts.loopback(bound) is .Some(_) }
+    h == t3.hosts.normal(bound)
+}
+
+pub fn listens(host: str, port: u16) -> bool needs { std.sys.Net } {
+    let at = std.sys.SocketAddr.parse_ip(host, port) ?? return false
+    let fd = std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 0, nsec: 250_000_000 })) catch { std.sys.IoError { .. } => return false }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+/// Publishes the route. "" when it worked, else why not: `https-disabled`, `unsupported-target`, `permission-denied` or `failed`.
+pub fn publish(r: Route) -> str needs { std.sys.Process } { published(r).0 }
+
+/// The same, and what the log shows of a command that failed.
+priv fn published(r: Route) -> (str, str) needs { std.sys.Process } {
+    if status() is .Some(s) { if s.https == .Some(false) { return ("https-disabled", "") } }
+    let o = call(["serve", "--bg", "--https=${r.https}", "http://${t3.hosts.in_url(r.host)}:${r.port}"], SERVE_MS) ?? return ("failed", "")
+    if fine(o) { return ("", "") }
+    let why = reason(o)
+    let code = if o.status is .Code { code } { code } else { 1 }
+    (why.clone(), "_tag: 'TailscaleCommandExitError',\n      executable: 'tailscale',\n      subcommand: 'serve',\n      argumentCount: 4,\n      exitCode: $code,\n      stderrLength: ${t3.shape.units(o.stderr)},\n      stderrDiagnostic: '${if why == "failed" { "unknown" } else { why.clone() }}'")
+}
+
+priv fn reason(o: std.sys.Output) -> str {
+    let said = std.text.ascii_lower_str(o.stderr)
+    if said.contains("doesn't support connecting to remote destinations") { "unsupported-target" }
+    else if said.contains("access denied") || said.contains("permission denied") || said.contains("must be root") || said.contains("operation not permitted") { "permission-denied" } else { "failed" }
+}
+
+priv fn route(cfg: t3.core.Config) -> Route { Route { https: cfg.tailscale_port, host: if t3.hosts.is_wildcard(cfg.host) { "127.0.0.1" } else { cfg.host.clone() }, port: cfg.port } }
+
+priv fn log(level: str, what: str, r: Route, local: bool, cause: str = "") needs { std.sys.Stdio, std.sys.Clock, t3.core.Cfg } {
+    let about = if cause.len > 0 { "{\n    cause: {\n      $cause\n    },\n    localPort: ${r.port},\n    servePort: ${r.https}\n  }" } else if local { "{ localPort: ${r.port}, servePort: ${r.https} }" } else { "{ servePort: ${r.https} }" }
+    t3.cli.log(level, "$what\n  $about")
+}
+
+/// Publishes this server and returns its HTTPS origin once that answers, `None` when it does not.
+pub fn start(cfg: t3.core.Config) -> Option<str> needs { t3.World } {
+    let r = route(cfg)
+    let who = holder(r)
+    if who == "" || who == "other" {
+        log("WARN", if who == "other" { "Tailscale Serve left off; its port already serves another server or app" } else { "Tailscale Serve left off; its current routes could not be read" }, r, true)
+        t3.memory.Memory.put("tailscale:mine", "no")
+        return .None
+    }
+    t3.memory.Memory.put("tailscale:mine", "yes")
+    let (failed, cause) = published(r)
+    match failed {
+        "" => log("INFO", "Tailscale Serve configured", r, true)
+        // A route an earlier run left already reaches this server; setting it again may be refused.
+        _ if who == "ours" => {}
+        "unsupported-target" => { t3.memory.Memory.put("tailscale:mine", "never"); log("WARN", "Tailscale Serve left off; this Tailscale install can only proxy to localhost, not ${t3.hosts.in_url(r.host)}. Bind --host 127.0.0.1 or 0.0.0.0 instead", r, true, cause); return .None }
+        _ => { log("WARN", "Failed to configure Tailscale Serve", r, true, cause); return .None }
+    }
+    let name = (status() ?? return .None).name
+    if name.len == 0 { return .None }
+    let at = origin(name, r.https)
+    for i in 0..5 {
+        if i > 0 { std.sys.Clock.sleep(std.time.seconds(1)) }
+        if environment_at(at).str("environmentId") == cfg.environment_id { return .Some(at) }
+        if t3.jobs.Jobs.stopped() { break }
+    }
+    .None
+}
+
+/// Takes the port again when nothing, or a server that is gone, has it. For every 30 seconds.
+pub fn repair() needs { t3.World } {
+    // This install can never proxy to this server.
+    if t3.memory.Memory.get("tailscale:mine") is .Some(m) { if std.text.from_utf8_lossy(m.view_of()) == "never" { return } }
+    let r = route(t3.core.Cfg.get())
+    let who = holder(r)
+    if who == "other" || who == "" { return }
+    t3.memory.Memory.put("tailscale:mine", "yes")
+    if who != "ours" && publish(r) == "" { log("INFO", "Tailscale Serve repaired", r, true) }
+}
+
+/// Takes this server's own route away again; one it cannot be sure of stays.
+pub fn stop() needs { t3.World } {
+    let cfg = t3.core.Cfg.get()
+    if cfg.tailscale_port == 0 || std.text.from_utf8_lossy((t3.memory.Memory.get("tailscale:mine") ?? return).view_of()) != "yes" { return }
+    let r = route(cfg)
+    let name = if status() is .Some(s) { std.text.ascii_lower_str(s.name) } else { "" }
+    let ours = false
+    if served() is .Some(v) {
+        for site in v.get("Web").keys() {
+            let (host, port) = dialed(v.get("Web").get_key(site).get("Handlers").get_key("/").str("Proxy"))
+            if std.text.ascii_lower_str(site) == "$name:${r.https}" && port == r.port && t3.hosts.is_ip(t3.hosts.normal(host)) && reaches(host, r.host) { ours = true }
+        }
+    }
+    if !ours { log("INFO", "Tailscale Serve left on; its root route is not known to be ours", r, false); return }
+    let o = call(["serve", "--https=${r.https}", "--set-path=/", "off"], 750)
+    let off = if o is .Some(x) { fine(x) } else { false }
+    log(if off { "INFO" } else { "WARN" }, if off { "Tailscale Serve disabled" } else { "Failed to disable Tailscale Serve" }, r, false)
+}
+
+/// What a T3 server says about itself; `Null` when nothing answered or a proxy found nothing behind it, `"other"` for something else.
+pub fn environment_at(origin: str) -> t3.V needs { t3.World } {
+    let a = t3.web.ask(.Get, "$origin/.well-known/t3/environment", [], "", 3, 1 << 20) ?? return t3.js("null")
+    if a.status == 502 || a.status == 503 || a.status == 504 { return t3.js("null") }
+    let v = t3.js_bytes(a.body.view_of())
+    if a.status == 200 && v.has("environmentId") && v.has("serverVersion") { v } else { t3.js("\"other\"") }
+}
+
+test "a handler's target is read the ways Tailscale writes it" {
+    assert dialed("3773") == ("127.0.0.1", 3773u16)
+    assert dialed("https+insecure://box:81/x") == ("box", 81u16)
+    assert dialed("unix:/a").1 == 0
+    assert reaches("127.0.0.1", "127.0.0.1") && !reaches("10.0.0.1", "127.0.0.1") && reaches("box", "10.0.0.1")
+    assert origin("Box.tail.ts.net", 8443) == "https://box.tail.ts.net:8443"
+}
+
+/// A route of Tailscale Serve that leads to this server.
+priv struct Found {
+    https: str,
+    /// Its path, "" for a plain TCP forward.
+    mount: str = "",
+    site: str = "",
+    /// Of a Service or of a `tailscale serve` that runs now; "" for the machine's own.
+    owner: str = "",
+    /// Its target is a name, which may stand for another service.
+    vague: str = "",
+}
+
+priv fn routes_in(v: t3.V, r: Route, owner: str, mut out: Vec<Found>) {
+    for port in v.get("TCP").keys() {
+        let (host, to) = dialed(v.get("TCP").get_key(port).str("TCPForward"))
+        if to == r.port && reaches(host, r.host) { out.push(Found { https: port.clone(), owner: owner.clone(), vague: vague(host) }) }
+    }
+    for site in v.get("Web").keys() {
+        let colon = site.rfind(":") ?? continue
+        let all = v.get("Web").get_key(site).get("Handlers")
+        for mount in all.keys() {
+            let (host, to) = dialed(all.get_key(mount).str("Proxy"))
+            if to == r.port && reaches(host, r.host) { out.push(Found { https: site[t3.cut.at(site, colon + 1)..site.len].clone(), mount: mount.clone(), site: site[0..t3.cut.at(site, colon)].clone(), owner: owner.clone(), vague: vague(host) }) }
+        }
+    }
+}
+priv fn vague(host: str) -> str { if t3.hosts.is_ip(t3.hosts.normal(host)) { "" } else { host.clone() } }
+
+/// `Err` says why the routes cannot be read. Without Tailscale, or with it down or signed out, there are none.
+priv fn routes_to(r: Route) -> Result<Vec<Found>, str> needs { std.sys.Process } {
+    let none: Vec<Found> = []
+    let o = call(["serve", "status", "--json"], SERVE_MS) ?? return .Ok(none)
+    if o.timed_out { return .Err(", and Tailscale did not answer; open Tailscale and finish setting it up, or remove it") }
+    if !fine(o) {
+        let said = std.text.ascii_lower_str(o.stderr)
+        for s in ["not logged in", "logged out", "need login", "needs login", "doesn't appear to be running", "tailscaled.service not running", "tailscale is stopped"] { if said.contains(s) { return .Ok(none) } }
+        return if said.contains("failed to connect to local tailscale") && (said.contains("connection refused") || said.contains("no such file or directory")) { .Ok(none) } else { .Err("") }
+    }
+    let v = t3.js(if o.stdout.trim() == "null" { "{}" } else { o.stdout })
+    if v.is_null() { return .Err("") }
+    let out: Vec<Found> = []
+    routes_in(v, r, "", mut out)
+    for name in v.get("Services").keys() { routes_in(v.get("Services").get_key(name), r, name, mut out) }
+    for id in v.get("Foreground").keys() { routes_in(v.get("Foreground").get_key(id), r, "foreground", mut out) }
+    .Ok(out)
+}
+
+priv fn off(f: Found) -> Vec<str> {
+    let a: Vec<str> = ["serve"]
+    if f.owner.len > 0 { a.push("--service=${f.owner}") }
+    if f.mount.len == 0 { a.push("--tcp=${f.https}") } else { a.push("--https=${f.https}"); a.push("--set-path=${f.mount}") }
+    a.push("off")
+    a
+}
+
+/// For a policy that lets no remote client in: takes away every route to this server before it answers, such as one that
+/// `t3 pair --tailscale` left. Why the server must not start, "" when nothing leads here any more.
+pub fn close_routes(host: str, port: u16) -> str needs { std.sys.Process, std.sys.Stdio } {
+    let r = Route { https: 0, host: host.clone(), port }
+    let found = match routes_to(r) { .Ok(l) => l, .Err(why) => return "so the server does not start until Tailscale Serve can be checked$why" }
+    if found.len() == 0 { return "" }
+    let name = if status() is .Some(s) { std.text.ascii_lower_str(s.name) } else { "" }
+    for f in found {
+        // `off` acts on the machine's present name, a Service is shared, and a running command keeps its own route.
+        if f.owner.len == 0 && f.vague.len == 0 && (f.mount.len == 0 || (name.len > 0 && std.text.ascii_lower_str(f.site) == name)) { let _ = call(off(f), SERVE_MS) }
+    }
+    let left = match routes_to(r) { .Ok(l) => l, .Err(why) => return "so the server does not start until Tailscale Serve can be checked$why" }
+    if left.len() == 0 { std.sys.Stdio.eprintln("Turned off Tailscale Serve the managed policy does not allow"); return "" }
+    let told: Vec<str> = []
+    for f in left {
+        let at = "port ${f.https}${if f.mount.len == 0 { "" } else { " at ${f.mount}" }} here"
+        let by = "\"tailscale ${std.text.join(off(f), " ")}\""
+        told.push(if f.owner == "foreground" { "$at; stop the \"tailscale serve\" command that runs it" }
+            else if f.owner.len == 0 && f.mount.len > 0 && name.len > 0 && std.text.ascii_lower_str(f.site) != name { "$at under ${f.site}, a former name of this machine, which \"tailscale serve ... off\" cannot reach; run \"tailscale serve reset\" and set up your other routes again" }
+            else if f.owner.len == 0 && f.mount.len > 0 && name.len == 0 { "$at under ${f.site}; if that is this machine's current name, turn it off with $by" }
+            else if f.vague.len > 0 { "$at, and its target ${f.vague} might be another service on this port; check it, then turn it off with $by" } else { "$at; turn it off with $by" })
+    }
+    "so the server does not start while Tailscale Serve forwards ${std.text.join(told, ", and ")}"
+}

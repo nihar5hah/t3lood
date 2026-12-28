@@ -1,0 +1,532 @@
+/// Issues of a project's trackers, as the original's `IssueService`; the module's door for clones, hosts and trackers too.
+namespace t3.issues
+
+/// Answers this module's RPC methods; `.Unknown` for any other.
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    if c.tag == "subscribeProjectClones" { return t3.clones.subscribe(c) }
+    if c.tag == "server.discoverSourceControl" { return .Ok(t3.discovery.discover().bytes()) }
+    if !["issues.", "issueTrackers.", "projectClone.", "sourceControl."].any({ x => c.tag.starts_with(x) }) { return .Unknown }
+    let i = t3.schemas.payload(c.tag, p)?
+    if c.tag.starts_with("issueTrackers.") { return t3.issue_trackers.rpc(c, i)? }
+    if !c.tag.starts_with("issues.") { return t3.clones.rpc(c, i)? }
+    let op = c.tag[t3.cut.at(c.tag, 7)..c.tag.len].clone()
+    try {
+        let s = match op {
+            "list" => list(i)?
+            "summaries" => summaries(i)?
+            "detail" => detail(i)?
+            "comments" => comments(i)?
+            "templates" => templates(i)?
+            "candidates" => candidates(i)?
+            "create" => create(i)?
+            "comment" => comment(i)?
+            "update" => update(i)?
+            "setState" => set_state(i)?
+            "react" => react(i)?
+            "linkedThreads" => linked_threads(i)?
+            _ => return .Unknown
+        }
+        if s == "" { .Done } else { .Ok(t3.json.bytes(s)) }
+    } catch {
+        Refused { json } => .Fail(t3.json.bytes(json))
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+    }
+}
+
+/// Answers this module's HTTP paths; `None` for any other.
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    let _ = req
+    .None
+}
+
+/// Carries out this module's agent tools; `.Unknown` for any other.
+pub fn tool(who: t3.tools.Caller, name: str, i: std.json.Cursor) -> t3.tools.Answer needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    if name == "t3_project_clone" { return t3.clones.tool(t3.V { raw: t3.dom.of_cursor(i)? }) }
+    t3.issue_tools.tool(who, name, i)?
+}
+
+/// Runs this module's background job; `false` when `kind` is not its own.
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    match kind {
+        "clones.run" => t3.clones.run(arg)
+        "clones.sign_in" => t3.sign_in.poll(arg)
+        _ => return false
+    }
+    true
+}
+
+/// Runs once before the server accepts connections.
+pub fn start() needs { t3.World } {}
+
+/// Runs once a second, on one shared task: start a job for anything slow.
+pub fn tick(now: i64) needs { t3.World } {
+    t3.clones.tick(now)
+    if now / 1000 % 60 == 0 { forget(now) }
+}
+
+/// A failed call, ready to send.
+pub struct Refused { json: str }
+
+/// `IssueOperationError`.
+pub fn no(op: str, detail: str, reason: str = "", retry_at: i64 = 0, cause: str = "") -> Refused {
+    Refused { json: "{\"_tag\":\"IssueOperationError\",\"operation\":${t3.q(op)},\"detail\":${t3.q(detail)}${if reason != "" { ",\"reason\":${t3.q(reason)}" } else { "" }}${if retry_at > 0 { ",\"retryAt\":$retry_at" } else { "" }}${if cause != "" { ",\"cause\":$cause" } else { "" }}}" }
+}
+pub fn unserved() -> Refused { Refused { json: "{\"_tag\":\"IssueUnavailableError\",\"reason\":\"tracker-unsupported\"}" } }
+
+fn told(op: str, e: t3.trackers.Failed) -> Refused {
+    let cause = cause(e)
+    if unusable(e) { return Refused { json: "{\"_tag\":\"IssueUnavailableError\",\"reason\":\"${if e.kind == "missing-tool" { "tool-missing" } else { "unauthenticated" }}\",\"tracker\":${t3.q(e.tracker)},\"cause\":$cause}" } }
+    no(op, words(e), if e.kind == "failed" { "" } else { e.kind.clone() }, e.retry_at, cause)
+}
+pub fn cause(e: t3.trackers.Failed) -> str { "{\"name\":\"IssueTrackerError\",\"message\":${t3.q("${e.tracker} failed in ${e.op}: ${e.detail}")}${if e.cause != "" { ",\"cause\":${e.cause}" } else { "" }}}" }
+/// A tracker may fail with no detail; the wire errors carry one.
+pub fn words(e: t3.trackers.Failed) -> str { if e.detail.trim() != "" { e.detail.trim().clone() } else { "The issue tracker request failed." } }
+fn unusable(e: t3.trackers.Failed) -> bool { e.kind == "missing-tool" || e.kind == "unauthenticated" }
+
+// ---- Where a project's issues live
+
+/// A place issues are read from through one project. `own` is false for a scope that is not the project's: read only.
+pub struct Spot { at: t3.trackers.At, project: str, title: str, own: bool = true }
+
+/// The places of one project, or of all of them: the tracker bound in Settings leads, the git host's follow.
+/// Those of a tracker this server cannot read yet are in the second list.
+pub fn places(only: str, without: t3.V) -> (Vec<Spot>, Vec<Spot>) needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let rows = t3.orch.rows("""
+        select json_object('id', p.project_id, 'title', p.title, 'root', p.workspace_root, 'tracker', b.tracker, 'account', b.account_id, 'scope', b.scope, 'more', json(b.additional_scopes))
+        from projection_projects p left join issue_tracker_bindings b on b.project_id = p.project_id
+        where p.deleted_at is null and (? = '' or p.project_id = ?) order by p.created_at, p.project_id
+        """, [.Text(only.clone()), .Text(only.clone())])?
+    let good: Vec<Spot> = []
+    let bad: Vec<Spot> = []
+    for r in rows {
+        let id = r.str("id")
+        if without.holds(id) { continue }
+        let found: Vec<t3.identity.Binding> = []
+        if r.has("tracker") {
+            let host = t3.issue_trackers.host(r.str("tracker"))
+            let scopes: Vec<str> = [r.str("scope")]
+            for k in 0..r.get("more").len() { scopes.push(r.get("more").item(k).text()) }
+            if host != "" { for s in scopes { found.push(t3.identity.Binding { tracker: r.str("tracker"), host: host.clone(), scope: s.clone(), account: r.str("account") }) } }
+        }
+        for b in t3.identity.bindings(t3.forge.identity(r.str("root"))) { found.push(b.clone()) }
+        for b in found {
+            let s = Spot { project: id.clone(), title: r.str("title"), at: t3.trackers.At { tracker: b.tracker.clone(), host: b.host.clone(), scope: b.scope.clone(), account: b.account.clone(), cwd: r.str("root") } }
+            if t3.trackers.capabilities(b.tracker) == "" { bad.push(s) } else { good.push(s) }
+        }
+    }
+    (good, bad)
+}
+
+fn same(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+/// The place a reference `{projectId, tracker, host?, scope}` is served from.
+pub fn serve(i: t3.V) -> Spot needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let (good, _) = places(i.str("projectId"), t3.js_null())?
+    let tracker = i.str("tracker")
+    let host = std.text.lower(i.str("host").trim())
+    let scope = i.str("scope").trim().clone()
+    let first: Option<Spot> = .None
+    let any = false
+    for s in good {
+        if s.at.tracker != tracker { continue }
+        any = true
+        if host != "" && s.at.host != host { continue }
+        if same(s.at.scope, scope) { let x = s.clone(); x.at.scope = scope; return x }
+        if first is .None { first = .Some(s.clone()) }
+    }
+    if !any && t3.issue_trackers.host(tracker) != "" { return unbound(i.str("projectId"), tracker, host, scope)? }
+    let x = first ?? fail unserved()
+    x.at.scope = scope
+    x.own = false
+    x
+}
+
+/// A project with no binding for Linear or Jira still serves their issues, with the first account. The tracker decides what that may change.
+fn unbound(project: str, tracker: str, host: str, scope: str) -> Spot needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let own = t3.issue_trackers.host(tracker)
+    if host != "" && host != own { fail unserved() }
+    let rows = t3.orch.rows("select json_object('title', title, 'root', workspace_root) from projection_projects where project_id = ? and deleted_at is null", [.Text(project.clone())])?
+    if rows.len() == 0 { fail unserved() }
+    Spot { project: project.clone(), title: rows[0].str("title"), at: t3.trackers.At { tracker: tracker.clone(), host: own, scope: scope.clone(), cwd: rows[0].str("root") } }
+}
+
+fn writable(i: t3.V, op: str) -> Spot needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let s = serve(i)?
+    if !s.own { fail no(op, "This issue belongs to a repository outside the selected project and cannot be changed from here.", "read-only") }
+    s.at.interactive = true
+    s
+}
+/// Refuses what the tracker does not have.
+fn needs_it(s: Spot, op: str, can: bool, what: str) fails { Refused } { if !can { fail no(op, "This tracker does not support $what.") } }
+
+// ---- Reading
+
+fn cursor_key(a: t3.trackers.At) -> str { "${a.host} ${if a.account != "" { "${a.account}/" } else { "" }}${std.text.lower(a.scope)}" }
+fn viewer_key(a: t3.trackers.At) -> str { if a.account == "" { a.host.clone() } else { "${a.host} ${a.account}" } }
+
+struct Read { n: u64, at: t3.trackers.At, filter: t3.trackers.Filter }
+struct Got { n: u64, page: Result<t3.trackers.Page, t3.trackers.Failed> }
+
+/// Four at a time: each is a request to its host.
+fn read_all(reads: Vec<Read>) -> Vec<Got> needs { t3.World } {
+    let out: Vec<Got> = []
+    if reads.len() < 2 { for r in reads { out.push(Got { n: r.n, page: try t3.trackers.list(r.at, r.filter) }) }; return out }
+    let work = std.sync.Channel.unbounded<Read>()
+    defer std.sync.Channel.release(move work)
+    let done = std.sync.Channel.unbounded<Got>()
+    defer std.sync.Channel.release(move done)
+    for r in reads { let _ = work.send(r.clone()) }
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..4 { hands.push_linear(fork { read_some(work, done) }) }
+        std.Vec.drain_with(move hands) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    while done.try_recv() is .Ok(g) { out.push(g) }
+    out.sort_by({ a, b => if a.n < b.n { std.Ordering.Less } else { std.Ordering.Greater } })
+    out
+}
+fn read_some(work: std.sync.Channel<Read>, done: std.sync.Channel<Got>) needs { t3.World } {
+    while work.try_recv() is .Ok(r) { let _ = done.send(Got { n: r.n, page: try t3.trackers.list(r.at, r.filter) }) }
+}
+
+/// `issues.list`: every scope of the projects asked for, once each.
+pub fn list(i: t3.V) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let (good, bad) = places(i.str("projectId"), i.get("excludeProjectIds"))?
+    let host = std.text.lower(i.str("host").trim())
+    let scopes: Vec<Spot> = []
+    for s in good { if (host == "" || s.at.host == host) && !scopes.any({ x => cursor_key(x.at) == cursor_key(s.at) }) { scopes.push(s.clone()) } }
+    let f = t3.trackers.Filter { state: i.str("state"), limit: if i.has("limit") { i.int("limit") } else { 50 }, query: i.str("query"), involvement: if i.has("involvement") { i.str("involvement") } else { "all" }, sort: if i.has("sort") { i.str("sort") } else { "updated" }, assignee: if i.has("assignee") { .Some(i.str("assignee")) } else { .None }, refresh: i.bool("refresh") }
+    for k in 0..i.get("labels").len() { f.labels.push(i.get("labels").item(k).text()) }
+    // Only a narrowed listing compares against the signed-in account.
+    let viewers: Vec<(str, Result<str, t3.trackers.Failed>)> = []
+    if f.involvement != "all" { for s in scopes { if !viewers.any({ v => v.0 == viewer_key(s.at) }) { viewers.push((viewer_key(s.at), try t3.trackers.viewer(s.at))) } } }
+
+    let reads: Vec<Read> = []
+    let got: Vec<Got> = []
+    let cursors = i.get("cursors")
+    for n in 0..scopes.len() {
+        let own = f.clone()
+        // A continuation names the scopes it wants; one not named has nothing to add.
+        if !cursors.is_null() { own.cursor = cursors.get_key(cursor_key(scopes[n].at)).text(); if own.cursor == "" { continue } }
+        let refused = false
+        for (k, v) in viewers { if k == viewer_key(scopes[n].at) { match v { .Ok(login) => own.viewer = login.clone(), .Err(e) => { got.push(Got { n, page: .Err(e.clone()) }); refused = true } } } }
+        if !refused { reads.push(Read { n, at: scopes[n].at.clone(), filter: own }) }
+    }
+    for g in read_all(reads) { got.push(g.clone()) }
+
+    let entries: Vec<(i64, str, str)> = []
+    let errors: Vec<str> = []
+    let next = t3.js("{}")
+    // A host is unusable only when every account on it lacks a tool or credential.
+    let broken: Vec<(str, str)> = []
+    let fine: Vec<str> = []
+    for g in got {
+        let s = scopes[g.n]
+        let k = cursor_key(s.at)
+        match g.page {
+            .Err(e) => {
+                let cursor = cursors.get_key(k).text()
+                if cursor != "" { next.sets(k, cursor) }
+                if unusable(e) { broken.push((viewer_key(s.at), words(e))) } else { fine.push(s.at.host.clone()) }
+                let forked = good.any({ o => o.project == s.project && o.at.scope != s.at.scope })
+                errors.push("{\"projectId\":${t3.q(s.project)},\"projectTitle\":${t3.q(if forked { "${s.title} (${s.at.scope})" } else { s.title.clone() })},\"message\":${t3.q(words(e))}}")
+            }
+            .Ok(p) => {
+                fine.push(s.at.host.clone())
+                for x in p.items {
+                    let when = if f.sort == "created" { x.created.clone() } else { x.updated.clone() }
+                    entries.push((t3.core.parse_iso(when), when, "{${place(s.at)},${x.json},\"projectId\":${t3.q(s.project)},\"projectTitle\":${t3.q(s.title)}}"))
+                }
+                if p.next != "" { next.sets(k, p.next) }
+            }
+        }
+    }
+    entries.sort_by({ a, b => if a.0 != b.0 { if a.0 > b.0 { std.Ordering.Less } else { std.Ordering.Greater } } else { t3.git.locale_cmp(b.1, a.1) } })
+
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    let seen = t3.js("{}")
+    for (k, v) in viewers { if v is .Ok(login) { seen.sets(k, login) } }
+    t3.json.kraw(mut b, "viewers", seen.bytes().view_of())
+    t3.json.key(mut b, "trackers")
+    t3.json.arr(mut b)
+    let hosts: Vec<str> = []
+    for s in good { if !hosts.contains(s.at.host) { hosts.push(s.at.host.clone()) } }
+    for h in hosts {
+        let tracker = ""
+        for s in good { if s.at.host == h && tracker == "" { tracker = s.at.tracker.clone() } }
+        let accounts: Vec<str> = []
+        for s in scopes { if s.at.host == h && !accounts.contains(viewer_key(s.at)) { accounts.push(viewer_key(s.at)) } }
+        let why = ""
+        let down = accounts.len() > 0 && !fine.contains(h)
+        for a in accounts { let said = broken.find_index({ x => x.0 == a }); if said is .Some(k) { if why == "" { why = broken[k].1.clone() } } else { down = false } }
+        t3.json.raw(mut b, std.bytes.of_str(tracker_json(tracker, h, count(good, h), t3.trackers.capabilities(tracker), !down, if down { why } else { "" })))
+    }
+    let others: Vec<str> = []
+    for s in bad { if !others.contains(s.at.host) { others.push(s.at.host.clone()); t3.json.raw(mut b, std.bytes.of_str(tracker_json(s.at.tracker, s.at.host, count(bad, s.at.host), "null", false, "Issues cannot be browsed for this host yet."))) } }
+    t3.json.end_arr(mut b)
+    t3.json.key(mut b, "entries")
+    t3.json.arr(mut b)
+    for e in entries { t3.json.raw(mut b, std.bytes.of_str(e.2)) }
+    t3.json.end_arr(mut b)
+    t3.json.kraw(mut b, "errors", std.bytes.of_str("[${std.text.join(errors, ",")}]"))
+    t3.json.kraw(mut b, "nextCursors", next.bytes().view_of())
+    t3.json.key(mut b, "scopes")
+    t3.json.arr(mut b)
+    for s in scopes { t3.json.raw(mut b, std.bytes.of_str("{\"projectId\":${t3.q(s.project)},${place(s.at)}}")) }
+    t3.json.end_arr(mut b)
+    t3.json.end_obj(mut b)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// How many projects have issues on `host`: worktrees of one repository count one each, a fork's two scopes once.
+fn count(of: Vec<Spot>, host: str) -> u64 {
+    let ids: Vec<str> = []
+    for s in of { if s.at.host == host && !ids.contains(s.project) { ids.push(s.project.clone()) } }
+    ids.len()
+}
+fn tracker_json(tracker: str, host: str, projects: u64, can: str, configured: bool, detail: str) -> str {
+    "{\"tracker\":${t3.q(tracker)},\"host\":${t3.q(host)},\"projectCount\":$projects,\"capabilities\":$can,\"configured\":$configured,\"detail\":${t3.qn(detail)}}"
+}
+fn place(a: t3.trackers.At) -> str { "\"tracker\":${t3.q(a.tracker)},\"host\":${t3.q(a.host)},\"scope\":${t3.q(a.scope)}" }
+
+// Every client polls linked issues; one shared read per half minute keeps them off the tracker's quota.
+priv const KEEP_MS: i64 = 30_000
+fn detail_key(s: Spot, key: str) -> str { std.text.lower("issues:detail:${s.at.tracker} ${s.at.host} ${s.at.account} ${s.at.scope} $key") }
+
+fn forget(now: i64) needs { t3.World } {
+    for k in t3.memory.Memory.keys("issues:detail:") { if t3.memory.Memory.get(k) is .Some(b) { if t3.js_bytes(b.view_of()).int("until") < now { let _ = t3.memory.Memory.remove(k) } } }
+}
+
+/// `issues.detail`: the `IssueDetail` as JSON.
+pub fn detail(i: t3.V) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let s = serve(i)?
+    read(s, i.str("key"), i.bool("refresh"))?
+}
+
+/// Whoever asks while the same read is under way shares its answer. A write or a refresh starts a new `turn`, so an answer
+/// from before it is never kept or shared after it.
+pub fn read(s: Spot, key: str, fresh: bool) -> str needs { t3.World } fails { Refused } {
+    let k = detail_key(s, key)
+    let asked = t3.core.now_ms()
+    let turn = if fresh { renew(k) } else if t3.memory.Memory.get("$k turn") is .Some(b) { t3.js_bytes(b.view_of()).int("turn") } else { 0 }
+    let mine = "$k $turn"
+    t3.git.lock(mine)
+    defer t3.git.unlock(mine)
+    if t3.memory.Memory.get(k) is .Some(b) {
+        let v = t3.js_bytes(b.view_of())
+        if v.int("turn") == turn {
+            if v.has("failed") { if v.int("at") >= asked { fail Refused { json: v.str("failed") } } } else if v.int("until") > t3.core.now_ms() { return shown(s, v.str("head"), v.str("tail")) }
+        }
+    }
+    let r = try t3.trackers.detail(s.at, key)
+    keep(k, turn, r)
+    match r { .Ok(d) => shown(s, d.head, d.tail), .Err(e) => fail told("detail", e) }
+}
+fn keep(k: str, turn: i64, r: Result<t3.trackers.Detail, t3.trackers.Failed>) needs { t3.World } {
+    let v = t3.js("{}")
+    v.seti("turn", turn)
+    v.seti("at", t3.core.now_ms())
+    v.seti("until", t3.core.now_ms() + KEEP_MS)
+    match r { .Ok(d) => { v.sets("head", d.head); v.sets("tail", d.tail) }, .Err(e) => v.sets("failed", told("detail", e).json) }
+    t3.memory.Memory.put(k, v.bytes().view_of())
+}
+/// Kept longer than any read takes.
+fn renew(k: str) -> i64 needs { t3.World } {
+    let turn = t3.memory.Memory.add("issues:turns", 1)
+    t3.memory.Memory.put("$k turn", std.bytes.of_str("{\"turn\":$turn,\"until\":${t3.core.now_ms() + 300_000}}"))
+    turn
+}
+fn shown(s: Spot, head: str, tail: str) -> str {
+    "{${place(s.at)},$head,\"projectId\":${t3.q(s.project)},\"projectTitle\":${t3.q(s.title)},\"writable\":${s.own},\"capabilities\":${t3.trackers.capabilities(s.at.tracker)},$tail}"
+}
+
+pub fn link(s: Spot, key: str) -> t3.trackers.Link needs { t3.World } fails { Refused } {
+    let r = try t3.trackers.link(s.at, key)
+    match r { .Ok(l) => l.clone(), .Err(e) => fail told("detail", e) }
+}
+
+fn summaries(i: t3.V) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let s = serve(i)?
+    needs_it(s, "summaries", t3.trackers.joins(s.at.tracker), "reading linked issues together")?
+    let keys: Vec<str> = []
+    for k in 0..i.get("keys").len() { keys.push(i.get("keys").item(k).text()) }
+    let r = try t3.trackers.summaries(s.at, keys)
+    let out: Vec<str> = []
+    match r { .Ok(all) => for x in all { out.push("{${x.json},${place(s.at)}}") }, .Err(e) => fail told("summaries", e) }
+    "[${std.text.join(out, ",")}]"
+}
+fn comments(i: t3.V) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let s = serve(i)?
+    t3.trackers.comments(s.at, i.str("key"), i.str("cursor")) catch { e => fail told("comments", e) }
+}
+fn templates(i: t3.V) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let s = serve(i)?
+    needs_it(s, "templates", t3.trackers.can(s.at.tracker, "templates"), "issue templates")?
+    t3.trackers.templates(s.at) catch { e => fail told("templates", e) }
+}
+fn candidates(i: t3.V) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let s = serve(i)?
+    needs_it(s, "candidates", t3.trackers.can(s.at.tracker, "labels") || t3.trackers.can(s.at.tracker, "assignees"), "labels or assignees")?
+    s.at.interactive = true
+    t3.trackers.candidates(s.at, i.str("query").trim()) catch { e => fail told("candidates", e) }
+}
+
+/// The threads an issue is linked to, the most recently active first.
+fn linked_threads(i: t3.V) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let rows = t3.orch.rows("""
+        select json_object('id', t.thread_id, 'projectId', t.project_id, 'title', t.title, 'archivedAt', t.archived_at,
+          'settled', json(iif(json_extract(t.payload_json, '$$.settledAt') is not null or json_extract(t.payload_json, '$$.settledOverride') is 'settled', 'true', 'false')), 'link', json(link.value))
+        from orchestration_v2_projection_threads t join json_each(t.payload_json, '$$.issues') link
+        where t.deleted_at is null and (case when json_valid(t.payload_json) then json_type(t.payload_json, '$$.issues[0]') end) is not null
+          and json_extract(t.payload_json, '$$.lineage.sideChat') is not 1
+        order by t.updated_at desc, t.thread_id
+        """, [])?
+    let out: Vec<str> = []
+    let ids: Vec<str> = []
+    for r in rows {
+        if t3.links.issue_key(r.get("link")) != t3.links.issue_key(i) || ids.contains(r.str("id")) { continue }
+        ids.push(r.str("id"))
+        let x = r.clone()
+        x.del("link")
+        out.push(x.json())
+    }
+    "{\"threads\":[${std.text.join(out, ",")}]}"
+}
+
+// ---- Writing
+
+fn after(op: str, s: Spot, key: str, r: Result<(), t3.trackers.Failed>) -> str needs { t3.World } fails { Refused } {
+    // The next read must see the write.
+    let _ = renew(detail_key(s, key))
+    if r is .Err(e) { fail told(op, e) }
+    ""
+}
+
+/// `{key, displayKey, url}` of the new issue.
+pub fn create(i: t3.V) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let s = writable(i, "create")?
+    needs_it(s, "create", t3.trackers.can(s.at.tracker, "create"), "filing issues")?
+    let r = try t3.trackers.create(s.at, i.str("title").trim(), i.str("body"), i.get("labels"), i.get("assignees"))
+    match r { .Ok(x) => x.clone(), .Err(e) => fail told("create", e) }
+}
+
+pub fn comment(i: t3.V) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let s = writable(i, "comment")?
+    if i.str("body").trim() == "" { fail no("comment", "A comment needs some text.") }
+    if i.str("audience") == "internal" { needs_it(s, "comment", t3.trackers.can(s.at.tracker, "internalComments"), "internal notes")? }
+    needs_it(s, "comment", t3.trackers.can(s.at.tracker, "comment"), "comments")?
+    after("comment", s, i.str("key"), try t3.trackers.comment(s.at, i.str("key"), i.str("body"), i.str("audience")))?
+}
+
+fn update(i: t3.V) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let s = writable(i, "update")?
+    let change = t3.js("{}")
+    for k in ["title", "body", "labels", "assignees"] { if i.has(k) { change.set(k, i.get(k)) } }
+    if change.keys().len() == 0 { fail no("update", "Nothing to change.") }
+    let has = t3.js(t3.trackers.capabilities(s.at.tracker))
+    needs_it(s, "update", s.at.tracker != "gitcafe", "edits")?
+    if change.has("title") || change.has("body") { needs_it(s, "update", has.bool("edit"), "editing the title or body")? }
+    for k in ["labels", "assignees"] { if change.has(k) { needs_it(s, "update", has.bool(k), k)? } }
+    after("update", s, i.str("key"), try t3.trackers.update(s.at, i.str("key"), change))?
+}
+
+pub fn set_state(i: t3.V) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let s = writable(i, "setState")?
+    needs_it(s, "setState", s.at.tracker != "gitcafe", "changing an issue's state")?
+    after("setState", s, i.str("key"), try t3.trackers.set_state(s.at, i.str("key"), i.str("state")))?
+}
+
+fn react(i: t3.V) -> str needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let s = writable(i, "react")?
+    needs_it(s, "react", t3.trackers.can(s.at.tracker, "reactions"), "reactions")?
+    after("react", s, i.str("key"), try t3.trackers.react(s.at, i.str("key"), i.str("subjectId"), i.str("content"), i.bool("reacted")))?
+}
+
+// ---- References as people give them
+
+/// The place a project's issues are filed in: the bound scope when one is named, else the one the key's prefix names, else its first.
+pub fn project_scope(project: str, key: str, named: str) -> Spot needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let (good, _) = places(project, t3.js_null())?
+    if good.len() == 0 { fail unserved() }
+    if named != "" {
+        let all: Vec<str> = []
+        for s in good { if same(s.at.scope, named.trim()) { return s.clone() }; if !all.contains(s.at.scope) { all.push(s.at.scope.clone()) } }
+        fail no("scope", "This project does not track ${named.trim()}. Use one of: ${std.text.join(all, ", ")}.", "not-found")
+    }
+    for s in good { if std.text.lower(key).starts_with("${std.text.lower(s.at.scope)}-") { return s.clone() } }
+    good[0].clone()
+}
+
+/// The place and key an issue's web address names, served through `preferred` when it can.
+pub fn resolve_url(url: str, preferred: str) -> (Spot, str) needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let link = t3.trackers.parse(url, "")
+    let alone = if link is .None { t3.trackers.standalone(url) } else { Option<t3.trackers.Named>.None }
+    let (good, _) = places("", t3.js_null())?
+    // A link names its server's port; a place does only when its remote or web address did.
+    let authority = if t3.reviews_target.web(url) is .Some((_, at, _)) { at } else { "" }
+    let name = t3.reviews_target.bare(authority)
+    // A host that does not name its software, such as GitHub Enterprise Server, is vouched for by a project on it.
+    if link is .None && alone is .None { for s in good { if link is .None && (s.at.host == name || s.at.host == authority) { link = t3.trackers.parse(url, s.at.tracker) } } }
+    let is_alone = link is .None
+    let n = (if is_alone { alone } else { link }) ?? fail no("resolveUrl", "This is not a recognised issue URL.", "not-found")
+    let here: Vec<Spot> = []
+    for s in good { if s.at.tracker == n.tracker && s.at.host == authority { here.push(s.clone()) } }
+    if here.len() == 0 { for s in good { if s.at.tracker == n.tracker && s.at.host == n.host { here.push(s.clone()) } } }
+    if !is_alone { return (lent(here, n, preferred) ?? fail no("resolveUrl", "No project in T3 Code is on ${n.host}. Add any ${n.host} project to read its issues."), n.key.clone()) }
+
+    // Team keys repeat across workspaces, and each account reaches one: the one whose own address of the issue names the link's
+    // workspace is it. The accounts of the exact team first, as `lent` picks it.
+    let accounts: Vec<str> = []
+    for exact in [true, false] { for want in [preferred.clone(), ""] { for s in here { if (!exact || same(s.at.scope, n.scope)) && (want == "" || s.project == want) && !accounts.contains(s.at.account) { accounts.push(s.at.account.clone()) } } } }
+    let elsewhere = no("resolveUrl", "This issue URL does not belong to the connected workspace.", "not-found")
+    if accounts.len() == 0 {
+        // No project is bound to the tracker: the caller's own reads it with the first account.
+        if preferred == "" { fail unserved() }
+        let s = unbound(preferred, n.tracker, "", n.scope)?
+        let d = try t3.trackers.detail(s.at, n.key)
+        match d { .Err(e) => fail told("resolveUrl", e), .Ok(x) => if !belongs(x, n) { fail elsewhere } }
+        return confirmed(s, n.key, d)
+    }
+    let failure: Option<t3.trackers.Failed> = .None
+    for a in accounts {
+        let mine: Vec<Spot> = []
+        for s in here { if s.at.account == a { mine.push(s.clone()) } }
+        let s = lent(mine, n, preferred) ?? continue
+        let at = s.at.clone()
+        at.scope = n.scope.clone()
+        let d = try t3.trackers.detail(at, n.key)
+        match d {
+            // Another workspace's account not having the key is a miss, not why the link failed.
+            .Err(e) => if (if failure is .Some(f) { f.kind == "not-found" } else { true }) { failure = .Some(e.clone()) }
+            .Ok(x) => if belongs(x, n) { return confirmed(s, n.key, d) }
+        }
+    }
+    if failure is .Some(e) { fail told("resolveUrl", e) }
+    fail elsewhere
+}
+/// The place among `here` the link's scope belongs to, else one on its server that can only read it.
+fn lent(here: Vec<Spot>, n: t3.trackers.Named, preferred: str) -> Option<Spot> {
+    for scope in [n.scope.clone(), n.alias.clone()] { for want in [preferred.clone(), ""] { for s in here { if scope != "" && same(s.at.scope, scope) && (want == "" || s.project == want) { return .Some(s.clone()) } } } }
+    for want in [preferred.clone(), ""] { for s in here { if want == "" || s.project == want { let x = s.clone(); x.at.scope = n.scope.clone(); x.own = false; return .Some(x) } } }
+    .None
+}
+fn belongs(d: t3.trackers.Detail, n: t3.trackers.Named) -> bool { if t3.trackers.standalone(d.link.url) is .Some(own) { own.workspace == n.workspace } else { false } }
+/// Kept as the issue's detail, so whoever reads it next asks nobody again.
+fn confirmed(s: Spot, key: str, d: Result<t3.trackers.Detail, t3.trackers.Failed>) -> (Spot, str) needs { t3.World } { let k = detail_key(s, key); keep(k, renew(k), d); (s.clone(), key.clone()) }
+
+// ---- For workflows
+
+/// The issue at a web address in a project, as `{projectId, tracker, host, scope, key}`; `null` when no tracker has it.
+pub fn issue_at(url: str, project: str) -> t3.V needs { t3.World } {
+    let r: Option<(Spot, str)> = try resolve_url(url, project)
+    let (s, key) = r ?? return t3.js_null()
+    t3.js("{\"projectId\":${t3.q(s.project)},${place(s.at)},\"key\":${t3.q(key)}}")
+}
+
+/// The tracker a project files its issues in, as `{projectId, tracker, host, scope}`; `null` when it has none.
+pub fn tracker_of(project: str) -> t3.V needs { t3.World } {
+    let r: Option<Spot> = try project_scope(project, "", "")
+    let s = r ?? return t3.js_null()
+    t3.js("{\"projectId\":${t3.q(s.project)},${place(s.at)}}")
+}

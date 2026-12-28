@@ -1,0 +1,287 @@
+/// Speech to text and back: the `/api/voice` paths.
+namespace t3.voice
+
+/// Answers this module's RPC methods; `.Unknown` for any other.
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let _ = c
+    let _ = p
+    .Unknown
+}
+
+priv const OPTIONS: str = "(speechLanguage:s<16,speechTranslateToEnglish:bool,speechCustomWords:words,speechHints?:[s<50]<8,speechRemoveFillerWords:bool,speechCorrectionWord?:s<50,speechSilenceFiltering:bool=true)"
+
+/// One endpoint: the scopes it asks for, one after the other, and the shape of its body, "" for none.
+priv struct Endpoint { get: bool = false, scopes: Vec<str>, body: str = "" }
+
+priv fn endpoint(path: str) -> Option<Endpoint> {
+    let use_it: Vec<str> = ["orchestration:operate"]
+    let set: Vec<str> = ["settings:write"]
+    let link: Vec<str> = ["settings:write", "filesystem:read"]
+    .Some(match path {
+        "synthesis/timings" => Endpoint { scopes: use_it, body: "(token:s,after:#0..,levelsAfter?:#0..)" }
+        "synthesis/math" => Endpoint { scopes: use_it, body: "(formulas:[(tex:s<32000,display:bool)]<1000,language:s<16)" }
+        "synthesis/local/prepare" => Endpoint { scopes: use_it, body: "(model:s<160)" }
+        "synthesis/local/models/download" | "synthesis/local/models/cancel" | "synthesis/local/models/remove" => Endpoint { scopes: set, body: "(modelId:s<160)" }
+        "synthesis/local/models/link" | "models/link" => Endpoint { scopes: link, body: "(path:s<4096)" }
+        "synthesis/*/models" => Endpoint { get: true, scopes: use_it }
+        "synthesis/*/stream" => Endpoint { scopes: use_it, body: "(text:s<32000,model:s<160,voice:s<160,speed:~0.7..1.5,language:s<16,from?:#0..)" }
+        "cloud/keys" | "cloud/openrouter/models" | "status" | "models" => Endpoint { get: true, scopes: use_it }
+        "cloud/*/key" => Endpoint { scopes: set, body: "(key:null|t<4096|ref)" }
+        "cloud/openrouter/sign-in" => Endpoint { scopes: set, body: "(callbackUrl:null|s<2048)" }
+        "cloud/openrouter/sign-in/code" => Endpoint { scopes: set, body: "(state:s<128,code:n<4096)" }
+        "cloud/openrouter/sign-in/status" => Endpoint { scopes: set, body: "(state:s<128)" }
+        "cloud/*/transcribe" | "transcribe" => Endpoint { scopes: use_it, body: "bytes" }
+        "models/prepare" => Endpoint { scopes: use_it }
+        "models/unload" => Endpoint { scopes: set }
+        "models/download" | "models/select" | "models/cancel" | "models/remove" => Endpoint { scopes: set, body: "(modelId:s<160)" }
+        "acceleration" => Endpoint { scopes: set, body: "(acceleration:s<500)" }
+        "model-unload-timeout" => Endpoint { scopes: set, body: "(timeout:unload)" }
+        "post-process" => Endpoint { scopes: use_it, body: "(options:(speechCustomWords:words,speechPostProcessingPrompt:(mode:'default|'custom,customInstructions:s<10000),speechCorrectionWord?:s<50),transcript:s<100000,draft:(text:s<100000,selection:(start:num,end:num)))" }
+        _ => return .None
+    })
+}
+
+/// Answers this module's HTTP paths; `None` for any other.
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    let r = reply(req) ?? return .None
+    // What the server's own end broke off is neither a failure nor "cancelled": the original answers so to every request it leaves.
+    if t3.jobs.Jobs.stopped() { .Some(t3.auth.empty(503)) } else { .Some(r) }
+}
+
+priv fn reply(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    if req.path == "/ws/voice" && req.method is .Get { return .Some(live(req)) }
+    if !req.path.starts_with("/api/voice/") { return .None }
+    // The original's router takes a slash at the end too.
+    let path = req.path[t3.cut.from(req.path, 11, if req.path.ends_with("/") && req.path.len > 11 { req.path.len - 1 } else { req.path.len })..t3.cut.at(req.path, if req.path.ends_with("/") && req.path.len > 11 { req.path.len - 1 } else { req.path.len })].clone()
+    if req.method is .Get {
+        if path == "synthesis/audio" { return .Some(audio(req)) }
+        if req.path == t3.voice_openrouter.CALLBACK { return .Some(t3.voice_openrouter.page(t3.core.query(req.query, "state") ?? "", t3.core.query(req.query, "code") ?? "")) }
+    }
+    // A name in the path that is a service: `synthesis/xai/models` is `synthesis/*/models`.
+    let parts = std.text.split(path, "/")
+    let name = ""
+    let known = endpoint(path)
+    if known is .None && parts.len() == 3 && (parts[0] == "synthesis" || parts[0] == "cloud") {
+        name = parts[1].clone()
+        path = "${parts[0]}/*/${parts[2]}"
+        known = endpoint(path)
+    }
+    let e = known ?? return .None
+    if e.get != (req.method is .Get) || !e.get && !(req.method is .Post) { return .None }
+    let who = match move t3.auth.authenticated(req) { .Ok(v) => v, .Err(r) => return .Some(r) }
+    if name.len > 0 && !(if parts[0] == "cloud" { t3.voice_cloud.is_provider(name) } else { name == "xai" || name == "openrouter" || name == "elevenlabs" || name == "local" }) { return .Some(t3.auth.empty(400)) }
+    let v: std.json.Value = .Null
+    let raw = std.bytes.Bytes.new()
+    if e.body.len > 0 {
+        if t3.auth.wrong_type(req, if e.body == "bytes" { "application/octet-stream" } else { "application/json" }) is .Some(r) { return .Some(r) }
+        raw = match move t3.compress.decoded(req, 1 << 30) { .Ok(b) => move b, .Err(r) => return .Some(r) }
+        if e.body != "bytes" {
+            let got: Option<std.json.Value> = try t3.shape.decode(e.body, std.json.Value.parse(std.text.from_utf8_lossy(raw.view_of())) ?? return .Some(t3.auth.empty(400)))
+            v = got ?? return .Some(t3.auth.empty(400))
+            if !complete(path, v) { return .Some(t3.auth.empty(400)) }
+        }
+    }
+    let model = t3.core.query(req.query, "model")
+    let warm = t3.core.query(req.query, "warm")
+    let marks = t3.core.query(req.query, "benchmarks")
+    if path == "cloud/*/transcribe" { if model is .Some(m) { if !t3.voice_cloud.is_model(m) { return .Some(t3.auth.empty(400)) } } }
+    if path == "cloud/keys" { if warm is .Some(w) { if !t3.voice_cloud.is_provider(w) { return .Some(t3.auth.empty(400)) } } }
+    if path == "models" { if marks is .Some(m) { if m != "1" { return .Some(t3.auth.empty(400)) } } }
+    for s in e.scopes { if !t3.auth.has(who.scopes, s) { return .Some(t3.auth.forbidden(s)) } }
+    let paths = t3.auth.has(who.scopes, "filesystem:read")
+    .Some(match path {
+        "synthesis/timings" => {
+            let levels: Option<u64> = if t3.dom.get(v, "levelsAfter").as_i64() is .Some(n) { .Some(n.to_u64()) } else { .None }
+            json(t3.voice_streams.timings(t3.dom.text(v, "token"), (t3.dom.get(v, "after").as_i64() ?? 0).to_u64(), levels))
+        }
+        "synthesis/math" => json("{\"words\":${math(v)}}")
+        "synthesis/*/models" => json(if name == "local" { t3.voice_local.catalog(paths) } else { t3.voice_local.timed(t3.voice_cloud.catalog(name)) }.encode())
+        "synthesis/*/stream" => match t3.voice_streams.start(name, v, .Socket(req.fd)) { .Ok(token) => json("{\"token\":\"$token\"}"), .Err(why) => refused("SpeechSynthesisError", name, why) }
+        "cloud/keys" => {
+            if warm == .Some("openrouter") && !(t3.voice_cloud.credential("openrouter") is .Null) { t3.jobs.Jobs.start("voice.warm", "") }
+            let out = std.json.object().finish()
+            for p in t3.voice_cloud.PROVIDERS { t3.dom.set(mut out, p, t3.dom.of_bool(!(t3.voice_cloud.credential(p) is .Null))) }
+            json(out.encode())
+        }
+        "cloud/*/key" => {
+            let key = t3.dom.get(v, "key")
+            for s in t3.settings.scopes(t3.voice_cloud.key_patch(name, if key.as_str() is .Some(_) { .Null } else { key })) { if !t3.auth.has(who.scopes, s) { return .Some(t3.auth.forbidden(s)) } }
+            if t3.voice_cloud.save(name, key) { t3.auth.empty(204) } else { t3.auth.internal() }
+        }
+        "cloud/openrouter/sign-in" => {
+            for s in t3.settings.scopes(t3.voice_cloud.key_patch("openrouter", t3.dom.of_str("key"))) { if !t3.auth.has(who.scopes, s) { return .Some(t3.auth.forbidden(s)) } }
+            let back = t3.dom.opt(v, "callbackUrl")
+            if back is .Some(b) { if !t3.voice_openrouter.is_callback(b) { return .Some(t3.auth.bad_request("invalid_command")) } }
+            json(t3.voice_openrouter.start(back ?? "", "T3 Code (${t3.core.Cfg.get().label})"))
+        }
+        "cloud/openrouter/sign-in/code" => {
+            let why = t3.voice_openrouter.finish(t3.dom.text(v, "state"), t3.dom.text(v, "code"))
+            if why.len == 0 { t3.auth.empty(204) } else { t3.server.Response { status: 422, body: t3.json.bytes("{\"_tag\":\"OpenRouterSignInError\",\"reason\":\"$why\"}") } }
+        }
+        "cloud/openrouter/sign-in/status" => json("{\"status\":\"${t3.voice_openrouter.status(t3.dom.text(v, "state"))}\"}")
+        "cloud/openrouter/models" => {
+            let list = t3.voice_cloud.models() catch { t3.voice_cloud.Failed { reason } => return .Some(refused("CloudSpeechError", "openrouter", reason)) }
+            json("{\"models\":${list.encode()}}")
+        }
+        "cloud/*/transcribe" => {
+            let said = recording(raw.view_of()) ?? return .Some(t3.auth.bad_request("invalid_audio"))
+            let text = t3.voice_cloud.transcribe(name, raw.view_of()[said.at..raw.len()], said.wide, said.options, model ?? "") catch {
+                t3.voice_cloud.Failed { reason } => return .Some(if reason == "invalid_audio" { t3.auth.bad_request(reason) } else { refused("CloudSpeechError", name, reason) })
+            }
+            json("{\"text\":${std.json.encode(text)}}")
+        }
+        "post-process" => {
+            let text = t3.voice_speech.tidy(v) catch { t3.git.Failed { detail, .. } => return .Some(declined("", detail)) }
+            json("{\"text\":${std.json.encode(text)}}")
+        }
+        "synthesis/local/prepare" => { t3.voice_sound.prepare(t3.dom.text(v, "model")); t3.auth.empty(204) }
+        "synthesis/local/models/download" | "synthesis/local/models/cancel" | "synthesis/local/models/remove" | "synthesis/local/models/link" => {
+            let id = t3.dom.text(v, "modelId")
+            let tells = !path.ends_with("remove")
+            let _ = try {
+                match path {
+                    "synthesis/local/models/download" => t3.voice_local.download(id)?
+                    "synthesis/local/models/cancel" => t3.voice_local.cancel(id)
+                    "synthesis/local/models/remove" => t3.voice_local.remove(id)?
+                    _ => t3.voice_local.link(t3.dom.text(v, "path"))?
+                }
+            } catch { t3.voice_local.Refused { code, detail } => return .Some(declined(code, if tells { detail } else { "" })) }
+            json(t3.voice_local.catalog(paths).encode())
+        }
+        "status" => json(t3.voice_speech.status().encode())
+        "models" => json(t3.voice_speech.list(marks is .Some(_), paths).encode())
+        "acceleration" | "model-unload-timeout" => {
+            let done = if path == "acceleration" { try t3.voice_speech.set("speechAcceleration", t3.dom.get(v, "acceleration")) } else { try t3.voice_speech.set("speechModelUnloadTimeout", t3.dom.get(v, "timeout")) }
+            match done { .Ok(s) => json(s.encode()), .Err(e) => declined(e.code, "") }
+        }
+        "models/download" | "models/select" | "models/cancel" | "models/remove" | "models/link" => {
+            let id = t3.dom.text(v, "modelId")
+            let stopped: Option<bool> = .None
+            let _ = try {
+                match path {
+                    "models/download" => { stopped = .Some(t3.voice_speech.download(id)?) }
+                    "models/select" => t3.voice_speech.select(id)?
+                    "models/cancel" => t3.voice_speech.cancel(id)
+                    "models/remove" => t3.voice_speech.remove(id)?
+                    _ => t3.voice_speech.link(t3.dom.text(v, "path"))?
+                }
+            } catch { t3.voice_speech.Refused { code, detail } => return .Some(declined(code, detail)) }
+            let out = t3.voice_speech.list(false, paths)
+            if stopped is .Some(b) { t3.dom.set(mut out, "cancelled", t3.dom.of_bool(b)) }
+            json(out.encode())
+        }
+        "models/prepare" | "models/unload" => {
+            let done = if path == "models/prepare" { try t3.voice_speech.prepare() } else { try t3.voice_speech.unload() }
+            match done { .Ok(_) => t3.auth.empty(200), .Err(e) => declined(e.code, "") }
+        }
+        "transcribe" => {
+            let said = recording(raw.view_of()) ?? return .Some(t3.auth.bad_request("invalid_audio"))
+            let text = t3.voice_speech.transcribe(raw.view_of()[said.at..raw.len()], said.wide, said.options, .Socket(req.fd)) catch { t3.voice_speech.Refused { code, .. } => return .Some(declined(code, "")) }
+            json("{\"text\":${std.json.encode(text)}}")
+        }
+        _ => return .None
+    })
+}
+
+/// The socket for speech while it is spoken. Its refusals have no body.
+priv fn live(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    let who = (try t3.auth.authenticate_socket(req, "media")).ok() ?? return t3.auth.empty(401)
+    if !t3.auth.has(who.scopes, "orchestration:operate") { return t3.auth.empty(403) }
+    if !req.head.is_upgrade() { return t3.auth.empty(400) }
+    let key = req.header("sec-websocket-key") ?? ""
+    if key.len != 24 || !key.ends_with("==") { return t3.server.Response { status: 400, content_type: "text/html", body: std.bytes.Bytes.from_vec(std.bytes.of_str("Missing or invalid Sec-WebSocket-Key header")) } }
+    t3.server.Response { status: 101, body: std.bytes.Bytes.new(), stream: t3.voice_live.open() ?? return t3.auth.empty(503), talk: true }
+}
+
+/// A refusal by its code, or with none a failure of ours.
+priv fn declined(code: str, detail: str) -> t3.server.Response needs { t3.World } {
+    if code.len > 0 { return t3.auth.bad_request(code) }
+    t3.auth.problem(500, "EnvironmentInternalError", "internal_error", ",\"reason\":\"internal_error\"${if detail.len > 0 { ",\"detail\":${std.json.encode(detail)}" } else { "" }}")
+}
+
+/// The lengths a shape cannot say: how short some texts may be.
+pub fn complete(path: str, v: std.json.Value) -> bool {
+    match path {
+        "synthesis/*/stream" => t3.dom.text(v, "text").len > 0 && t3.shape.units(t3.dom.text(v, "language")) >= 2
+        "acceleration" => { let how = t3.dom.text(v, "acceleration"); how == "auto" || how == "cpu" || how.starts_with("gpu:") && how.len > 4 && !["\n", "\r", "\u{2028}", "\u{2029}"].any({ c => how[t3.cut.at(how, 4)..how.len].starts_with(c) }) }
+        "synthesis/math" => t3.shape.units(t3.dom.text(v, "language")) >= 2
+        "synthesis/local/models/download" | "synthesis/local/models/cancel" | "synthesis/local/models/remove" | "models/download" | "models/select" | "models/cancel" | "models/remove" => t3.dom.text(v, "modelId").len > 0
+        "synthesis/local/models/link" | "models/link" => t3.voice_text.trim(t3.dom.text(v, "path")).len > 0
+        "cloud/openrouter/sign-in/code" | "cloud/openrouter/sign-in/status" => t3.dom.text(v, "state").len > 0
+        "cloud/*/key" => if t3.dom.opt(v, "key") is .Some(k) { t3.voice_cloud.is_key(k) } else { true }
+        _ => true
+    }
+}
+
+priv fn json(text: str) -> t3.server.Response { t3.server.Response { body: t3.json.bytes(text) } }
+
+priv fn refused(tag: str, provider: str, reason: str) -> t3.server.Response { t3.server.Response { status: 422, body: t3.json.bytes("{\"_tag\":\"$tag\",\"provider\":\"$provider\",\"reason\":\"$reason\"}") } }
+
+/// A recording as clients send it: a length, whose top bit says the samples are 16-bit instead of 32-bit
+/// ones, that many bytes of JSON options, then the samples.
+pub struct Recording { options: std.json.Value, at: u64, wide: bool }
+
+pub fn recording(b: [u8]) -> Option<Recording> {
+    if b.len < 4 { return .None }
+    let n = std.bytes.load_u32_le(b, 0).to_u64()
+    let wide = n < 0x8000_0000
+    if !wide { n -= 0x8000_0000 }
+    if n > 300_000 || 4 + n >= b.len || !wide && (b.len - 4 - n) % 2 != 0 { return .None }
+    .Some(Recording { options: options(t3.dom.parse(std.text.from_utf8_lossy(b[4..4 + n]))) ?? return .None, at: 4 + n, wide })
+}
+
+pub fn options(v: std.json.Value) -> Option<std.json.Value> {
+    let got: Option<std.json.Value> = try t3.shape.decode(OPTIONS, v)
+    let o = got ?? return .None
+    if t3.shape.units(t3.dom.text(o, "speechLanguage")) < 2 || t3.dom.items(o, "speechHints").any({ h => h.as_str() == .Some("") }) { .None } else { .Some(o) }
+}
+
+/// The words a screen reader says for each formula, null for one that cannot be read.
+priv fn math(v: std.json.Value) -> str needs { t3.World } {
+    let formulas = t3.dom.items(v, "formulas")
+    if formulas.len() == 0 { return "[]" }
+    if t3.voice_worker.packages() is .Some((modules, katex)) {
+        if t3.voice_worker.start("js") is .Some(w) {
+            defer w.stop()
+            if w.ask("{\"op\":\"math\",\"packages\":${std.json.encode(modules)},\"katex\":${std.json.encode(katex)},\"language\":${t3.dom.get(v, "language").encode()},\"formulas\":${t3.dom.get(v, "formulas").encode()}}", []) is .Some((a, _)) { return t3.dom.get(a, "words").encode() }
+        }
+    }
+    let none: Vec<std.json.Value> = []
+    for _ in formulas { none.push(.Null) }
+    t3.dom.of_list(none).encode()
+}
+
+/// The sound of a started reading. Its token is the only credential, so that players need no headers.
+priv fn audio(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    let at: Option<f64> = .None
+    if t3.core.query(req.query, "at") is .Some(s) {
+        let n = if t3.voice_text.trim(s).len == 0 { 0.0 } else { std.num.parse_f64(t3.voice_text.trim(s)) ?? -1.0 }
+        if n >= 0.0 && n < 1.0e300 { at = .Some(n) }
+    }
+    let box = t3.voice_streams.listen(t3.core.query(req.query, "token") ?? return t3.auth.empty(404), at) ?? return t3.auth.empty(404)
+    t3.server.Response { content_type: "audio/mpeg", headers: "cache-control: no-store, no-transform\r\n", body: std.bytes.Bytes.new(), stream: box, marked: true }
+}
+
+/// Runs this module's background job; `false` when `kind` is not its own.
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    match kind {
+        "voice.speak" => t3.voice_streams.speak(arg)
+        "voice.piece" => t3.voice_streams.piece(arg)
+        "voice.install.hear" => t3.voice_speech.load(arg)
+        "voice.install.silence" => t3.voice_speech.along(arg)
+        "voice.install.speak" => t3.voice_local.load(arg)
+        "voice.live" => t3.voice_live.talk(arg)
+        "voice.local" => t3.voice_sound.speak(arg)
+        "voice.align" => t3.voice_sound.time(arg)
+        "voice.tagger" => t3.voice_tagger.install()
+        "voice.warm" => { let _ = try t3.voice_cloud.models() }
+        _ => return false
+    }
+    true
+}
+
+/// Runs once before the server accepts connections.
+pub fn start() needs { t3.World } { t3.voice_models.tidy() }
+
+/// Runs once a second, on one shared task: start a job for anything slow.
+pub fn tick(now: i64) needs { t3.World } { t3.voice_speech.tick(now); t3.voice_sound.tick(now) }

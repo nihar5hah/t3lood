@@ -1,0 +1,133 @@
+/// The original's migration 66: versions 0.0.35 to 0.0.38 settled idle threads by the dozen and wrote down when they did so, not
+/// when the thread last did something. That is found again in the history (`Migrations/066_RepairClientSettlementTimestamps.ts`).
+namespace t3.store_settled
+
+/// One such settlement of a thread, and the last thing before it.
+priv struct Sweep { at: str, cutoff: i64, found: Option<str> = .None, time: i64 = -9223372036854775807 }
+
+priv struct Turn { state: str, checkpoint: Option<i64> }
+
+/// What was done when: `turns` by id, and which of them run.
+priv struct Story { sweeps: Vec<Sweep>, turns: Map<str, Turn>, running: Vec<str> }
+
+/// A person settles threads one by one: only many at once count.
+const SWEEPS: str = "with settled as (select stream_id as thread, occurred_at as at, unixepoch(occurred_at, 'subsec') as s from orchestration_events where aggregate_kind = 'thread' and event_type = 'thread.settled' and actor_kind = 'client' and application_event_version = 1 and json_type(payload_json, '$.settledAt') = 'text' and json_extract(payload_json, '$.settledAt') = occurred_at and json_extract(metadata_json, '$.origin.appVersion') in ('0.0.35', '0.0.36', '0.0.37', '0.0.38') and julianday(occurred_at) < julianday('2026-09-05T00:00:00.000Z')), spaced as (select *, s - lag(s) over (order by s, thread) as gap from settled), grouped as (select *, sum(case when gap is null or gap > 30 then 1 else 0 end) over (order by s, thread) as g from spaced), many as (select g from grouped group by g having count(distinct thread) >= 10 and max(s) - min(s) <= 120) select distinct thread, at from grouped where g in (select g from many) order by thread, at"
+
+const HISTORY: str = "select event_type, occurred_at, json_extract(payload_json, '$.turnId'), json_extract(payload_json, '$.createdAt'), json_extract(payload_json, '$.updatedAt'), json_extract(payload_json, '$.completedAt'), json_extract(payload_json, '$.role'), json_extract(payload_json, '$.streaming'), json_extract(payload_json, '$.session.status'), json_extract(payload_json, '$.session.activeTurnId'), json_extract(payload_json, '$.session.updatedAt'), json_extract(payload_json, '$.checkpointTurnCount'), json_extract(payload_json, '$.turnCount') from orchestration_events indexed by idx_orch_events_stream_sequence where aggregate_kind = 'thread' and stream_id = ?1 and application_event_version = 1 and event_type in ('thread.created', 'thread.turn-start-requested', 'thread.session-set', 'thread.message-sent', 'thread.turn-interrupt-requested', 'thread.turn-diff-completed', 'thread.reverted') order by sequence"
+
+pub fn repair(db: t3.sqlite.Db) needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let all: Vec<(str, Vec<Sweep>)> = []
+    {
+        let st = db.prepare(SWEEPS)?
+        defer st.finish()
+        while st.step()? {
+            let (thread, at) = (st.text(0), st.text(1))
+            let new = if all.len() == 0 { true } else { let (last, _) = all[all.len() - 1].clone(); last != thread }
+            if new { all.push((thread, [])) }
+            let n = all.len() - 1
+            all[n].1.push(Sweep { cutoff: time(at) ?? 0, at })
+        }
+    }
+    for (thread, sweeps) in all {
+        for x in told(db, thread, sweeps)? {
+            let args: [t3.sqlite.Val; 3] = [.Text(thread.clone()), .Text(x.at.clone()), if x.found is .Some(f) { t3.sqlite.Val.Text(f.clone()) } else { .Null }]
+            let _ = db.exec("update projection_threads set settled_at = coalesce(?3, created_at) where thread_id = ?1 and settled_override = 'settled' and settled_at = ?2", args)?
+            let _ = db.exec("update orchestration_v2_projection_threads set payload_json = json_set(payload_json, '$.settledAt', coalesce(?3, json_extract(payload_json, '$.createdAt'))) where thread_id = ?1 and json_extract(payload_json, '$.settledOverride') = 'settled' and json_extract(payload_json, '$.settledAt') = ?2", args)?
+            let _ = db.exec("update orchestration_events set payload_json = json_set(payload_json, '$.settledAt', coalesce(?3, json_extract(payload_json, '$.createdAt'), json_extract(payload_json, '$.settledAt'))) where aggregate_kind = 'thread' and stream_id = ?1 and application_event_version = 2 and json_extract(payload_json, '$.settledOverride') = 'settled' and json_extract(payload_json, '$.settledAt') = ?2", args)?
+        }
+    }
+}
+
+/// The sweeps of one thread with what came before each.
+priv fn told(db: t3.sqlite.Db, thread: str, sweeps: Vec<Sweep>) -> Vec<Sweep> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let s = Story { sweeps: sweeps.clone(), turns: Map.new<str, Turn>(), running: [] }
+    for x in sweeps {
+        s.saw(t3.store.text(db, "select created_at from projection_thread_messages where thread_id = ?1 and role = 'user' and julianday(created_at) <= julianday(?2) order by julianday(created_at) desc limit 1", [.Text(thread.clone()), .Text(x.at.clone())])?)
+    }
+    let active: Option<str> = .None
+    let st = db.prepare(HISTORY)?
+    defer st.finish()
+    st.bind_all([t3.sqlite.Val.Text(thread.clone())])?
+    while st.step()? {
+        let count: Option<i64> = if st.is_null(11) { .None } else { .Some(st.i64(11)) }
+        let kind = st.text(0)
+        match kind {
+            "thread.created" => { s.turns = Map.new<str, Turn>(); s.running = []; active = .None }
+            "thread.turn-start-requested" => s.saw(cell(st, 3))
+            "thread.session-set" => {
+                let status = cell(st, 8) ?? ""
+                active = if status == "running" { cell(st, 9) } else { .None }
+                let ended = if cell(st, 10) is .Some(t) && time(t) is .Some(_) { Option.Some(t) } else { cell(st, 1) }
+                if active is .Some(now) {
+                    s.end({ id => id != now }, "completed", ended)
+                    let was = s.state(now)
+                    if was == "" { s.saw(cell(st, 1)) }
+                    if was == "" || was == "interrupted" { s.start(now) }
+                } else if status is "idle" | "ready" | "error" | "interrupted" | "stopped" {
+                    s.end({ _ => true }, match status { "error" => "error", "interrupted" | "stopped" => "interrupted", _ => "completed" }, ended)
+                }
+            }
+            "thread.message-sent" => {
+                let id = cell(st, 2) ?? continue
+                if (cell(st, 6) ?? "") != "assistant" { continue }
+                s.saw(cell(st, 3))
+                let was = s.state(id)
+                if !st.is_null(7) && st.i64(7) == 0 && (active ?? "") != id {
+                    if was == "" || was == "running" { s.saw(cell(st, 4)); s.put(id, "completed", s.checkpoint(id)) }
+                    s.running.retain { x => x != id }
+                } else if was == "" { s.start(id) }
+            }
+            "thread.turn-interrupt-requested" => {
+                let id = cell(st, 2) ?? continue
+                s.saw(cell(st, 3))
+                s.put(id, "interrupted", s.checkpoint(id))
+            }
+            "thread.turn-diff-completed" => {
+                let id = cell(st, 2) ?? continue
+                s.saw(cell(st, 5))
+                let was = s.state(id)
+                s.put(id, if (active ?? "") == id { if was == "" { "running" } else { was } } else if was == "interrupted" { was } else { "completed" }, count)
+            }
+            _ => {
+                let kept = if st.is_null(12) { 0 } else { st.i64(12) }
+                let gone: Vec<str> = []
+                for id in s.turns.keys() { if (s.checkpoint(id) ?? 9223372036854775807) > kept { gone.push(id.clone()) } }
+                for id in gone { let _ = s.turns.remove(id); s.running.retain { x => x != id } }
+            }
+        }
+    }
+    s.sweeps
+}
+
+priv fn cell(st: t3.sqlite.Stmt, i: i32) -> Option<str> needs { t3.sqlite.Lib } { if st.is_null(i) { .None } else { .Some(st.text(i)) } }
+
+/// Something happened at `when`: it counts for every settlement after it.
+priv fn Story.saw(mut s: Story, when: Option<str>) {
+    let w = when ?? return
+    let t = time(w) ?? return
+    for i in 0..s.sweeps.len() { if t <= s.sweeps[i].cutoff && t > s.sweeps[i].time { s.sweeps[i].found = .Some(w.clone()); s.sweeps[i].time = t } }
+}
+
+priv fn Story.state(s: Story, id: str) -> str { if s.turns.get_cloned(id) is .Some(t) { t.state } else { "" } }
+priv fn Story.checkpoint(s: Story, id: str) -> Option<i64> { if s.turns.get_cloned(id) is .Some(t) { t.checkpoint } else { .None } }
+
+priv fn Story.put(mut s: Story, id: str, state: str, checkpoint: Option<i64>) {
+    let _ = s.turns.insert(id.clone(), Turn { state: state.clone(), checkpoint })
+    s.running.retain { x => x != id }
+    if state == "running" { s.running.push(id.clone()) }
+}
+
+priv fn Story.start(mut s: Story, id: str) { let c = s.checkpoint(id); s.put(id, "running", c) }
+
+/// Ends the running turns that `which` picks.
+priv fn Story.end(mut s: Story, which: (str) -> bool, state: str, when: Option<str>) {
+    for id in s.running.clone() { if which(id) { let c = s.checkpoint(id); s.put(id, state, c); s.saw(when) } }
+}
+
+/// A time as the original reads one that was stored: without a zone it is UTC.
+// ponytail: only ISO-like text, not the likes of `Tue, 22 Dec 2026 10:00:00 GMT`; T3 Code never wrote those.
+pub fn time(s: str) -> Option<i64> {
+    let t = if s.len > 10 && s.is_ascii() && s.byte(10) == ' ' { "${s[0..t3.cut.at(s, 10)]}T${s[t3.cut.at(s, 11)..s.len]}" } else { s.clone() }
+    for x in [t.clone(), "${t}Z", "${t}T00:00:00Z"] { if t3.tasks_schedule.parse(x) is .Some(ms) { return .Some(ms) } }
+    .None
+}

@@ -1,0 +1,374 @@
+/// Routes HTTP requests and RPC messages to the modules that answer them.
+namespace t3.app
+
+pub layer App.Live: t3.server.App needs { t3.World } {
+    let who: Mutex<Vec<t3.rpc.Session>> = Mutex.new(nobody())
+
+    fn http(req: t3.server.Request) -> t3.server.Response {
+        let began = t3.core.now_ms()
+        // Traces sent in by browsers would otherwise add to the traces.
+        let span: Option<t3.spans.Span> = if req.path == TRACES { .None } else { .Some(t3.spans.request(req)) }
+        let res = if t3.once.request(req) is .Some(once) { http_route(once) } else { http_route(req) }
+        t3.compress.apply(mut res, req)
+        finish(req, mut res, began)
+        if span is .Some(s) { t3.spans.responded(s, res.status) }
+        res
+    }
+    fn streams(req: t3.server.Request) -> bool { t3.attachments.streams(req) }
+    fn takes(req: t3.server.Request) -> bool { t3.preview.takes(req) || t3.devices.takes(req) }
+    fn carry(req: t3.server.Request, fd: std.os.Fd, rest: [u8]) -> Option<t3.server.Response> {
+        let began = t3.core.now_ms()
+        let span = t3.spans.request(req)
+        let res = if t3.attachments.streams(req) { Option.Some(t3.attachments.receive(req, fd, rest)) } else if t3.preview.takes(req) { t3.preview.serve(req, fd, rest) } else { t3.devices.serve(req, fd, rest) }
+        let r = res ?? { t3.spans.done(span); return .None }
+        finish(req, mut r, began)
+        t3.spans.responded(span, r.status)
+        .Some(r)
+    }
+    fn upgrade(req: t3.server.Request) -> Result<t3.server.Admit, t3.server.Response> { admit(req) }
+    fn opened(slot: u64, a: t3.server.Admit) {
+        let s = a.session.clone()
+        s.slot = slot
+        who.with { mut v => v[t3.hub.place(slot)] = s.clone() }
+        t3.spans.keep("$slot:", a.span)
+        t3.auth.opened(slot, a.session.id)
+    }
+    fn control(slot: u64, message: [u8]) -> t3.server.Taken { act(slot, message, seated(who, slot), false) }
+    fn request(slot: u64, message: [u8]) { let _ = act(slot, message, seated(who, slot), true) }
+    fn late(ms: i64) { t3.spans.late(ms) }
+    fn closed(slot: u64) {
+        let id = who.with { mut v => { let k = t3.hub.place(slot); let id = v[k].id.clone(); v[k] = t3.rpc.Session {}; id } }
+        t3.auth.closed(slot, id)
+        t3.spans.closed(slot)
+        t3.activity.closed(slot)
+        t3.preview.closed(slot)
+    }
+}
+
+const TRACES: str = "/api/observability/v1/traces"
+
+/// What every answer gets, whoever made it.
+priv fn finish(req: t3.server.Request, mut res: t3.server.Response, began: i64) needs { t3.World } {
+    t3.auth.dev_cors(req, mut res)
+    if t3.core.Cfg.get().log_sockets { t3.cli.answered(req, res.status, t3.core.now_ms() - began) }
+}
+
+/// Who is on the socket `slot`. A request may wait longer than its client stays: it must not get the rights of whoever has the place next,
+/// nor those of a session that ended meanwhile.
+priv fn seated(who: Mutex<Vec<t3.rpc.Session>>, slot: u64) -> t3.rpc.Session needs { t3.hub.Hub } {
+    let s = who.with { mut v => v[t3.hub.place(slot)].clone() }
+    if s.slot == slot && !t3.hub.Hub.ending(slot) { s } else { t3.rpc.Session {} }
+}
+
+test "a request that outlives its socket or its session has no rights" {
+    provide { t3.hub.Hub.Live } {
+        let slot = t3.hub.Hub.open(1) ?? 0
+        let who: Mutex<Vec<t3.rpc.Session>> = Mutex.new([t3.rpc.Session { slot, scopes: "[\"all\"]" }])
+        assert seated(who, slot).scopes == "[\"all\"]" && seated(who, slot + t3.hub.SLOTS).scopes == "[]"
+        t3.hub.Hub.send(slot, std.bytes.Bytes.new())
+        assert seated(who, slot).scopes == "[]"
+        let _ = Mutex.into_inner(move who)
+    }
+}
+
+priv fn nobody() -> Vec<t3.rpc.Session> {
+    let v: Vec<t3.rpc.Session> = []
+    for _ in 0..t3.hub.SLOTS { v.push(t3.rpc.Session {}) }
+    v
+}
+
+/// The request id as the client wrote it, so it goes back unchanged.
+priv fn raw_id(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    std.text.from_utf8_lossy(c.field(key)?.raw()?)
+}
+
+priv fn admit(req: t3.server.Request) -> Result<t3.server.Admit, t3.server.Response> needs { t3.World } {
+    if (t3.core.query(req.query, "orchestrationProtocol") ?? "") != "2" { return .Err(incompatible()) }
+    let v = t3.auth.authenticate_socket(req, "rpc") catch {
+        t3.auth.Denied { reason, session, dpop } => return .Err(t3.auth.refused(t3.auth.Denied { reason, session, dpop }, req))
+        std.sys.IoError { .. } => return .Err(t3.auth.internal())
+        t3.sqlite.SqlError { .. } => return .Err(t3.auth.internal())
+    }
+    let window = std.text.parse_u64(t3.core.query(req.query, "ackWindow") ?? "1") ?? 1
+    let span = t3.spans.request(req)
+    .Ok(t3.server.Admit {
+        span: span.clone(),
+        window: (if window < 1 { 1 } else if window > 4 { 4 } else { window }).to_u32(),
+        parts: t3.core.query(req.query, "frameParts") is .Some(_),
+        session: t3.rpc.Session {
+            id: v.id, subject: v.subject, scopes: v.scopes, direct: t3.auth.direct(req),
+            capabilities: t3.core.query(req.query, "clientCapabilities") ?? "", client: t3.spans.client(req), about: t3.analytics.client(req.query),
+            link: "[{\"traceId\":\"${span.trace}\",\"spanId\":\"${span.id}\",\"attributes\":{}}]",
+        },
+    })
+}
+
+priv fn incompatible() -> t3.server.Response {
+    t3.server.Response { status: 426, body: t3.json.bytes("{\"code\":\"orchestration_protocol_incompatible\",\"message\":\"Update this client to one that supports orchestration protocol 2.\",\"orchestrationProtocolVersion\":2}") }
+}
+
+/// Whether answering may take as long as a program like Git, or another machine, does.
+priv fn lasting(tag: str) -> bool {
+    for p in ["vcs.", "subscribeVcs", "git.", "review.", "sourceControl.", "projectClone.", "pullRequests.", "issues.", "issueTrackers.", "peerLinks.", "threadHandoff.", "device.", "cloud.", "provider.", "mcpApps.", "mcpGateway.", "projects.", "workspace.", "filesystem.", "agentSessions.", "guestShare.", "tools.", "worktreeSetup.", "threads.moveWorkspace", "scheduledTasks.runNow", "preview.stopLocalServer", "orchestration.launchThread", "orchestration.searchThread", "server.updateProvider", "server.updateServer", "server.discover", "server.check", "server.refresh", "server.prepare", "server.listTextGenerator", "server.getNpmRelease", "server.getUsageSummary", "server.getStorage", "server.runStorage", "server.reclaim"] { if tag.starts_with(p) { return true } }
+    tag.contains("Acp") || tag == "orchestration.getTurnDiff" || tag == "orchestration.getFullThreadDiff"
+}
+
+test "what waits for Git or another machine is told from the small requests" {
+    assert lasting("vcs.listRefs") && lasting("review.getDiffPreview") && lasting("sourceControl.cloneRepository") && lasting("orchestration.getTurnDiff") && lasting("orchestration.launchThread") && lasting("server.searchAcpRegistry") && lasting("server.listTextGeneratorModels")
+    assert !lasting("server.getSettings") && !lasting("orchestration.dispatchCommand") && !lasting("orchestration.subscribeThread")
+}
+
+/// Does what a message asks, unless it may take a while and this is not the `pool`.
+priv fn act(slot: u64, message: [u8], session: t3.rpc.Session, pool: bool) -> t3.server.Taken needs { t3.World } {
+    let c = std.json.Cursor.new(message)
+    let kind = c.kind() catch { std.json.Bad { .. } => { defect(slot, if message.len == 0 { "Unexpected end of JSON input" } else { "The message is not JSON." }, true); return .Done } }
+    if kind is .Array {
+        if !pool { return .Later(false) }
+        let _ = try { while c.next_elem()? is .Some(m) { let _ = act(slot, m.raw()?, session, true) } }
+        return .Done
+    }
+    // The original's handler breaks on it, which ends the socket with 1011.
+    if kind is .Null { let b = std.bytes.Bytes.new(); b.push_bytes(b"\x88\x03\xf3"); t3.hub.Hub.send(slot, move b); return .Done }
+    let tag = if kind is .Object { c.str_or("_tag", "undefined") catch { std.json.Bad { .. } => { defect(slot, "The message is not JSON.", true); return .Done } } } else { "undefined" }
+    let _ = try {
+        match tag {
+            "Ping" => t3.hub.Hub.send(slot, t3.json.bytes("{\"_tag\":\"Pong\"}"))
+            "Ack" => t3.hub.Hub.ack(slot, raw_id(c, "requestId")?)
+            "Interrupt" => {
+                let rid = raw_id(c, "requestId")?
+                if t3.hub.Hub.give_up(slot, rid) { t3.spans.dropped(slot, rid) }
+            }
+            "Request" => {
+                // A terminal's requests only go to its mailbox, and typed text must not change its order.
+                if !pool {
+                    let asked = c.str_or("tag", "")?
+                    if !asked.starts_with("terminal.") { let slow = lasting(asked); return if (t3.scopes.required(asked) ?? ":read").ends_with(":read") { .Later(slow) } else { .InTurn(slow) } }
+                }
+                let whole: Option<std.json.Value> = try std.json.Value.parse_bytes(message)
+                if whole is .Some(v) { if t3.once.value(v) is .Some(once) { let b = t3.json.bytes(once.encode()); return act(slot, b.view_of(), session, pool) } }
+                if c.opt_field("id")? is .None { defect(slot, "Invalid request id: undefined", false); return .Done }
+                let call = t3.rpc.Call { slot, rid: raw_id(c, "id")?, tag: c.str_or("tag", "")?, session: session.clone() }
+                if t3.scopes.required(call.tag) is .Some(_) { t3.spans.asked(call) }
+                t3.rpc.answer(slot, call.rid, if whole is .Some(v) { if v.get_view("payload") is .Some(p) { guarded(call, c, p) } else { guarded(call, c, .Null) } } else { misfit(call) })
+            }
+            "Eof" => {}
+            _ => defect(slot, "Unknown request tag: $tag", false)
+        }
+    }
+    .Done
+}
+
+/// Answers a message that belongs to no request.
+priv fn defect(slot: u64, text: str, syntax: bool) needs { t3.World } {
+    let what = std.json.encode(text)
+    t3.hub.Hub.send(slot, t3.json.bytes("{\"_tag\":\"Defect\",\"defect\":${if syntax { "{\"name\":\"SyntaxError\",\"message\":$what}" } else { what }}}"))
+}
+
+priv fn misfit(c: t3.rpc.Call) -> t3.rpc.Reply { .Die("The request's payload does not match what ${c.tag} takes.") }
+
+/// `payload` is what `m` holds, parsed.
+priv fn guarded(c: t3.rpc.Call, m: std.json.Cursor, payload: std.json.Value) -> t3.rpc.Reply needs { t3.World } {
+    if t3.scopes.required(c.tag) is .None { return .Die("Unknown request tag: ${c.tag}") }
+    let why = t3.payload.wrong(c.tag, payload)
+    if why.len > 0 { return .Die(why) }
+    // What a settings patch needs depends on what it changes; its handler checks.
+    if c.tag != "server.updateSettings" { for s in t3.scopes.needed(c.tag, payload) { if !t3.auth.has(c.session.scopes, s) { return missing(s) } } }
+    t3.analytics.asked(c, payload)
+    let r = try {
+        if t3.legacy.waiting() { t3.legacy.before(payload.encode())? }
+        rpc_route(c, m.field("payload")?)?
+    } catch {
+        std.json.Bad { .. } => misfit(c)
+        t3.sqlite.SqlError { code, message } => { std.sys.Stdio.eprintln("${c.tag}: $message"); .Die(t3.sqlite.advice(code)) }
+    }
+    if r is .Ok(b) { if c.tag == "orchestration.dispatchCommand" || c.tag == "orchestration.launchThread" { t3.analytics.did(c.tag, payload, std.json.Value.parse_bytes(b.view_of()) ?? .Null, c.session.about) } }
+    r
+}
+
+pub fn missing(scope: str) -> t3.rpc.Reply {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "_tag", "EnvironmentAuthorizationError")
+    t3.json.kstr(mut b, "message", "The authenticated token is missing required scope: $scope.")
+    t3.json.kstr(mut b, "requiredScope", t3.auth.parent(scope))
+    t3.json.kstr(mut b, "requiredPermission", scope)
+    t3.json.end_obj(mut b)
+    .Fail(b)
+}
+
+/// The request as the modules know it, unless it is that already: a HEAD is a GET whose body the server leaves out, and
+/// doubled or closing slashes of the server's own addresses count for nothing.
+priv fn plainly(req: t3.server.Request) -> Option<t3.server.Request> {
+    // The gateway to others takes its addresses to the letter, and knows no HEAD.
+    if req.path.starts_with(t3.gateway.PREFIX) { return .None }
+    let own = false
+    for p in ["/api/", "/mcp/", "/oauth/", "/.well-known/", "/ws/"] { if req.path.starts_with(p) { own = true } }
+    let untidy = own && (req.path.contains("//") || req.path.ends_with("/"))
+    // A hook is not delivered by a HEAD.
+    let look = req.method is .Head && !req.path.starts_with("/api/hooks/")
+    if !untidy && !look { return .None }
+    let r = req.clone()
+    if look { r.method = .Get }
+    while untidy && r.path.contains("//") { r.path = std.text.replace(r.path, "//", "/") }
+    if untidy && r.path.ends_with("/") { r.path = r.path[0..t3.cut.at(r.path, t3.cut.less(r.path.len, 1))].clone() }
+    .Some(r)
+}
+
+priv fn http_route(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    if plainly(req) is .Some(r) { return http_route(r) }
+    if http.method_name(req.method) == "TRACE" { return t3.auth.empty(404) }
+    // The MCP server and the gateway to others answer their own.
+    if req.method is .Options && !t3.mcp.exact(req) && !req.path.starts_with(t3.gateway.PREFIX) {
+        return t3.server.Response { status: 204, content_type: "", headers: "access-control-allow-methods: GET, POST, OPTIONS\r\naccess-control-max-age: 600\r\naccess-control-allow-headers: authorization,b3,traceparent,content-type,content-encoding,dpop,if-none-match,if-modified-since,range,x-t3-orchestration-protocol\r\n", body: std.bytes.Bytes.new() }
+    }
+    if req.path == "/ws" && req.method is .Get { return if admit(req) is .Err(no) { no } else { t3.auth.empty(400) } }
+    if req.path == "/.well-known/t3/environment" && req.method is .Get { return t3.server.Response { body: t3.environment.descriptor(false) } }
+    if t3.auth.http(req) is .Some(res) { return res }
+    if req.path == TRACES && req.method is .Post {
+        return match t3.auth.require(req, "orchestration:operate") {
+            .Ok(_) => match t3.compress.decoded(req, 1024 * 1024) {
+                .Err(no) => no
+                .Ok(body) => t3.auth.empty(if t3.otlp.received(body.view_of()) { 204 } else { 400 })
+            }
+            .Err(res) => res
+        }
+    }
+    if t3.legacy.waiting() { t3.legacy.before("${req.path}?${req.query} ${std.text.from_utf8_lossy(req.raw.view_of()[req.body_at..req.raw.len()])}") catch { t3.sqlite.SqlError { message, .. } => std.sys.Stdio.eprintln("threads of the first generation: $message") } }
+    if http_modules(req) is .Some(res) { return res }
+    if !(req.method is .Get) { return t3.auth.empty(404) }
+    if t3.auth.dev_page(req) is .Some(r) { return r }
+    t3.assets.serve(t3.core.Cfg.get().client, req)
+}
+
+/// Asks each module in turn; the first that knows the method answers.
+priv fn rpc_route(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let r = t3.auth.rpc(c, p)?
+    if r is .Unknown { r = t3.config.rpc(c, p)? }
+    if r is .Unknown { r = t3.providers.rpc(c, p)? }
+    if r is .Unknown { r = t3.projects.rpc(c, p)? }
+    if r is .Unknown { r = t3.shell.rpc(c, p)? }
+    if r is .Unknown { r = t3.threads.rpc(c, p)? }
+    if r is .Unknown { r = t3.commands.rpc(c, p)? }
+    if r is .Unknown { r = t3.runs.rpc(c, p)? }
+    if r is .Unknown { r = t3.claude.rpc(c, p)? }
+    if r is .Unknown { r = t3.codex.rpc(c, p)? }
+    if r is .Unknown { r = t3.files.rpc(c, p)? }
+    if r is .Unknown { r = t3.vcs.rpc(c, p)? }
+    if r is .Unknown { r = t3.terminal.rpc(c, p)? }
+    if r is .Unknown { r = t3.github.rpc(c, p)? }
+    if r is .Unknown { r = t3.tasks.rpc(c, p)? }
+    if r is .Unknown { r = t3.search.rpc(c, p)? }
+    if r is .Unknown { r = t3.mcp.rpc(c, p)? }
+    if r is .Unknown { r = t3.preview.rpc(c, p)? }
+    if r is .Unknown { r = t3.peers.rpc(c, p)? }
+    if r is .Unknown { r = t3.voice.rpc(c, p)? }
+    if r is .Unknown { r = t3.flows.rpc(c, p)? }
+    if r is .Unknown { r = t3.reviews.rpc(c, p)? }
+    if r is .Unknown { r = t3.issues.rpc(c, p)? }
+    if r is .Unknown { r = t3.apps.rpc(c, p)? }
+    if r is .Unknown { r = t3.devices.rpc(c, p)? }
+    if r is .Unknown { r = t3.cloud.rpc(c, p)? }
+    if r is .Unknown { r = t3.agents.rpc(c, p)? }
+    r
+}
+
+priv fn http_modules(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    if t3.config.http(req) is .Some(r) { return .Some(r) }
+    if t3.providers.http(req) is .Some(r) { return .Some(r) }
+    if t3.projects.http(req) is .Some(r) { return .Some(r) }
+    if t3.shell.http(req) is .Some(r) { return .Some(r) }
+    if t3.threads.http(req) is .Some(r) { return .Some(r) }
+    if t3.commands.http(req) is .Some(r) { return .Some(r) }
+    if t3.runs.http(req) is .Some(r) { return .Some(r) }
+    if t3.claude.http(req) is .Some(r) { return .Some(r) }
+    if t3.codex.http(req) is .Some(r) { return .Some(r) }
+    if t3.files.http(req) is .Some(r) { return .Some(r) }
+    if t3.vcs.http(req) is .Some(r) { return .Some(r) }
+    if t3.terminal.http(req) is .Some(r) { return .Some(r) }
+    if t3.github.http(req) is .Some(r) { return .Some(r) }
+    if t3.tasks.http(req) is .Some(r) { return .Some(r) }
+    if t3.search.http(req) is .Some(r) { return .Some(r) }
+    if t3.mcp.http(req) is .Some(r) { return .Some(r) }
+    if t3.preview.http(req) is .Some(r) { return .Some(r) }
+    if t3.peers.http(req) is .Some(r) { return .Some(r) }
+    if t3.voice.http(req) is .Some(r) { return .Some(r) }
+    if t3.flows.http(req) is .Some(r) { return .Some(r) }
+    if t3.reviews.http(req) is .Some(r) { return .Some(r) }
+    if t3.issues.http(req) is .Some(r) { return .Some(r) }
+    if t3.apps.http(req) is .Some(r) { return .Some(r) }
+    if t3.cloud.http(req) is .Some(r) { return .Some(r) }
+    if t3.agents.http(req) is .Some(r) { return .Some(r) }
+    .None
+}
+
+/// Runs a job started with `t3.jobs.Jobs.start`, on its own task.
+pub fn background(kind: str, arg: str) needs { t3.World } {
+    let ran = t3.config.background(kind, arg) || t3.providers.background(kind, arg) || t3.projects.background(kind, arg) || t3.shell.background(kind, arg) || t3.threads.background(kind, arg) || t3.commands.background(kind, arg) || t3.runs.background(kind, arg) || t3.legacy.background(kind, arg) || t3.claude.background(kind, arg) || t3.codex.background(kind, arg) || t3.acp.background(kind, arg) || t3.files.background(kind, arg) || t3.vcs.background(kind, arg) || t3.terminal.background(kind, arg) || t3.github.background(kind, arg) || t3.tasks.background(kind, arg) || t3.search.background(kind, arg) || t3.mcp.background(kind, arg) || t3.preview.background(kind, arg) || t3.peers.background(kind, arg) || t3.voice.background(kind, arg) || t3.flows.background(kind, arg) || t3.reviews.background(kind, arg) || t3.issues.background(kind, arg) || t3.apps.background(kind, arg) || t3.devices.background(kind, arg) || t3.cloud.background(kind, arg) || t3.agents.background(kind, arg) || t3.keep_awake.background(kind, arg) || t3.agent_scopes.background(kind, arg) || t3.fast_checkout.background(kind, arg)
+    if !ran { std.sys.Stdio.eprintln("no module runs $kind") }
+}
+
+/// Before the first connection.
+pub fn begin() needs { t3.World } {
+    // What the managed policy no longer allows ends here; without that nobody may connect.
+    t3.auth.revoke_disallowed() catch { t3.sqlite.SqlError { message, .. } => { std.sys.Stdio.eprintln("t3: $message"); std.sys.Process.exit(1) } }
+    t3.trust.start()
+    t3.config.start()
+    t3.providers.start()
+    t3.projects.start()
+    t3.shell.start()
+    t3.threads.start()
+    t3.commands.start()
+    t3.legacy.start()
+    t3.runs.start()
+    t3.claude.start()
+    t3.codex.start()
+    t3.files.start()
+    t3.vcs.start()
+    t3.terminal.start()
+    t3.github.start()
+    t3.tasks.start()
+    t3.search.start()
+    t3.mcp.start()
+    t3.preview.start()
+    t3.peers.start()
+    t3.voice.start()
+    t3.flows.start()
+    t3.reviews.start()
+    t3.issues.start()
+    t3.apps.start()
+    t3.devices.start()
+    t3.cloud.start()
+    t3.agents.start()
+}
+
+/// Once a second.
+pub fn tick(now: i64) needs { t3.World } {
+    t3.auth.tick(now)
+    t3.config.tick(now)
+    t3.providers.tick(now)
+    t3.projects.tick(now)
+    t3.shell.tick(now)
+    t3.threads.tick(now)
+    t3.commands.tick(now)
+    t3.runs.tick(now)
+    t3.claude.tick(now)
+    t3.codex.tick(now)
+    t3.files.tick(now)
+    t3.vcs.tick(now)
+    t3.terminal.tick(now)
+    t3.github.tick(now)
+    t3.tasks.tick(now)
+    t3.search.tick(now)
+    t3.mcp.tick(now)
+    t3.preview.tick(now)
+    t3.peers.tick(now)
+    t3.voice.tick(now)
+    t3.flows.tick(now)
+    t3.reviews.tick(now)
+    t3.issues.tick(now)
+    t3.apps.tick(now)
+    t3.devices.tick(now)
+    t3.cloud.tick(now)
+    t3.agents.tick(now)
+    t3.keep_awake.tick(now)
+}

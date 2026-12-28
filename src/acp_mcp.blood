@@ -1,0 +1,90 @@
+/// T3 Code's tools for an agent that reaches its MCP servers over ACP itself: each message goes on to the endpoint.
+namespace t3.acp
+
+priv struct Line { id: str, session: str = "", version: str = "", next: i64 = 0, busy: bool = false, held: Vec<(str, str)> = [] }
+
+/// `mcp/connect`, `mcp/message` and `mcp/disconnect`; `rpc` is "" for a notification.
+priv fn mcp_heard(mut s: Session, rpc: str, method: str, p: str) needs { t3.World } {
+    if method == "mcp/connect" {
+        let server = peek(p, "serverId")
+        if server != "t3-code" { refuse(mut s, rpc, -32603, "Unknown ACP MCP server \"$server\"."); return }
+        if s.lines.len() >= 16 { refuse(mut s, rpc, -32603, "Too many MCP-over-ACP connections."); return }
+        let id = t3.core.uuid()
+        s.lines.push(Line { id: id.clone() })
+        reply(mut s, rpc, t3.wire.ob([("connectionId", t3.wire.q(id))]))
+        return
+    }
+    let id = peek(p, "connectionId")
+    for i in 0..s.lines.len() {
+        if s.lines[i].id != id { continue }
+        // Until the version is settled one message goes at a time.
+        if s.lines[i].busy && s.lines[i].version.len == 0 { s.lines[i].held.push((rpc.clone(), t3.wire.with(p, [("_method", t3.wire.q(method))]))); return }
+        mcp_send(mut s, i, rpc, method, p)
+        return
+    }
+    if rpc.len > 0 { refuse(mut s, rpc, -32603, "Unknown MCP-over-ACP connection \"$id\".") }
+}
+
+priv fn mcp_send(mut s: Session, i: u64, rpc: str, method: str, p: str) needs { t3.World } {
+    let m = mcp_session(s.thread)
+    let l = s.lines[i].clone()
+    let ends = method == "mcp/disconnect"
+    if ends && l.session.len == 0 { let _ = try s.lines.remove(i); reply(mut s, rpc, "{}"); return }
+    let params = peek_raw(p, "params")
+    let id = ""
+    if rpc.len > 0 && !ends { s.lines[i].next += 1; id = "${s.lines[i].next}" }
+    s.lines[i].busy = true
+    let body = if ends { "" } else { t3.wire.ob([("jsonrpc", "\"2.0\""), ("id", id.clone()), ("method", peek_raw(p, "method")), ("params", if params == "null" { "" } else { params })]) }
+    if rpc.len > 0 && !ends { s.calls.push(rpc.clone()) }
+    t3.jobs.Jobs.start("acp.mcp", t3.wire.ob([
+        ("box", t3.wire.q("session:${s.id}")), ("line", t3.wire.q(l.id)), ("rpc", t3.wire.q(rpc)), ("id", t3.wire.q(id)), ("ends", "$ends"), ("body", t3.wire.q(body)),
+        ("endpoint", peek_raw(m, "endpoint")), ("key", peek_raw(m, "authorizationHeader")), ("exposure", t3.wire.q(if s.flavor == "copilot" || s.flavor == "claude" { "" } else { "deferred-proxy" })), ("session", t3.wire.q(l.session)), ("version", t3.wire.q(l.version)),
+    ]))
+}
+
+/// The job behind one message: posts `M<json>` with what came of it.
+priv fn mcp_forward(arg: str) needs { t3.World } {
+    let ends = flag_of(arg, "ends")
+    let (session, version, lines, why) = t3.bridge.once(peek(arg, "endpoint"), peek(arg, "key"), peek(arg, "exposure"), peek(arg, "session"), peek(arg, "version"), if ends { "DELETE" } else { "POST" }, peek(arg, "body"))
+    let id = peek(arg, "id")
+    let result = ""
+    let error = why.clone()
+    if ends && why.len > 0 && !why.ends_with("HTTP 404.") { error = why.replace("responded with", "rejected disconnect with") } else if ends { error = ""; result = "{}" } else if id.len > 0 && why.len == 0 {
+        error = "MCP server did not return a matching response."
+        for l in lines {
+            if peek_raw(l, "id") != id { continue }
+            let e = peek_raw(l, "error")
+            error = if e.len == 0 { "" } else if peek(e, "message").len > 0 { peek(e, "message") } else { "The MCP server returned an error." }
+            result = t3.wire.or_null(peek_raw(l, "result"))
+        }
+    }
+    let _ = t3.jobs.Jobs.post(peek(arg, "box"), std.bytes.of_str("M${t3.wire.ob([("line", peek_raw(arg, "line")), ("rpc", peek_raw(arg, "rpc")), ("ends", peek_raw(arg, "ends")), ("session", t3.wire.q(session)), ("version", t3.wire.q(version)), ("result", result), ("error", if error.len > 0 { t3.wire.q(error) } else { "" })])}"))
+}
+
+priv fn mcp_answered(mut s: Session, m: str) needs { t3.World } {
+    let rpc = peek(m, "rpc")
+    let waited = has(s.calls, rpc)
+    s.calls.retain(|c| c != rpc)
+    let ends = flag_of(m, "ends")
+    if rpc.len > 0 && (waited || ends) { if present(m, "error") { refuse(mut s, rpc, -32603, peek(m, "error")) } else { reply(mut s, rpc, t3.wire.or_null(peek_raw(m, "result"))) } }
+    for i in 0..s.lines.len() {
+        if s.lines[i].id != peek(m, "line") { continue }
+        if ends && !present(m, "error") { let _ = try s.lines.remove(i); return }
+        s.lines[i].busy = false
+        s.lines[i].session = peek(m, "session")
+        s.lines[i].version = peek(m, "version")
+        while s.lines[i].held.len() > 0 && (!s.lines[i].busy || s.lines[i].version.len > 0) {
+            let (r, p) = s.lines[i].held[0].clone()
+            let _ = try s.lines[i].held.remove(0)
+            mcp_send(mut s, i, r, peek(p, "_method"), p)
+        }
+        return
+    }
+}
+
+/// Stop releases every call the agent still waits for.
+priv fn mcp_stopped(mut s: Session) needs { t3.World } {
+    let calls = s.calls.clone()
+    s.calls = []
+    for rpc in calls { refuse(mut s, rpc, -32603, "The MCP call was stopped.") }
+}

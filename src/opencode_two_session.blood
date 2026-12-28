@@ -1,0 +1,1206 @@
+/// The session job of OpenCode's second generation: opening it, finding the server again, and what runs ask of it.
+namespace t3.agents
+
+priv const O2_CAPABILITIES: str = r#"{"sessions":{"supportsMultipleProviderThreadsPerSession":true,"supportsModelSwitchInSession":true,"supportsProviderSwitchingViaHandoff":true,"supportsRuntimeModeSwitchInSession":true,"pendingRequestsSurviveRestart":false},"threads":{"canCreateEmptyThread":true,"canReadThreadSnapshot":true,"canRollbackThread":true,"canForkThread":true,"canForkFromTurn":true,"canForkFromSubagentThread":false,"exposesNativeThreadId":true},"turns":{"exposesNativeTurnId":false,"emitsTurnStarted":true,"emitsTurnCompleted":true,"supportsInterrupt":true,"supportsNativeResume":true,"supportsActiveSteering":true,"supportsSteeringByInterruptRestart":true,"supportsQueuedMessages":true,"terminalStatusQuality":"strong"},"streaming":{"streamsAssistantText":true,"streamsReasoning":true,"streamsToolOutput":false,"streamsPlanText":false,"emitsMessageCompleted":true},"tools":{"exposesToolItemIds":true,"emitsToolStarted":true,"emitsToolCompleted":true,"emitsToolOutput":true,"supportsMcpTools":false,"supportsDynamicToolCallbacks":false,"supportsBackgroundWait":true},"approvals":{"supportsCommandApproval":true,"supportsFileReadApproval":true,"supportsFileChangeApproval":true,"supportsApplyPatchApproval":true,"approvalsHaveNativeRequestIds":true,"approvalCallbacksAreLiveOnly":true,"approvalsCanOriginateFromSubagents":true},"planning":{"emitsPlanUpdated":true,"emitsTodoList":true,"emitsProposedPlan":false,"supportsStructuredQuestions":true,"planDeltasHaveItemIds":false},"subagents":{"supportsSubagents":true,"exposesSubagentThreadIds":true,"emitsSubagentLifecycle":true,"canWaitForSubagents":true,"canCloseSubagents":false,"canForkSubagentThread":false},"context":{"acceptsSystemContext":false,"acceptsDeveloperContext":false,"acceptsSyntheticUserContext":true,"canGenerateSummaries":false,"canConsumeHandoffSummaries":true,"supportsDeltaHandoff":true,"supportsFullThreadHandoff":true,"maxRecommendedHandoffChars":null},"checkpointing":{"appCanCheckpointFilesystem":true,"supportsNestedCheckpointScopes":true,"providerCanRollbackConversation":true,"providerRollbackReturnsSnapshot":true,"providerCanReadConversationSnapshot":true},"identity":{"nativeThreadIds":"strong","nativeTurnIds":"weak","nativeItemIds":"strong","nativeRequestIds":"strong"},"runtimePolicy":{"enforcement":"native"}}"#
+priv const O2_GONE: str = "The OpenCode event stream was lost and could not reconnect."
+
+priv fn o2_session(w: Who, box: str, first: str, input: str) needs { t3.World } {
+    let cwd = dig(input, "runtimePolicy.cwd")
+    let policy = or_null(raw(input, "runtimePolicy"))
+    let s = O2 {
+        w: w.clone(), box: box.clone(), cwd: if cwd.len > 0 { cwd } else { t3.core.Cfg.get().home }, json: "", server: OcServer {}, external: false, launch: t3.program.find(w.instance, w.driver, "opencode"),
+        env: or_null(raw(policy, "environment")), policy, thread: peek(input, "threadId"),
+    }
+    let r: Result<(), No> = try o2_open(mut s, input)
+    if r is .Err(e) { o2_close(mut s, ""); answer(s.w, first, .Err(No { cause: e.cause.clone() })); return }
+    answer(s.w, first, .Ok(s.json.clone()))
+    let bye = ""
+    s.polled = t3.core.now_ms()
+    while !s.over && bye.len == 0 {
+        if s.events.len() > 0 { let e = s.events[0].clone(); let _ = try s.events.remove(0); o2_accept(mut s, e); continue }
+        if s.queue.len() > 0 {
+            let m = s.queue[0].clone()
+            let _ = try s.queue.remove(0)
+            if peek(m, "op") == "close" { bye = m } else { o2_perform(mut s, m) }
+            continue
+        }
+        let running = false
+        for h in s.shells { if h.running { running = true } }
+        if running && t3.core.now_ms() - s.polled >= 2000 { o2_poll(mut s); s.polled = t3.core.now_ms() }
+        let m = t3.jobs.Jobs.take_for(box, if running { std.num.max(1i64, s.polled + 2000 - t3.core.now_ms()).to_u64() } else { 60_000u64 }) ?? continue
+        o2_take(mut s, m.view_of())
+    }
+    o2_close(mut s, bye)
+}
+
+priv fn o2_open(mut s: O2, input: str) needs { t3.World } fails { No } {
+    let there = peek(s.launch.config, "serverUrl").trim().clone()
+    if there.len > 0 { s.external = true; s.server = OcServer { url: if there.ends_with("/") { there[0..t3.cut.at(there, t3.cut.less(there.len, 1))].clone() } else { there }, password: peek(s.launch.config, "serverPassword"), up: true } }
+    o2_connect(mut s)?
+    let capabilities = O2_CAPABILITIES.clone()
+    s.json = session_json(s.w, s.cwd, dig(input, "modelSelection.model"), with(capabilities, [("turns", with(raw(capabilities, "turns"), [("supportsNativeGoals", yes(o2_goals(s)))]))]))
+    let dir = s.cwd.clone()
+    o2_read_models(mut s, dir, 5000)
+}
+
+/// Starts the server unless it runs, and listens to its events.
+priv fn o2_connect(mut s: O2) needs { t3.World } fails { No } {
+    let tries: u64 = 0
+    while !s.server.up {
+        let r: Result<OcServer, No> = try oc_serve(s.launch, o2_quiet_packing(s), s.box, s.cwd, true, mut s.queue)
+        match r { .Ok(v) => { s.server = v; s.exited = false }, .Err(e) => { if tries >= 3 || peek(e.cause, "reason") != "databaseLocked" { fail No { cause: e.cause.clone() } }; tries += 1; std.sys.Clock.sleep(std.time.millis(250)) } }
+    }
+    let began = t3.core.now_ms()
+    let r: Result<str, No> = try o2_send(s, "GET", "/info", "", 5000)
+    let version = match r {
+        .Ok(v) => peek(v, "version")
+        .Err(e) => {
+            let status = num(e.cause, "status") ?? 0
+            fail No { cause: oc_error("server.info", if peek(e.cause, "_tag") == "UnauthorizedError" || status == 401 { "The OpenCode server rejected the server password." } else if status > 0 { "The OpenCode server returned HTTP $status." } else if t3.core.now_ms() - began >= 5000 { "Timed out waiting for the OpenCode server." } else { "Could not reach the OpenCode server." }, 0) }
+        }
+    }
+    if version.len == 0 { fail No { cause: oc_error("server.info", "The server is not an OpenCode 2 server.", 0) } }
+    s.server.version = version
+    s.stream += 1
+    let headers: Vec<str> = []
+    for (k, v) in oc_headers(s.server, "") { if k == "authorization" { headers.push(ob([("name", q(k)), ("value", q(v))])) } }
+    t3.jobs.Jobs.start("opencode.events", ob([("box", q(s.box)), ("url", q("${s.server.url}/api/event")), ("headers", t3.wire.list(headers)), ("once", q("${s.stream}")), ("theirs", if s.server.pid == 0 { "true" } else { "" })]))
+    let until = t3.core.now_ms() + 10_000
+    loop {
+        let m = t3.jobs.Jobs.take_for(s.box, std.num.max(1i64, until - t3.core.now_ms()).to_u64()) ?? fail No { cause: oc_error("event.subscribe", "Timed out waiting for the OpenCode event stream.", 0) }
+        let v = m.view_of()
+        if v.len == 0 { s.over = true; fail o2_no(s, "The OpenCode session is closed.") }
+        let text = std.text.from_utf8_lossy(v)
+        match v[0] {
+            69 => { let e = text[t3.cut.at(text, 1)..text.len].clone(); if peek(e, "type") == "server.connected" { return }; s.events.push(e) }
+            90 => if text == "Z${s.stream}" { fail No { cause: oc_error("event.subscribe", "Could not read the OpenCode event stream.", 0) } }
+            88 => { s.exited = true; s.server.up = s.external; fail No { cause: oc_error("event.subscribe", "The OpenCode server exited.", 0) } }
+            123 => s.queue.push(text)
+            _ => {}
+        }
+    }
+}
+
+/// The server's own compaction in the background follows this app's setting: the environment with it turned off, where it is.
+priv fn o2_quiet_packing(s: O2) -> str needs { t3.World } {
+    let version = t3.dom.text(t3.provider_store.one(s.w.instance), "version")
+    if version.len == 0 || t3.semver.compare(version, "2.3.1") < 0 { return s.env.clone() }
+    let now = t3.memory.Memory.get("settings:now")
+    if now is .Some(v) { if flag(std.text.from_utf8_lossy(v.view_of()), "backgroundCompactionEnabled") { return s.env.clone() } }
+    let given = peek(s.env, "OPENCODE_CONFIG_CONTENT")
+    if given.len == 0 { given = t3.program.env_of(s.launch.env, "OPENCODE_CONFIG_CONTENT") }
+    let packed = o2_packing_off(given)
+    if packed.len > 0 { with(s.env, [("OPENCODE_CONFIG_CONTENT", q(packed))]) } else { s.env.clone() }
+}
+/// "" for a configuration this app cannot read, which stays as it is.
+priv fn o2_packing_off(given: str) -> str {
+    let config = if given.len > 0 { t3.jsonc.plain(given).trim().clone() } else { "{}" }
+    let own = raw(config, "compaction")
+    if !t3.acp.is_object(config) || (present(config, "compaction") && !t3.acp.is_object(own)) { return "" }
+    with(config, [("compaction", with(if own.len > 0 { own } else { "{}" }, [("background", "false")]))])
+}
+
+priv fn o2_take(mut s: O2, v: [u8]) needs { t3.World } {
+    if v.len == 0 { s.over = true; return }
+    let text = std.text.from_utf8_lossy(v)
+    let rest = text[t3.cut.at(text, 1)..text.len].clone()
+    match v[0] {
+        123 => s.queue.push(text)
+        69 => o2_accept(mut s, rest)
+        90 => if rest == "${s.stream}" { o2_reconnect(mut s) }
+        88 => { s.exited = true; if !s.external { s.server.up = false; o2_reconnect(mut s) } }
+        82 => o2_replied(mut s, rest)
+        _ => {}
+    }
+}
+/// Takes what has come in, requests aside.
+priv fn o2_drain(mut s: O2) needs { t3.World } {
+    while s.events.len() > 0 { let e = s.events[0].clone(); let _ = try s.events.remove(0); o2_accept(mut s, e) }
+    while t3.jobs.Jobs.try_take(s.box) is .Some(m) { o2_take(mut s, m.view_of()) }
+}
+
+/// Reads on in every running shell.
+priv fn o2_poll(mut s: O2) needs { t3.World } {
+    for h in s.shells.clone() {
+        if !h.running { continue }
+        let delta = o2_read_shell(mut s, h.id, false)
+        if o2_shell(s, h.id) is .Some(n) { if o2_unshown(s.shells[n]) { o2_put_shell(mut s, h.id, "running", .None) } }
+        o2_put_chunk(s, h.id, delta, h.cursor == 0)
+    }
+}
+
+/// Ends the server, gives the mailbox up and answers whoever still waits, in that order.
+priv fn o2_close(mut s: O2, bye: str) needs { t3.World } {
+    s.over = true
+    if s.external { for n in 0..s.threads.len() { if s.threads[n].turn >= 0 { let _ = o2_stop_session(s, s.threads[n].native, 1000) } } }
+    if s.server.pid == 0 && s.server.up { for n in 0..s.threads.len() { for (name, dir) in s.threads[n].servers.clone() { let _ = o2_drop_mcp(s, name, dir) } } }
+    if s.server.pid > 0 && !s.exited {
+        t3.child.signal(s.server.pid, 15)
+        let until = t3.core.now_ms() + 1000
+        while !s.exited && t3.core.now_ms() < until { if t3.jobs.Jobs.take_for(s.box, 100) is .Some(m) { let v = m.view_of(); if v.len > 0 { if v[0] == 88 { s.exited = true } else if v[0] == 123 { s.queue.push(std.text.from_utf8_lossy(v)) } } } }
+        if !s.exited { t3.child.signal(s.server.pid, 9) }
+    }
+    while t3.jobs.Jobs.try_take(s.box) is .Some(m) { let v = m.view_of(); if v.len > 0 && v[0] == 123 { s.queue.push(std.text.from_utf8_lossy(v)) } }
+    t3.jobs.Jobs.close(s.box)
+    for t in 0..s.turns.len() { o2_release(mut s, t, .Err(o2_no(s, "The OpenCode session is closed."))) }
+    if bye.len > 0 { answer(s.w, bye, .Ok("null")) }
+    for m in s.queue.clone() { if peek(m, "op") == "close" { answer(s.w, m, .Ok("null")) } else { answer(s.w, m, .Err(o2_no(s, "The OpenCode session is closed."))) } }
+}
+
+// ---- finding the server again
+
+priv fn o2_phase(mut s: O2, phase: str) needs { t3.World } {
+    s.json = with(t3.wire.without(s.json, ["startupPhase"]), [("startupPhase", opt(phase)), ("updatedAt", q(t3.core.now_iso()))])
+    tell(s.w, "provider_session.updated", [("providerSession", s.json.clone())])
+}
+
+priv fn o2_reconnect(mut s: O2) needs { t3.World } {
+    std.sys.Stdio.eprintln("Lost the OpenCode event stream; reconnecting.")
+    o2_phase(mut s, "connecting")
+    let found = false
+    for n in 0..5 {
+        if n > 0 { std.sys.Clock.sleep(std.time.millis(2000)) }
+        let r: Result<(), No> = try o2_again(mut s)
+        if s.over { return }
+        match r { .Ok(_) => { found = true; break }, .Err(e) => std.sys.Stdio.eprintln("Could not reconnect to OpenCode: ${peek(e.cause, "detail")}") }
+    }
+    o2_phase(mut s, "")
+    if !found { o2_fail_all(mut s) }
+}
+
+priv fn o2_again(mut s: O2) needs { t3.World } fails { No } {
+    if t3.jobs.Jobs.stopped() { s.over = true; fail o2_no(s, "The OpenCode session is closed.") }
+    if s.external { s.server.up = true } else if s.server.up {
+        // The stream of a server that died ends before its exit is told.
+        let m = t3.jobs.Jobs.take_for(s.box, 300)
+        while m is .Some(x) {
+            let v = x.view_of()
+            if v.len == 0 { s.over = true; fail o2_no(s, "The OpenCode session is closed.") }
+            if v[0] == 88 { s.exited = true; s.server.up = false } else if v[0] == 123 { s.queue.push(std.text.from_utf8_lossy(v)) }
+            m = t3.jobs.Jobs.try_take(s.box)
+        }
+    }
+    o2_connect(mut s)?
+    s.json = with(s.json, [("capabilities", with(raw(s.json, "capabilities"), [("turns", with(raw(raw(s.json, "capabilities"), "turns"), [("supportsNativeGoals", yes(o2_goals(s)))]))]))])
+    for i in 0..s.threads.len() { s.threads[i].mcp = ""; s.threads[i].fresh = false; for n in 0..s.threads[i].outside.len() { s.threads[i].outside[n].2 = false } }
+    if o2_goals(s) { for i in 0..s.threads.len() { let _ = o2_read_goal(mut s, i) } }
+    for i in 0..s.threads.len() { o2_recover_shells(mut s, i) }
+    o2_reconcile(mut s)?
+}
+
+/// The server is gone for good.
+priv fn o2_fail_all(mut s: O2) needs { t3.World } {
+    s.broken = O2_GONE.clone()
+    for i in 0..s.threads.len() { o2_finish(mut s, i, O2End { status: "failed", failure: t3.wire.failure(O2_GONE, .None, "transport_error", "", "") }, true) }
+    for i in 0..s.threads.len() {
+        for c in o2_running(s, i) { o2_settle_call(mut s, c, "failed", .None) }
+        s.threads[i].scripts = []
+        s.threads[i].discovery = .None
+        for j in s.threads[i].images.clone() { if j.status == "running" { o2_on_image(mut s, i, O2_GONE, ob([("jobID", q(j.job)), ("state", "\"error\"")])) } }
+        s.threads[i].wakes = []
+        s.threads[i].reports = []
+        o2_roster_up(mut s, i)
+    }
+    o2_put_session(mut s, "error", O2_GONE)
+    s.over = true
+    tell(s.w, "session.ended", [("reason", "\"runtime_error\""), ("detail", q(O2_GONE))])
+}
+
+priv fn o2_active(s: O2, ms: i64) -> Vec<str> needs { t3.World } fails { No } {
+    let out: Vec<str> = []
+    let b = t3.wire.own(or_null(raw(o2_send(s, "GET", "/session/active", "", ms)?, "data")))
+    for (k, v) in t3.wire.fields(std.json.Cursor.new(b.view_of())) { let _ = v; out.push(k.clone()) }
+    out
+}
+
+/// Reads what the turn missed. The outcome of its execution, "missing" without a session, "" when unknown.
+priv fn o2_backfill(mut s: O2, i: u64) -> str needs { t3.World } fails { No } {
+    let t = o2_live(s, i) ?? return ""
+    let prompt = dig(s.turns[t].json, "nativeTurnRef.nativeId")
+    let known = s.turns[t].before.clone()
+    if known is .None && !prompt.starts_with("msg_") { return "" }
+    let start = known.clone() ?? prompt
+    let r: Result<Vec<str>, No> = try o2_messages(s, s.threads[i].native, "order=desc&limit=50", start)
+    let list: Vec<str> = match r { .Ok(v) => v, .Err(e) => { if peek(e.cause, "_tag") == "SessionNotFoundError" { return "missing" }; fail No { cause: e.cause.clone() } } }
+    if start.len > 0 && (list.len() == 0 || peek(list[list.len() - 1], "id") != start) { return "" }
+    if known is .Some(_) && start.len > 0 { let _ = try list.pop() }
+    let outcome = ""
+    let last = ""
+    for m in list { if outcome.len == 0 && peek(m, "type") == "idle" { outcome = peek(m, "outcome") }; if last.len == 0 && peek(m, "type") == "assistant" { last = m.clone() } }
+    let retry = raw(last, "retry")
+    if t3.acp.is_object(retry) { o2_note_retry(mut s, i, t, num(retry, "attempt") ?? 1, raw(retry, "error"), (num(retry, "at") ?? 0) - t3.core.now_ms()) }
+    else if s.turns[t].retry.len > 0 && last.len > 0 && !t3.acp.is_object(raw(last, "error")) && rows(last, "content").len() > 0 { o2_put_retry(mut s, i, t, "completed", ""); s.turns[t].retry = "" }
+    let k = list.len()
+    while k > 0 {
+        k -= 1
+        if s.threads[i].turn != t.to_i64() { break }
+        let m = list[k].clone()
+        if peek(m, "type") == "user" { if o2_settle_steer(mut s, i, t, peek(m, "id")) is .Some(steer) { o2_put_steer(s, steer, "completed", "true") }; continue }
+        if peek(m, "type") != "assistant" { continue }
+        let texts: i64 = 0
+        let thoughts: i64 = 0
+        let parts = rows(m, "content")
+        for n in 0..parts.len() {
+            let p = parts[n].clone()
+            let what = peek(p, "type")
+            if what == "text" || what == "reasoning" {
+                let at = if what == "text" { texts += 1; texts - 1 } else { thoughts += 1; thoughts - 1 }
+                let id = "${peek(m, "id")}:$what:$at"
+                let open = num(raw(m, "time"), "streamed") is .None && n + 1 == parts.len()
+                let had = ""
+                for x in s.turns[t].texts { if x.id == id { had = x.text.clone() } }
+                let text = peek(p, "text")
+                o2_put_text(mut s, t, id, what == "reasoning", if open && !text.starts_with(had) { .None } else { .Some(text) }, "", !open)
+                continue
+            }
+            if what == "tool" { o2_catch_up(mut s, i, t, p) }
+        }
+    }
+    outcome
+}
+
+/// A tool call as the server's own history has it.
+priv fn o2_catch_up(mut s: O2, i: u64, t: u64, p: str) needs { t3.World } {
+    s.turns[t].closing = .None
+    let id = peek(p, "id")
+    for h in s.shells { if h.running && h.turn == t.to_i64() && h.tool.id == id { return } }
+    if o2_tool_of(s, t, id) is .None { s.turns[t].tools.push(O2Tool { id: id.clone(), name: peek(p, "name"), input: "{}" }); set(mut s.turns[t].times, id, t3.core.now_iso()) }
+    let n = o2_tool_of(s, t, id) ?? return
+    let state = raw(p, "state")
+    let input = raw(state, "input")
+    if t3.acp.is_object(input) { s.turns[t].tools[n].input = input }
+    let name = s.turns[t].tools[n].name.clone()
+    let status = peek(state, "status")
+    s.turns[t].tools[n].back = status == "running" && ((name == "shell" && !flag(s.turns[t].tools[n].input, "background")) || (name == "execute" && flag(raw(state, "metadata"), "background")))
+    if status == "completed" {
+        o2_put_tool(mut s, i, t, id, "completed", O2Result { output: .Some(o2_text(raw(state, "content"))), metadata: raw(state, "metadata"), files: o2_files(raw(state, "content")) })
+        if !o2_image_tool(s, i, t, id) { o2_drop_tool(mut s, t, id) }
+    } else if status == "error" {
+        o2_put_tool(mut s, i, t, id, "failed", O2Result { output: .Some(dig(state, "error.message")), metadata: raw(state, "metadata") })
+        o2_drop_tool(mut s, t, id)
+    } else { o2_put_tool(mut s, i, t, id, "running", O2Result {}) }
+}
+
+/// Finds the shells and commands a session left running.
+priv fn o2_recover_shells(mut s: O2, i: u64) needs { t3.World } {
+    if o2_newer(s, "2.2.1") { let _ = try o2_find_shells(mut s, i) }
+    let all = o2_all(s, i)
+    for h in s.shells.clone() { if h.running && !h.published { for n in all { if n == h.thread { o2_put_shell(mut s, h.id, "running", .None) } } } }
+    o2_roster_up(mut s, i)
+}
+
+priv fn o2_find_shells(mut s: O2, i: u64) needs { t3.World } fails { No } {
+    let list: Vec<(str, str, str)> = []
+    let jobs = false
+    if o2_newer(s, "2.2.6") {
+        let r: Result<str, No> = try o2_send(s, "GET", "/experimental/job?sessionID=${t3.wire.part(s.threads[i].native)}&kind=shell&descendants=true", "", 5000)
+        if r is .Ok(v) { jobs = true; for x in rows(v, "data") { list.push((peek(x, "shellID"), peek(x, "command"), peek(x, "sessionID"))) } }
+    }
+    if !jobs { for x in rows(o2_send(s, "GET", "/shell?${o2_at(s.threads[i].dir)}", "", 5000)?, "data") { list.push((peek(x, "id"), peek(x, "command"), dig(x, "metadata.sessionID"))) } }
+    for (id, command, owner) in list {
+        let found: Option<u64> = if o2_find(s, owner) is .Some(n) { .Some(n) } else if o2_owner(s, owner) is .Some(n) { .Some(n) } else if jobs { .Some(i) } else { .None }
+        let n = found ?? continue
+        let mine = false
+        for k in o2_all(s, i) { if k == n { mine = true } }
+        if !mine || o2_shell(s, id) is .Some(_) { continue }
+        if s.threads[i].turn < 0 && !o2_background(s, i) { s.threads[i].scoped = true; s.threads[i].reported = -1 }
+        let waits = false
+        let needs_user = false
+        for task in rows(s.threads[i].provider, "pendingBackgroundTasks") { if peek(task, "taskId") == id { waits = flag(task, "awaited"); needs_user = flag(task, "needsUserAction") } }
+        if o2_launch(s, i, id) is .Some(w) { if has(s.threads[w.0].wakes[w.1].awaited, id) { waits = true }; if has(s.threads[w.0].wakes[w.1].needs, id) { needs_user = true } }
+        let run = "null"
+        let app = peek(s.threads[n].provider, "appThreadId")
+        if num(s.threads[n].provider, "lastRunOrdinal") is .Some(k) { run = q("run:thread:${t3.ids.enc(if app.len > 0 { app } else { s.thread.clone() })}:ordinal:$k") }
+        let turn: i64 = if o2_target(s, s.threads[n].native) is .Some(x) { x.1.to_i64() } else { -1 }
+        s.shells.push(O2Shell { id: id.clone(), thread: n, turn, tool: O2Tool { id: if turn >= 0 { id.clone() } else { "" }, name: "shell", input: ob([("command", q(command))]) }, command: command.clone(), awaited: waits, needs: needs_user, run })
+    }
+    let all = o2_all(s, i)
+    for h in s.shells.clone() {
+        let mine = false
+        for k in all { if k == h.thread { mine = true } }
+        if !mine || !h.running { continue }
+        let r: Result<str, No> = try o2_send(s, "GET", "/shell/${t3.wire.part(h.id)}?${o2_at(s.threads[h.thread].dir)}", "", 5000)
+        let n = o2_shell(s, h.id) ?? continue
+        let info = match r {
+            .Ok(v) => raw(v, "data")
+            .Err(e) => { if peek(e.cause, "_tag") == "ShellNotFoundError" { s.shells[n].running = false; o2_put_shell(mut s, h.id, "interrupted", .None); o2_drop_shell(mut s, h.id) } else if !h.published { o2_put_shell(mut s, h.id, "running", .None) }; continue }
+        }
+        s.shells[n].started = t3.core.iso(num(raw(info, "time"), "started") ?? 0)
+        let running = peek(info, "status") == "running"
+        let delta = o2_read_shell(mut s, h.id, !running)
+        s.shells[n].running = running
+        if !running { o2_put_shell(mut s, h.id, o2_shell_status(info), num(info, "exit")); o2_drop_shell(mut s, h.id); continue }
+        if !s.shells[n].published || o2_unshown(s.shells[n]) { o2_put_shell(mut s, h.id, "running", .None) }
+        o2_put_chunk(s, h.id, delta, h.cursor == 0)
+    }
+}
+
+priv fn o2_recover_scripts(mut s: O2, i: u64) needs { t3.World } {
+    let known = s.threads[i].scripts.clone()
+    if o2_try(s, "GET", "/experimental/job?sessionID=${t3.wire.part(s.threads[i].native)}&kind=codemode&status=running", "", 5000) is .Some(v) {
+        let running: Vec<str> = []
+        for j in rows(v, "data") { if peek(j, "sessionID") == s.threads[i].native { running.push(peek(j, "id")) } }
+        if s.threads[i].discovery.clone() is .Some(seen) { s.threads[i].discovery = .None; for id in running { if !has(seen, id) && !has(s.threads[i].scripts, id) { s.threads[i].scripts.push(id.clone()) } } }
+        for id in known { if !has(running, id) { drop_name(mut s.threads[i].scripts, id) } }
+    }
+    o2_roster_up(mut s, i)
+}
+
+priv fn o2_recover_images(mut s: O2, i: u64) needs { t3.World } fails { No } {
+    let busy = false
+    for j in s.threads[i].images { if j.status == "running" { busy = true } }
+    if !busy { return }
+    for m in o2_messages(s, s.threads[i].native, "type=synthetic&limit=100", "")? { if dig(m, "metadata.source") == "experimental_image_generate" { o2_on_image(mut s, i, peek(m, "text"), raw(m, "metadata")) } }
+    if !o2_newer(s, "2.2.6") { return }
+    for j in rows(o2_send(s, "GET", "/experimental/job?sessionID=${t3.wire.part(s.threads[i].native)}&kind=image", "", 5000)?, "data") {
+        let status = peek(j, "status")
+        if status != "running" { o2_on_image(mut s, i, "Image generation $status. Output path: ${peek(j, "path")} (${peek(j, "model")}).", ob([("jobID", raw(j, "id")), ("state", q(status))])) }
+    }
+}
+
+/// Brings every session up to what the server says after its events were lost.
+priv fn o2_reconcile(mut s: O2) needs { t3.World } fails { No } {
+    let running: Vec<(u64, u64)> = []
+    let background: Vec<u64> = []
+    let marked = false
+    for i in 0..s.threads.len() {
+        if s.threads[i].turn >= 0 { running.push((o2_chain(s, s.threads[i].native).len(), i)) }
+        if s.threads[i].call < 0 && o2_background(s, i) { background.push(i) }
+        if s.threads[i].unsettled { marked = true }
+    }
+    if running.len() == 0 && background.len() == 0 && s.busy.len() == 0 && !marked && s.strays.len() == 0 { return }
+    let active = o2_active(s, 15_000)?
+    s.busy.retain { x => has(active, x) }
+    for i in 0..s.threads.len() { if s.threads[i].unsettled && !has(active, s.threads[i].native) { s.threads[i].unsettled_started = true } }
+    s.strays.retain { x => has(active, x.0) }
+    let deepest: u64 = 0
+    for r in running { deepest = std.num.max(deepest, r.0) }
+    for depth in 0..deepest + 1 { for (d, i) in running {
+        if d != deepest - depth { continue }
+        let t = o2_live(s, i) ?? continue
+        s.turns[t].missed = true
+        let native = s.threads[i].native.clone()
+        let ended = o2_backfill(mut s, i)?
+        if ended == "missing" { drop_name(mut active, native); drop_name(mut s.busy, native) }
+        if s.threads[i].turn != t.to_i64() { continue }
+        if has(active, native) { s.turns[t].held = .None; continue }
+        if ended == "missing" { o2_finish(mut s, i, o2_end("interrupted"), true); continue }
+        let end = match ended {
+            "succeeded" => o2_end(if s.turns[t].interrupted { "interrupted" } else { "completed" })
+            "failed" => o2_failed("OpenCode ended the turn with an error while T3 Code was reconnecting.")
+            _ => o2_end("interrupted")
+        }
+        o2_end_run(mut s, i, t, end)
+    } }
+    for i in 0..s.threads.len() {
+        if s.threads[i].discovery is .Some(_) || s.threads[i].scripts.len() > 0 { o2_recover_scripts(mut s, i) }
+        let _ = try o2_recover_images(mut s, i)
+    }
+    for i in background {
+        for c in o2_running(s, i) {
+            let child = if s.calls[c].child >= 0 { s.threads[s.calls[c].child.to_u64()].native.clone() } else { "" }
+            if child.len == 0 || !has(active, child) { o2_settle_call(mut s, c, "interrupted", .Some("T3 Code lost its connection to OpenCode while this subagent ran, so its result is not shown.")) }
+        }
+        let all = o2_all(s, i)
+        for n in all { let wakes = s.threads[n].wakes.clone(); s.threads[n].wakes = []; o2_discard(mut s, n, wakes); s.threads[n].reports = [] }
+        let k = all.len()
+        while k > 0 { k -= 1; o2_roster(mut s, all[k]) }
+    }
+    let roots: Vec<u64> = []
+    for x in s.strays { let r = o2_root(s, x.1); let there = false; for y in roots { if y == r { there = true } }; if !there { roots.push(r) } }
+    for r in roots { o2_stop_strays(mut s, r) }
+    let listed: Vec<str> = []
+    for native in active {
+        if o2_owner(s, native) is .None { continue }
+        let permissions = rows(o2_send(s, "GET", o2_path(native, "/permission"), "", 15_000)?, "data")
+        let forms = rows(o2_send(s, "GET", o2_path(native, "/form"), "", 15_000)?, "data")
+        for v in permissions { listed.push(peek(v, "id")); if !o2_asked(s, peek(v, "id")) { o2_on_asked(mut s, v, true) } }
+        for v in forms { listed.push(peek(v, "id")); if !o2_asked(s, peek(v, "id")) { o2_on_asked(mut s, v, false) } }
+    }
+    for a in s.asks.clone() { if !has(listed, a.native) { o2_settle_ask(mut s, a.native, false) } }
+}
+priv fn o2_asked(s: O2, native: str) -> bool { for a in s.asks { if a.native == native { return true } }; false }
+
+// ---- wakes that nobody takes
+
+/// Drops wakes; the subagents they started are followed by nobody, so they are to be stopped.
+priv fn o2_discard(mut s: O2, i: u64, wakes: Vec<O2Wake>) {
+    let todo: Vec<str> = []
+    for w in wakes { for c in w.children { todo.push(c.clone()) } }
+    while todo.len() > 0 {
+        let child = todo[0].clone()
+        let _ = try todo.remove(0)
+        let info = get(s.announced, child)
+        if info.len == 0 { continue }
+        drop_key(mut s.announced, child)
+        let kept: Vec<(str, u64)> = []
+        for o in s.owners { if o.0 != child { kept.push(o.clone()) } }
+        s.owners = kept
+        o2_drop_stray(mut s, child)
+        s.strays.push((child.clone(), i))
+        if o2_find(s, peek(info, "parentID")) is .Some(p) { s.threads[p].stopped.push(child.clone()) }
+        for (k, v) in s.announced { if peek(v, "parentID") == child { todo.push(k.clone()) } }
+    }
+}
+
+priv fn o2_stop_strays(mut s: O2, root: u64) needs { t3.World } { for (child, caller) in s.strays.clone() { if o2_root(s, caller) == root && o2_stop_session(s, child, 10_000) { o2_drop_stray(mut s, child) } } }
+
+priv fn o2_replay(mut s: O2, i: u64, wake: O2Wake) needs { t3.World } {
+    s.replaying = .Some(wake.clone())
+    for e in wake.events { o2_route(mut s, e, true) }
+    s.replaying = .None
+    let all = o2_all(s, i)
+    let k = all.len()
+    while k > 0 { k -= 1; o2_roster(mut s, all[k]) }
+    o2_roster_up(mut s, i)
+}
+
+// ---- operations
+
+priv fn o2_perform(mut s: O2, m: str) needs { t3.World } {
+    let op = peek(m, "op")
+    let input = or_null(raw(m, "input"))
+    if op == "turn" || op == "startTurn" || op == "resumeTurn" || op == "compactThread" {
+        let r: Result<(), No> = try o2_start_turn(mut s, m, if op == "resumeTurn" { with(input, [("resume", "true")]) } else { input }, op == "compactThread")
+        if r is .Err(e) { answer(s.w, m, .Err(No { cause: e.cause.clone() })) }
+        return
+    }
+    let r: Result<str, No> = try o2_do(mut s, op, input)
+    answer(s.w, m, r)
+}
+
+priv fn o2_do(mut s: O2, op: str, input: str) -> str needs { t3.World } fails { No } {
+    let provider = raw(input, "providerThread")
+    match op {
+        "ensure" | "ensureThread" => o2_ensure(mut s, input)?
+        "resume" | "resumeThread" => o2_resume(mut s, provider, raw(input, "runtimePolicy"))?
+        "steer" | "steerTurn" => { o2_steer(mut s, input)?; "null" }
+        "interrupt" | "interruptTurn" => { o2_interrupt(mut s, input)?; "null" }
+        "respond" | "respondToRuntimeRequest" => { o2_respond(mut s, input)?; "null" }
+        "readThreadSnapshot" => o2_snapshot(s, provider, o2_native(s, provider)?)?
+        "rollbackThread" => o2_rollback(mut s, input)?
+        "forkThread" => o2_fork(mut s, input)?
+        "hasPendingBackgroundWork" => { let waits = false; for i in 0..s.threads.len() { if o2_owes(s, i) { waits = true } }; yes(waits) }
+        "hasPendingBackgroundWorkForThread" => { let i = o2_find(s, dig(provider, "nativeThreadRef.nativeId")) ?? return "false"; yes(o2_background(s, i)) }
+        "awaitBackgroundTasks" => o2_await(mut s, input)
+        "stopTask" => { o2_stop_task(mut s, input)?; "null" }
+        "unloadThread" => { o2_unload(mut s, dig(provider, "nativeThreadRef.nativeId")); "null" }
+        "retireWake" | "onTurnItemDelivered" => "null"
+        _ => fail o2_no(s, "The OpenCode adapter has no operation '$op'.")
+    }
+}
+
+priv fn o2_native(s: O2, provider: str) -> str fails { No } {
+    let native = dig(provider, "nativeThreadRef.nativeId")
+    if native.len == 0 { fail o2_no(s, "Provider thread ${peek(provider, "id")} has no OpenCode session") }
+    native
+}
+
+/// Keeps a session, by its own JSON.
+priv fn o2_keep(mut s: O2, info: str, provider: str, dir: str) -> u64 {
+    let native = peek(info, "id")
+    let i = o2_find(s, native) ?? { s.threads.push(O2Thread { native, provider: "{}", dir: "", policy: s.policy.clone() }); s.threads.len() - 1 }
+    s.threads[i].provider = provider.clone()
+    let _ = o2_reported_model(mut s, i, raw(info, "model"))
+    s.threads[i].model = raw(info, "model")
+    s.threads[i].dir = dir.clone()
+    if peek(info, "agent").len > 0 { s.threads[i].agent = peek(info, "agent") }
+    s.threads[i].title = peek(info, "title")
+    s.threads[i].rules = o2_rules_of(info)
+    i
+}
+
+/// A stored thread with the fields it may lack.
+priv fn o2_whole(provider: str) -> str { with(provider, [("contextUsage", if present(provider, "contextUsage") { "" } else { "null" }), ("nativeMetadata", if present(provider, "nativeMetadata") { "" } else { "null" }), ("goal", if present(provider, "goal") { "" } else { "null" }), ("pendingBackgroundTasks", if present(provider, "pendingBackgroundTasks") { "" } else { "[]" })]) }
+
+priv fn o2_malformed(model: str) -> str { "OpenCode model '$model' must use provider/model format" }
+
+priv fn o2_ensure(mut s: O2, input: str) -> str needs { t3.World } fails { No } {
+    let old = raw(input, "existingProviderThread")
+    if t3.acp.is_object(raw(old, "nativeThreadRef")) { return o2_resume(mut s, old, raw(input, "runtimePolicy"))? }
+    let policy = or_null(raw(input, "runtimePolicy"))
+    let dir = o2_dir(s, policy)
+    if !o2_knows(s, dir) { o2_read_models(mut s, dir, 5000) }
+    let selection = raw(input, "modelSelection")
+    let model = o2_model(s, selection, dir)
+    if model.len == 0 { fail o2_no(s, o2_malformed(peek(selection, "model"))) }
+    let rules = o2_rules_for(mut s, dir, "build", [], policy, peek(input, "threadId"), [])
+    let info = raw(o2_send(s, "POST", "/session", ob([("location", ob([("directory", q(dir))])), ("model", model), ("permissions", rules.clone())]), 60_000)?, "data")
+    let native = peek(info, "id")
+    if native.len == 0 { fail o2_no(s, "OpenCode returned no session.") }
+    let now = q(t3.core.now_iso())
+    let base = if t3.acp.is_object(old) { o2_whole(old) } else {
+        ob([("id", q(t3.wire.thread_id(s.w.driver, native))), ("driver", q(s.w.driver)), ("providerInstanceId", q(s.w.instance)), ("appThreadId", raw(input, "threadId")), ("ownerNodeId", "null"), ("firstRunOrdinal", "null"), ("lastRunOrdinal", "null"), ("handoffIds", "[]"), ("forkedFrom", "null"), ("createdAt", now.clone())])
+    }
+    let i = o2_keep(mut s, info, with(base, [("providerSessionId", q(s.w.session)), ("nativeThreadRef", o2_ref(s, native)), ("nativeConversationHeadRef", "null"), ("status", "\"idle\""), ("updatedAt", now)]), dir)
+    s.threads[i].rules = rules
+    s.threads[i].policy = policy
+    s.threads[i].provider.clone()
+}
+
+/// Ends the requests that a session of an earlier run still waits on.
+priv fn o2_stop_leftovers(mut s: O2, i: u64) needs { t3.World } {
+    let native = s.threads[i].native.clone()
+    let permissions = rows(o2_try(s, "GET", o2_path(native, "/permission"), "", 5000) ?? return, "data")
+    let forms = rows(o2_try(s, "GET", o2_path(native, "/form"), "", 5000) ?? return, "data")
+    if permissions.len() + forms.len() == 0 { return }
+    o2_unsettle(mut s, i)
+    for v in permissions { o2_reject(s, native, peek(v, "id"), true) }
+    for v in forms { o2_reject(s, native, peek(v, "id"), false) }
+}
+
+priv fn o2_resume(mut s: O2, provider: str, policy: str) -> str needs { t3.World } fails { No } {
+    let native = o2_native(s, provider)?
+    let given = t3.acp.is_object(policy)
+    if given { let dir = o2_dir(s, policy); if !o2_knows(s, dir) { o2_read_models(mut s, dir, 5000) } }
+    let info = raw(o2_send(s, "GET", o2_path(native, ""), "", 60_000)?, "data")
+    let cwd = peek(policy, "cwd")
+    let home = dig(info, "location.directory")
+    let loaded = o2_find(s, native) is .Some(_)
+    let i = o2_keep(mut s, info, with(o2_whole(provider), [("providerSessionId", q(s.w.session)), ("status", "\"idle\""), ("updatedAt", q(t3.core.now_iso()))]), if cwd.len > 0 { cwd.clone() } else { home.clone() })
+    if !loaded {
+        o2_stop_leftovers(mut s, i)
+        if o2_goals(s) { let _ = o2_read_goal(mut s, i) }
+        o2_recover_shells(mut s, i)
+        if o2_newer(s, "2.3.1") { if !o2_background(s, i) { s.threads[i].scoped = true }; s.threads[i].discovery = .Some([]) }
+    }
+    if s.threads[i].discovery is .Some(_) { o2_recover_scripts(mut s, i) }
+    let next = if given { policy.clone() } else { s.threads[i].policy.clone() }
+    o2_write_rules(mut s, i, next, 60_000)?
+    if cwd.len > 0 && home != cwd { let _ = o2_send(s, "POST", o2_path(native, "/move"), ob([("directory", q(cwd))]), 60_000)? }
+    s.threads[i].provider.clone()
+}
+
+priv fn o2_drop_mcp(s: O2, name: str, dir: str) -> bool needs { t3.World } {
+    let r: Result<str, No> = try o2_send(s, "DELETE", "/experimental/mcp/${t3.wire.part(name)}?${o2_at(dir)}", "", 5000)
+    match r { .Ok(_) => true, .Err(e) => peek(e.cause, "_tag") == "McpServerNotFoundError" }
+}
+priv fn o2_add_mcp(s: O2, name: str, dir: str, config: str) -> bool needs { t3.World } { o2_try(s, "PUT", "/experimental/mcp/${t3.wire.part(name)}?${o2_at(dir)}", ob([("config", config.clone())]), 5000) is .Some(_) }
+
+/// Gives the session this app's tools, the user's servers and its standing instructions.
+priv fn o2_prepare(mut s: O2, i: u64, input: str, variant: str) needs { t3.World } fails { No } {
+    let thread = peek(input, "threadId")
+    let policy = or_null(raw(input, "runtimePolicy"))
+    let mcp = mcp_of(thread)
+    let dir = o2_dir(s, policy)
+    let wanted = if mcp.len == 0 || s.external { "" } else { ob([("name", q(o2_mcp_name(thread))), ("directory", q(dir)), ("credential", raw(mcp, "authorizationHeader"))]) }
+    if s.threads[i].mcp.len > 0 && s.threads[i].mcp != wanted { let _ = o2_drop_mcp(s, peek(s.threads[i].mcp, "name"), peek(s.threads[i].mcp, "directory")); s.threads[i].mcp = "" }
+    let there = false
+    let settle = false
+    if wanted.len > 0 {
+        let fresh = s.threads[i].mcp.len == 0
+        there = o2_add_mcp(s, o2_mcp_name(thread), dir, ob([("type", "\"remote\""), ("url", raw(mcp, "endpoint")), ("headers", ob([("Authorization", raw(mcp, "authorizationHeader"))])), ("oauth", "false")]))
+        if there { s.threads[i].mcp = wanted; settle = fresh }
+    }
+    let servers = rows(raw(mcp, "tools"), "servers")
+    let names: Vec<str> = []
+    for v in servers { names.push("${o2_user_prefix(thread)}-${peek(v, "name")}") }
+    let kept: Vec<(str, str)> = []
+    for (name, at) in s.threads[i].servers.clone() { if (at == dir && has(names, name)) || !o2_drop_mcp(s, name, at) { kept.push((name.clone(), at.clone())) } }
+    for k in 0..servers.len() {
+        let known = false
+        for x in kept { if x.0 == names[k] && x.1 == dir { known = true } }
+        if !known { kept.push((names[k].clone(), dir.clone())); settle = true }
+        let _ = o2_add_mcp(s, names[k], dir, oc_server(raw(servers[k], "transport")))
+    }
+    s.threads[i].servers = kept
+    if settle && !o2_newer(s, "2.2.6") { std.sys.Clock.sleep(std.time.millis(250)) }
+    let parts: Vec<str> = [runtime_rules("OpenCode", dig(input, "modelSelection.model"), variant, if there { peek(input, "agentFeedback") } else { "off" }, policy)]
+    if there {
+        parts.push(house_rules(mcp))
+        parts.push("To wait for a background shell you started (tests, a build), call `t3_background_wait` with `taskIds: [\"<shellId>\"]` before you end your turn. If it ends only after the user acts, such as approving a sign-in link you sent, also pass `needsUserAction: true`. Do not mark work you leave running, or PRs.")
+    }
+    let instructions = std.text.join(parts, "\n\n")
+    if instructions != s.threads[i].instructions {
+        let _ = o2_send(s, "PUT", "/experimental${o2_path(s.threads[i].native, "/instructions/entries/t3-code")}", ob([("value", q(instructions))]), 60_000)?
+        s.threads[i].instructions = instructions
+    }
+}
+
+priv fn o2_begin(mut s: O2, i: u64, input: str, wakes: bool, awaiting: bool) -> u64 needs { t3.World } fails { No } {
+    let started = t3.core.now_iso()
+    let native = s.threads[i].native.clone()
+    let attempt = peek(input, "attemptId")
+    let run_ordinal = num(input, "runOrdinal") ?? 1
+    let at = num(input, "providerTurnOrdinal") ?? 1
+    let place = t3.wire.Place { thread: peek(input, "threadId"), run: or_null(raw(input, "runId")), node: or_null(raw(input, "rootNodeId")), provider_thread: dig(input, "providerThread.id"), provider_turn: t3.wire.turn_id(s.w.driver, "$native:attempt:$attempt") }
+    let json = ob([
+        ("id", q(place.provider_turn)), ("providerThreadId", q(place.provider_thread)), ("nodeId", place.node.clone()), ("runAttemptId", or_null(raw(input, "attemptId"))), ("nativeTurnRef", ref_to(s.w, if wakes { "$native:wake:$attempt" } else { "msg_t3_turn_$native:$attempt" }, "weak")),
+        ("ordinal", "$at"), ("status", "\"running\""), ("startedAt", q(started)), ("completedAt", "null"),
+    ])
+    if s.broken.len > 0 { fail o2_no(s, s.broken) }
+    place.provider_thread = peek(s.threads[i].provider, "id")
+    s.turns.push(O2Turn { place, run_ordinal, base: at * 100, started: started.clone(), json, app: raw(input, "appThread"), selection: raw(input, "modelSelection"), cwd: o2_dir(s, raw(input, "runtimePolicy")), awaiting })
+    let t = s.turns.len() - 1
+    s.threads[i].turn = t.to_i64()
+    s.threads[i].scoped = false
+    o2_put_turn(s, t, [], false)
+    o2_put_thread(mut s, i, [("status", "\"active\""), ("firstRunOrdinal", if num(s.threads[i].provider, "firstRunOrdinal") is .Some(_) { "" } else { "$run_ordinal" }), ("lastRunOrdinal", "$run_ordinal")])
+    o2_put_session(mut s, "running", "")
+    t
+}
+
+priv fn o2_run_wake(mut s: O2, i: u64, input: str) needs { t3.World } fails { No } {
+    let t = o2_begin(mut s, i, input, true, false)?
+    let message = dig(input, "message.messageId")
+    let at = s.threads[i].wakes.len()
+    for n in 0..s.threads[i].wakes.len() { if s.threads[i].wakes[n].message == message { at = n; break } }
+    if at == s.threads[i].wakes.len() { o2_finish(mut s, i, o2_end("completed"), false); return }
+    let before: Vec<O2Wake> = []
+    let rest: Vec<O2Wake> = []
+    for n in 0..s.threads[i].wakes.len() { if n < at { before.push(s.threads[i].wakes[n].clone()) } else if n > at { rest.push(s.threads[i].wakes[n].clone()) } }
+    let wake = s.threads[i].wakes[at].clone()
+    s.threads[i].wakes = rest
+    o2_discard(mut s, i, before)
+    if wake.after.len > 0 { s.turns[t].before = .Some(wake.after.clone()) }
+    if wake.first.len > 0 { s.turns[t].json = with(s.turns[t].json, [("nativeTurnRef", ref_to(s.w, wake.first, "weak"))]) }
+    if wake.running { s.threads[i].unsettled = false }
+    o2_replay(mut s, i, wake)
+    o2_stop_strays(mut s, i)
+}
+
+priv fn o2_cancel_steers(mut s: O2, i: u64) needs { t3.World } {
+    for inbox in s.threads[i].stranded.clone() { if o2_try(s, "DELETE", o2_path(s.threads[i].native, "/inbox/${t3.wire.part(inbox)}"), "", 10_000) is .Some(_) { drop_name(mut s.threads[i].stranded, inbox) } }
+}
+
+priv fn o2_clear_revert(mut s: O2, native: str) needs { t3.World } fails { No } {
+    s.clearing = native.clone()
+    let r: Result<str, No> = try o2_send(s, "DELETE", o2_path(native, "/revert"), "", 10_000)
+    if r is .Err(e) { s.clearing = ""; fail No { cause: e.cause.clone() } }
+    let until = t3.core.now_ms() + 10_000
+    while s.clearing.len > 0 && !s.over {
+        if t3.core.now_ms() >= until { s.clearing = ""; fail o2_no(s, "Timed out clearing an OpenCode revert.") }
+        if t3.jobs.Jobs.take_for(s.box, 250) is .Some(m) { o2_take(mut s, m.view_of()) }
+    }
+    drop_name(mut s.reverts, native)
+}
+
+priv fn o2_start_turn(mut s: O2, m: str, given: str, compact: bool) needs { t3.World } fails { No } {
+    let input = if compact { with(given, [("message", with(raw(given, "message"), [("text", "\"/compact\"")]))]) } else { given.clone() }
+    let native = o2_native(s, raw(input, "providerThread"))?
+    let i = o2_find(s, native) ?? fail o2_no(s, "OpenCode session $native is not registered")
+    o2_drain(mut s)
+    if s.threads[i].turn >= 0 { fail No { cause: with(refusal(s.w.driver, "OpenCode session $native already has an active turn"), [("reason", "\"previous_turn_active\"")]) } }
+    let message = raw(input, "message")
+    if peek(message, "createdBy") == "agent" && peek(message, "creationSource") == "provider" { o2_run_wake(mut s, i, input)?; answer(s.w, m, .Ok("null")); return }
+    let unsettled = s.threads[i].unsettled
+    if unsettled {
+        if has(o2_active(s, 5000)?, native) {
+            let _ = o2_stop_session(s, native, 10_000)
+            let _ = o2_begin(mut s, i, input, false, true)?
+            o2_finish(mut s, i, o2_failed("OpenCode is still stopping the previous turn. Send the message again in a moment."), false)
+            answer(s.w, m, .Ok("null"))
+            return
+        }
+        s.threads[i].unsettled = false
+    }
+    let policy = or_null(raw(input, "runtimePolicy"))
+    let selection = raw(input, "modelSelection")
+    let model = o2_model(s, selection, o2_dir(s, policy))
+    if model.len == 0 {
+        let _ = o2_begin(mut s, i, input, false, unsettled)?
+        o2_finish(mut s, i, O2End { status: "failed", failure: t3.wire.failure(o2_malformed(peek(selection, "model")), .None, "validation_error", "", "") }, false)
+        answer(s.w, m, .Ok("null"))
+        return
+    }
+    let agent = if peek(policy, "interactionMode") == "plan" { "plan" } else { "build" }
+    if agent != s.threads[i].agent { let _ = o2_send(s, "POST", o2_path(native, "/agent"), ob([("agent", q(agent))]), 60_000)?; s.threads[i].agent = agent.clone() }
+    o2_write_rules(mut s, i, policy, 60_000)?
+    let app = raw(input, "appThread")
+    let title = peek(app, "title").trim().clone()
+    if (flag(app, "titleRenamed") || dig(app, "lineage.parentThreadId").len > 0) && title.len > 0 && title != s.threads[i].title { if o2_try(s, "PATCH", o2_path(native, ""), ob([("title", q(title))]), 10_000) is .Some(_) { s.threads[i].title = title } }
+    for c in o2_running(s, i) { if s.calls[c].child >= 0 { let child = s.calls[c].child.to_u64(); let _ = try o2_write_rules(mut s, child, policy, 10_000) } }
+    if !o2_same_model(model, s.threads[i].model) { let _ = o2_send(s, "POST", o2_path(native, "/model"), ob([("model", model.clone())]), 60_000)?; s.threads[i].model = model.clone() }
+    o2_cancel_steers(mut s, i)
+    if has(s.reverts, native) { o2_clear_revert(mut s, native)? }
+    o2_prepare(mut s, i, input, peek(model, "variant"))?
+    o2_drain(mut s)
+    let t = o2_begin(mut s, i, input, false, unsettled)?
+    s.turns[t].unsent = true
+    let n = s.threads[i].wakes.len()
+    if n > 0 && s.threads[i].wakes[n - 1].running { let wake = s.threads[i].wakes[n - 1].clone(); let _ = try s.threads[i].wakes.pop(); o2_replay(mut s, i, wake) }
+    let r: Result<bool, No> = try o2_submit(mut s, i, t, input)
+    match r {
+        .Ok(waits) => if waits && s.threads[i].turn == t.to_i64() { s.turns[t].asked = m.clone() } else { answer(s.w, m, .Ok("null")) }
+        .Err(e) => o2_refused(mut s, i, t, m, e.cause)
+    }
+}
+
+/// The prompt did not get through. Whoever sent it hears that before the turn's end does; a session that is gone only ends the turn.
+priv fn o2_refused(mut s: O2, i: u64, t: u64, m: str, cause: str) needs { t3.World } {
+    let tag = peek(cause, "_tag")
+    let gone = tag == "SessionNotFoundError"
+    if !gone { answer(s.w, m, .Err(No { cause: cause.clone() })) }
+    if s.threads[i].turn == t.to_i64() {
+        if gone {
+            o2_finish(mut s, i, o2_failed("The OpenCode session no longer exists. Send the message again to continue in a new session."), true)
+            s.threads[i].native = ""
+        } else {
+            if !has(["InvalidRequestError", "ConflictError", "UnauthorizedError", "CommandNotFoundError", "SkillNotFoundError"], tag) { o2_unsettle(mut s, i) }
+            let said = peek(cause, "message")
+            s.turns[t].refused = true
+            o2_finish(mut s, i, o2_failed(if said.len > 0 { said } else { "Provider turn failed." }), false)
+        }
+    }
+    if gone { answer(s.w, m, .Ok("null")) }
+}
+
+priv fn o2_goal_asked(s: O2, message: str) -> str { let v = t3.js(message); if o2_goals(s) { t3.send.goal(v) } else { "" } }
+
+/// The skills a message names, of those the server has.
+priv fn o2_skills(mut s: O2, dir: str, text: str) -> Vec<str> needs { t3.World } {
+    let named: Vec<str> = []
+    for m in finds(cu_mention(), text) { let name = group(m.2, 2); if !has(named, name) { named.push(name) } }
+    if named.len() == 0 { return [] }
+    let known: Vec<str> = []
+    for again in 0..2 {
+        for v in rows(o2_try(s, "GET", "/skill?${o2_at(dir)}", "", 5000) ?? "", "data") { known.push(peek(v, "id")) }
+        let all = true
+        for n in named { if !has(known, n) { all = false } }
+        if all || again == 1 { break }
+        o2_read_models(mut s, dir, 5000)
+    }
+    named.retain { n => has(known, n) }
+    named.map(|n| ob([("id", q(n))]))
+}
+
+/// A message's text, files and skills as a prompt has them.
+priv fn o2_prompt(mut s: O2, id: str, message: str, dir: str, resumes: bool) -> Vec<(str, str)> needs { t3.World } {
+    let skills = o2_skills(mut s, dir, peek(message, "text").trim())
+    let files: Vec<str> = []
+    if !s.external { for f in rows(message, "attachments") {
+        let mime = t3.wire.lower(peek(f, "mimeType").trim().clone())
+        if mime != "image/png" && mime != "image/jpeg" && mime != "image/gif" && mime != "image/webp" { continue }
+        let b = t3.wire.own(f)
+        let path = t3.wire.attachment_path(std.json.Cursor.new(b.view_of())) ?? continue
+        files.push(ob([("uri", q("file://${std.text.replace(t3.wire.part(path), "%2F", "/")}")), ("name", raw(f, "name"))]))
+    } }
+    [("id", q(id)), ("text", q(if resumes { "" } else { trimmed_text(t3.wire.with_attachments(peek(message, "text"), rows(message, "attachments"))) })), ("files", if files.len() > 0 { t3.wire.list(files) } else { "" }), ("skills", if skills.len() > 0 { t3.wire.list(skills) } else { "" })]
+}
+
+/// Sends what the turn asks. `true` when a command is on its way and its start is still to come.
+priv fn o2_submit(mut s: O2, i: u64, t: u64, input: str) -> bool needs { t3.World } fails { No } {
+    let native = s.threads[i].native.clone()
+    let message = raw(input, "message")
+    let text = peek(message, "text").trim().clone()
+    let bare = rows(message, "attachments").len() == 0
+    let id = "msg_t3_turn_$native:${peek(input, "attemptId")}"
+    let goal = o2_goal_asked(s, message)
+    let dir = s.turns[t].cwd.clone()
+    if goal == "show" { s.turns[t].unsent = false; o2_ask_goal(mut s, i, 60_000)?; if s.threads[i].turn == t.to_i64() { o2_finish(mut s, i, o2_end("completed"), false) }; return false }
+    if bare && text == "/compact" { s.turns[t].unsent = false; let _ = o2_send(s, "POST", o2_path(native, "/compact"), ob([("id", q(id))]), 60_000)?; return false }
+    let c = rx("^/(\\S+)(?:\\s+([\\s\\S]*))?$$", text)
+    if bare && c.len() > 0 {
+        let name = group(c, 1)
+        let known = false
+        for v in rows(o2_try(s, "GET", "/command?${o2_at(dir)}", "", 5000) ?? "", "data") { if peek(v, "name") == name { known = true } }
+        if known {
+            let newest = o2_send(s, "GET", o2_path(native, "/message?order=desc&limit=1"), "", 60_000)?
+            let page = rows(newest, "data")
+            s.turns[t].unsent = false
+            s.turns[t].before = .Some(if page.len() > 0 { peek(page[0], "id") } else { "" })
+            let back = dig(newest, "cursor.previous")
+            if back.len > 0 || page.len() == 0 { s.turns[t].json = with(s.turns[t].json, [("nativeTurnRef", ref_to(s.w, "command-cursor:$back", "weak"))]) }
+            let body = ob([("name", q(name)), ("text", q(group(c, 2)))])
+            if goal == "pause" || goal == "clear" {
+                let r: Result<str, No> = try o2_send(s, "POST", o2_path(native, "/command"), body, 60_000)
+                if r is .Err(e) { if peek(e.cause, "_tag") != "CommandExecutionError" || peek(e.cause, "message") != "No goal is set." { fail No { cause: e.cause.clone() } } }
+                o2_drain(mut s)
+                if s.threads[i].turn == t.to_i64() { o2_finish(mut s, i, o2_end("completed"), false) }
+                return false
+            }
+            t3.jobs.Jobs.start("opencode.call", ob([("box", q(s.box)), ("key", q("$t")), ("url", q("${s.server.url}/api")), ("password", q(s.server.password)), ("two", "true"), ("path", q(o2_path(native, "/command"))), ("body", body)]))
+            return true
+        }
+    }
+    let prompt = o2_prompt(mut s, id, message, dir, flag(input, "resume"))
+    s.turns[t].unsent = false
+    let _ = o2_send(s, "POST", o2_path(native, "/prompt"), ob(prompt.view_of()), 60_000)?
+    false
+}
+
+/// A command returned, which it does once its run is over.
+priv fn o2_replied(mut s: O2, reply: str) needs { t3.World } {
+    let t = std.text.parse_u64(peek(reply, "key")) ?? return
+    let i: i64 = -1
+    for n in 0..s.threads.len() { if s.threads[n].turn == t.to_i64() { i = n.to_i64() } }
+    // Once it started, its events say how it ends.
+    if s.turns[t].asked.len == 0 { return }
+    let asked = s.turns[t].asked.clone()
+    s.turns[t].asked = ""
+    if i < 0 { answer(s.w, asked, .Ok("null")); return }
+    let n = i.to_u64()
+    if present(reply, "fail") { o2_refused(mut s, n, t, asked, raw(reply, "fail")); return }
+    o2_command_over(mut s, n, t)
+    answer(s.w, asked, .Ok("null"))
+}
+
+/// A command returned without an execution of its own: the turn ends when it ran nothing.
+priv fn o2_command_over(mut s: O2, i: u64, t: u64) needs { t3.World } {
+    let native = s.threads[i].native.clone()
+    if has(s.busy, native) { return }
+    let active: Result<Vec<str>, No> = try o2_active(s, 5000)
+    let ran: Option<bool> = .None
+    if active is .Ok(list) {
+        if has(list, native) { return }
+        let r: Result<Vec<str>, No> = try o2_messages(s, native, "order=desc&limit=1", s.turns[t].before.clone() ?? "")
+        if r is .Ok(messages) { ran = .Some(false); for m in messages { let kind = peek(m, "type"); if peek(m, "id") != (s.turns[t].before.clone() ?? "") && (kind == "user" || kind == "assistant" || kind == "idle") { ran = .Some(true) } } }
+    }
+    o2_drain(mut s)
+    if s.threads[i].turn != t.to_i64() || has(s.busy, native) || ran == .Some(true) { return }
+    let interrupted = s.turns[t].interrupted
+    if ran is .None { if s.turns[t].held is .None { o2_unsettle(mut s, i); o2_finish(mut s, i, if interrupted { o2_end("interrupted") } else { o2_failed("T3 Code couldn't confirm how the OpenCode command ended.") }, false) }; return }
+    o2_end_run(mut s, i, t, o2_end(if interrupted { "interrupted" } else { "completed" }))
+}
+
+priv fn o2_steer(mut s: O2, input: str) needs { t3.World } fails { No } {
+    let native = o2_native(s, raw(input, "providerThread"))?
+    let turn = peek(input, "providerTurnId")
+    let gone = "OpenCode turn $turn is not active"
+    let i = o2_find(s, native) ?? fail o2_no(s, gone)
+    let t = o2_live(s, i) ?? fail o2_no(s, gone)
+    if s.turns[t].place.provider_turn != turn || s.turns[t].interrupted { fail o2_no(s, gone) }
+    let message = raw(input, "message")
+    let inbox = "msg_t3_steer_$native:${peek(message, "messageId")}"
+    if has(s.turns[t].settled, inbox) { return }
+    let steer = ob([("threadId", raw(input, "threadId")), ("runId", raw(input, "runId")), ("messageId", raw(message, "messageId"))])
+    set(mut s.turns[t].steers, inbox, steer)
+    let again = has(s.threads[i].stranded, inbox)
+    drop_name(mut s.threads[i].stranded, inbox)
+    let dir = s.turns[t].cwd.clone()
+    let body = o2_prompt(mut s, inbox, message, dir, false)
+    if !again { o2_put_steer(s, steer, "pending", "") }
+    body.push(("delivery", "\"steer\""))
+    let r: Result<str, No> = try o2_send(s, "POST", o2_path(native, "/prompt"), ob(body.view_of()), 60_000)
+    if r is .Err(e) {
+        o2_drain(mut s)
+        if get(s.turns[t].steers, inbox).len > 0 {
+            if again || !has(["InvalidRequestError", "ConflictError", "UnauthorizedError", "CommandNotFoundError", "SkillNotFoundError"], peek(e.cause, "_tag")) { s.threads[i].stranded.push(inbox) }
+            else { drop_key(mut s.turns[t].steers, inbox) }
+        }
+        if s.threads[i].turn == t.to_i64() { o2_end_held(mut s, i) }
+        fail No { cause: e.cause.clone() }
+    }
+    o2_drain(mut s)
+    let holds = false
+    for x in s.turns[t].tools { if x.back { holds = true } }
+    // The tool that runs would keep the message waiting, so it goes on in the background.
+    if holds && s.threads[i].turn == t.to_i64() && get(s.turns[t].steers, inbox).len > 0 { let _ = o2_try(s, "POST", o2_path(native, "/background"), "", 10_000) }
+}
+
+// ---- stopping
+
+priv fn o2_stop_shell(mut s: O2, id: str) needs { t3.World } fails { No } {
+    let n = o2_shell(s, id) ?? return
+    if !s.shells[n].running { return }
+    let fresh = s.shells[n].cursor == 0
+    let i = s.shells[n].thread
+    let delta = o2_read_shell(mut s, id, true)
+    o2_put_chunk(s, id, delta, fresh || delta.len == s.shells[n].output.len)
+    let _ = o2_send(s, "DELETE", "/shell/${t3.wire.part(id)}?${o2_at(s.threads[i].dir)}", "", 5000)?
+    s.shells[n].running = false
+    s.threads[i].stopped.push(id.clone())
+    o2_put_shell(mut s, id, "interrupted", .None)
+    o2_drop_shell(mut s, id)
+    drop_key(mut s.known, id)
+    o2_roster_up(mut s, i)
+}
+
+priv fn o2_stop_script(mut s: O2, i: u64, id: str) needs { t3.World } fails { No } {
+    let _ = o2_send(s, "POST", "/experimental/job/${t3.wire.part(id)}/cancel", "", 5000)?
+    drop_name(mut s.threads[i].scripts, id)
+    if s.threads[i].discovery.clone() is .Some(seen) { let more = seen.clone(); more.push(id.clone()); s.threads[i].discovery = .Some(more) }
+    s.threads[i].stopped.push(id.clone())
+    o2_roster_up(mut s, i)
+}
+
+priv fn o2_stop_task(mut s: O2, input: str) needs { t3.World } fails { No } {
+    let id = peek(input, "taskId")
+    let i = o2_find(s, dig(input, "providerThread.nativeThreadRef.nativeId")) ?? return
+    for n in o2_all(s, i) {
+        if has(s.threads[n].scripts, id) { let r: Result<(), No> = try o2_stop_script(mut s, n, id); if r is .Err(_) { fail o2_no(s, "Could not stop the OpenCode script.") }; return }
+        if o2_shell(s, id) is .Some(k) { if s.shells[k].thread == n { let r: Result<(), No> = try o2_stop_shell(mut s, id); if r is .Err(_) { fail o2_no(s, "Could not stop the OpenCode shell.") }; return } }
+    }
+}
+
+priv fn o2_stop_background(mut s: O2, i: u64) needs { t3.World } {
+    let all = o2_all(s, i)
+    for h in s.shells.clone() { if h.running { for n in all { if n == h.thread { let _ = try o2_stop_shell(mut s, h.id) } } } }
+    let calls: Vec<u64> = []
+    for c in o2_running(s, i) { if s.calls[c].back { calls.push(c) } }
+    let follow: Vec<str> = []
+    for n in all {
+        if s.threads[n].discovery is .Some(_) { o2_recover_scripts(mut s, n) }
+        for id in s.threads[n].scripts.clone() { let _ = try o2_stop_script(mut s, n, id) }
+        if s.threads[n].call >= 0 && has(s.busy, s.threads[n].native) && !o2_works(s.calls[s.threads[n].call.to_u64()].status) { follow.push(s.threads[n].native.clone()) }
+    }
+    let missed: Vec<u64> = []
+    let done: Vec<str> = []
+    for c in calls {
+        let caller = s.calls[c].thread
+        let children: Vec<str> = []
+        if s.calls[c].child >= 0 { children.push(s.threads[s.calls[c].child.to_u64()].native.clone()) } else { for (k, v) in s.announced { if peek(v, "parentID") == s.threads[caller].native { children.push(k.clone()) } } }
+        for child in children {
+            if has(done, child) { continue }
+            done.push(child.clone())
+            s.threads[caller].stopped.push(child.clone())
+            if !o2_stop_session(s, child, 10_000) { missed.push(c) }
+        }
+    }
+    for native in follow { let _ = o2_stop_session(s, native, 10_000) }
+    for c in calls { let ok = true; for x in missed { if x == c { ok = false } }; if ok { o2_settle_call(mut s, c, "interrupted", .None) } }
+    for n in all { for r in s.threads[n].reports.clone() { s.threads[n].stopped.push(r.child.clone()) } }
+    let running = false
+    for w in s.threads[i].wakes { if w.running { running = true } }
+    let wakes = s.threads[i].wakes.clone()
+    s.threads[i].wakes = []
+    o2_discard(mut s, i, wakes)
+    o2_roster_up(mut s, i)
+    if running { o2_unsettle(mut s, i); let _ = o2_stop_session(s, s.threads[i].native, 10_000) }
+    o2_stop_strays(mut s, i)
+}
+
+priv fn o2_interrupt(mut s: O2, input: str) needs { t3.World } fails { No } {
+    let native = o2_native(s, raw(input, "providerThread"))?
+    let i = o2_find(s, native) ?? return
+    let turn = peek(input, "providerTurnId")
+    if flag(input, "requestRuntimeRestart") { o2_stop_background(mut s, i) }
+    let t = o2_live(s, i) ?? return
+    if s.turns[t].place.provider_turn != turn { return }
+    s.turns[t].interrupted = true
+    let began = t3.core.now_ms()
+    let r: Result<str, No> = try o2_send(s, "POST", o2_path(native, "/interrupt"), "", 10_000)
+    let reply = match r {
+        .Ok(v) => v
+        .Err(e) => {
+            if t3.core.now_ms() - began >= 10_000 {
+                fail No { cause: ob([("_tag", "\"ProviderAdapterInterruptTimeoutError\""), ("driver", q(s.w.driver)), ("providerThreadId", q(dig(input, "providerThread.id"))), ("providerTurnId", q(turn)), ("timeoutMs", "10000")]) }
+            }
+            s.turns[t].interrupted = s.turns[t].confirmed
+            fail No { cause: e.cause.clone() }
+        }
+    }
+    o2_drain(mut s)
+    if flag(reply, "interrupted") { s.turns[t].confirmed = true; return }
+    if s.threads[i].turn != t.to_i64() { return }
+    if s.turns[t].held is .Some(_) { o2_unsettle(mut s, i); o2_finish(mut s, i, o2_end("interrupted"), false); o2_cancel_steers(mut s, i); return }
+    if s.turns[t].unsent { o2_finish(mut s, i, o2_end("interrupted"), false); return }
+    s.turns[t].interrupted = s.turns[t].confirmed
+    fail o2_no(s, "OpenCode session $native had nothing running to stop")
+}
+
+priv fn o2_await(mut s: O2, input: str) -> str needs { t3.World } {
+    let i = o2_find(s, dig(input, "providerThread.nativeThreadRef.nativeId")) ?? return "{\"matched\":[]}"
+    let matched: Vec<str> = []
+    let waits = flag(input, "awaited")
+    let needs_user = waits && flag(input, "needsUserAction")
+    let all = o2_all(s, i)
+    for v in rows(input, "taskIds") {
+        let id = t3.wire.plain(v) ?? ""
+        if has(matched, v) { continue }
+        if o2_shell(s, id) is .Some(n) {
+            let mine = false
+            for k in all { if k == s.shells[n].thread { mine = true } }
+            if !mine || !s.shells[n].running { continue }
+            s.shells[n].awaited = waits
+            s.shells[n].needs = needs_user
+            let at = s.shells[n].thread
+            o2_roster_up(mut s, at)
+            matched.push(v.clone())
+        } else if o2_launch(s, i, id) is .Some(w) {
+            let known = get(s.known, id)
+            if known.len > 0 && peek(known, "status") != "running" { continue }
+            let over = false
+            for x in s.threads[w.0].wakes[w.1].ended { if x.0 == id { over = true } }
+            for e in s.threads[w.0].wakes[w.1].events { if peek(e, "type") == "session.inbox.enqueued" && dig(e, "data.item.payload.metadata.shellID") == id && dig(e, "data.item.payload.metadata.source") == "shell" { over = true } }
+            if over { continue }
+            drop_name(mut s.threads[w.0].wakes[w.1].awaited, id)
+            drop_name(mut s.threads[w.0].wakes[w.1].needs, id)
+            if waits { s.threads[w.0].wakes[w.1].awaited.push(id.clone()) }
+            if needs_user { s.threads[w.0].wakes[w.1].needs.push(id.clone()) }
+            matched.push(v.clone())
+        }
+    }
+    ob([("matched", t3.wire.list(matched))])
+}
+
+priv fn o2_unload(mut s: O2, native: str) needs { t3.World } {
+    let i = o2_find(s, native) ?? return
+    if s.threads[i].turn >= 0 || o2_background(s, i) { return }
+    if s.threads[i].mcp.len > 0 { let _ = o2_drop_mcp(s, peek(s.threads[i].mcp, "name"), peek(s.threads[i].mcp, "directory")) }
+    for (name, dir) in s.threads[i].servers.clone() { let _ = o2_drop_mcp(s, name, dir) }
+    // Threads are named by their place, so one that goes only loses its name.
+    let kept: Vec<(str, u64)> = []
+    for o in s.owners { if o.1 == i { if o2_find(s, o.0) is .Some(n) { s.threads[n].native = "" } } else { kept.push(o.clone()) } }
+    s.owners = kept
+    s.threads[i].native = ""
+    s.threads[i].mcp = ""
+    s.threads[i].servers = []
+}
+
+// ---- answers
+
+priv fn o2_respond(mut s: O2, input: str) needs { t3.World } fails { No } {
+    let id = peek(input, "requestId")
+    let k = s.asks.len()
+    for n in 0..s.asks.len() { if s.asks[n].quest.id == id { k = n } }
+    if k == s.asks.len() { fail o2_no(s, "No pending OpenCode request $id") }
+    let a = s.asks[k].clone()
+    let choice = peek(input, "decision")
+    if a.permission && choice.len == 0 { fail o2_no(s, "OpenCode approval request $id requires a decision") }
+    let asker = o2_find(s, a.session) ?? a.thread
+    let sent = false
+    let answers = raw(input, "answers")
+    let filled = t3.acp.is_object(answers) && choice != "decline" && choice != "cancel"
+    if a.permission {
+        let action = peek(a.value, "action")
+        if choice == "acceptForSession" || choice == "acceptAlways" {
+            for v in rows(a.value, "save") { let rule = o2_rule(action, t3.wire.plain(v) ?? "", "allow"); if !has(s.threads[asker].grants, rule) { s.threads[asker].grants.push(rule) } }
+            let policy = s.threads[o2_root(s, asker)].policy.clone()
+            let _ = try o2_write_rules(mut s, asker, policy, 60_000)
+        }
+        if choice == "decline" {
+            let named: Vec<str> = []
+            for v in rows(a.value, "resources") { named.push(t3.wire.plain(v) ?? "") }
+            let note = "The user declined the $action request${if named.len() > 0 { " (${std.text.join(named, ", ")})" } else { "" }}. Do not retry it; continue without it or ask the user how to proceed."
+            let _ = o2_try(s, "POST", o2_path(a.session, "/synthetic"), ob([("text", q(note)), ("delivery", "\"steer\""), ("resume", "false")]), 10_000)
+        }
+        let yes = choice == "accept" || choice == "acceptForSession" || choice == "acceptAlways"
+        sent = o2_deliver(s, "POST", o2_path(a.session, "/permission/${t3.wire.part(a.native)}/reply"), ob([("decision", if yes { "\"once\"" } else { "\"reject\"" }), ("message", if choice == "decline" { "\"The user declined this request.\"" } else { "" })]))
+    } else if filled { sent = o2_deliver(s, "POST", o2_path(a.session, "/form/${t3.wire.part(a.native)}/reply"), ob([("answer", o2_answer(a.value, answers))])) }
+    else { sent = o2_deliver(s, "DELETE", o2_path(a.session, "/form/${t3.wire.part(a.native)}${if s.threads[asker].call >= 0 { "?message=${t3.wire.part("The user dismissed this question. Continue without an answer.")}" } else { "" }}"), "") }
+    o2_forget_ask(mut s, a.native)
+    if s.asks.len() == 0 && peek(s.json, "status") == "waiting" { o2_put_session(mut s, "running", "") }
+    if sent { return }
+    o2_abandon(mut s, asker)
+    if !a.permission && filled { fail No { cause: ob([("_tag", "\"ProviderAdapterRuntimeRequestResponseError\""), ("driver", q(s.w.driver)), ("requestId", q(id))]) } }
+}
+
+// ---- the past
+
+/// Refuses while the session works; a turn the user stopped is settled first.
+priv fn o2_quiet(mut s: O2, native: str, verb: str) needs { t3.World } fails { No } {
+    o2_drain(mut s)
+    let works = "Cannot $verb OpenCode session $native while it is still working"
+    let at = o2_find(s, native)
+    let stopped = false
+    let look = true
+    if at is .Some(i) {
+        if o2_live(s, i) is .Some(t) { stopped = s.turns[t].interrupted }
+        if (!stopped && (s.threads[i].turn >= 0 || has(s.busy, native))) || (verb == "roll back" && o2_background(s, i)) { fail o2_no(s, works) }
+        look = s.threads[i].unsettled || stopped
+    }
+    if look && has(o2_active(s, 5000)?, native) { fail o2_no(s, works) }
+    let i = at ?? return
+    if !stopped { return }
+    let starts = s.threads[i].starts
+    o2_drain(mut s)
+    if s.threads[i].starts != starts { fail o2_no(s, works) }
+    if s.threads[i].turn < 0 { return }
+    s.threads[i].unsettled = true
+    s.threads[i].unsettled_started = true
+    drop_name(mut s.busy, native)
+    o2_finish(mut s, i, o2_end("interrupted"), false)
+}
+
+/// The message that the first turn after `kept` began with, "" for none.
+priv fn o2_after(s: O2, native: str, turns: Vec<str>, provider: str, kept: i64, forks: bool) -> str needs { t3.World } fails { No } {
+    let later: Vec<str> = []
+    for t in turns { if peek(t, "providerThreadId") == provider && (num(t, "ordinal") ?? 0) > kept && !flag(t, "promptDropped") && !dig(t, "nativeTurnRef.nativeId").contains(":wake:") { later.push(t.clone()) } }
+    while later.len() > 0 {
+        let at: u64 = 0
+        for n in 0..later.len() { if (num(later[n], "ordinal") ?? 0) < (num(later[at], "ordinal") ?? 0) { at = n } }
+        let id = dig(later[at], "nativeTurnRef.nativeId")
+        let _ = try later.remove(at)
+        if id.starts_with("command-cursor:") {
+            let cursor = id[t3.cut.at(id, 15)..id.len].clone()
+            let page = rows(o2_send(s, "GET", o2_path(native, "/message?${if cursor.len > 0 { "cursor=${t3.wire.part(cursor)}" } else { "order=asc" }}&limit=1"), "", 10_000)?, "data")
+            return if page.len() > 0 { peek(page[0], "id") } else { "" }
+        }
+        if id.starts_with("msg_") {
+            let r: Result<str, No> = try o2_send(s, "GET", o2_path(native, "/message/${t3.wire.part(id)}"), "", 10_000)
+            match r {
+                .Ok(v) => { let kind = dig(v, "data.type"); if kind == "user" || kind == "synthetic" { return id } }
+                .Err(e) => { if peek(e.cause, "_tag") != "MessageNotFoundError" { fail No { cause: e.cause.clone() } } }
+            }
+            if !forks { continue }
+        }
+        fail o2_no(s, "T3 Code could not locate the exact turn boundary in this OpenCode conversation.")
+    }
+    ""
+}
+
+priv fn o2_snapshot(s: O2, provider: str, native: str) -> str needs { t3.World } fails { No } {
+    let messages: Vec<str> = []
+    let head = ""
+    let app = raw(provider, "appThreadId")
+    for m in o2_messages(s, native, "order=asc&limit=100", "")? {
+        let kind = peek(m, "type")
+        if kind == "user" { head = peek(m, "id") }
+        let text = if kind == "user" { peek(m, "text") } else if kind == "assistant" { o2_text(raw(m, "content")) } else { "" }
+        if text.len == 0 { continue }
+        let at = q(t3.core.iso(num(raw(m, "time"), "created") ?? 0))
+        messages.push(ob([
+            ("createdBy", if kind == "user" { "\"user\"" } else { "\"agent\"" }), ("creationSource", "\"provider\""), ("id", q(t3.wire.message_of(s.w.driver, peek(m, "id")))), ("threadId", if t3.acp.is_string(app) { app.clone() } else { q(s.thread) }), ("runId", "null"), ("nodeId", "null"),
+            ("role", q(kind)), ("text", q(text)), ("attachments", "[]"), ("streaming", "false"), ("createdAt", at.clone()), ("updatedAt", at),
+        ]))
+    }
+    o2_past(s, provider, head, messages)
+}
+priv fn o2_past(s: O2, provider: str, head: str, messages: Vec<str>) -> str needs { t3.World } {
+    ob([
+        ("providerThread", with(provider, [("providerSessionId", q(s.w.session)), ("nativeConversationHeadRef", if head.len > 0 { ref_to(s.w, head, "weak") } else { "null" }), ("status", "\"idle\""), ("updatedAt", q(t3.core.now_iso()))])),
+        ("messages", t3.wire.list(messages)), ("runtimeRequests", "[]"),
+    ])
+}
+
+priv fn o2_rollback(mut s: O2, input: str) -> str needs { t3.World } fails { No } {
+    let provider = raw(input, "providerThread")
+    let native = o2_native(s, provider)?
+    o2_quiet(mut s, native, "roll back")?
+    if o2_find(s, native) is .None { let _ = o2_resume(mut s, provider, "")?; o2_quiet(mut s, native, "roll back")? }
+    let target = raw(input, "target")
+    let kept: i64 = if peek(target, "type") == "provider_turn" { num(raw(target, "providerTurn"), "ordinal") ?? 0 } else { 0 }
+    let boundary = o2_after(s, native, rows(input, "providerThreadTurns"), peek(provider, "id"), kept, false)?
+    if boundary.len > 0 {
+        let r: Result<str, No> = try o2_send(s, "POST", o2_path(native, "/revert/stage"), ob([("messageID", q(boundary)), ("files", "false")]), 10_000)
+        let done: Result<str, No> = match r { .Ok(_) => try o2_send(s, "POST", o2_path(native, "/revert/commit"), "", 10_000), .Err(e) => .Err(No { cause: e.cause.clone() }) }
+        if done is .Err(e) {
+            let cleared: Result<(), No> = try o2_clear_revert(mut s, native)
+            if cleared is .Err(_) { s.reverts.push(native.clone()) }
+            fail No { cause: e.cause.clone() }
+        }
+    }
+    let r: Result<str, No> = try o2_send(s, "GET", o2_path(native, "/message?type=user&order=desc&limit=1"), "", 10_000)
+    if r is .Err(e) { if boundary.len == 0 { fail No { cause: e.cause.clone() } } }
+    let page: Vec<str> = if r is .Ok(v) { rows(v, "data") } else { [] }
+    o2_past(s, provider, if page.len() > 0 { peek(page[0], "id") } else { "" }, [])
+}
+
+priv fn o2_fork(mut s: O2, input: str) -> str needs { t3.World } fails { No } {
+    let source = raw(input, "sourceProviderThread")
+    let native = o2_native(s, source)?
+    o2_quiet(mut s, native, "fork")?
+    let turn = peek(input, "providerTurnId")
+    let before = ""
+    if turn.len > 0 {
+        let kept: Option<i64> = .None
+        for t in rows(input, "sourceProviderTurns") { if peek(t, "id") == turn { kept = .Some(num(t, "ordinal") ?? 0) } }
+        before = o2_after(s, native, rows(input, "sourceProviderTurns"), peek(source, "id"), kept ?? fail o2_no(s, "OpenCode fork boundary turn $turn was not found"), true)?
+    }
+    let info = raw(o2_send(s, "POST", o2_path(native, "/fork"), ob([("before", opt(before))]), 60_000)?, "data")
+    let made = peek(info, "id")
+    let now = q(t3.core.now_iso())
+    let policy = raw(input, "runtimePolicy")
+    let cwd = peek(policy, "cwd")
+    let home = dig(info, "location.directory")
+    let i = o2_keep(mut s, info, ob([
+        ("id", q(t3.wire.thread_id(s.w.driver, made))), ("driver", q(s.w.driver)), ("providerInstanceId", q(s.w.instance)), ("providerSessionId", q(s.w.session)), ("appThreadId", raw(input, "targetThreadId")), ("ownerNodeId", or_null(raw(input, "ownerNodeId"))),
+        ("nativeThreadRef", o2_ref(s, made)), ("nativeConversationHeadRef", "null"), ("status", "\"idle\""), ("firstRunOrdinal", "null"), ("lastRunOrdinal", "null"), ("handoffIds", "[]"),
+        ("forkedFrom", ob([("providerThreadId", raw(source, "id")), ("providerTurnId", opt(turn))])), ("contextUsage", "null"), ("createdAt", now.clone()), ("updatedAt", now),
+    ]), if cwd.len > 0 { cwd.clone() } else { home.clone() })
+    let next = if t3.acp.is_object(policy) { policy } else { s.threads[i].policy.clone() }
+    o2_write_rules(mut s, i, next, 60_000)?
+    if cwd.len > 0 && home != cwd { let _ = o2_send(s, "POST", o2_path(made, "/move"), ob([("directory", q(cwd))]), 60_000)? }
+    s.threads[i].provider.clone()
+}

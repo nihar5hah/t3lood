@@ -1,0 +1,409 @@
+/// Chrome without a window, which draws the pages agents show. It is driven over a pair of pipes (DevTools protocol),
+/// has a throwaway profile, and reaches the network only through `proxy`.
+namespace t3.chrome
+
+priv const ORIGIN: str = "http://t3-page.localhost"
+priv const PAGE: str = "http://t3-page.localhost/page.html"
+priv const MESSAGES: u64 = 20
+priv const TALLEST: u64 = 4000
+/// Pages open at once while heights are measured.
+priv const AT_ONCE: u64 = 3
+
+/// Fonts, then two frames, so late layout is in the picture.
+priv const SETTLE: str = "document.fonts.ready.then(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))"
+/// `scrollHeight` is never below the viewport, so a short page is measured by its root box.
+priv const MEASURE: str = "(() => { const root = document.documentElement; return root.scrollHeight > root.clientHeight ? root.scrollHeight : root.getBoundingClientRect().height; })()"
+
+/// The original's `HtmlRenderBrowserError`. `output` is what the browser last printed, when it ended by itself.
+pub struct Failed { reason: str, exit: str = "", output: Option<str> = .None }
+
+pub fn Failed.message(f: Failed) -> str { "Headless Chrome could not render the page: ${f.reason}${f.exit}." }
+
+pub struct Shot {
+    png: str = "",
+    /// The page's height at each width asked for, in that order.
+    heights: Vec<u64> = [],
+    captured: u64 = 0,
+    /// `{level, text}` as JSON.
+    messages: Vec<str> = [],
+}
+
+priv struct Page {
+    width: u64,
+    /// What it waits for: the reply to `asked`, or the page's load once `step` is `loading`.
+    step: str = "create",
+    asked: u64 = 0,
+    target: str = "",
+    session: str = "",
+    loaded: bool = false,
+    height: u64 = 0,
+    messages: Vec<str> = [],
+    omitted: u64 = 0,
+}
+
+priv struct Browser {
+    pid: i32,
+    to: i32,
+    from: i32,
+    err: i32,
+    sending: std.bytes.Bytes,
+    sent: u64 = 0,
+    coming: std.bytes.Bytes,
+    printed: str = "",
+    next: u64 = 0,
+    context: str = "",
+    gone: bool = false,
+}
+
+pub struct Ask {
+    executable: str,
+    html: str,
+    widths: Vec<u64>,
+    fragment: str,
+    appearance: str,
+    /// A picture of the first page, or only the heights.
+    picture: bool,
+    until: i64,
+    /// Why it failed when `until` passes.
+    late: str,
+}
+
+/// Loads the page at each width in one browser. Two browsers at most run at a time.
+pub fn draw(a: Ask) -> Shot needs { t3.World } fails { Failed } {
+    // ponytail: a poll every 50 ms for one of two places; a queue if previews ever pile up.
+    let place = ""
+    while place == "" {
+        for i in 0..2 { if place == "" && t3.memory.Memory.claim("chrome:place:$i", [1]) { place = "chrome:place:$i" } }
+        if place != "" { break }
+        if t3.jobs.Jobs.stopped() { fail Failed { reason: "the server is stopping" } }
+        // Only measuring gives up while it waits; a preview's time starts with its browser.
+        if !a.picture && t3.core.now_ms() > a.until { fail Failed { reason: a.late.clone() } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    defer { let _ = t3.memory.Memory.remove(place) }
+    let base = t3.core.env("TMPDIR") ?? "/tmp"
+    let dir = "${if base.ends_with("/") { base[0..t3.cut.at(base, t3.cut.less(base.len, 1))].clone() } else { base }}/t3-html-preview-${t3.core.uuid()}"
+    std.sys.Fs.create_dir_mode(dir, 448) catch { std.sys.IoError { .. } => fail Failed { reason: "a temporary directory could not be created" } }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let at = std.sys.SocketAddr.localhost(0)
+    let listener = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 64 }) catch { std.sys.IoError { .. } => fail Failed { reason: "the preview proxy could not start" } }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => fail Failed { reason: "the preview proxy could not start" } }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    t3.memory.Memory.put("chrome:$port", [1])
+    defer { let _ = t3.memory.Memory.remove("chrome:$port"); for k in t3.memory.Memory.keys("chrome:$port:") { let _ = t3.memory.Memory.remove(k) } }
+    let until = if a.picture { t3.core.now_ms() + 20_000 } else { a.until }
+    let r = scope {
+        let out = fork { proxy(listener, port) }
+        let r: Result<Shot, Failed> = try browse(a, "$dir/profile", port, until)
+        let _ = t3.memory.Memory.remove("chrome:$port")
+        std.tasks.Task.join_ok(move out)
+        r
+    }
+    r?
+}
+
+priv fn browse(a: Ask, profile: str, port: u16, until: i64) -> Shot needs { t3.World } fails { Failed } {
+    let b = launch(a.executable, profile, port) catch { std.os.Errno { .. } => fail Failed { reason: "the browser could not be started" } }
+    let r: Result<Shot, Failed> = try pages(mut b, a, port, until)
+    finish(mut b)
+    r?
+}
+
+priv fn launch(executable: str, profile: str, port: u16) -> Browser needs { t3.World } fails { std.os.Errno } {
+    let free = t3.browser_host.free()
+    let argv: Vec<str> = [
+        executable.clone(), "--headless=new", "--remote-debugging-pipe", "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--hide-scrollbars", "--mute-audio", "--block-new-web-contents",
+        // Loopback would otherwise skip the proxy, and WebRTC would send UDP around it.
+        "--proxy-server=socks5://127.0.0.1:$port", "--proxy-bypass-list=<-loopback>", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    ]
+    if free { argv.push("--no-sandbox") }
+    argv.push("--user-data-dir=$profile")
+    argv.push("about:blank")
+    let c = t3.child.spawn_debugged(t3.agent_scopes.raised(argv), t3.child.environment([]))?
+    Browser { pid: c.pid, to: c.stdin, from: c.stdout, err: c.stderr, sending: std.bytes.Bytes.new(), coming: std.bytes.Bytes.new() }
+}
+
+/// Queues a command and returns its id. `params` is a JSON object.
+priv fn send(mut b: Browser, method: str, params: str, session: str) -> u64 {
+    b.next += 1
+    b.sending.push_str("{\"id\":${b.next},\"method\":\"$method\",\"params\":$params${if session == "" { "" } else { ",\"sessionId\":${std.json.encode(session)}" }}}")
+    b.sending.push_byte(0)
+    b.next
+}
+
+priv fn pages(mut b: Browser, a: Ask, port: u16, until: i64) -> Shot needs { t3.World } fails { Failed } {
+    let body = std.enc.base64_str(std.bytes.of_str(a.html), .Standard)
+    let all: Vec<Page> = []
+    for w in a.widths { all.push(Page { width: w }) }
+    // Chrome's own context can stall when requests are held back while a page is opened.
+    let context = send(mut b, "Target.createBrowserContext", "{}", "")
+    let started: u64 = 0
+    let done: u64 = 0
+    let png = ""
+    while done < all.len() {
+        let message = receive(mut b, until, a.late)?
+        let m = std.json.Value.parse_bytes(message.view_of()) ?? continue
+        let id = (t3.dom.num(m, "id") ?? 0.0).to_u64()
+        if id == 0 { event(mut b, mut all, m, body); continue_loaded(mut b, mut all); continue }
+        if id == context {
+            b.context = need(m, "Target.createBrowserContext", "browserContextId")?
+            while started < all.len() && started < AT_ONCE { create(mut b, mut all[started]); started += 1 }
+            continue
+        }
+        for i in 0..all.len() {
+            if all[i].asked != id { continue }
+            all[i].asked = 0
+            if all[i].step == "close" { all[i].step = "done"; done += 1; if started < all.len() { create(mut b, mut all[started]); started += 1 }; break }
+            if all[i].step == "picture" { png = need(m, "Page.captureScreenshot", "data")?; all[i].step = "done"; done += 1; break }
+            advance(mut b, mut all[i], m, a)?
+            continue_loaded(mut b, mut all)
+            break
+        }
+    }
+    let shot = Shot { png }
+    for p in all { shot.heights.push(p.height) }
+    if !a.picture { return shot }
+    shot.captured = framed(all[0].height)
+    shot.messages = all[0].messages.clone()
+    if all[0].omitted > 0 { shot.messages.push(said("warning", "${all[0].omitted} more console messages were omitted.")) }
+    for k in t3.memory.Memory.keys("chrome:$port:fake:") {
+        let host = k[t3.cut.at(k, "chrome:$port:fake:".len)..k.len].clone()
+        let address = std.text.from_utf8_lossy((t3.memory.Memory.get(k) ?? continue).view_of())
+        shot.messages.push(said("warning", clipped("DNS returned blocked 198.18.0.0/15 addresses, which may come from Clash or Mihomo fake-IP DNS. Inline the resource, add its host to fake-ip-filter, or switch DNS to redir-host. Affected host: $host ($address)")))
+    }
+    shot
+}
+
+priv fn framed(height: u64) -> u64 { if height < 1 { 1 } else if height > TALLEST { TALLEST } else { height } }
+
+priv fn create(mut b: Browser, mut p: Page) {
+    p.asked = send(mut b, "Target.createTarget", "{\"url\":\"about:blank\",\"browserContextId\":${std.json.encode(b.context)}}", "")
+}
+
+/// A field of a reply's result; the original's errors when the command failed or answered something else.
+priv fn need(m: std.json.Value, method: str, field: str) -> str fails { Failed } {
+    if t3.dom.has(m, "error") { fail Failed { reason: "$method failed" } }
+    t3.dom.opt(t3.dom.get(m, "result"), field) ?? { fail Failed { reason: "$method returned an unexpected result" } }
+}
+
+/// The page's next command, now that the last one was answered.
+priv fn advance(mut b: Browser, mut p: Page, m: std.json.Value, a: Ask) fails { Failed } {
+    let result = t3.dom.get(m, "result")
+    let (method, params, step) = match p.step {
+        "create" => {
+            p.target = need(m, "Target.createTarget", "targetId")?
+            p.asked = send(mut b, "Target.attachToTarget", "{\"targetId\":${std.json.encode(p.target)},\"flatten\":true}", "")
+            p.step = "attach"
+            return
+        }
+        "attach" => { p.session = need(m, "Target.attachToTarget", "sessionId")?; ("Page.enable", "{}", "Page.enable") }
+        "Page.enable" => ("Runtime.enable", "{}", "Runtime.enable")
+        "Runtime.enable" => ("Log.enable", "{}", "Log.enable")
+        "Log.enable" => ("Emulation.setEmulatedMedia", "{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"${if a.picture { a.appearance } else { "dark" }}\"}]}", "Emulation.setEmulatedMedia")
+        // A preview has no use for WebRTC, whose ICE servers can make the browser look names up outside the proxy.
+        "Emulation.setEmulatedMedia" => ("Page.addScriptToEvaluateOnNewDocument", "{\"source\":\"delete window.RTCPeerConnection; delete window.webkitRTCPeerConnection;\",\"runImmediately\":true}", "Page.addScriptToEvaluateOnNewDocument")
+        // T3 answers for its own page and decides on every document, so the page stays where it is.
+        "Page.addScriptToEvaluateOnNewDocument" => ("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"$ORIGIN/*\"},{\"urlPattern\":\"*\",\"resourceType\":\"Document\"}]}", "Fetch.enable")
+        "Fetch.enable" => ("Emulation.setDeviceMetricsOverride", "{\"width\":${p.width},\"height\":800,\"deviceScaleFactor\":1,\"mobile\":false}", "Emulation.setDeviceMetricsOverride")
+        "Emulation.setDeviceMetricsOverride" => ("Page.navigate", "{\"url\":${std.json.encode("$PAGE${a.fragment}")}}", "Page.navigate")
+        "Page.navigate" => {
+            if t3.dom.has(m, "error") { fail Failed { reason: "Page.navigate failed" } }
+            if t3.dom.text(result, "errorText") != "" { fail Failed { reason: "the page could not be opened" } }
+            p.step = "loading"
+            return
+        }
+        "settle" => ("Runtime.evaluate", "{\"expression\":${std.json.encode(MEASURE)},\"returnByValue\":true}", "measure")
+        _ => {
+            if t3.dom.has(m, "error") { fail Failed { reason: "Runtime.evaluate failed" } }
+            let v = t3.dom.num(t3.dom.get(result, "result"), "value") ?? { fail Failed { reason: "Runtime.evaluate returned an unexpected result" } }
+            p.height = if v > 0.0 { std.f64.ceil(v).to_u64() } else { 0 }
+            if a.picture { ("Page.captureScreenshot", "{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":${p.width},\"height\":${framed(p.height)},\"scale\":1}}", "picture") } else {
+                p.asked = send(mut b, "Target.closeTarget", "{\"targetId\":${std.json.encode(p.target)}}", "")
+                p.step = "close"
+                return
+            }
+        }
+    }
+    if p.step != "attach" && t3.dom.has(m, "error") { fail Failed { reason: "${if p.step == "settle" { "Runtime.evaluate" } else { p.step }} failed" } }
+    p.asked = send(mut b, method, params, p.session)
+    p.step = step.clone()
+}
+
+/// Pages that have loaded wait for their fonts and layout next. The load may be told before the navigation is answered.
+priv fn continue_loaded(mut b: Browser, mut all: Vec<Page>) {
+    for i in 0..all.len() {
+        if all[i].step == "loading" && all[i].loaded {
+            all[i].step = "settle"
+            all[i].asked = send(mut b, "Runtime.evaluate", "{\"expression\":${std.json.encode(SETTLE)},\"awaitPromise\":true}", all[i].session)
+        }
+    }
+}
+
+priv fn event(mut b: Browser, mut all: Vec<Page>, m: std.json.Value, body: str) {
+    let session = t3.dom.text(m, "sessionId")
+    if session == "" { return }
+    let params = t3.dom.get(m, "params")
+    for i in 0..all.len() {
+        if all[i].session != session { continue }
+        match t3.dom.text(m, "method") {
+            // The empty page it opened with may tell of its own load before.
+            "Page.loadEventFired" => { if all[i].step == "Page.navigate" || all[i].step == "loading" { all[i].loaded = true } }
+            "Fetch.requestPaused" => {
+                let id = std.json.encode(t3.dom.opt(params, "requestId") ?? return)
+                let whole = t3.dom.opt(t3.dom.get(params, "request"), "url") ?? return
+                let url = whole[0..t3.cut.at(whole, (whole.find("#") ?? whole.len))]
+                if url == PAGE {
+                    b.next += 1
+                    b.sending.push_str("{\"id\":${b.next},\"sessionId\":${std.json.encode(session)},\"method\":\"Fetch.fulfillRequest\",\"params\":{\"requestId\":$id,\"responseCode\":200,\"responseHeaders\":[{\"name\":\"Content-Type\",\"value\":\"text/html; charset=utf-8\"}],\"body\":\"")
+                    b.sending.push_str(body)
+                    b.sending.push_str("\"}}")
+                    b.sending.push_byte(0)
+                } else if t3.dom.text(params, "resourceType") == "Document" && t3.dom.text(params, "frameId") != all[i].target && !url.starts_with("$ORIGIN/") {
+                    // A frame inside the page may show another site.
+                    let _ = send(mut b, "Fetch.continueRequest", "{\"requestId\":$id}", session)
+                } else { let _ = send(mut b, "Fetch.failRequest", "{\"requestId\":$id,\"errorReason\":\"AccessDenied\"}", session) }
+            }
+            _ => {
+                let (level, text) = logged(t3.dom.text(m, "method"), params) ?? return
+                if all[i].messages.len() >= MESSAGES { all[i].omitted += 1 } else { all[i].messages.push(said(level, clipped(text.replace(PAGE, "page.html")))) }
+            }
+        }
+        return
+    }
+}
+
+priv fn said(level: str, text: str) -> str { "{\"level\":\"$level\",\"text\":${std.json.encode(text)}}" }
+
+priv fn clipped(text: str) -> str { let t = t3.wire.head_units(text, 500); if t.len < text.len { "$t…" } else { t } }
+
+/// What a page wrote to its console, threw, or was told by the browser.
+priv fn logged(method: str, params: std.json.Value) -> Option<(str, str)> {
+    match method {
+        "Runtime.consoleAPICalled" => {
+            let level = match t3.dom.text(params, "type") {
+                "log" | "debug" | "dir" | "dirxml" | "table" | "trace" => "log"
+                "info" => "info"
+                "warning" => "warning"
+                "error" | "assert" => "error"
+                _ => return .None
+            }
+            let words: Vec<str> = []
+            for x in t3.dom.items(params, "args") { words.push(shown(x)) }
+            .Some((level.clone(), std.text.join(words, " ")))
+        }
+        "Runtime.exceptionThrown" => {
+            let d = t3.dom.get(params, "exceptionDetails")
+            .Some(("error", t3.dom.opt(t3.dom.get(d, "exception"), "description") ?? t3.dom.opt(d, "text") ?? return .None))
+        }
+        "Log.entryAdded" => {
+            let e = t3.dom.get(params, "entry")
+            let level = t3.dom.text(e, "level")
+            if level != "error" && level != "warning" { return .None }
+            let url = t3.dom.text(e, "url")
+            .Some((level, if url == "" { t3.dom.text(e, "text") } else { "${t3.dom.text(e, "text")} $url" }))
+        }
+        _ => .None
+    }
+}
+
+priv fn shown(x: std.json.Value) -> str {
+    if t3.dom.opt(x, "value") is .Some(s) { return s }
+    if t3.dom.opt(x, "description") is .Some(s) { return s }
+    if !t3.dom.has(x, "value") { return t3.dom.text(x, "type") }
+    match t3.dom.get(x, "value") { .Object { .. } => "[object Object]", v => v.encode() }
+}
+
+/// The browser's next message. Sends what is queued and keeps what it prints meanwhile.
+priv fn receive(mut b: Browser, until: i64, late: str) -> std.bytes.Bytes needs { t3.World } fails { Failed } {
+    loop {
+        if std.bytes.find_byte_opt(b.coming.view_of(), 0) is .Some(end) {
+            let one = std.bytes.Bytes.new()
+            one.push_bytes(b.coming.view_of()[0..end])
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(b.coming.view_of()[end + 1..b.coming.len()])
+            b.coming = rest
+            return one
+        }
+        let left = until - t3.core.now_ms()
+        if left <= 0 { fail Failed { reason: late.clone() } }
+        if t3.jobs.Jobs.stopped() { fail Failed { reason: "the server is stopping" } }
+        if !exchange(mut b, if left > 1000 { 1000 } else { left.to_i32() }) { fail ended(mut b) }
+    }
+}
+
+/// Waits up to `ms` for anything to move. `false` once the browser closed its end.
+priv fn exchange(mut b: Browser, ms: i32) -> bool needs { t3.World } {
+    let p = std.os.poll_batch(b.from, std.os.POLLIN)
+    p.items[1] = std.os.PollFd { fd: b.err, events: std.os.POLLIN, revents: 0 }
+    let waiting = b.sending.len() > b.sent
+    if waiting { p.items[2] = std.os.PollFd { fd: b.to, events: std.os.POLLOUT, revents: 0 } }
+    if t3.child.ready(mut p, if waiting { 3 } else { 2 }, ms) <= 0 { return true }
+    if waiting && p.items[2].revents != 0 {
+        let n = std.os.Libc.write(b.to, b.sending.view_of()[b.sent..b.sending.len()]) catch { std.os.Errno { code } => { if code != std.os.EAGAIN && code != 4 { return false }; 0 } }
+        b.sent += n.to_u64()
+        if b.sent == b.sending.len() { b.sending = std.bytes.Bytes.new(); b.sent = 0 }
+    }
+    if p.items[1].revents != 0 { let _ = print(mut b) }
+    p.items[0].revents == 0 || t3.child.read(b.from, mut b.coming) > 0
+}
+
+priv fn print(mut b: Browser) -> bool needs { t3.World } {
+    let said = std.bytes.Bytes.new()
+    if t3.child.read(b.err, mut said) == 0 { t3.child.close(b.err); b.err = -1; return false }
+    let all = "${b.printed}${std.text.from_utf8_lossy(said.view_of())}"
+    b.printed = t3.wire.tail_units(all, 2048).clone()
+    true
+}
+
+/// The browser ended by itself: what it printed last says why, once it is all there.
+priv fn ended(mut b: Browser) -> Failed needs { t3.World } {
+    let until = t3.core.now_ms() + 1000
+    while b.err >= 0 && t3.core.now_ms() < until {
+        let p = std.os.poll_batch(b.err, std.os.POLLIN)
+        if t3.child.ready(mut p, 1, 100) > 0 { let _ = print(mut b) }
+    }
+    let exit = left(b.pid, 1000)
+    b.gone = true
+    let how = ""
+    if exit is .Some(st) {
+        let sig = st & 127
+        how = if sig == 0 { " (exit code ${(st >> 8) & 255})" } else { " (signal ${match sig { 1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT", 4 => "SIGILL", 5 => "SIGTRAP", 6 => "SIGABRT", 8 => "SIGFPE", 9 => "SIGKILL", 10 => "SIGBUS", 11 => "SIGSEGV", 13 => "SIGPIPE", 15 => "SIGTERM", _ => "SIG$sig" }})" }
+    } else { t3.child.signal(b.pid, t3.child.KILL); let _ = left(b.pid, 2000) }
+    Failed { reason: "the browser exited unexpectedly", exit: how, output: .Some(b.printed.clone()) }
+}
+
+/// The child's wait status once it has ended, `None` when it is still there after `ms`.
+priv fn left(pid: i32, ms: i64) -> Option<i32> needs { t3.World } {
+    let st = std.sys.SpawnStatus { value: 0 }
+    let until = t3.core.now_ms() + ms
+    loop {
+        let done = std.sys.ProcSys.wait(pid, mut st, 1) catch { std.os.Errno { code } => { if code == 4 { continue }; return .Some(0) } }
+        if done != 0 { return .Some(st.value) }
+        if t3.core.now_ms() >= until { return .None }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Asks the browser to quit, since a confined one may not hear signals, and then makes it.
+priv fn finish(mut b: Browser) needs { t3.World } {
+    if !b.gone {
+        // What is still queued belongs to a page nobody waits for, but half a message has to be finished.
+        let _ = send(mut b, "Browser.close", "{}", "")
+        let until = t3.core.now_ms() + 2000
+        let over = false
+        while !over && t3.core.now_ms() < until {
+            if left(b.pid, 0) is .Some(_) { over = true; break }
+            b.coming = std.bytes.Bytes.new()
+            if !exchange(mut b, 50) { over = left(b.pid, until - t3.core.now_ms()) is .Some(_); break }
+        }
+        if !over { t3.child.signal(b.pid, t3.child.TERM); over = left(b.pid, 2000) is .Some(_) }
+        if !over { t3.child.signal(b.pid, t3.child.KILL); let _ = left(b.pid, 2000) }
+        b.gone = true
+    }
+    // Its helpers are in its process group.
+    t3.child.signal(b.pid, t3.child.KILL)
+    t3.child.close(b.to)
+    t3.child.close(b.from)
+    if b.err >= 0 { t3.child.close(b.err) }
+}

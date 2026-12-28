@@ -1,0 +1,913 @@
+/// The agents' browser tools: which tab a call means, who may use it, what it does there, and what agents read when it fails.
+/// The original routes these calls through a broker to a browser host; here the one host is this process.
+namespace t3.browser_tools
+
+priv const NAVIGATION_MS: i64 = 15000
+priv const ACTIONS: u64 = 50
+priv const RECORDING_BYTES: i64 = 52428800
+priv const MISSED: str = "The desktop app did not take this tab, usually because no T3 Code window is open. It runs in T3's separate headless browser, which does not share the desktop app's sign-ins or cookies, and some sites refuse to sign in there. If the page needs the user's accounts, ask them to open the T3 Code window, then open the page again in a new tab (reuseExistingTab false)."
+priv const HIDDEN: str = "No client has this tab on screen: the user is not looking at this thread, or its browser panel shows something else. The tab stays in this thread's browser panel. If the user should see it, tell them to open it there; opening it again will not show it."
+
+/// What agents read instead of a result.
+pub struct Wrong { tag: str, message: str }
+
+/// One call: `who` is the agent's session, `tab` the tab it means ("" for none yet), `named` whether the agent named it.
+priv struct Ask { who: str, thread: str, op: str, i: t3.V, ms: i64, tab: str, named: bool }
+
+priv struct Got { v: t3.V, tab: str }
+
+// ---- the broker
+
+priv fn session_of(c: t3.tools.Caller) -> str needs { t3.World } { "${t3.core.Cfg.get().environment_id}\0${c.session}\0${c.thread}" }
+
+priv fn current(who: str) -> t3.V needs { t3.World } { if t3.memory.Memory.get("broker:tab:$who") is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js("{}") } }
+
+/// Remembers the tab an agent's next call means; "" for none. An answer that comes late changes nothing.
+priv fn remember(who: str, tab: str, seq: i64, instead: str = "") needs { t3.World } {
+    let lock = "broker:lock:$who"
+    while !t3.memory.Memory.claim(lock, []) { std.sys.Clock.sleep(std.time.millis(1)) }
+    defer { let _ = t3.memory.Memory.remove(lock) }
+    let now = current(who)
+    if now.int("seq") > seq || (instead != "" && now.str("tab") != instead) { return }
+    t3.memory.Memory.put("broker:tab:$who", std.bytes.of_str("{\"seq\":$seq,\"tab\":${t3.q(tab)}}"))
+}
+
+/// Carries out one operation. `ms` 0 takes the operation's own limit.
+priv fn invoke(c: t3.tools.Caller, op: str, i: t3.V, ms: i64 = 0, tab: str = "") -> Got needs { t3.World } fails { Wrong } {
+    let who = session_of(c)
+    let seq = t3.memory.Memory.add("broker:requests", 1)
+    let at = if tab != "" { tab.clone() } else { current(who).str("tab") }
+    // A first page may wait for the browser to be installed.
+    let limit = if ms > 0 { ms } else if op == "open" { 660000i64 } else { 15000i64 }
+    let a = Ask { who: who.clone(), thread: c.thread.clone(), op: op.clone(), i: i.clone(), ms: limit, tab: at.clone(), named: tab != "" }
+    let got = try run(a, t3.core.now_ms() + limit)
+    for t in t3.browser.all() {
+        if t.str("threadId") == c.thread && (t.str("agent") == who || t.str("tabId") == at) { let now = t3.core.now_ms(); let _ = t3.browser.edit(t.str("key")) { mut x => x.seti("used", now) } }
+    }
+    match got {
+        .Ok(v) => {
+            if op == "close" { remember(who, "", seq, at) }
+            else if v.defined("tabId") { remember(who, v.str("tabId"), seq) }
+            else if tab != "" { remember(who, tab, seq) }
+            Got { v: move v, tab: at }
+        }
+        .Err(f) => {
+            let e = t3.browser_page.agent_error(f)
+            if e.tag == "PreviewAutomationTabNotFoundError" && tab == "" && at != "" { remember(who, "", seq, at); a.tab = "" }
+            fail Wrong { tag: known(e.tag), message: words(a, e) }
+        }
+    }
+}
+
+priv fn known(tag: str) -> str {
+    let rest = if tag.len > 17 { tag[t3.cut.at(tag, 17)..tag.len].clone() } else { "" }
+    if " TimeoutError ControlInterruptedError InvalidSelectorError TargetNotEditableError ResultTooLargeError TabNotFoundError RecordingTransferError RecordingTooLargeError ".contains(" $rest ") { tag.clone() } else { "PreviewAutomationExecutionError" }
+}
+
+/// The original's words for each kind of failure.
+priv fn words(a: Ask, e: t3.browser_cdp.Failed) -> str {
+    let d = t3.js(e.detail)
+    let field = if a.i.has("locator") { "locator" } else if a.i.has("selector") { "selector" } else { "" }
+    let size = t3.wire.units(a.i.str(field))
+    match known(e.tag)[17..known(e.tag).len] {
+        "TabNotFoundError" => if a.tab != "" { "Preview tab ${a.tab} was not found for ${a.op}. Omit tabId to use the current tab, or call preview_open." } else { "No active preview tab was found for ${a.op}. Call preview_open first." }
+        "TimeoutError" => {
+            let ms = a.ms
+            if d.int("timeoutMs") > 0 && d.int("timeoutMs") < ms { ms = d.int("timeoutMs") }
+            let stages: Vec<str> = []
+            for n in 0..d.get("pendingStages").len() { stages.push(d.get("pendingStages").item(n).text()) }
+            let waits = if stages.len() == 0 { "" } else { " Waiting for: ${std.text.join(stages, ", ")}." }
+            let why = if d.str("reason") == "" { "" } else { " ${t3.wire.head_units(d.str("reason"), 500)}" }
+            "Preview automation ${a.op} timed out after ${ms}ms.$waits$why"
+        }
+        "ControlInterruptedError" => match d.text() {
+            "agentMismatch" => "This browser tab belongs to another agent session or a human. Open your own tab."
+            "unclaimedTab" => "This tab has no agent owner. Ask the user to close it in the browser panel."
+            "humanControl" => "A human controls this browser tab. Wait until they release control."
+            "tabRequired" => "Multiple browser tabs belong to this session. Pass a tabId from preview_open or from the tabs listed by preview_status."
+            "dialogPending" => "A browser dialog is pending. Read preview_status and resolve it with preview_dialog."
+            "tabLimit" => "Too many server browser tabs are open. Close one with t3_preview_close, or reuse a tabId from preview_status tabs."
+            "closed" => "This browser tab is closed. Call preview_open."
+            "interrupted" => "Browser control changed. Take a fresh snapshot before trying again."
+            _ => "Preview automation ${a.op} was interrupted on client server-browser."
+        }
+        "InvalidSelectorError" => {
+            if d.bool("staleRef") { "This element ref is stale. Navigation, dialogs, and new snapshots replace refs; take a fresh snapshot and use its refs." }
+            else if field == "" { "Preview automation ${a.op} received an invalid selector." }
+            else { "Preview automation ${a.op} received an invalid $field ($size characters). ${if field == "locator" { "Use aria-ref=<ref> from the latest snapshot or a Playwright role/text selector; put CSS in selector." } else { "selector takes CSS; use locator for aria-ref=<ref>, role, or text targets." }}" }
+        }
+        "TargetNotEditableError" => {
+            if d.str("selectorKind") == "focused-element" { "Preview automation ${a.op} requires an editable focused element." }
+            else if field == "" { "Preview automation ${a.op} requires an editable target." }
+            else { "Preview automation ${a.op} requires an editable $field ($size characters)." }
+        }
+        "ResultTooLargeError" => "Preview automation ${a.op} produced a result larger than ${d.int("maximumBytes")} bytes."
+        "RecordingTransferError" => "Preview recording could not be saved to the agent environment."
+        "RecordingTooLargeError" => "The recording exceeds 50 MiB. Make a shorter recording."
+        _ => "Preview automation ${a.op} failed: ${t3.wire.head_units(e.message, 500)}"
+    }
+}
+
+// ---- which tab, and what it shows
+
+priv fn owned(a: Ask) -> Vec<t3.V> needs { t3.World } {
+    let out: Vec<t3.V> = []
+    for t in t3.browser.all() { if t.str("threadId") == a.thread && t.str("agent") == a.who { out.push(t.clone()) } }
+    out
+}
+
+/// The agent's newest tab, else the thread's: one on screen first, then the last used.
+priv fn latest(thread: str, who: str) -> Option<t3.V> needs { t3.World } {
+    let mine: Option<t3.V> = .None
+    let best: Option<t3.V> = .None
+    let (seen, used) = (false, -1i64)
+    for t in t3.browser.all() {
+        if t.str("threadId") != thread { continue }
+        if t.str("agent") == who { mine = .Some(t.clone()) }
+        let v = t3.browser.visible(t.str("key"))
+        if (v && !seen) || (v == seen && t.int("used") > used) { seen = v; used = t.int("used"); best = .Some(t.clone()) }
+    }
+    if mine is .Some(_) { mine } else { best }
+}
+
+/// A tab by its id, with its page opened again when only its record is left.
+priv fn find_tab(thread: str, tab: str) -> Option<t3.V> needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let k = t3.browser.key(thread, tab)
+    if t3.browser.get(k) is .Some(t) { return .Some(t) }
+    let shown = t3.preview.get(thread, tab) ?? return .None
+    if shown.str("runtime") != "server" { return .None }
+    let _ = t3.browser.ensure(shown)?
+    t3.browser.get(k)
+}
+
+priv fn load_error(t: t3.V) -> t3.V { if t.has("crash") { t.get("crash") } else if t.str("url").starts_with("chrome-error://") { t.get("loadError") } else { t3.js("null") } }
+
+priv fn status_url(t: t3.V) -> str {
+    let e = load_error(t)
+    if !e.is_null() { return e.str("url") }
+    let url = t3.browser.bare(t.str("url"))
+    if url == "about:blank" { "" } else { url }
+}
+
+priv fn owner(t: t3.V) -> str { if t.str("controller") != "" { "human" } else if t.str("agent") != "" { "agent" } else { "unclaimed" } }
+
+/// What agents read about a tab and its thread's others.
+priv fn status(given: Option<t3.V>, who: str) -> t3.V needs { t3.World } {
+    let out = t3.js("{\"available\":true,\"visible\":false,\"tabId\":null,\"url\":null,\"title\":null,\"loading\":false}")
+    if given is .Some(was) {
+        let t = was.clone()
+        if t.bool("desktop") { let _ = t3.browser.measure(t.str("key"), 250); t = t3.browser.get(t.str("key")) ?? t }
+        let (seen, url, e) = (t3.browser.visible(t.str("key")), status_url(t), load_error(t))
+        let title = if url == "" || t.has("dialog") { "" } else { t3.browser.title(t, 250) }
+        out = t3.js("{\"available\":true,\"visible\":$seen${if seen { "" } else { ",\"notVisibleReason\":${t3.q(HIDDEN)}" }}}")
+        if t.bool("missed") { out.sets("profileWarning", MISSED) }
+        out.sets("tabId", t.str("tabId"))
+        out.setq("url", url)
+        out.setq("title", title)
+        out.setb("loading", t.bool("loading"))
+        if !e.is_null() { out.set("loadError", e) }
+        out.set("control", t3.js("{\"owner\":\"${owner(t)}\",\"ownedByCaller\":${t.str("agent") == who},\"generation\":${t.int("generation")}}"))
+        out.set("dialog", t3.js(t3.browser.dialog_json(t, false)))
+        out.set("viewportSetting", t.get("setting"))
+        if t.int("width") > 0 { out.set("viewport", size_of(t)) }
+        out.set("fileChooser", if t.has("chooser") { t3.js("{\"multiple\":${t.bool("chooser.multiple")},\"accept\":${t3.q(t.str("chooser.accept"))}}") } else { t3.js("null") })
+        let kept = t3.js("[]")
+        for n in 0..t.get("downloads").len() {
+            let d = t.get("downloads").item(n)
+            let x = t3.js("{}")
+            for f in ["fileName", "path", "sizeBytes", "url", "completedAt"] { x.set(f, d.get(f)) }
+            kept.push(x)
+        }
+        out.set("downloads", kept)
+        let tabs = t3.js("[]")
+        for o in t3.browser.all() {
+            if o.str("threadId") != t.str("threadId") { continue }
+            let x = t3.js("{}")
+            x.sets("tabId", o.str("tabId"))
+            x.setq("url", status_url(o))
+            if o.has("openerTabId") { x.set("openerTabId", o.get("openerTabId")) }
+            x.sets("owner", owner(o))
+            x.setb("ownedByCaller", o.str("agent") == who)
+            x.setb("visible", t3.browser.visible(o.str("key")))
+            if o.has("profileId") { x.set("profileId", o.get("profileId")) }
+            tabs.push(x)
+        }
+        out.set("tabs", tabs)
+    }
+    let known = profiles()
+    let list = t3.js("[]")
+    for n in 0..known.get("profiles").len() {
+        let p = known.get("profiles").item(n)
+        let x = t3.js("{\"id\":${t3.q(p.str("id"))},\"name\":${t3.q(p.str("name"))}}")
+        if p.str("kind") == "incognito" { x.setb("incognito", true) }
+        list.push(x)
+    }
+    out.set("profiles", list)
+    if known.has("defaultProfileId") { out.set("defaultProfileId", known.get("defaultProfileId")) }
+    out
+}
+
+/// How large a page is. A width of 0: the app has not said.
+priv fn size_of(t: t3.V) -> t3.V { t3.js("{\"width\":${t.int("width")},\"height\":${t.int("height")}}") }
+
+// ---- operations
+
+priv fn failed(message: str) -> t3.browser_cdp.Failed { t3.browser.refused("ExecutionError", message) }
+priv fn not_found() -> t3.browser_cdp.Failed { t3.browser.refused("TabNotFoundError", "No server preview tab is open for this thread. Call preview_open first.") }
+priv fn pending() -> t3.browser_cdp.Failed { t3.browser.interrupted("A browser dialog is pending. Read preview_status and use preview_dialog first.", "dialogPending") }
+priv fn several() -> t3.browser_cdp.Failed { t3.browser.interrupted("Multiple tabs belong to this agent session. Pass a tabId from preview_open or preview_status tabs.", "tabRequired") }
+
+priv fn now_of(k: str) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } { t3.browser.get(k) ?? fail t3.browser.interrupted("This browser tab is closed.", "closed") }
+
+priv fn run(a: Ask, deadline: i64) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    if a.op == "status" { return status(if a.tab == "" { latest(a.thread, a.who) } else { t3.browser.get(t3.browser.key(a.thread, a.tab)) }, a.who) }
+    if a.op == "open" { return open(a, deadline)? }
+    if !a.named && owned(a).len() > 1 { fail several() }
+    if a.op == "recordingStop" { return stop_recording(a, deadline)? }
+    let t = (if a.tab == "" { latest(a.thread, a.who) } else { find_tab(a.thread, a.tab) catch { t3.browser_cdp.Failed { .. } => fail not_found() } }) ?? fail not_found()
+    let k = t.str("key")
+    let reads = a.op == "snapshot" || a.op == "waitFor"
+    if !reads && t.str("agent") != "" && t.str("agent") != a.who { fail t3.browser.interrupted("This tab belongs to another agent session. You can read it, but open your own tab to act.", "agentMismatch") }
+    // Closing must free an action that waits for a dialog, so it does not queue behind it.
+    if a.op == "close" {
+        if t.str("agent") == "" { fail t3.browser.interrupted("This tab has no agent owner. Ask the user to close it in the browser panel.", "unclaimedTab") }
+        if t.str("controller") != "" { fail t3.browser.interrupted("A human controls this tab.", "humanControl") }
+        t3.browser.drop_tab(t, true, false)
+        return t3.js("{}")
+    }
+    if a.op == "dialog" {
+        if t.str("controller") != "" { fail t3.browser.interrupted("A human controls this tab.", "humanControl") }
+        if t.str("dialog.type") == "auth" && a.i.bool("accept") { fail t3.browser.interrupted("Enter HTTP sign-in credentials in the Browser panel.", "dialogPending") }
+        t3.browser.answer(k, a.i)?
+        return status(t3.browser.get(k), a.who)
+    }
+    if reads && ((t.str("agent") != "" && t.str("agent") != a.who) || t.str("controller") != "") {
+        if t.has("dialog") { fail pending() }
+        return act(a, k, deadline)?
+    }
+    let n = t3.browser.ticket(k)
+    defer t3.browser.leave(k, n)
+    t3.browser.turn(k, n, "agent:${a.who}", deadline)?
+    let mine = now_of(k)?
+    if mine.has("dialog") { fail pending() }
+    act(a, k, deadline)?
+}
+
+/// One recorded action's end: how it went.
+priv fn ended(k: str, id: str, how: str, why: str) needs { t3.World } {
+    let at = t3.core.now_iso()
+    let _ = t3.browser.edit(k) { mut t =>
+        let l = t3.js("[]")
+        for n in 0..t.get("actions").len() {
+            let x = t.get("actions").item(n)
+            if x.str("id") == id { x.sets("status", how); x.sets("completedAt", at); if how == "failed" { x.sets("error", why) } }
+            l.push(x)
+        }
+        t.set("actions", l)
+    }
+}
+
+priv fn act(a: Ask, k: str, deadline: i64) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    if !now_of(k)?.bool("desktop") { return acted(a, k, deadline)? }
+    t3.desktop.used(a.thread)
+    let by = if a.op == "snapshot" || a.op == "waitFor" { 0i64 } else { 1i64 }
+    let _ = t3.browser.edit(k) { mut t => t.seti("operating", t.int("operating") + by) }
+    t3.browser.pickers(k)
+    defer { let _ = t3.browser.edit(k) { mut t => t.seti("operating", t.int("operating") - by) }; t3.browser.pickers(k) }
+    let _ = t3.browser.measure(k, 1000)
+    acted(a, k, deadline)?
+}
+
+priv fn acted(a: Ask, k: str, deadline: i64) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    if " navigate click hover select drag upload type press scroll ".contains(" ${a.op} ") {
+        let id = t3.core.uuid()
+        let e = t3.js("{\"id\":\"$id\",\"action\":\"${a.op}\",\"status\":\"running\",\"startedAt\":\"${t3.core.now_iso()}\"}")
+        let _ = t3.browser.edit(k) { mut t =>
+            let l = t3.js("[]")
+            let have = t.get("actions").len()
+            for n in (if have >= ACTIONS { have - ACTIONS + 1 } else { 0u64 })..have { l.push(t.get("actions").item(n)) }
+            l.push(e)
+            t.set("actions", l)
+        }
+        let r = try operate(a, k, deadline)
+        match r {
+            .Ok(v) => { ended(k, id, "succeeded", ""); if a.op == "navigate" { return status(t3.browser.get(k), a.who) }; return v }
+            .Err(f) => { ended(k, id, "failed", f.message[0..t3.cut.at(f.message, f.message.find("\n") ?? f.message.len)].clone()); fail f }
+        }
+    }
+    operate(a, k, deadline)?
+}
+
+priv fn operate(a: Ask, k: str, deadline: i64) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let i = a.i
+    let none = t3.js("{}")
+    let left = deadline - t3.core.now_ms()
+    if left < 1 { left = 1 }
+    match a.op {
+        "navigate" => { navigate(k, wanted(i)?, if i.has("readiness") { i.str("readiness") } else { "load" }, a.ms)?; none }
+        "click" => { t3.browser_page.click(k, i, left)?; none }
+        "type" => { t3.browser_page.type_text(k, i, left)?; none }
+        "hover" => { t3.browser_page.hover(k, i)?; none }
+        "select" => t3.browser_page.select(k, i)?
+        "drag" => { t3.browser_page.drag(k, i)?; none }
+        "upload" => { t3.browser_page.upload(k, i)?; none }
+        "press" => { t3.browser_page.press(k, i)?; none }
+        "scroll" => { t3.browser_page.scroll(k, i)?; none }
+        "waitFor" => { t3.browser_page.wait_for(k, i)?; none }
+        "evaluate" => { let o = t3.js("{}"); o.set("value", t3.browser_page.evaluate(k, i, a.ms)?); o }
+        "resize" => {
+            let (t, setting) = (now_of(k)?, viewport(i))
+            let f = t3.js("{}")
+            f.set("viewport", setting)
+            if t3.preview.change(t.str("threadId"), t.str("tabId"), f, "resized") is .None { fail t3.browser.missing_tab() }
+            t3.browser.set_viewport(k, setting)?
+            if t.bool("desktop") { redrawn(k, t, setting, left)? }
+            let now = now_of(k)?
+            t3.js("{\"tabId\":${t3.q(t.str("tabId"))},\"setting\":${setting.json()}${if now.int("width") == 0 { "" } else { ",\"viewport\":${size_of(now).json()}" }}}")
+        }
+        "setColorScheme" => {
+            let t = now_of(k)?
+            let f = t3.js("{}")
+            f.sets("colorScheme", i.str("colorScheme"))
+            let shown = t3.preview.change(t.str("threadId"), t.str("tabId"), f, "resized") ?? fail t3.browser.missing_tab()
+            t3.browser.set_looks(k, shown)?
+            t3.js("{\"tabId\":${t3.q(t.str("tabId"))},\"colorScheme\":${t3.q(i.str("colorScheme"))}}")
+        }
+        "snapshot" => {
+            let s = t3.browser_page.snapshot(k, !i.has("pixelsRequired"), i.bool("fullScreenshot"))?
+            let e = load_error(now_of(k)?)
+            if e.is_null() { return s }
+            let o = t3.js("{}")
+            for f in s.keys() { if f == "visibleText" { o.set("loadError", e) }; o.set(f, if f == "url" { e.get("url") } else { s.get_key(f) }) }
+            o
+        }
+        "recordingStart" => { let at = t3.browser_record.begin(k)?; t3.js("{\"tabId\":${t3.q(now_of(k)?.str("tabId"))},\"recording\":true,\"startedAt\":\"$at\"}") }
+        _ => fail failed("Unknown operation.")
+    }
+}
+
+/// Waits until the app has drawn a tab at its new size. `was` is the tab before.
+priv fn redrawn(k: str, was: t3.V, setting: t3.V, left: i64) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let (fixed, undrawn) = (setting.str("_tag") != "fill", false)
+    if was.bool("undrawn") || fixed != (was.str("setting._tag") != "fill") || (fixed && (was.int("setting.width") != setting.int("width") || was.int("setting.height") != setting.int("height"))) {
+        let end = t3.core.now_ms() + if left / 2 < 1000 { left / 2 } else { 1000 }
+        while now_of(k)?.int("resizes") == was.int("resizes") && !undrawn {
+            // A hidden page only takes its size when it is painted, and a picture makes the app paint it.
+            let _ = t3.browser.call(was, "Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":1,\"clip\":{\"x\":0,\"y\":0,\"width\":1,\"height\":1,\"scale\":1}}", if end > t3.core.now_ms() { (end - t3.core.now_ms()).to_u64() } else { 1 }) catch { t3.browser_cdp.Failed { .. } => { std.sys.Clock.sleep(std.time.millis(20)); t3.js("{}") } }
+            undrawn = t3.core.now_ms() >= end
+        }
+    }
+    let read = t3.browser.measure(k, 1000)
+    let now = now_of(k)?
+    let missed = undrawn && fixed && (!read || now.int("width") != setting.int("width") || now.int("height") != setting.int("height"))
+    let _ = t3.browser.edit(k) { mut t => t.setb("undrawn", missed) }
+    if missed { fail failed("The desktop did not draw the page at the new size. Show or restore the T3 Code window and try again.") }
+}
+
+/// The address an agent asked for.
+priv fn wanted(i: t3.V) -> str fails { t3.browser_cdp.Failed } {
+    if i.str("target.kind") == "environment-port" {
+        let path = i.str("target.path")
+        return "${if i.has("target.protocol") { i.str("target.protocol") } else { "http" }}://localhost:${i.int("target.port")}${if path == "" || path.starts_with("/") { "" } else { "/" }}$path"
+    }
+    normal(if i.has("url") { i.str("url") } else { i.str("target.url") })?
+}
+
+priv fn normal(url: str) -> str fails { t3.browser_cdp.Failed } {
+    match t3.preview_url.normal(url) { .Ok(u) => u, .Err(r) => fail failed(r.message()) }
+}
+
+/// Goes to a page and waits until it is `readiness`. A page that only loads slowly is not a failure.
+priv fn navigate(k: str, url: str, readiness: str, ms: i64) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let end = t3.core.now_ms() + ms
+    let _ = t3.browser.edit(k) { mut t => t.del("initialUrl") }
+    t3.browser.leave_busy(now_of(k)?, (ms / 2).to_u64())
+    if readiness == "none" {
+        t3.browser.track(k, 1)
+        t3.jobs.Jobs.start("browser.goto", "{\"key\":${t3.q(k)},\"url\":${t3.q(url)},\"ms\":$ms}")
+        return
+    }
+    t3.browser.go(k, url, left_of(end).to_u64()) catch {
+        t3.browser_cdp.Failed { tag, message, detail } => {
+            if message.contains("Download is starting") { fail failed("$url is a file this browser cannot show, so it was downloaded instead. preview_status lists it under downloads.") }
+            if message.contains("ERR_") { let (name, _) = t3.browser.net_error(message); fail failed("Navigation to $url failed: $name") }
+            fail t3.browser_page.agent_error(t3.browser_cdp.Failed { tag, message, detail }, ms)
+        }
+    }
+    if now_of(k)?.str("dialog.type") != "auth" { let _ = t3.browser.reached(k, if readiness == "domContentLoaded" { "domcontentloaded" } else { "load" }, left_of(end)) }
+    arrived(k)?
+}
+
+priv fn left_of(end: i64) -> i64 needs { t3.World } { let n = end - t3.core.now_ms(); if n < 1 { 1 } else { n } }
+
+/// Fails when the tab shows the browser's own error page.
+priv fn arrived(k: str) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let e = load_error(now_of(k)?)
+    if e.is_null() { return }
+    let url = e.str("url")
+    let shown = if t3.preview_url.parse(url) is .Some(u) { t3.browser.bare(plain_url(url)) } else { "the requested page" }
+    fail failed("Navigation to $shown failed: ${e.str("description")}")
+}
+
+/// An address without its user, query and fragment.
+priv fn plain_url(url: str) -> str {
+    let cut = url.len
+    for c in ["?", "#"] { let i = url.find(c) ?? continue; if i < cut { cut = i } }
+    let kept = url[0..t3.cut.at(url, cut)].clone()
+    let from = (kept.find("://") ?? return kept) + 3
+    let slash = from + (kept[t3.cut.at(kept, from)..kept.len].find("/") ?? kept.len - from)
+    let host = kept[t3.cut.from(kept, from, slash)..t3.cut.at(kept, slash)].clone()
+    let at = host.rfind("@") ?? return kept
+    "${kept[0..t3.cut.at(kept, from)]}${host[t3.cut.at(host, at + 1)..host.len]}${kept[t3.cut.at(kept, slash)..kept.len]}"
+}
+
+priv fn open(a: Ask, deadline: i64) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let url = if a.i.has("url") { normal(a.i.str("url"))? } else { "" }
+    let reuse = !a.i.has("reuseExistingTab") || a.i.bool("reuseExistingTab")
+    if reuse && !a.named && owned(a).len() > 1 { fail t3.browser.interrupted("Multiple tabs are open. Pass tabId or reuseExistingTab=false.", "tabRequired") }
+    let found: Option<t3.V> = if reuse && a.tab != "" { find_tab(a.thread, a.tab)? } else { .None }
+    if reuse && a.named && found is .None {
+        if t3.preview.get(a.thread, a.tab) is .Some(_) { fail failed("This tab belongs to the desktop runtime. This environment's server browser cannot control desktop tabs. Omit tabId to open a server tab instead.") }
+        fail t3.browser.refused("TabNotFoundError", "The requested server preview tab does not exist.")
+    }
+    // Another session's tab is only taken when it is named.
+    let old = false
+    let k = ""
+    if found is .Some(t) { if a.named || t.str("agent") == a.who { old = true; k = t.str("key"); if t.has("dialog") { fail pending() } } }
+    let nav = if a.ms < NAVIGATION_MS { a.ms } else { NAVIGATION_MS }
+    if !old { k = open_tab(a, url)? }
+    let n = t3.browser.ticket(k)
+    defer t3.browser.leave(k, n)
+    t3.browser.turn(k, n, "agent:${a.who}", deadline)?
+    if old {
+        if now_of(k)?.has("dialog") { fail pending() }
+        if url != "" { navigate(k, url, "load", nav)? }
+    } else {
+        first(k, nav) catch {
+            t3.browser_cdp.Failed { tag, message, detail } => {
+                // A download fails the page too, and its tab must stay until the file is saved.
+                if !message.contains("Download is starting") { if t3.browser.get(k) is .Some(t) { t3.browser.drop_tab(t, true, false) } }
+                fail t3.browser_cdp.Failed { tag, message, detail }
+            }
+        }
+    }
+    let t = now_of(k)?
+    let show = if a.i.has("open") { a.i.get("open").json() } else { a.i.get("show").json() }
+    if show != "false" {
+        let _ = t3.preview.change(a.thread, t.str("tabId"), t3.js("{\"reveal\":true,\"revealRequest\":{\"id\":\"${t3.core.uuid()}\",\"force\":${show == "true"}}}"), "navigated")
+        let end = t3.core.now_ms() + if t.bool("desktop") { 3000 } else { 1000 }
+        while show == "true" && !t3.browser.visible(k) && t3.core.now_ms() < end && t3.core.now_ms() < deadline { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    status(t3.browser.get(k), a.who)
+}
+
+/// Loads a new tab's first page.
+priv fn first(k: str, ms: i64) needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let t = now_of(k)?
+    let shown = t3.preview.get(t.str("threadId"), t.str("tabId")) ?? fail t3.browser.missing_tab()
+    if shown.str("navStatus._tag") != "Loading" { return }
+    t3.browser.first_page(k, shown)?
+    if now_of(k)?.str("dialog.type") != "auth" { let _ = t3.browser.reached(k, "load", ms) }
+    arrived(k)?
+}
+
+/// Opens a tab the agent owns.
+priv fn open_tab(a: Ask, url: str) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let p = t3.js("{\"runtime\":\"server\",\"reveal\":false}")
+    p.sets("threadId", a.thread)
+    p.sets("automationOwner", a.who)
+    if url != "" { p.sets("url", url) }
+    let profile = profile_for(a.i)?
+    if profile != "" { p.sets("profileId", profile) }
+    let shown = t3.browser.open_for(a.who, p)?
+    let k = t3.browser.key(a.thread, shown.str("tabId"))
+    defer { let _ = t3.memory.Memory.remove("browser:opening:$k") }
+    let _ = t3.browser.ensure(shown) catch { t3.browser_cdp.Failed { tag, message, detail } => { t3.preview.close(a.thread, shown.str("tabId")); fail t3.browser_cdp.Failed { tag, message, detail } } }
+    k.clone()
+}
+
+priv fn stop_recording(a: Ask, deadline: i64) -> t3.V needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let on: Vec<t3.V> = []
+    for t in t3.browser.all() { if t.str("threadId") == a.thread && (t.str("agent") == "" || t.str("agent") == a.who) && t3.browser_record.active(t.str("key")) { on.push(t.clone()) } }
+    let want = if a.tab != "" { a.tab.clone() } else if latest(a.thread, a.who) is .Some(t) { t.str("tabId") } else { "" }
+    let k = if !a.named && on.len() == 1 { on[0].str("key") } else { "" }
+    for t in on { if t.str("tabId") == want { k = t.str("key") } }
+    if k == "" { fail t3.browser.refused("RecordingNotActiveError", "No recording is active for this thread.") }
+    let n = t3.browser.ticket(k)
+    defer t3.browser.leave(k, n)
+    t3.browser.turn(k, n, "agent:${a.who}", 0)?
+    t3.browser_record.finish(k)?
+}
+
+priv const PRESETS: str = " iphone-se:375x667 iphone-xr:414x896 iphone-12-pro:390x844 iphone-14-pro-max:430x932 pixel-7:412x915 samsung-galaxy-s8-plus:360x740 samsung-galaxy-s20-ultra:412x915 ipad-mini:768x1024 ipad-air:820x1180 ipad-pro:1024x1366 surface-pro-7:912x1368 surface-duo:540x720 galaxy-z-fold-5:344x882 asus-zenbook-fold:853x1280 samsung-galaxy-a51-71:412x914 nest-hub:1024x600 nest-hub-max:1280x800 "
+
+/// The size a resize asks for, as a tab's setting.
+pub fn viewport(i: t3.V) -> t3.V {
+    if i.str("mode") == "fill" { return t3.js("{\"_tag\":\"fill\"}") }
+    if i.str("mode") == "freeform" { return t3.js("{\"_tag\":\"freeform\",\"width\":${i.int("width")},\"height\":${i.int("height")}}") }
+    let id = i.str("preset")
+    let at = (PRESETS.find(" $id:") ?? return t3.js("{\"_tag\":\"fill\"}")) + id.len + 2
+    let size = PRESETS[at..at + (PRESETS[t3.cut.at(PRESETS, at)..PRESETS.len].find(" ") ?? 0)]
+    let x = size.find("x") ?? 0
+    let (w, h) = (std.text.parse_i64(size[0..t3.cut.at(size, x)]) ?? 0, std.text.parse_i64(size[t3.cut.at(size, x + 1)..size.len]) ?? 0)
+    let turned = (i.str("orientation") == "landscape" && h >= w) || (i.str("orientation") == "portrait" && h < w)
+    t3.js("{\"_tag\":\"preset\",\"width\":${if turned { h } else { w }},\"height\":${if turned { w } else { h }},\"presetId\":\"$id\"}")
+}
+
+// ---- profiles
+
+priv const BUILT_IN: str = "[{\"id\":\"default\",\"name\":\"Default\",\"kind\":\"persistent\"},{\"id\":\"incognito\",\"name\":\"Incognito\",\"kind\":\"incognito\"}]"
+
+priv fn saved() -> str needs { t3.World } { "${t3.core.Cfg.get().state}/server-browser/reported-profiles.json" }
+
+/// The profiles agents may open: what clients reported, or the built-in ones without a default.
+priv fn profiles() -> t3.V needs { t3.World } {
+    if t3.memory.Memory.get("browser:profiles") is .Some(b) { return t3.js_bytes(b.view_of()) }
+    t3.js("{\"profiles\":$BUILT_IN}")
+}
+
+/// The built-in profiles and each reported one once.
+priv fn catalog(list: Vec<t3.V>, chosen: str) -> t3.V {
+    let all = t3.js(BUILT_IN)
+    let ids: Vec<str> = ["default", "incognito"]
+    for x in list {
+        if ids.contains(x.str("id")) { continue }
+        ids.push(x.str("id"))
+        let p = x.clone()
+        p.sets("kind", "persistent")
+        all.push(p)
+    }
+    let v = t3.js("{}")
+    v.set("profiles", all)
+    v.sets("defaultProfileId", if ids.contains(chosen) { chosen } else { "default" })
+    v
+}
+
+/// Joins what the connected clients reported; the last to report names the default.
+priv fn rebuild() -> bool needs { t3.World } {
+    let all: Vec<t3.V> = []
+    for k in t3.memory.Memory.keys("browser:profiles:") { if t3.memory.Memory.get(k) is .Some(b) { all.push(t3.js_bytes(b.view_of())) } }
+    if all.len() == 0 { return false }
+    all.sort_by { a, b => a.int("at").cmp(b.int("at")) }
+    let list: Vec<t3.V> = []
+    for r in all { for n in 0..r.get("profiles").len() {
+        let p = r.get("profiles").item(n)
+        let had = false
+        for o in 0..list.len() { if list[o].str("id") == p.str("id") { list[o] = p.clone(); had = true } }
+        if !had { list.push(p) }
+    } }
+    t3.memory.Memory.put("browser:profiles", catalog(list, all[all.len() - 1].str("defaultProfileId")).bytes().view_of())
+    true
+}
+
+/// One client's own profiles. They stay on disk for agents that open one after a restart.
+pub fn report_profiles(slot: u64, given: t3.V) needs { t3.World } {
+    let i = given.clone()
+    if i.has("recordingFrameRate") { t3.memory.Memory.put("browser:rate", std.bytes.of_str("${i.int("recordingFrameRate")}")) }
+    i.seti("at", t3.memory.Memory.add("browser:reports", 1))
+    t3.memory.Memory.put("browser:profiles:$slot", i.bytes().view_of())
+    let _ = rebuild()
+    let own = t3.js("[]")
+    let all = profiles()
+    for n in 2..all.get("profiles").len() { own.push(all.get("profiles").item(n)) }
+    let text = "{\"profiles\":${own.json()},\"defaultProfileId\":${t3.q(all.str("defaultProfileId"))}}"
+    try {
+        let was: Option<str> = try std.sys.Fs.read_text(saved())
+        if was is .Some(w) { if w == text { return } }
+        std.sys.Fs.make_dir_all("${t3.core.Cfg.get().state}/server-browser")?
+        std.sys.Fs.write_atomic(saved(), std.bytes.of_str(text))?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// A client left: only what others report counts, or the last catalog when nobody is left.
+pub fn closed(slot: u64) needs { t3.World } { if t3.memory.Memory.remove("browser:profiles:$slot") { let _ = rebuild() } }
+
+/// Deletes a profile's cookies and storage, closing its tabs first.
+pub fn clear_profile(id: str) needs { t3.World } fails { std.sys.IoError } {
+    if id == "incognito" { return }
+    // Nobody starts the profile's browser again while its folder goes.
+    let lock = "browser:launch:$id"
+    while !t3.memory.Memory.claim(lock, []) { std.sys.Clock.sleep(std.time.millis(10)) }
+    defer { let _ = t3.memory.Memory.remove(lock) }
+    let kept = "browser:profile:$id"
+    if t3.memory.Memory.get(kept) is .Some(b) {
+        let name = std.text.from_utf8_lossy(b.view_of())
+        t3.browser_cdp.shut(name)
+        for _ in 0..500 { if t3.memory.Memory.get(kept) is .None { break }; std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+    let dir = t3.browser.profile_dir(id)
+    if std.sys.Fs.exists(dir) ?? false { std.sys.Fs.remove_tree(dir)? }
+}
+
+/// The profile a new tab opens in; "" for one that keeps nothing.
+priv fn profile_for(i: t3.V) -> str needs { t3.World } fails { t3.browser_cdp.Failed } {
+    let all = profiles()
+    if !i.has("profileId") { return all.str("defaultProfileId") }
+    let (want, list) = (i.str("profileId"), all.get("profiles"))
+    let low = std.text.ascii_lower_str(want.clone())
+    let names: Vec<str> = []
+    for n in 0..list.len() { if list.item(n).str("id") == want { return want } }
+    for n in 0..list.len() {
+        let p = list.item(n)
+        if std.text.ascii_lower_str(p.str("name")) == low { return p.str("id") }
+        names.push("${p.str("name")} (id ${p.str("id")})")
+    }
+    fail t3.browser.refused("UnknownProfileError", "No browser profile is named \"$want\". Use one of: ${std.text.join(names, ", ")}.")
+}
+
+// ---- tools
+
+/// A failed call as the original's MCP server writes it.
+priv fn refuse(tag: str, message: str) -> t3.tools.Answer { .Raw(t3.json.bytes("{\"content\":[{\"type\":\"text\",\"text\":${t3.q(message)}}],\"isError\":true,\"_meta\":{\"website.effect/toolError\":{\"kind\":\"failure\",\"tag\":${t3.q(tag)}}}}")) }
+
+/// Runs an operation on the tab its input names, and adds the page's icon to the answer.
+priv fn targeted(c: t3.tools.Caller, op: str, i: t3.V, ms: i64 = 0) -> t3.V needs { t3.World } fails { Wrong } {
+    let rest = i.clone()
+    rest.del("tabId")
+    let g = invoke(c, op, rest, ms, i.str("tabId"))?
+    let v = g.v
+    if op == "dialog" || op == "status" || op == "open" || op == "navigate" || op == "snapshot" { return v }
+    let tab = if v.str("tabId") != "" { v.str("tabId") } else { g.tab }
+    let t = (if tab == "" { latest(c.thread, session_of(c)) } else { t3.browser.get(t3.browser.key(c.thread, tab)) }) ?? return v
+    let url = status_url(t)
+    if t3.wire.units(url) <= 4096 && (url.starts_with("http://") || url.starts_with("https://")) {
+        let icon = t3.js("{\"_tag\":\"website\",\"pageUrl\":${t3.q(url)}}")
+        if op == "evaluate" { let first = t3.js("{}"); first.set("toolIcon", icon); first.set("value", v.get("value")); return first }
+        v.set("toolIcon", icon)
+    }
+    v
+}
+
+/// What is wrong with an action's input, "" when nothing is.
+priv fn act_check(op: str, i: t3.V) -> str {
+    let (sel, loc) = (i.has("selector"), i.has("locator"))
+    let need: Vec<str> = match op { "type" => ["text"], "select" => ["values"], "drag" => ["source", "target"], "upload" => ["paths"], "press" => ["key"], _ => [] }
+    for n in need { if !i.has(n) { return "Missing key\n  at [\"$n\"]" } }
+    if i.has("timeoutMs") && op != "press" && op != "scroll" && (i.int("timeoutMs") < 1 || i.int("timeoutMs") > 60000) { return "Expected a value ${if i.int("timeoutMs") < 1 { "greater than 0" } else { "less than or equal to 60000" }}\n  at [\"timeoutMs\"]" }
+    match op {
+        "click" | "hover" => {
+            if op == "click" && i.has("clickCount") && (i.int("clickCount") < 1 || i.int("clickCount") > 3) { return "Expected a value between 1 and 3\n  at [\"clickCount\"]" }
+            let (x, y) = (i.has("x"), i.has("y"))
+            if x != y { return "Coordinates require both x and y." }
+            let ways = (if sel { 1i64 } else { 0i64 }) + (if loc { 1i64 } else { 0i64 }) + (if x { 1i64 } else { 0i64 })
+            if ways != 1 { return "Provide exactly one target." }
+        }
+        "select" => {
+            if i.get("values").len() > 100 { return "Expected a value with a length of at most 100\n  at [\"values\"]" }
+            if sel == loc { return "Provide exactly one of selector or locator." }
+        }
+        "upload" => {
+            for n in 0..i.get("paths").len() { if i.get("paths").item(n).text() == "" { return "Expected a value with a length of at least 1\n  at [\"paths\"][$n]" } }
+            if i.get("paths").len() > 20 { return "Expected a value with a length of at most 20\n  at [\"paths\"]" }
+            if sel && loc { return "Provide at most one of selector or locator." }
+        }
+        "type" => if sel && loc { return "Provide at most one of selector or locator." }
+        "press" => {
+            let key = i.str("key")
+            if key != " " && key.trim() != key { return "Expected a string with no leading or trailing whitespace\n  at [\"key\"]" }
+            if key == "" { return "Expected a value with a length of at least 1\n  at [\"key\"]" }
+        }
+        "scroll" => {
+            if sel && loc { return "Provide at most one of selector or locator." }
+            if !i.has("deltaX") && !i.has("deltaY") { return "Provide deltaX or deltaY." }
+        }
+        _ => {}
+    }
+    ""
+}
+
+/// Carries out the browser tools; `.Unknown` for any other.
+pub fn tool(c: t3.tools.Caller, name: str, given: std.json.Cursor) -> t3.tools.Answer needs { t3.World } fails { std.json.Bad } {
+    if !name.starts_with("preview_") && !name.starts_with("t3_preview_") { return .Unknown }
+    let i = t3.V { raw: t3.dom.of_cursor(given)? }
+    // `null` stands for a field that was left out.
+    for k in i.keys() { if i.get_key(k).is_null() { i.del(k) } }
+    if !t3.tools.has(c.capabilities, "preview") {
+        return refuse("PreviewAutomationUnavailableError", "MCP credential does not grant the preview capability: browser preview tools are off for this thread. Do not retry them. To check a page, use a headless browser from the shell, such as Playwright, or curl. The user can turn on \"Agent browser access\" in Settings; it applies when the agent session next starts.")
+    }
+    if name == "preview_snapshot" { return snapshot(c, i) }
+    let v = answer(c, name, i) catch { Wrong { tag, message } => return if tag == "" { .Unknown } else { refuse(tag, message) } }
+    .Ok(v.bytes())
+}
+
+priv fn answer(c: t3.tools.Caller, name: str, i: t3.V) -> t3.V needs { t3.World } fails { Wrong } {
+    match name {
+        "preview_status" => targeted(c, "status", i)?
+        "preview_dialog" => targeted(c, "dialog", i)?
+        "preview_open" => {
+            let o = i.clone()
+            o.del("target")
+            // Models often name a dev server both ways; the target knows the environment.
+            if i.has("target") { o.del("url") }
+            let v = targeted(c, "open", o)?
+            if !i.has("target") || !v.has("tabId") { return v }
+            let n = t3.js("{}")
+            n.set("target", i.get("target"))
+            n.set("tabId", v.get("tabId"))
+            targeted(c, "navigate", n)?
+        }
+        "preview_navigate" => targeted(c, "navigate", i, i.int("timeoutMs"))?
+        "preview_resize" => targeted(c, "resize", i, i.int("timeoutMs"))?
+        "preview_set_appearance" => targeted(c, "setColorScheme", i)?
+        "preview_evaluate" => targeted(c, "evaluate", i)?
+        "preview_wait_for" => targeted(c, "waitFor", i, i.int("timeoutMs"))?
+        "preview_act" => {
+            let op = i.str("action")
+            if i.has("modifiers") && op != "press" { fail Wrong { tag: "OrchestratorMcpFailure", message: "$op does not take modifiers; only press does." } }
+            let bad = act_check(op, i)
+            if bad != "" { fail Wrong { tag: "OrchestratorMcpFailure", message: bad } }
+            let o = i.clone()
+            o.del("action")
+            targeted(c, op, o, if op == "press" || op == "scroll" { 0i64 } else { i.int("timeoutMs") })?
+        }
+        "preview_recording_start" => {
+            let v = targeted(c, "recordingStart", i)?
+            let o = t3.js("{}")
+            for k in v.keys() { if k == "toolIcon" { continue }; o.set(k, v.get_key(k)) }
+            o.seti("maxSizeBytes", RECORDING_BYTES)
+            if v.has("toolIcon") { o.set("toolIcon", v.get("toolIcon")) }
+            o
+        }
+        "preview_recording_stop" => targeted(c, "recordingStop", i, 120000)?
+        "t3_preview_list" => {
+            let l = t3.js_bytes(t3.preview.list(c.thread).view_of())
+            let all = l.get("sessions")
+            let from = if i.int("cursor") > 0 { i.int("cursor").to_u64() } else { 0 }
+            if from > all.len() { from = all.len() }
+            let many: u64 = if !i.has("limit") { 20 } else if i.int("limit") > 50 { 50 } else if i.int("limit") > 0 { i.int("limit").to_u64() } else { 1 }
+            let page = t3.js("[]")
+            for n in from..from + many { if n < all.len() { page.push(all.item(n)) } }
+            l.set("sessions", page)
+            if from + many < all.len() { l.seti("nextCursor", (from + many).to_i64()) } else { l.setn("nextCursor") }
+            l
+        }
+        "t3_preview_close" => {
+            let tab = i.str("tabId")
+            let v = t3.preview.get(c.thread, tab) ?? return t3.js("{}")
+            if v.str("runtime") == "server" { let _ = invoke(c, "close", t3.js("{}"), 0, tab)? } else { t3.preview.close(c.thread, tab) }
+            t3.js("{}")
+        }
+        _ => fail Wrong { tag: "", message: "" }
+    }
+}
+
+// ---- snapshots, bounded for a model's window
+
+priv const TEXT_BYTES: u64 = 20000
+priv const TEXT_FLOOR: u64 = 2000
+priv const LOG_ENTRIES: u64 = 40
+priv const LOG_CHARS: u64 = 500
+priv const NAME_CHARS: u64 = 2048
+
+pub fn cut(s: str, max: u64) -> str { if t3.wire.units(s) <= max { s.clone() } else { "${t3.wire.head_units(s, max)}…" } }
+
+priv fn halve(n: u64) -> u64 { if n > TEXT_FLOOR && n / 2 < TEXT_FLOOR { TEXT_FLOOR } else { n / 2 } }
+
+/// A log's last entries with their long texts cut; says in `omitted` what that left out.
+priv fn tail(l: t3.V, label: str, mut omitted: Vec<str>) -> Vec<t3.V> {
+    let out: Vec<t3.V> = []
+    let from: u64 = 0
+    let long = false
+    if l.len() > LOG_ENTRIES { from = l.len() - LOG_ENTRIES; omitted.push("$from older $label") }
+    for n in from..l.len() {
+        let e = l.item(n)
+        for k in e.keys() { if t3.wire.units(e.str(k)) > LOG_CHARS { long = true; e.sets(k, cut(e.str(k), LOG_CHARS)) } }
+        out.push(e)
+    }
+    if long { omitted.push("$label text after $LOG_CHARS characters") }
+    out
+}
+
+priv fn list_of(v: Vec<t3.V>) -> t3.V { let l = t3.js("[]"); for x in v { l.push(x) }; l }
+
+/// Cuts a snapshot until its JSON fits: old log entries go first, the tree that holds the refs last.
+pub fn bounded(m: t3.V, mut omitted: Vec<str>) -> t3.V {
+    let names = ["actionTimeline", "networkEntries", "consoleEntries"]
+    let logs: Vec<Vec<t3.V>> = [[], [], []]
+    let (url, title) = (m.str("url"), m.str("title"))
+    if t3.wire.units(url) > NAME_CHARS || t3.wire.units(title) > NAME_CHARS { omitted.push("url or title after $NAME_CHARS characters") }
+    logs[2] = tail(m.get("consoleEntries"), "console entries", mut omitted)
+    logs[1] = tail(m.get("networkEntries"), "network entries", mut omitted)
+    logs[0] = tail(m.get("actionTimeline"), "action timeline entries", mut omitted)
+    let whole = [logs[0].len(), logs[1].len(), logs[2].len()]
+    let (page, tree) = (m.str("visibleText"), m.str("accessibilityTree"))
+    let (page_all, tree_all) = (t3.wire.units(page), t3.wire.units(tree))
+    let (page_n, tree_n) = (if page_all > 8000 { 8000u64 } else { page_all }, if tree_all > 20000 { 20000u64 } else { tree_all })
+    let v = m.clone()
+    v.del("accessibilityTree")
+    v.sets("url", cut(url, NAME_CHARS))
+    v.sets("title", cut(title, NAME_CHARS))
+    loop {
+        v.sets("visibleText", cut(page, page_n))
+        for n in 0..3 { v.set(names[n], list_of(logs[n])) }
+        v.sets("accessibilityTree", cut(tree, tree_n))
+        if v.json().len <= TEXT_BYTES { break }
+        let at: u64 = 0
+        while at < 3 && logs[at].len() == 0 { at += 1 }
+        if at < 3 { let keep = logs[at].len() / 2; let l: Vec<t3.V> = []; for n in logs[at].len() - keep..logs[at].len() { l.push(logs[at][n].clone()) }; logs[at] = l }
+        else if page_n > TEXT_FLOOR { page_n = halve(page_n) }
+        else if tree_n > TEXT_FLOOR { tree_n = halve(tree_n) }
+        else if page_n > 0 { page_n = halve(page_n) }
+        else if tree_n > 0 { tree_n = halve(tree_n) }
+        else { break }
+    }
+    if page_n < page_all { omitted.push("visibleText after $page_n characters (use preview_evaluate for more)") }
+    if tree_n < tree_all { omitted.push("accessibilityTree after $tree_n characters") }
+    for n in 0..3 { if logs[n].len() < whole[n] { omitted.push("${whole[n] - logs[n].len()} of ${whole[n]} ${names[n]}") } }
+    v
+}
+
+test "a snapshot sheds its logs before its tree" {
+    let m = t3.js("{\"url\":\"u\",\"title\":\"t\",\"visibleText\":\"v\",\"consoleEntries\":[],\"networkEntries\":[],\"actionTimeline\":[]}")
+    let l = t3.js("[]")
+    for _ in 0..50 { l.push(t3.js("{\"text\":${t3.q("x".repeat(600))}}")) }
+    m.set("consoleEntries", l)
+    m.sets("accessibilityTree", "y".repeat(6000))
+    let omitted: Vec<str> = []
+    let v = bounded(m, mut omitted)
+    assert v.json().len <= TEXT_BYTES
+    assert v.str("accessibilityTree").len == 6000
+    assert std.text.join(omitted, "; ") == "10 older console entries; console entries text after 500 characters; 20 of 40 consoleEntries"
+}
+
+priv fn slug(url: str) -> str {
+    let host = (t3.preview_url.parse(url) ?? return "site").host
+    let out = ""
+    for b in std.bytes.of_str(std.text.ascii_lower_str(host.clone())) {
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out = "$out${std.text.from_utf8_lossy([b])}" } else if out != "" && !out.ends_with("-") { out = "$out-" }
+    }
+    if out.len > 40 { out = out[0..t3.cut.at(out, 40)].clone() }
+    while out.ends_with("-") { out = out[0..t3.cut.at(out, t3.cut.less(out.len, 1))].clone() }
+    if out == "" { "site" } else { out }
+}
+
+/// Keeps a full-size picture for people; answers with its path.
+priv fn save(url: str, data: str) -> str needs { t3.World } fails { Wrong } {
+    let dir = "${t3.core.Cfg.get().state}/browser-artifacts"
+    let path = "$dir/browser-screenshot-${slug(url)}-${t3.browser_page.base36(t3.core.now_ms())}-${t3.core.uuid()[0..8]}.png"
+    let png = std.enc.base64_decode_vec(data, .Standard) catch { _ => fail Wrong { tag: "PreviewScreenshotSaveError", message: "Could not save preview screenshot to $path." } }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, png)?
+    } catch { std.sys.IoError { .. } => fail Wrong { tag: "PreviewScreenshotSaveError", message: "Could not save preview screenshot to $path." } }
+    path
+}
+
+priv fn text_item(s: str) -> str { "{\"type\":\"text\",\"text\":${t3.q(s)}}" }
+
+priv fn snapshot(c: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } {
+    let (shown, kept) = (i.bool("includeImage"), i.bool("save"))
+    let ask = t3.js("{}")
+    if i.has("tabId") { ask.set("tabId", i.get("tabId")) }
+    if kept { ask.setb("fullScreenshot", true) }
+    if !shown && !kept { ask.setb("pixelsRequired", false) }
+    try {
+        let s = targeted(c, "snapshot", ask)?
+        let (data, url) = (s.str("screenshot.data"), cut(s.str("url"), NAME_CHARS))
+        if (shown || kept) && data == "" { fail Wrong { tag: "OrchestratorMcpFailure", message: "Preview snapshot did not contain requested PNG pixels." } }
+        let path = if kept { save(s.str("url"), if s.has("fullScreenshot") { s.str("fullScreenshot.data") } else { data })? } else { "" }
+        if kept && !shown {
+            let said = "{\"url\":${t3.q(url)},\"screenshotPath\":${t3.q(path)}}"
+            return .Raw(t3.json.bytes("{\"content\":[${text_item(said)}],\"structuredContent\":$said,\"isError\":false}"))
+        }
+        s.del("fullScreenshot")
+        s.set("screenshot", t3.js("{\"mimeType\":\"image/png\",\"width\":${s.int("screenshot.width")},\"height\":${s.int("screenshot.height")}}"))
+        if kept { s.sets("screenshotPath", path) }
+        let omitted: Vec<str> = []
+        let v = bounded(s, mut omitted)
+        let items = "${text_item("{\"url\":${t3.q(url)}}")},${text_item(v.json())}"
+        if omitted.len() > 0 {
+            items = "$items,${text_item("Snapshot text was bounded. Omitted: ${std.text.join(omitted, "; ")}.")}"
+            let l = t3.js("[]")
+            for o in omitted { l.push(t3.js_str(o)) }
+            v.set("omitted", l)
+        }
+        if shown { items = "$items,{\"type\":\"image\",\"data\":\"$data\",\"mimeType\":\"image/png\"}" }
+        .Raw(t3.json.bytes("{\"content\":[$items],\"structuredContent\":${v.json()},\"isError\":false}"))
+    } catch {
+        Wrong { tag, message } => .Raw(t3.json.bytes("{\"content\":[${text_item("Preview snapshot failed: $message")}],\"structuredContent\":{\"error\":{\"_tag\":${t3.q(tag)},\"operation\":\"snapshot\",\"failureCount\":1,\"message\":${t3.q(message)}}},\"isError\":true}"))
+    }
+}
+
+/// Runs this module's background jobs; `false` when `kind` is not its own.
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    if kind != "browser.goto" { return false }
+    let a = t3.js(arg)
+    t3.browser.go(a.str("key"), a.str("url"), a.int("ms").to_u64()) catch { t3.browser_cdp.Failed { .. } => {} }
+    t3.browser.track(a.str("key"), -1)
+    true
+}
+
+/// Reads the profiles clients reported to earlier runs.
+pub fn start() needs { t3.World } {
+    let text: Option<str> = try std.sys.Fs.read_text(saved())
+    let kept = t3.js(text ?? return)
+    if !kept.has("defaultProfileId") { return }
+    let list: Vec<t3.V> = []
+    for n in 0..kept.get("profiles").len() { list.push(kept.get("profiles").item(n)) }
+    t3.memory.Memory.put("browser:profiles", catalog(list, kept.str("defaultProfileId")).bytes().view_of())
+}
+
+test "an address in a log keeps neither its query nor who signed in" {
+    assert plain_url("https://me:pw@a.invalid/x?token=1#y") == "https://a.invalid/x" && plain_url("about:blank") == "about:blank"
+}

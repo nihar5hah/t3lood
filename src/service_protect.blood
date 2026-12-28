@@ -1,0 +1,169 @@
+/// `t3 service protect` (`cloud/serviceProtection.ts`): systemd drop-ins that keep the server when agents fill the memory. Linux only.
+namespace t3.service
+
+priv const DROP_IN: str = "90-t3code-protect.conf"
+priv const REMOTE: [str; 3] = ["tailscaled.service", "ssh.service", "sshd.service"]
+priv const SYSTEM: str = "/etc/systemd/system"
+priv const NO_MEMORY: str = "the kernel's memory cgroup controller is disabled. Add `cgroup_enable=memory` to the kernel command line and reboot."
+priv const UNSUPPORTED: str = "Service protection needs Linux with systemd."
+
+/// One file: its lines after `[section]`. `shared` holds for the whole machine, so undoing keeps it for other users.
+priv struct DropIn { path: str, section: str, lines: Vec<str>, shared: bool = false }
+
+/// Protection only reaches the server when every group above it grants it, and only root can grant it to the user's manager.
+priv struct Protection { system: Vec<DropIn>, manager: DropIn, user: Vec<DropIn>, scored: Vec<str> }
+
+priv fn dropped(folder: str, unit: str, section: str, lines: Vec<str>, shared: bool) -> DropIn { DropIn { path: "$folder/$unit.d/$DROP_IN", section: section.clone(), lines: lines.clone(), shared } }
+
+priv fn planned(uid: str, folder: str, remote: Vec<str>) -> Protection {
+    let low = "MemoryLow=2G"
+    // Near the floor, but unlike -1000 the kernel can still end it as a last resort.
+    let score = "OOMScoreAdjust=-900"
+    let own = "user@$uid.service"
+    let system: Vec<DropIn> = [dropped(SYSTEM, "user.slice", "Slice", [low.clone()], true), dropped(SYSTEM, "user-$uid.slice", "Slice", [low.clone()], false), dropped(SYSTEM, own, "Service", [low, score.clone()], false)]
+    if remote.len() > 0 { system.push(dropped(SYSTEM, "system.slice", "Slice", ["MemoryLow=512M"], true)) }
+    let scored: Vec<str> = [own]
+    for u in remote { system.push(dropped(SYSTEM, u, "Service", ["MemoryLow=256M", score.clone()], true)); scored.push(u.clone()) }
+    let up = if folder.ends_with("/user") { folder[0..t3.cut.at(folder, folder.len - 5)].clone() } else { folder.clone() }
+    Protection {
+        system, scored,
+        // Written before the manager's own score drops: unset, its services get that score plus 100.
+        manager: DropIn { path: "$up/user.conf.d/$DROP_IN", section: "Manager", lines: ["DefaultOOMScoreAdjust=200"] },
+        user: [dropped(folder, "app.slice", "Slice", ["MemoryLow=1536M"], false), dropped(folder, "init.scope", "Scope", ["MemoryLow=256M"], false), dropped(folder, UNIT, "Service", [score], false)],
+    }
+}
+
+priv fn in_quotes(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
+
+priv fn gone_line(d: DropIn, space: str) -> str { "${space}rm -f ${in_quotes(d.path)}\n${space}rmdir ${in_quotes(t3.paths.dir(d.path))} 2>/dev/null || true" }
+
+/// What `sudo` runs.
+priv fn root_script(p: Protection, undo: bool) -> str {
+    let out: Vec<str> = ["set -e"]
+    if undo {
+        for d in p.system { if !d.shared { out.push(gone_line(d, "")) } }
+        out.push("set -- ${in_quotes(SYSTEM)}/user@*.service.d/$DROP_IN\nif [ ! -e \"$$1\" ]; then")
+        for d in p.system { if d.shared { out.push(gone_line(d, "  ")) } }
+        // `:` because a branch with nothing in it is no shell.
+        out.push("  :\nfi")
+    } else {
+        for d in p.system { out.push("mkdir -p ${in_quotes(t3.paths.dir(d.path))}\ncat >${in_quotes(d.path)} <<'T3CODE_PROTECT'\n[${d.section}]\n${std.text.join(d.lines, "\n")}\nT3CODE_PROTECT") }
+    }
+    let units: Vec<str> = []
+    for u in p.scored { units.push(in_quotes(u)) }
+    // The score is applied when a program starts; this gives it to the ones that run.
+    out.push("systemctl daemon-reload\nfor unit in ${std.text.join(units, " ")}; do\n  pid=$$(systemctl show --property=MainPID --value \"$$unit\")\n  if [ \"$${pid:-0}\" -gt 0 ]; then\n    systemctl show --property=OOMScoreAdjust --value \"$$unit\" >\"/proc/$$pid/oom_score_adj\" || true\n  fi\ndone\n")
+    std.text.join(out, "\n")
+}
+
+priv fn failed(step: str, code: i64) -> t3.cli.Mistake { t3.cli.no("ServiceProtectionError", "Could not $step${if code < 0 { "" } else { " (exit code $code)" }}.") }
+
+priv fn as_root(script: str) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    let step = "change the system's service settings"
+    let code = t3.cli.at_terminal(["sudo", "/bin/sh", "-c", script.clone()])
+    if code != 0 { fail failed(step, code) }
+}
+
+priv fn put_down(all: Vec<DropIn>) needs { std.sys.Fs } fails { t3.cli.Mistake } {
+    for d in all {
+        try { std.sys.Fs.make_dir_all(t3.paths.dir(d.path))?; std.sys.Fs.write_atomic(d.path, "[${d.section}]\n${std.text.join(d.lines, "\n")}\n")? } catch { std.sys.IoError { .. } => fail failed("change systemd user settings", -1) }
+    }
+}
+
+priv fn take_away(all: Vec<DropIn>) needs { std.sys.Fs } {
+    for d in all { let _ = try std.sys.Fs.remove(d.path); let _ = try std.sys.Fs.remove(t3.paths.dir(d.path)) }
+}
+
+priv fn reread() needs { t3.World } fails { t3.cli.Mistake } {
+    let step = "reload systemd user units"
+    if run(["systemctl", "--user", "daemon-reload"], 30) is .Done { code, .. } { if code != 0 { fail failed(step, code.to_i64()) } } else { fail failed(step, -1) }
+    let _ = run(["/bin/sh", "-c", FREE_OOMD], 30)
+}
+
+priv fn listed(all: Vec<DropIn>) -> str {
+    let out: Vec<str> = []
+    for d in all { out.push("  ${d.path}: ${std.text.join(d.lines, " ")}") }
+    std.text.join(out, "\n")
+}
+
+/// The services through which the machine is reached that are there, each by its own name. `None` without a systemd to ask.
+priv fn reachable(shown: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for block in std.text.split(shown, "\n\n") {
+        let id = line_value(block, "Id=") ?? ""
+        if line_value(block, "LoadState=") != .Some("loaded") { continue }
+        for r in REMOTE { if r == id && !out.contains(id) { out.push(id.clone()) } }
+    }
+    out
+}
+
+priv fn agreed(yes: bool, message: str) -> bool needs { t3.cli.Hands } fails { t3.cli.Mistake } { yes || (t3.cli_prompt.sure(message, false) ?? fail t3.cli_prompt.left()) }
+
+/// The whole command; `restart` is how its texts call `t3 service restart`.
+pub fn protect(undo: bool, yes: bool, restart: str) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    if !linux() { return t3.cli.say(UNSUPPORTED) }
+    let me = uid()
+    if me == "0" { return t3.cli.say("Run `t3 service protect` as the user that runs T3 Code, without sudo. It asks for sudo when it needs root.") }
+    let argv: Vec<str> = ["systemctl", "show", "--property=Id,LoadState"]
+    for r in REMOTE { argv.push(r.clone()) }
+    let remote = reachable(probe(argv) ?? return t3.cli.say(UNSUPPORTED))
+    let unit = unit_path()
+    if unit.len == 0 { return t3.cli.say(UNSUPPORTED) }
+    let folder = t3.paths.dir(unit)
+    if undo {
+        let all: Vec<str> = []
+        for r in REMOTE { all.push(r.clone()) }
+        let p = planned(me, folder, all)
+        p.system.retain { d => exists(d.path) }
+        p.user.retain { d => exists(d.path) }
+        let manager = exists(p.manager.path)
+        if p.system.len() + p.user.len() == 0 && !manager { return t3.cli.say("T3 Code service protection is not set up.") }
+        let out: Vec<str> = ["Removes:"]
+        for d in p.system { out.push("  ${d.path}${if d.shared { " (kept while another user is protected)" } else { "" }}") }
+        for d in p.user { out.push("  ${d.path}") }
+        out.push("  ${p.manager.path}")
+        t3.cli.say(std.text.join(out, "\n"))
+        if !agreed(yes, "Remove T3 Code service protection?")? { return }
+        take_away(p.user)
+        reread()?
+        if p.system.len() > 0 { as_root(root_script(p, true))? }
+        take_away([p.manager.clone()])
+        reread()?
+        return t3.cli.say("Removed T3 Code service protection. The server's OOM score returns to normal after `$restart`.")
+    }
+    t3.cli.say("Keeps T3 Code running when agents fill this machine's memory:\n  - reserves memory for the T3 Code server, so the kernel takes memory from agents first\n  - makes the out-of-memory killer pick agents before the server\nIt adds systemd drop-in files and changes nothing else. Undo with `t3 service protect --undo`.")
+    let names: Vec<str> = []
+    for r in remote { names.push(std.text.replace(r, ".service", "")) }
+    let also = remote.len() > 0 && agreed(yes, "Also protect ${std.text.join(names, " and ")} so you can still reach this machine under memory pressure?")?
+    let p = planned(me, folder, if also { remote } else { [] })
+    let mine: Vec<DropIn> = [p.manager.clone()]
+    for d in p.user { mine.push(d.clone()) }
+    t3.cli.say("Drop-ins it writes, as root through sudo:\n${listed(p.system)}\nAs you:\n${listed(mine)}")
+    let known = text_of("/sys/fs/cgroup/cgroup.controllers")
+    let able = if known is .Some(k) { " ${std.text.replace(k, "\n", " ")} ".contains(" memory ") } else { true }
+    if !able { t3.cli.say("Only the OOM scores can apply: $NO_MEMORY") }
+    if !agreed(yes, "Apply these settings?")? { return }
+    let had = exists(p.manager.path)
+    put_down([p.manager.clone()])?
+    as_root(root_script(p, false)) catch { t3.cli.Mistake { message, tag, code } => {
+        // A run that got halfway may have lowered the manager already; its default must stay then.
+        if !had && !exists("$SYSTEM/user@$me.service.d/$DROP_IN") { take_away([p.manager.clone()]) }
+        fail t3.cli.Mistake { message, tag, code }
+    } }
+    put_down(p.user)?
+    reread()?
+    t3.cli.say(if able { "Protected T3 Code. Memory protection applies now; the server takes its OOM score after `$restart`. Undo with `t3 service protect --undo`." }
+        else { "Protected T3 Code's OOM score; the server takes it after `$restart`. Memory protection applies once the kernel's memory controller is enabled. Undo with `t3 service protect --undo`." })
+}
+
+test "what root runs to protect the server, and to undo it" {
+    let p = planned("7", "/h/.config/systemd/user", reachable("Id=ssh.service\nLoadState=loaded\n\nId=ssh.service\nLoadState=loaded\n\nId=tailscaled.service\nLoadState=not-found\n"))
+    assert p.system.len() == 5 && p.scored.len() == 2
+    assert p.manager.path == "/h/.config/systemd/user.conf.d/$DROP_IN"
+    assert listed(p.user).contains("  /h/.config/systemd/user/t3code.service.d/$DROP_IN: OOMScoreAdjust=-900")
+    let on = root_script(p, false)
+    assert on.contains("cat >'/etc/systemd/system/user@7.service.d/$DROP_IN' <<'T3CODE_PROTECT'\n[Service]\nMemoryLow=2G\nOOMScoreAdjust=-900\nT3CODE_PROTECT\n")
+    assert on.contains("for unit in 'user@7.service' 'ssh.service'; do\n  pid=$$(systemctl show")
+    let off = root_script(p, true)
+    assert off.contains("\nrm -f '/etc/systemd/system/user@7.service.d/$DROP_IN'\n") && off.contains("\n  rm -f '/etc/systemd/system/ssh.service.d/$DROP_IN'\n")
+}

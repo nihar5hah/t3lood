@@ -1,0 +1,410 @@
+/// Linear as an issue tracker of its own: the original's `packages/issue-tracker-linear`. A scope is a team's key (`ENG`), an issue's
+/// key its identifier (`ENG-123`). A workflow state is closed when its type is one of CLOSED.
+namespace t3.tracker_linear
+
+pub const ISSUES: str = r#"{"create":true,"edit":true,"comment":true,"labels":true,"assignees":true,"reactions":true,"templates":true,"linkedPullRequests":true,"events":true,"search":true}"#
+
+priv const CLOSED: [str; 3] = ["completed", "canceled", "duplicate"]
+/// The order Linear lists a workflow in; within a type, its own `position` decides.
+priv const ORDER: [str; 7] = ["triage", "backlog", "unstarted", "started", "completed", "canceled", "duplicate"]
+/// Linear takes the emoji on a write and answers with its short name, so a read knows both.
+priv const EMOJI: [(str, str, str); 8] = [("thumbs-up", "👍", "+1"), ("thumbs-down", "👎", "-1"), ("laugh", "😄", "smile"), ("hooray", "🎉", "tada"), ("confused", "😕", "confused"), ("heart", "❤️", "heart"), ("rocket", "🚀", "rocket"), ("eyes", "👀", "eyes")]
+priv const COMMENTS: i64 = 50
+
+priv fn no(op: str, detail: str, kind: str = "failed") -> t3.trackers.Failed { t3.trackers.Failed { tracker: "linear", op: op.clone(), kind: kind.clone(), detail: detail.clone() } }
+priv fn missing(op: str) -> t3.trackers.Failed { no(op, "Linear has no issue by that identifier, or this account cannot see it.", "not-found") }
+
+/// The `data` of one operation's answer. `root` is the field it asks for: an answer without it is none.
+priv fn sent(token: str, op: str, query: str, vars: t3.V, root: str) -> t3.V needs { t3.World } fails { t3.trackers.Failed } {
+    let own = t3.environment.variable("T3CODE_LINEAR_API_URL").trim().clone()
+    let headers: Vec<(str, str)> = [("Accept", "application/graphql-response+json, application/json"), ("Content-Type", "application/json")]
+    // A personal key goes in as it is: `Bearer` is for OAuth tokens.
+    let r = try t3.forge.fetch(t3.forge.Sent { method: .Post, url: if own != "" { own } else { "https://api.linear.app/graphql" }, headers, secrets: [("Authorization", token.clone())], body: "{\"query\":${t3.q(query)},\"variables\":${vars.json()}}", graphql: true, unreached: t3.forge.Failed {} })
+    let a = match move r { .Ok(a) => a, .Err(e) => { let f = no(op, "Linear could not be reached."); f.cause = e.cause.clone(); fail f } }
+    let s = a.status.to_i64()
+    let v = if (a.headers.get("content-type") ?? "").contains("json") { t3.js_bytes(a.body.view_of()) } else { t3.js_null() }
+    let errors = v.get("errors")
+    let codes: Vec<str> = []
+    for e in all(errors) { codes.push(e.str("extensions.code")) }
+    if s == 429 || codes.contains("RATELIMITED") {
+        let f = no(op, "Linear's rate limit was reached.", "rate-limited")
+        // UTC milliseconds, not the seconds from now of `Retry-After`.
+        let at = std.text.parse_i64((a.headers.get("x-ratelimit-requests-reset") ?? a.headers.get("x-ratelimit-complexity-reset") ?? "").trim()) ?? 0
+        if at > t3.core.now_ms() { f.retry_at = at }
+        fail f
+    }
+    if s == 401 || s == 403 || codes.contains("AUTHENTICATION_ERROR") { fail no(op, "Linear rejected the API key.", "unauthenticated") }
+    if errors.len() > 0 { let said = errors.item(0).str("message").trim(); fail no(op, if said != "" { said } else { "Linear refused the request." }) }
+    if v.is_null() || (!(s >= 200 && s < 300) && !v.defined("data")) { fail no(op, "Linear returned HTTP $s with an unexpected body.") }
+    let d = v.get("data")
+    // ponytail: the original checks every field of an answer, this only that it is one; check more when Linear is seen to leave fields out.
+    if !d.has(root) { fail no(op, "Linear returned an unexpected body.") }
+    d
+}
+priv fn ask(at: t3.trackers.At, op: str, query: str, vars: t3.V, root: str) -> t3.V needs { t3.World } fails { t3.trackers.Failed } { sent(t3.issue_trackers.credential(at, op)?.0, op, query, vars, root)? }
+/// A change, which Linear may answer with "no".
+priv fn change(at: t3.trackers.At, op: str, query: str, vars: t3.V, root: str) needs { t3.World } fails { t3.trackers.Failed } { if !ask(at, op, query, vars, root)?.bool("$root.success") { fail no(op, "Linear did not apply the change.") } }
+priv fn vars(pairs: Vec<(str, t3.V)>) -> t3.V { let v = t3.js("{}"); for (k, x) in pairs { v.set(k, x) }; v }
+
+/// Asks Linear whether it takes a credential, and which teams it reaches.
+pub fn probe(token: str, fields: t3.V) -> t3.trackers.Probed needs { t3.World } fails { t3.trackers.Failed } {
+    let v = sent(token, "viewer", t3.tracker_linear_queries.VIEWER, t3.js("{}"), "viewer")?
+    let scopes = t3.js("[]")
+    for t in all(v.get("teams.nodes")) { scopes.push(t3.js("{\"key\":${t3.q(t.str("key"))},\"name\":${t3.q(t.str("name"))}}")) }
+    t3.trackers.Probed { account: v.str("viewer.displayName"), workspace: v.str("organization.urlKey"), scopes }
+}
+
+/// The issue of an address such as `https://linear.app/acme/issue/ENG-1/title`.
+pub fn parse_url(url: str) -> Option<t3.trackers.Named> {
+    let (host, parts) = page(url) ?? return .None
+    if host != "linear.app" || parts.len() < 3 || parts[0] == "" || parts[1] != "issue" { return .None }
+    let (scope, _) = numbered(parts[2], true) ?? return .None
+    if std.text.upper(scope) != scope { return .None }
+    .Some(t3.trackers.Named { tracker: "linear", host, scope, key: parts[2].clone(), workspace: parts[0].clone() })
+}
+/// The host of an https address, and the parts of its path. Jira's are read with it too.
+pub fn page(url: str) -> Option<(str, Vec<str>)> {
+    let parsed: Option<http.Url> = try { let text = std.url.parse(url.trim())?.text; http.parse_url(text)? }
+    let u = parsed ?? return .None
+    if !std.text.lower(url.trim()).starts_with("https://") || u.port != 443 { return .None }
+    let path = u.target.clone()
+    for c in ["?", "#"] { path = path[0..t3.cut.at(path, path.find(c) ?? path.len)].clone() }
+    .Some((std.text.lower(u.host), std.text.split(path[t3.cut.at(path, 1)..path.len].clone(), "/")))
+}
+/// `ENG-123` as a letter-led word and its number; `low` lets the word hold `_`.
+pub fn numbered(key: str, low: bool) -> Option<(str, str)> {
+    let dash = key.rfind("-") ?? return .None
+    let n = key[t3.cut.at(key, dash + 1)..key.len]
+    if dash == 0 || !std.text.is_ascii_alpha(key.byte(0)) || !t3.schemas.all(key[0..t3.cut.at(key, dash)], { c => std.text.is_ascii_alnum(c) || (low && c == '_') }) { return .None }
+    if n == "" || n.starts_with("0") || !t3.schemas.all(n, { c => std.text.is_ascii_digit(c) }) { return .None }
+    .Some((key[0..t3.cut.at(key, dash)].clone(), n.clone()))
+}
+priv fn identifier(op: str, key: str) -> str fails { t3.trackers.Failed } {
+    if numbered(key.trim(), false) is .None { fail missing(op) }
+    std.text.upper(key.trim())
+}
+priv fn team_of(at: t3.trackers.At) -> str { std.text.upper(at.scope.trim()) }
+
+pub fn issue_viewer(at: t3.trackers.At) -> str needs { t3.World } fails { t3.trackers.Failed } { login(who(at)?) }
+priv fn who(at: t3.trackers.At) -> t3.V needs { t3.World } fails { t3.trackers.Failed } { ask(at, "viewer", t3.tracker_linear_queries.VIEWER, t3.js("{}"), "viewer")?.get("viewer") }
+priv fn login(user: t3.V) -> str { if user.str("displayName") != "" { user.str("displayName") } else { user.str("id") } }
+/// The account's own user, `null` when Linear will not say: then no reaction is known to be theirs.
+priv fn me(at: t3.trackers.At) -> str needs { t3.World } { match (try who(at)) { .Ok(v) => v.json(), .Err(_) => "null" } }
+
+priv fn is(field: str, x: str) -> t3.V { t3.js("{\"$field\":{\"displayName\":{\"eq\":${t3.q(x)}}}}") }
+
+pub fn issues(at: t3.trackers.At, f: t3.trackers.Filter) -> t3.trackers.Page needs { t3.World } fails { t3.trackers.Failed } {
+    let team = team_of(at)
+    let filter = t3.js("{\"team\":{\"key\":{\"eq\":${t3.q(team)}}}}")
+    match f.involvement { "assigned" => filter.merge(is("assignee", f.viewer)), "authored" => filter.merge(is("creator", f.viewer)), "mentioned" => filter.set("subscribers", is("some", f.viewer)), _ => {} }
+    if f.state != "all" { filter.set("state", t3.js("{\"type\":{\"${if f.state == "closed" { "in" } else { "nin" }}\":[\"completed\",\"canceled\",\"duplicate\"]}}")) }
+    // Each is a clause of its own: an assignee must narrow "assigned to me", not replace it.
+    let clauses = t3.js("[]")
+    if f.assignee is .Some(a) { clauses.push(is("assignee", a)) }
+    for l in f.labels { clauses.push(t3.js("{\"labels\":{\"some\":{\"name\":{\"eq\":${t3.q(l)}}}}}")) }
+    if clauses.len() > 0 { filter.set("and", clauses) }
+    if f.query != "" {
+        let any = t3.js("[{\"title\":{\"containsIgnoreCase\":${t3.q(f.query)}}},{\"description\":{\"containsIgnoreCase\":${t3.q(f.query)}}}]")
+        if number_in(f.query, team) is .Some(n) { any.push(t3.js("{\"number\":{\"eq\":$n}}")) }
+        filter.set("or", any)
+    }
+    let v = ask(at, "listIssues", t3.tracker_linear_queries.ISSUES, vars([("first", t3.js_int(f.limit)), ("after", t3.js(t3.qn(f.cursor))), ("filter", filter), ("orderBy", t3.js_str(if f.sort == "created" { "createdAt" } else { "updatedAt" }))]), "issues")?
+    let out = t3.trackers.Page { next: next(v.get("issues")) }
+    for n in all(v.get("issues.nodes")) { out.items.push(t3.trackers.Item { json: summary(n, 0), created: n.str("createdAt"), updated: n.str("updatedAt") }) }
+    out
+}
+/// The number a search names: alone, after `#`, or after the key of this team. Text can match anywhere.
+priv fn number_in(query: str, team: str) -> Option<u64> {
+    let q = query.trim().clone()
+    if q.starts_with("#") { q = q[t3.cut.at(q, 1)..q.len].clone() } else if (try q.rfind("-")) is .Ok(i) { if std.text.upper(q[0..t3.cut.at(q, i)]) != team { return .None }; q = q[t3.cut.at(q, i + 1)..q.len].clone() }
+    if q == "" || !t3.schemas.all(q, { c => std.text.is_ascii_digit(c) }) { return .None }
+    try std.text.parse_u64(q)
+}
+
+priv fn read(at: t3.trackers.At, op: str, key: str, comments: i64) -> t3.V needs { t3.World } fails { t3.trackers.Failed } {
+    let id = identifier(op, key)?
+    let r = try ask(at, "getIssue", t3.tracker_linear_queries.ISSUE, vars([("id", t3.js_str(id)), ("comments", t3.js_int(comments))]), "issue")
+    match r {
+        .Ok(v) => v.get("issue")
+        // Linear answers an unknown identifier with an error and no data.
+        .Err(e) => fail if e.kind == "failed" && std.text.lower(e.detail).contains("not found") { missing(op) } else { e.clone() }
+    }
+}
+
+pub fn issue(at: t3.trackers.At, key: str) -> t3.trackers.Detail needs { t3.World } fails { t3.trackers.Failed } {
+    let _ = identifier("getIssue", key)?
+    let mine = "null"
+    let r: Result<t3.V, t3.trackers.Failed> = .Err(missing("getIssue"))
+    scope {
+        let other = fork { me(at) }
+        r = try read(at, "getIssue", key, COMMENTS)
+        mine = std.tasks.Task.join_ok(move other)
+    }
+    let v = r?
+    let user = t3.js(mine)
+    // Editing labels replaces them all, so the detail carries every one, not the first 50.
+    v.set("labels", v.get("allLabels"))
+    let states = all(v.get("team.states.nodes"))
+    states.sort_by({ a, b => before(a, b) })
+    let shown: Vec<str> = []
+    for s in states { shown.push(state(s)) }
+    let said = v.get("comments")
+    let tail = "\"body\":${t3.q(v.str("description"))},\"viewer\":${if user.is_null() { "null" } else { t3.q(login(user)) }},\"viewerPermissions\":{\"setState\":true,\"comment\":true,\"edit\":true,\"labels\":true,\"assignees\":true},\"states\":[${std.text.join(shown, ",")}],\"reactions\":${reactions(v.get("reactions"), user.str("id"))},\"comments\":${comments(said.get("nodes"), user.str("id"))},\"commentsCursor\":${t3.qn(next(said))},\"events\":${events(v.get("history.nodes"))},\"linkedPullRequests\":${pulls(v.get("attachments.nodes"))}"
+    t3.trackers.Detail { head: summary(v, said.get("nodes").len()), tail, link: t3.trackers.Link { display: v.str("identifier"), title: v.str("title"), url: v.str("url") } }
+}
+priv fn rank(s: t3.V) -> i64 { if ORDER.find_index({ o => o == s.str("type") }) is .Some(i) { i.to_i64() } else { 0 - 1 } }
+priv fn before(a: t3.V, b: t3.V) -> std.Ordering {
+    if rank(a) != rank(b) { return if rank(a) < rank(b) { .Less } else { .Greater } }
+    let (x, y) = (a.get("position").raw.as_f64() ?? 0.0, b.get("position").raw.as_f64() ?? 0.0)
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+pub fn issue_comments(at: t3.trackers.At, key: str, cursor: str) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let id = identifier("getComments", key)?
+    let r = try ask(at, "getComments", t3.tracker_linear_queries.COMMENTS, vars([("id", t3.js_str(id)), ("first", t3.js_int(COMMENTS)), ("after", t3.js_str(cursor))]), "issue")
+    let c = r?.get("issue.comments")
+    let nodes = all(c.get("nodes"))
+    let mine = if nodes.any({ n => n.get("reactions").len() > 0 }) { t3.js(me(at)).str("id") } else { "" }
+    "{\"comments\":${comments(c.get("nodes"), mine)},\"nextCursor\":${t3.qn(next(c))}}"
+}
+
+/// The team with the labels of the whole workspace beside its own.
+priv fn team(at: t3.trackers.At, op: str) -> t3.V needs { t3.World } fails { t3.trackers.Failed } {
+    let v = ask(at, "getTeam", t3.tracker_linear_queries.TEAM, vars([("key", t3.js_str(team_of(at)))]), "teams")?
+    let t = v.get("teams.nodes").item(0)
+    if t.is_null() { fail no(op, "No Linear team has the key \"${at.scope}\".") }
+    let more = v.get("issueLabels")
+    let labels = t.get("labels.nodes")
+    for l in all(more.get("nodes")) { labels.push(l) }
+    t.setb("truncated", more.bool("pageInfo.hasNextPage") || ["states", "labels", "members"].any({ k => t.bool("$k.pageInfo.hasNextPage") }))
+    t.set("every", labels)
+    t
+}
+priv fn label_ids(op: str, team: t3.V, names: t3.V) -> t3.V fails { t3.trackers.Failed } {
+    let out = t3.js("[]")
+    for n in all(names) {
+        let i = all(team.get("every")).find_index({ l => std.text.lower(l.str("name")) == std.text.lower(n.text().trim()) }) ?? fail no(op, "Linear has no label named \"${n.text()}\" for this team.")
+        out.push(team.get("every").item(i).get("id"))
+    }
+    out
+}
+/// `null` for nobody: an issue has one assignee at most.
+priv fn assignee_id(op: str, team: t3.V, names: t3.V) -> t3.V fails { t3.trackers.Failed } {
+    if names.len() == 0 { return t3.js_null() }
+    if names.len() > 1 { fail no(op, "A Linear issue has one assignee at most.") }
+    let name = names.item(0).text()
+    let i = all(team.get("members.nodes")).find_index({ u => u.str("id") == name || std.text.lower(u.str("email")) == std.text.lower(name) || std.text.lower(u.str("displayName")) == std.text.lower(name) }) ?? fail no(op, "\"$name\" is not a member of this Linear team.")
+    team.get("members.nodes").item(i).get("id")
+}
+
+pub fn issue_create(at: t3.trackers.At, title: str, body: str, labels: t3.V, assignees: t3.V) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let t = team(at, "create")?
+    let input = vars([("teamId", t.get("id")), ("title", t3.js_str(title)), ("description", t3.js_str(body)), ("labelIds", label_ids("create", t, labels)?)])
+    let who = assignee_id("create", t, assignees)?
+    if !who.is_null() { input.set("assigneeId", who) }
+    let v = ask(at, "createIssue", t3.tracker_linear_queries.ISSUE_CREATE, vars([("input", input)]), "issueCreate")?.get("issueCreate")
+    if !v.bool("success") || !v.has("issue") { fail no("createIssue", "Linear did not create the issue.") }
+    let id = t3.q(v.str("issue.identifier"))
+    "{\"key\":$id,\"displayKey\":$id,\"url\":${t3.q(v.str("issue.url"))}}"
+}
+
+/// The issue a change names, refused unless it sits in the bound team: one that moved away still resolves in Linear.
+priv fn own(at: t3.trackers.At, op: str, key: str) -> t3.V needs { t3.World } fails { t3.trackers.Failed } {
+    // One comment, not none: Linear refuses a page of zero.
+    let v = read(at, op, key, 1)?
+    if v.str("team.key") != team_of(at) { fail no(op, "${v.str("identifier")} belongs to Linear team ${v.str("team.key")}, not ${team_of(at)}.") }
+    v
+}
+pub fn issue_comment(at: t3.trackers.At, key: str, body: str) needs { t3.World } fails { t3.trackers.Failed } {
+    let v = own(at, "comment", key)?
+    change(at, "createComment", t3.tracker_linear_queries.COMMENT_CREATE, vars([("input", vars([("issueId", v.get("id")), ("body", t3.js_str(body))]))]), "commentCreate")?
+}
+pub fn issue_update(at: t3.trackers.At, key: str, to: t3.V) needs { t3.World } fails { t3.trackers.Failed } {
+    let v = own(at, "update", key)?
+    let input = t3.js("{}")
+    if to.has("title") { input.set("title", to.get("title")) }
+    if to.has("body") { input.set("description", to.get("body")) }
+    if to.has("labels") || to.has("assignees") {
+        let t = team(at, "update")?
+        if to.has("labels") { input.set("labelIds", label_ids("update", t, to.get("labels"))?) }
+        if to.has("assignees") { input.set("assigneeId", assignee_id("update", t, to.get("assignees"))?) }
+    }
+    write(at, v, input)?
+}
+priv fn write(at: t3.trackers.At, v: t3.V, input: t3.V) needs { t3.World } fails { t3.trackers.Failed } { change(at, "updateIssue", t3.tracker_linear_queries.ISSUE_UPDATE, vars([("id", v.get("identifier")), ("input", input.clone())]), "issueUpdate")? }
+pub fn issue_state(at: t3.trackers.At, key: str, to: str) needs { t3.World } fails { t3.trackers.Failed } {
+    let v = own(at, "setState", key)?
+    for s in all(v.get("team.states.nodes")) { if s.str("name") == to { return write(at, v, vars([("stateId", s.get("id"))]))? } }
+    fail no("setState", "This team's workflow has no \"$to\" state.")
+}
+
+/// `subject` is a comment's id, "" for the issue itself.
+pub fn issue_react(at: t3.trackers.At, key: str, subject: str, content: str, on: bool) needs { t3.World } fails { t3.trackers.Failed } {
+    let v = own(at, "setReaction", key)?
+    let there = t3.js("[]")
+    if subject != "" {
+        // Comment ids are global: prove the comment belongs to this issue before writing.
+        let c = ask(at, "listReactions", t3.tracker_linear_queries.COMMENT_REACTIONS, vars([("id", t3.js_str(subject))]), "comment")?.get("comment")
+        if c.str("issue.id") != v.str("id") { fail no("setReaction", "The comment does not belong to the selected issue.") }
+        there = c.get("reactions")
+    } else if !on { there = ask(at, "listReactions", t3.tracker_linear_queries.ISSUE_REACTIONS, vars([("id", v.get("id"))]), "issue")?.get("issue.reactions") }
+    if on {
+        let input = if subject == "" { vars([("issueId", v.get("id"))]) } else { vars([("commentId", t3.js_str(subject))]) }
+        for (c, emoji, _) in EMOJI { if c == content { input.sets("emoji", emoji) } }
+        return change(at, "createReaction", t3.tracker_linear_queries.REACTION_CREATE, vars([("input", input)]), "reactionCreate")?
+    }
+    let same: Vec<t3.V> = []
+    for r in all(there) { if r.has("user") && content_of(r.str("emoji")) == content { same.push(r.clone()) } }
+    if same.len() == 0 { return }
+    let mine = who(at)?.str("id")
+    for r in same { if r.str("user.id") == mine { return change(at, "deleteReaction", t3.tracker_linear_queries.REACTION_DELETE, vars([("id", r.get("id"))]), "reactionDelete")? } }
+}
+
+/// `{templates, externalTemplates, blankIssuesEnabled}`: what the composer cannot hold is a link into Linear, where it renders.
+pub fn issue_templates(at: t3.trackers.At) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let t = team(at, "listTemplates")?
+    let here: Vec<str> = []
+    let there: Vec<str> = []
+    for x in all(t.get("templates.nodes")) {
+        if x.str("type") != "issue" { continue }
+        let (json, link) = template(x, t)
+        if link { there.push(json) } else { here.push(json) }
+    }
+    "{\"templates\":[${std.text.join(here, ",")}],\"externalTemplates\":[${std.text.join(there, ",")}],\"blankIssuesEnabled\":true}"
+}
+priv fn odd(v: t3.V) -> bool { !v.is_null() && v.raw.as_str() is .None }
+priv fn template(x: t3.V, team: t3.V) -> (str, bool) {
+    // Linear sends the data as a JSON string, and has sent an object.
+    let d = x.get("templateData")
+    if d.text() != "" { d = t3.js(d.text()) }
+    let ids = d.get("labelIds")
+    if odd(d.get("title")) || odd(d.get("assigneeId")) || !(ids.is_null() || ids.raw.is_array()) || all(ids).any({ i => i.raw.as_str() is .None }) { d = t3.js("{}"); ids = t3.js_null() }
+    let body = if x.has("content") { x.get("content") } else if d.get("description").raw.as_str() is .Some(_) { d.get("description") } else { t3.js_null() }
+    let about = "\"name\":${t3.q(x.str("name"))},\"about\":${t3.q(x.str("description"))}"
+    if x.bool("hasFormFields") || (body.is_null() && d.has("descriptionData")) {
+        let url = "https://linear.app/team/"
+        std.enc.push_percent(mut url, team.str("key"), .Component)
+        url.push("/new?template=")
+        std.enc.push_percent(mut url, x.str("id"), .Component)
+        return ("{$about,\"url\":${t3.q(url)}}", true)
+    }
+    let labels: Vec<str> = []
+    for i in all(ids) { for l in all(team.get("every")) { if l.str("id") == i.text() { labels.push(t3.q(l.str("name"))) } } }
+    ("{\"key\":${t3.q(x.str("id"))},$about,\"title\":${t3.q(d.str("title"))},\"body\":${t3.q(body.text())},\"labels\":[${std.text.join(labels, ",")}],\"assignees\":[${if d.str("assigneeId") != "" { t3.q(d.str("assigneeId")) } else { "" }}]}", false)
+}
+
+pub fn issue_candidates(at: t3.trackers.At, query: str) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let t = team(at, "listCandidates")?
+    let labels: Vec<str> = []
+    for l in all(t.get("every")) { labels.push("{\"name\":${t3.q(l.str("name"))},\"color\":${l.get("color").json()},\"description\":${l.get("description").json()}}") }
+    let people: Vec<str> = []
+    for u in all(t.get("members.nodes")) { let a = person(u); people.push("${a[0..t3.cut.at(a, t3.cut.less(a.len, 1))]},\"id\":${t3.q(u.str("id"))}}") }
+    "{\"labels\":[${std.text.join(labels, ",")}],\"assignees\":[${std.text.join(people, ",")}],\"truncated\":${t.bool("truncated")}}"
+}
+
+// ---- Linear's answers in our words
+
+/// The elements of an array.
+pub fn all(v: t3.V) -> Vec<t3.V> { let out: Vec<t3.V> = []; for i in 0..v.len() { out.push(v.item(i)) }; out }
+priv fn next(list: t3.V) -> str { if list.bool("pageInfo.hasNextPage") { list.str("pageInfo.endCursor") } else { "" } }
+
+/// The login is Linear's handle, which people see and filters and writes go by; the id stays in here.
+priv fn person(u: t3.V) -> str { "{\"login\":${t3.q(login(u))},\"name\":${u.get("name").json()},\"avatarUrl\":${u.get("avatarUrl").json()}}" }
+/// Who did it: the person, else the integration that acted.
+priv fn actor(user: t3.V, bot: t3.V) -> str {
+    if !user.is_null() { return person(user) }
+    let name = if bot.has("userDisplayName") { bot.str("userDisplayName") } else { bot.str("name") }
+    if name == "" { return "null" }
+    "{\"isBot\":true,\"login\":${t3.q(if bot.has("name") { bot.str("name") } else { name.clone() })},\"name\":${t3.q(name)},\"avatarUrl\":${bot.get("avatarUrl").json()}}"
+}
+priv fn closed(s: t3.V) -> bool { CLOSED.any({ c => c == s.str("type") }) }
+priv fn state(s: t3.V) -> str { if closed(s) { "{\"category\":\"closed\",\"name\":${t3.q(s.str("name"))},\"closeReason\":${t3.q(s.str("type"))}}" } else { "{\"category\":\"open\",\"name\":${t3.q(s.str("name"))}}" } }
+
+/// Linear's lists report no totals, so a listing shows no comments.
+priv fn summary(n: t3.V, count: u64) -> str {
+    let labels: Vec<str> = []
+    for l in all(n.get("labels.nodes")) { labels.push("{\"name\":${t3.q(l.str("name"))},\"color\":${l.get("color").json()}}") }
+    let id = t3.q(n.str("identifier"))
+    let ended = if n.has("completedAt") { n.str("completedAt") } else { n.str("canceledAt") }
+    "\"key\":$id,\"displayKey\":$id,\"title\":${t3.q(n.str("title"))},\"url\":${t3.q(n.str("url"))},\"author\":${actor(n.get("creator"), n.get("botActor"))},\"state\":${state(n.get("state"))},\"createdAt\":${t3.q(n.str("createdAt"))},\"updatedAt\":${t3.q(n.str("updatedAt"))},\"closedAt\":${t3.qn(ended)},\"assignees\":[${if n.has("assignee") { person(n.get("assignee")) } else { "" }}],\"labels\":[${std.text.join(labels, ",")}],\"commentCount\":$count"
+}
+
+priv fn content_of(emoji: str) -> str { for (c, e, n) in EMOJI { if e == emoji || n == emoji { return c.clone() } }; "" }
+priv struct Heap { content: str, count: u64 = 0, who: Vec<str> = [], mine: bool = false }
+/// The viewer counts in `count` but is left out of `actors`, where "You" stands for them.
+priv fn reactions(list: t3.V, viewer: str) -> str {
+    let heaps: Vec<Heap> = []
+    for r in all(list) {
+        let content = content_of(r.str("emoji"))
+        if content == "" { continue }
+        let i = heaps.find_index({ h => h.content == content }) ?? heaps.len()
+        if i == heaps.len() { heaps.push(Heap { content }) }
+        heaps[i].count += 1
+        if viewer != "" && r.str("user.id") == viewer { heaps[i].mine = true } else if r.has("user") { heaps[i].who.push(t3.q(r.str("user.displayName"))) }
+    }
+    let out: Vec<str> = []
+    for h in heaps { out.push("{\"content\":\"${h.content}\",\"count\":${h.count},\"actors\":[${std.text.join(h.who, ",")}],\"viewerHasReacted\":${h.mine}}") }
+    "[${std.text.join(out, ",")}]"
+}
+priv fn comments(nodes: t3.V, viewer: str) -> str {
+    let out: Vec<str> = []
+    for c in all(nodes) { out.push("{\"id\":${t3.q(c.str("id"))},\"author\":${actor(c.get("user"), c.get("botActor"))},\"body\":${t3.q(c.str("body"))},\"createdAt\":${t3.q(c.str("createdAt"))},\"url\":${t3.q(c.str("url"))},\"reactions\":${reactions(c.get("reactions"), viewer)}}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn events(history: t3.V) -> str {
+    let out: Vec<str> = []
+    for e in all(history) {
+        let found: Vec<(str, str, str)> = []
+        let (from, to) = (e.get("fromState"), e.get("toState"))
+        if !to.is_null() && to.str("id") != from.str("id") { found.push((if closed(to) && !closed(from) { "closed" } else if closed(from) && !closed(to) { "reopened" } else { "state-changed" }, to.str("name"), "state")) }
+        for l in all(e.get("addedLabels")) { found.push(("labeled", l.str("name"), "label+${l.str("id")}")) }
+        for l in all(e.get("removedLabels")) { found.push(("unlabeled", l.str("name"), "label-${l.str("id")}")) }
+        let (was, now) = (e.get("fromAssignee"), e.get("toAssignee"))
+        if was.str("id") != now.str("id") {
+            if !was.is_null() { found.push(("unassigned", was.str("displayName"), "unassigned")) }
+            if !now.is_null() { found.push(("assigned", now.str("displayName"), "assigned")) }
+        }
+        if e.has("toTitle") && e.str("toTitle") != e.str("fromTitle") { found.push(("renamed", e.str("toTitle"), "title")) }
+        let by = actor(e.get("actor"), e.get("botActor"))
+        for (kind, detail, suffix) in found { out.push("{\"id\":${t3.q("${e.str("id")}:$suffix")},\"kind\":\"$kind\",\"actor\":$by,\"createdAt\":${t3.q(e.str("createdAt"))},\"detail\":${t3.q(detail)}}") }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Linear's GitHub and GitLab integrations record change requests as attachments.
+priv fn pulls(attachments: t3.V) -> str {
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    for a in all(attachments) {
+        let url = a.str("url")
+        let (repository, number) = pull_of(url) ?? continue
+        if seen.contains(url) { continue }
+        seen.push(url.clone())
+        let status = a.str("metadata.status")
+        let title = a.str("title").trim().clone()
+        out.push("{\"repository\":${t3.q(repository)},\"number\":$number,\"title\":${t3.q(if title != "" { title } else { url.clone() })},\"url\":${t3.q(url)},\"state\":\"${if status == "merged" || status == "closed" { status.clone() } else { "open" }}\",\"isDraft\":${status == "draft" || a.bool("metadata.draft")},\"closesIssue\":false}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+priv fn pull_of(url: str) -> Option<(str, i64)> {
+    for (host, word) in [("https://github.com/", "/pull/"), ("https://gitlab.com/", "/-/merge_requests/")] {
+        if !url.starts_with(host) { continue }
+        let rest = url[t3.cut.at(url, host.len)..url.len].clone()
+        let i = rest.find(word) ?? return .None
+        let repository = rest[0..t3.cut.at(rest, i)].clone()
+        let n = rest[t3.cut.at(rest, i + word.len)..rest.len].clone()
+        for c in ["?", "#"] { n = n[0..t3.cut.at(n, n.find(c) ?? n.len)].clone() }
+        if n.ends_with("/") { n = n[0..t3.cut.at(n, t3.cut.less(n.len, 1))].clone() }
+        let parts = std.text.split(repository, "/")
+        if repository == "" || (host == "https://github.com/" && (parts.len() != 2 || parts.any({ p => p == "" }))) || !t3.schemas.all(n, { c => std.text.is_ascii_digit(c) }) { return .None }
+        return .Some((repository, std.text.parse_i64(n) ?? return .None))
+    }
+    .None
+}
+
+test "what a search and an address name in Linear" {
+    assert number_in("#3", "ENG") == .Some(3) && number_in("eng-3", "ENG") == .Some(3) && number_in("OPS-3", "ENG") is .None && number_in("3 pears", "ENG") is .None
+    assert parse_url("https://linear.app/Acme/issue/ENG-4/title").map({ move n => n.workspace == "Acme" && n.key == "ENG-4" }) == .Some(true)
+    assert parse_url("https://linear.app/acme/issue/eng-4") is .None && parse_url("http://linear.app/acme/issue/ENG-4") is .None && parse_url("https://linear.app/acme/project/x") is .None
+}

@@ -1,0 +1,255 @@
+/// Commands only other programs type: `t3 __ssh-helper ...`, which the desktop app runs on a machine it
+/// reaches over SSH, and `t3 __service-preflight`, which an updating server asks of the version it moves to.
+namespace t3.cli_helper
+
+priv fn whole(s: str) -> i64 { (try std.text.parse_i64(s)).ok() ?? 0 }
+priv fn exit(ok: bool) -> u8 { if ok { 0 } else { 1 } }
+
+/// The first of `window` ports from the one last used, or `first`, that nothing listens on.
+priv fn pick(file: str, first: i64, window: i64) -> Option<i64> needs { std.sys.Net, std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(file)
+    let text = (read ?? "").trim().clone()
+    let n: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    while n < text.len && std.text.is_ascii_digit(text.byte(n)) { n += 1 }
+    let last: Option<i64> = try std.text.parse_i64(text[0..t3.cut.at(text, n)].clone())
+    let from = last ?? first
+    for i in 0..std.num.max(window, 0) {
+        let port = from + i
+        if port < 0 || port > 65535 { continue }
+        let got = try std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 1 })
+        if move got is .Ok(fd) { std.sys.Net.close_quiet(move fd) } else { continue }
+        // macOS lets this bind over a wildcard listener, so also ask whether something answers.
+        if !t3.cli_server.reached("http://127.0.0.1:$port") { return .Some(port) }
+    }
+    .None
+}
+
+/// 0 once a page answers at the port, 2 when nothing ever listened there, else 1.
+priv fn wait(a: t3.cli_parse.Args) -> u8 needs { t3.cli.Hands } {
+    let host = a.arg("host")
+    let origin = "http://${t3.hosts.in_url(if host.len > 0 { host } else { "127.0.0.1" })}:${a.arg("port")}"
+    let end = t3.core.now_ms() + whole(a.arg("timeout-ms"))
+    // ponytail: a try is limited in whole seconds; the desktop app asks for one or more.
+    let limit = std.num.max((whole(a.arg("probe-timeout-ms")) + 999) / 1000, 1).to_u64()
+    let refused = true
+    while t3.core.now_ms() < end {
+        let r = t3.web.ask(.Get, "$origin/", [], "", limit, 64 << 20)
+        if r is .Some(x) { if x.status >= 200 && x.status < 300 { return 0 }; refused = false } else if t3.cli_server.reached(origin) { refused = false }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if refused { 2 } else { 1 }
+}
+
+/// `<pid> <port> <loopback host>` of the server a record names, when it is there.
+priv fn live(file: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let read: Option<str> = try std.sys.Fs.read_text(file)
+    let v = t3.js(read ?? return .None)
+    let (pid, port) = (v.int("pid"), v.int("port"))
+    let origin = v.str("origin")
+    let host = if !origin.starts_with("http://") { "" } else if origin.starts_with("http://[::1]") { "::1" } else {
+        let h = std.text.split(std.text.split(origin[t3.cut.at(origin, 7)..origin.len].clone(), "/")[0], ":")[0].clone()
+        if h == "127.0.0.1" || h == "localhost" { "127.0.0.1" } else { "" }
+    }
+    if host.len == 0 || !v.has("port") { return .None }
+    // Someone else's process does not count here.
+    if pid <= 0 || (try std.sys.Process.kill(pid.to_u64(), 0)) is .Err(_) { return .None }
+    .Some("$pid $port $host")
+}
+
+/// How long to wait for the server that takes over during an update, "" for not at all.
+fn remaining(marker: str, now: i64) -> str {
+    let v = t3.js(marker)
+    if !v.has("startedAt") || !v.has("expiresAt") { return "" }
+    let (from, to) = (v.int("startedAt"), v.int("expiresAt"))
+    if from <= now && to > now && to > from { "${std.num.min(to - now, 60_000)}" } else { "" }
+}
+
+/// Whether another process has the lock in this file.
+priv fn held(path: str) -> bool needs { t3.sqlite.Lib, std.sys.Fs } {
+    let db = t3.sqlite.Db.open(path, false) catch { t3.sqlite.SqlError { .. } => return false }
+    defer db.close()
+    try { db.script("BEGIN EXCLUSIVE")?; false } catch { t3.sqlite.SqlError { code, .. } => code == 5 }
+}
+
+/// Whether a server has this home, or the background service is about to start one.
+priv fn owned(base: str) -> bool needs { t3.sqlite.Lib, std.sys.Fs, std.sys.Process, t3.procs.Kernel } {
+    let serving = "$base/runtime/service-serving.lock"
+    if (std.sys.Fs.exists(serving) ?? false) && held(serving) { return true }
+    let state = "$base/userdata"
+    if !(std.sys.Fs.exists(state) ?? false) { return false }
+    if held("$state/server-owner.sqlite") { return true }
+    // A server from before the lock existed leaves a record without an owner.
+    let read: Option<str> = try std.sys.Fs.read_text("$state/server-runtime.json")
+    let v = t3.js(read ?? return false)
+    if v.has("ownerId") || !t3.cli.alive(v.int("pid")) { return false }
+    let since = t3.core.parse_iso(v.str("startedAt"))
+    if since == 0 { return true }
+    if t3.procs.one(v.int("pid").to_i32()) is .Some(p) { p.started <= since + 1000 } else { true }
+}
+
+/// Runs a hidden command; `None` when this is not one of them.
+pub fn run(a: t3.cli_parse.Args) -> Option<u8> needs { t3.cli.Hands, t3.sqlite.Lib, t3.procs.Kernel } {
+    .Some(match a.command {
+        "__ssh-helper pick-port" => if pick(a.arg("port-file"), whole(a.arg("default-port")), whole(a.arg("scan-window"))) is .Some(p) { t3.cli.put("$p"); 0 } else { 1 }
+        "__ssh-helper wait-ready" => wait(a)
+        "__ssh-helper runtime-port" => if live(a.arg("runtime-file")) is .Some(l) { t3.cli.put(l); 0 } else { 1 }
+        "__ssh-helper update-remaining" => {
+            let read: Option<str> = try std.sys.Fs.read_text(a.arg("marker-file"))
+            t3.cli.put(remaining(read ?? "", t3.core.now_ms()))
+            0
+        }
+        "__ssh-helper home-owned" => exit(owned(a.arg("base-dir")))
+        "__ssh-helper owner-elsewhere" => if t3.cli_owner.elsewhere(a.arg("base-dir")) is .Some(host) { t3.cli.put(host); 0 } else { 1 }
+        "__ssh-helper keep-server" => {
+            let read: Option<str> = try std.sys.Fs.read_text(a.arg("runtime-file"))
+            let v = t3.js(read ?? "")
+            exit(v.has("pid") && v.int("pid") == whole(a.arg("pid")) && t3.semver.parse(v.str("serverVersion")) is .Some(_) && t3.semver.compare(v.str("serverVersion"), t3.core.VERSION) >= 0)
+        }
+        "__service-preflight" => { t3.cli.say(preflight(a.get("database-path") ?? "", whole(a.get("launcher-protocol") ?? "")).json()); 0 }
+        _ => return .None
+    })
+}
+
+priv fn blocked(why: str) -> t3.V {
+    let v = t3.js("{\"status\":\"blocked\"}")
+    v.sets("version", t3.core.VERSION); v.sets("reason", why)
+    v
+}
+
+/// The migrations a database went through, as (number, name). `None` when it cannot be read.
+priv fn history(path: str) -> Option<Vec<(i64, str)>> needs { t3.sqlite.Lib } {
+    let db = t3.sqlite.Db.open(path, true) catch { t3.sqlite.SqlError { .. } => return .None }
+    defer db.close()
+    let out: Vec<(i64, str)> = []
+    try {
+        if t3.store.int(db, "select count(*) from sqlite_master where type = 'table' and name = 'effect_sql_migrations'", [])? == 0 { return .Some(out) }
+        let rows = t3.js(t3.store.text(db, "select json_group_array(json_array(migration_id, name)) from (select * from effect_sql_migrations order by migration_id)", [])? ?? "[]")
+        for i in 0..rows.len() { out.push((rows.item(i).item(0).raw.as_i64() ?? 0, rows.item(i).item(1).raw.as_str() ?? "")) }
+        .Some(out)
+    } catch { t3.sqlite.SqlError { .. } => .None }
+}
+
+/// The migrations this build knows, read from its own schema.
+pub fn known() -> Vec<(i64, str)> {
+    let out: Vec<(i64, str)> = []
+    for l in std.text.split(t3.schema.SQL, "\n") {
+        if !l.starts_with("INSERT INTO effect_sql_migrations") { continue }
+        let rest = l[(l.find("VALUES (") ?? continue) + 8..l.len].clone()
+        let id: Option<i64> = try std.text.parse_i64(std.text.split(rest, ",")[0])
+        let parts = std.text.split(rest, "'")
+        out.push((id ?? continue, parts[parts.len() - 2].clone()))
+    }
+    out
+}
+
+/// Why nothing of this build may write to a database with this history, "" when it may: a newer build made it, or another one.
+fn strange(written: Vec<(i64, str)>, own: Vec<(i64, str)>) -> str {
+    let have = renumbered(written) ?? return "Cannot upgrade V2 preview with unexpected later migrations. Start the build that wrote this database."
+    let i = have.len()
+    while i > 0 {
+        i -= 1
+        let (id, name) = have[i].clone()
+        if id >= FIRST { let mine = false; for (n, _) in own { if n == id { mine = true } }; if !mine { return "This T3 Code build does not support database migration ${id}_$name. Its latest migration is ${t3.schema.LEVEL}. Start the build that wrote the database or update to a release that includes this migration." } }
+    }
+    let latest: i64 = if have.len() == 0 { 0 } else { let (id, _) = have[have.len() - 1].clone(); id }
+    for (id, name) in own {
+        if id < FIRST || id > latest { continue }
+        let was = "nothing"
+        for (n, x) in have { if n == id { was = x.clone() } }
+        if was != name { return "This database's migration history would skip ${id}_$name (recorded: $was). Start the build that wrote it, or report this migration history so an upgrade path can be added." }
+    }
+    ""
+}
+
+/// The history as `t3.store_upgrade` leaves it when a preview of version 0.1 wrote it, `None` when nothing is known of such a one.
+priv fn renumbered(have: Vec<(i64, str)>) -> Option<Vec<(i64, str)>> {
+    let was: i64 = 0
+    for (id, name) in have { if (id == 53 || id == 54) && name == "OrchestrationV2" { was = id; break } }
+    if was == 0 { return .Some(have.clone()) }
+    let out: Vec<(i64, str)> = []
+    for (id, name) in have { if id < 53 { out.push((id, name.clone())) } }
+    out.push((53, "PullRequestFilesViewed")); out.push((54, "ProjectionThreadsAutoSettleDisabledAt")); out.push((55, "OrchestrationV2"))
+    for (id, name) in have {
+        if id < 53 || id == was { continue }
+        if was == 54 && id == 53 && name == "PullRequestFilesViewed" { continue }
+        if was != 54 || id != 55 || name != "RemoveRedundantProjectionIndexes" { return .None }
+        out.push((56, name.clone()))
+    }
+    .Some(out)
+}
+
+/// The same for the database at `path`; one that cannot be read is for its caller to refuse.
+pub fn foreign(path: str) -> str needs { t3.sqlite.Lib } { if history(path) is .Some(have) { strange(have, known()) } else { "" } }
+
+/// Why this build cannot open the database at `path`, "" when it can or none is there yet.
+pub fn unusable(path: str) -> str needs { t3.sqlite.Lib, std.sys.Fs } {
+    let gone = missing(path)
+    if gone.len > 0 { return gone }
+    // The first generation of T3 Code kept everything in another file, which `t3.store_upgrade` takes over.
+    foreign(if std.sys.Fs.exists(path) ?? false { path } else { t3.store_upgrade.first(path) })
+}
+
+/// Why a database that is not at `path` cannot simply be made there, "" when it can.
+priv fn missing(path: str) -> str needs { std.sys.Fs } {
+    // ponytail: a link to a link that leads nowhere is not noticed.
+    if (try std.sys.Fs.read_link(path)) is .Ok(to) { return if std.sys.Fs.exists(std.path.join(std.path.parent(path) ?? ".", to)) ?? false { "" } else { "The database link at $path points to a missing file. Quit T3 Code and preserve the -wal and -shm files beside the target. Restore the matching database or repair the link before restarting." } }
+    if std.sys.Fs.exists(path) ?? false { return "" }
+    let wal: Option<std.sys.Stat> = try std.sys.Fs.stat("$path-wal")
+    if wal is .Some(w) && w.len > 0 { return "The database at $path is missing. Its write-ahead log may contain committed changes. Quit T3 Code and preserve the -wal and -shm files. Restore the matching database file or a complete backup before restarting." }
+    ""
+}
+
+/// The first migration of the current kind of database.
+priv const FIRST: i64 = 55
+
+/// What this version says about taking over a database from the version that runs now.
+priv fn preflight(path: str, protocol: i64) -> t3.V needs { t3.sqlite.Lib, std.sys.Fs } {
+    let v = t3.core.VERSION
+    if protocol != 3 && protocol != 4 {
+        return blocked("The installed service launcher speaks protocol $protocol, but t3@$v requires protocol 4. On the server machine, install this exact CLI: `curl -fsSL https://t3.codes/install.sh | T3CODE_VERSION=$v sh`. Check that `t3 --version` prints $v and that `which -a t3` lists no older t3 (such as an npm or nvm install) first, then run `~/.local/bin/t3 service install` (the installer's default path). Updating the desktop app does not update this CLI, and `t3 service update` only repairs the service with whichever CLI runs it.")
+    }
+    let file = path.clone()
+    if !(std.sys.Fs.exists(path) ?? false) {
+        let gone = missing(path)
+        if gone.len > 0 { return blocked(gone) }
+        file = if (std.path.file_name(path) ?? "") == "statev2.sqlite" { t3.store_upgrade.first(path) } else { "" }
+        if file.len > 0 && !(std.sys.Fs.exists(file) ?? false) { file = "" }
+    }
+    let why = if file.len == 0 { "" } else { strange(history(file) ?? return blocked("Could not read this database to confirm t3@$v supports it."), known()) }
+    if why.len > 0 { return blocked(why) }
+    let out = t3.js("{\"status\":\"ready\"}")
+    out.sets("version", v); out.seti("launcherProtocol", protocol)
+    out
+}
+
+test "a database is taken only with the history this build knows" {
+    let own = known()
+    assert own.len() > 100
+    let (last, _) = own[own.len() - 1].clone()
+    assert last == t3.schema.LEVEL
+    assert strange(own, own) == ""
+    assert strange([], own) == ""
+    let newer = own.clone(); newer.push((900, "Later"))
+    assert strange(newer, own).starts_with("This T3 Code build does not support database migration 900_Later.")
+    let old = own.clone(); let _ = old.remove(old.len() - 1)?
+    assert strange(old, own) == ""
+    while old.len() > 60 { let _ = old.remove(old.len() - 1)? }
+    assert strange(old, own) == ""
+    while old.len() > 52 { let _ = old.remove(old.len() - 1)? }
+    // A preview of version 0.1 had other numbers.
+    let early = old.clone(); early.push((53, "OrchestrationV2"))
+    assert strange(early, own) == ""
+    early.push((54, "Else"))
+    assert strange(early, own).starts_with("Cannot upgrade V2 preview")
+    old.push((53, "PullRequestFilesViewed")); old.push((54, "OrchestrationV2")); old.push((55, "RemoveRedundantProjectionIndexes"))
+    assert strange(old, own) == ""
+    let other = own.clone(); other[60] = (61, "Else")
+    assert strange(other, own).contains("(recorded: Else)")
+}
+
+test "the wait for an update ends with its marker" {
+    assert remaining("{\"startedAt\":5,\"expiresAt\":105}", 50) == "55"
+    assert remaining("{\"startedAt\":5,\"expiresAt\":900000}", 50) == "60000"
+    assert remaining("{\"startedAt\":60,\"expiresAt\":105}", 50) == ""
+    assert remaining("nope", 50) == ""
+}

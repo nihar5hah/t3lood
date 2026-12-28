@@ -1,0 +1,525 @@
+/// Shows open threads what happens in them: groups rapid updates, sends streaming text as what was
+/// added, and leaves out bodies the client already has. One job serves every open thread.
+namespace t3.live
+
+const BOX: str = "threads.live"
+/// Rapid updates of one record wait this long for the next one.
+const WINDOW: i64 = 50
+const MOST: u64 = 512
+/// Records remembered per client and kind.
+const HELD: u64 = 32
+
+/// One event as clients get it.
+pub struct Event {
+    seq: i64,
+    kind: str,
+    thread: str,
+    at: str,
+    /// The event's fields around its payload, as JSON without braces.
+    head: str,
+    payload: str,
+    /// Updates with the same key replace each other; "" stands alone.
+    key: str = "",
+    /// The payload's fields, for records whose text streams.
+    fields: Vec<t3.doc.Field> = [],
+}
+
+/// A record whose text is streaming, as the client holds it.
+struct Held {
+    id: str,
+    fields: Vec<t3.doc.Field>,
+    text: str,
+}
+
+/// What a client reads, and what it has.
+pub struct Viewer {
+    slot: u64,
+    rid: str,
+    thread: str,
+    deltas: bool,
+    short: bool,
+    dedupe: bool,
+    /// Everything up to here has been sent; nothing goes out before the first answer has.
+    after: i64 = 0,
+    ready: bool = false,
+    early: Vec<Event> = [],
+    messages: Vec<Held> = [],
+    items: Vec<Held> = [],
+    plans: Vec<Held> = [],
+    known: t3.item.Known,
+    /// The ids in `known`, oldest first.
+    texts: Vec<str> = [],
+    files: Vec<str> = [],
+    agents: Vec<str> = [],
+}
+
+pub fn event(seq: i64, kind: str, thread: str, at: str, head: str, raw: str) -> Event {
+    let e = Event { seq, kind: kind.clone(), thread: thread.clone(), at: at.clone(), head: head.clone(), payload: t3.item.payload(kind, raw) }
+    let streams = kind == "message.updated" || kind == "plan.updated"
+    if kind == "turn-item.updated" { streams = texted(t3.doc.text(raw, "type")) }
+    if streams { e.fields = t3.doc.fields(e.payload) }
+    e.key = key(e)
+    e
+}
+
+fn texted(kind: str) -> bool { kind == "assistant_message" || kind == "reasoning" || kind == "proposed_plan" }
+
+fn key(e: Event) -> str {
+    let id = t3.doc.raw(e.payload, "id")
+    if e.kind == "message.updated" {
+        return if t3.doc.get(e.fields, "role") == "\"assistant\"" && t3.doc.get(e.fields, "streaming") == "true" { "m$id" } else { "" }
+    }
+    if e.kind != "turn-item.updated" || t3.doc.text(e.payload, "status") != "running" { return "" }
+    match t3.doc.text(e.payload, "type") {
+        "assistant_message" | "reasoning" => if t3.doc.get(e.fields, "streaming") == "true" { "i$id" } else { "" }
+        "command_execution" | "file_change" | "file_search" | "web_search" | "dynamic_tool" => "i$id"
+        _ => ""
+    }
+}
+
+/// Drops updates that a later one replaces. A switch to another record of the same kind keeps both.
+pub fn coalesce(all: Vec<Event>) -> Vec<Event> {
+    let latest: std.Map<str, u64> = std.Map.new()
+    let gone: std.Set<u64> = std.Set.new()
+    let message = ""
+    let item = ""
+    for i in 0..all.len() {
+        let k = all[i].key.clone()
+        if k == "" { latest = std.Map.new(); message = ""; item = ""; continue }
+        let before = if k.starts_with("m") { message.clone() } else { item.clone() }
+        if before != "" && before != k { latest = std.Map.new() }
+        if k.starts_with("m") { message = k.clone() } else { item = k.clone() }
+        if latest.lookup(k) is .Some(n) { let _ = gone.insert(n) }
+        latest.insert(k, i)
+    }
+    let out: Vec<Event> = []
+    for i in 0..all.len() { if !gone.contains(i) { out.push(all[i].clone()) } }
+    out
+}
+
+// ---- Text as it grows
+
+fn hold(mut v: Vec<Held>, h: Held) {
+    drop(mut v, h.id)
+    v.push(h.clone())
+    if v.len() > HELD { let _ = try v.remove(0) }
+}
+
+fn drop(mut v: Vec<Held>, id: str) { for i in 0..v.len() { if v[i].id == id { let _ = try v.remove(i); return } } }
+
+fn held(v: Vec<Held>, id: str) -> Option<Held> {
+    for h in v { if h.id == id { return .Some(h.clone()) } }
+    .None
+}
+
+fn make(fields: Vec<t3.doc.Field>) -> Held {
+    Held { id: t3.doc.unquote(t3.doc.get(fields, "id")), fields: fields.clone(), text: t3.doc.unquote(t3.doc.get(fields, if t3.doc.has(fields, "markdown") { "markdown" } else { "text" })) }
+}
+
+fn is(v: Vec<t3.doc.Field>, key: str, want: str) -> bool { t3.doc.get(v, key) == want }
+
+fn note_message(mut w: Viewer, h: Held) { if is(h.fields, "streaming", "true") { hold(mut w.messages, h) } else { drop(mut w.messages, h.id) } }
+
+fn note_item(mut w: Viewer, h: Held) {
+    if texted(t3.doc.unquote(t3.doc.get(h.fields, "type"))) && is(h.fields, "streaming", "true") && is(h.fields, "status", "\"running\"") && !is(h.fields, "textOmitted", "true") { hold(mut w.items, h) } else { drop(mut w.items, h.id) }
+}
+
+fn open_plan(v: Vec<t3.doc.Field>) -> bool { is(v, "kind", "\"proposed_plan\"") && (is(v, "status", "\"draft\"") || is(v, "status", "\"active\"")) }
+
+fn note_plan(mut w: Viewer, h: Held) { if open_plan(h.fields) { hold(mut w.plans, h) } else { drop(mut w.plans, h.id) } }
+
+/// Whether two records differ only in the fields named in `free`, a list with a space around each.
+fn same_but(a: Vec<t3.doc.Field>, b: Vec<t3.doc.Field>, free: str) -> bool {
+    if a.len() != b.len() { return false }
+    for f in a { if !free.contains(" ${f.key} ") && (!t3.doc.has(b, f.key) || t3.doc.get(b, f.key) != f.raw) { return false } }
+    true
+}
+
+/// Text added at the end of a record the client holds.
+struct Added {
+    offset: u64,
+    chunk: str,
+    done: bool,
+}
+
+fn grown(before: Held, now: Held, free: str, done: bool) -> Option<Added> {
+    if !now.text.starts_with(before.text) || !same_but(before.fields, now.fields, free) { return .None }
+    .Some(Added { offset: t3.tool.units(before.text), chunk: now.text[t3.cut.at(now.text, before.text.len)..now.text.len].clone(), done })
+}
+
+fn grown_message(w: Viewer, now: Held) -> Option<Added> {
+    grown(held(w.messages, now.id) ?? return .None, now, " text updatedAt streaming ", !is(now.fields, "streaming", "true"))
+}
+
+fn grown_item(w: Viewer, now: Held) -> Option<Added> {
+    let before = held(w.items, now.id) ?? return .None
+    if is(now.fields, "textOmitted", "true") { return .None }
+    let on = is(now.fields, "streaming", "true")
+    let ended = t3.doc.get(now.fields, "completedAt")
+    if on && (!is(now.fields, "status", "\"running\"") || ended != t3.doc.get(before.fields, "completedAt")) { return .None }
+    if !on && (!is(now.fields, "status", "\"completed\"") || !ended.starts_with("\"") || !is(now.fields, "updatedAt", ended)) { return .None }
+    grown(before, now, " text markdown updatedAt streaming status completedAt ", !on)
+}
+
+/// The start of a `text-delta`, up to its time.
+fn delta(mut b: std.bytes.Bytes, seq: i64, target: str, id: str, mirror: str, a: Added, at: str) {
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "kind", "text-delta")
+    t3.json.kint(mut b, "sequence", seq)
+    t3.json.kstr(mut b, "target", target)
+    t3.json.kstr(mut b, "id", id)
+    if mirror != "" { t3.json.kstr(mut b, "mirrorItemId", mirror) }
+    t3.json.kint(mut b, "offset", a.offset.to_i64())
+    t3.json.kstr(mut b, "chunk", a.chunk)
+    t3.json.kstr(mut b, "occurredAt", at)
+}
+
+fn time(mut b: std.bytes.Bytes, key: str, value: str, unless: str) { if value != unless { t3.json.kraw(mut b, key, std.bytes.of_str(value)) } }
+
+fn end(mut b: std.bytes.Bytes, a: Added) {
+    if a.done { t3.json.kbool(mut b, "done", true) }
+    t3.json.end_obj(mut b)
+}
+
+/// The change to an item that repeats, in the next event, what `e` added to the message or plan `link` names.
+fn mirror(w: Viewer, all: Vec<Event>, i: u64, kind: str, link: str, a: Added) -> Option<Held> {
+    if i + 1 >= all.len() { return .None }
+    let n: view Event = all[i + 1]
+    if n.kind != "turn-item.updated" || !is(n.fields, "type", kind) || t3.doc.get(n.fields, link) != t3.doc.get(all[i].fields, "id") { return .None }
+    let h = make(n.fields)
+    let m = grown_item(w, h) ?? return .None
+    if m.offset == a.offset && m.chunk == a.chunk && m.done == a.done { .Some(h) } else { .None }
+}
+
+/// Writes `all[i]` as added text where it is that; returns how many events that took, 0 for none.
+fn grow(mut w: Viewer, all: Vec<Event>, i: u64, mut b: std.bytes.Bytes) -> u64 {
+    let e: view Event = all[i]
+    if e.kind == "thread.deleted" { w.messages.clear(); w.items.clear(); w.plans.clear() }
+    if e.fields.len() == 0 {
+        if e.kind == "turn-item.updated" { drop(mut w.items, t3.doc.text(e.payload, "id")) }
+        return 0
+    }
+    let now = make(e.fields)
+    let at = "\"${e.at}\""
+    let changed = t3.doc.get(e.fields, "updatedAt")
+    match e.kind {
+        "message.updated" => {
+            let found = grown_message(w, now)
+            note_message(mut w, now)
+            let a = found ?? return 0
+            if mirror(w, all, i, "\"assistant_message\"", "messageId", a) is .Some(m) {
+                let n: view Event = all[i + 1]
+                note_item(mut w, m)
+                delta(mut b, n.seq, "message", now.id, m.id, a, n.at)
+                time(mut b, "updatedAt", changed, "\"${n.at}\"")
+                time(mut b, "mirrorUpdatedAt", t3.doc.get(n.fields, "updatedAt"), changed)
+                end(mut b, a)
+                return 2
+            }
+            delta(mut b, e.seq, "message", now.id, "", a, e.at)
+            time(mut b, "updatedAt", changed, at)
+            end(mut b, a)
+        }
+        "plan.updated" => {
+            let found: Option<Added> = if held(w.plans, now.id) is .Some(old) { if open_plan(now.fields) { grown(old, now, " markdown ", false) } else { .None } } else { .None }
+            note_plan(mut w, now)
+            let a = found ?? return 0
+            if mirror(w, all, i, "\"proposed_plan\"", "planId", a) is .Some(m) {
+                let n: view Event = all[i + 1]
+                note_item(mut w, m)
+                delta(mut b, n.seq, "plan", now.id, m.id, a, n.at)
+                time(mut b, "mirrorUpdatedAt", t3.doc.get(n.fields, "updatedAt"), "\"${n.at}\"")
+                end(mut b, a)
+                return 2
+            }
+            delta(mut b, e.seq, "plan", now.id, "", a, e.at)
+            end(mut b, a)
+        }
+        _ => {
+            let found = grown_item(w, now)
+            note_item(mut w, now)
+            let a = found ?? return 0
+            delta(mut b, e.seq, "turn-item", now.id, "", a, e.at)
+            time(mut b, "updatedAt", changed, at)
+            end(mut b, a)
+        }
+    }
+    1
+}
+
+// ---- Bodies the client has
+
+/// Moves `id` to the end of `order`; returns the one that no longer fits.
+fn latest(mut order: Vec<str>, id: str) -> str {
+    for i in 0..order.len() { if order[i] == id { let _ = try order.remove(i); break } }
+    order.push(id.clone())
+    if order.len() <= HELD { return "" }
+    let old = order[0].clone()
+    let _ = try order.remove(0)
+    old
+}
+
+fn has_text(mut w: Viewer, id: str, raw: str) {
+    w.known.messages.insert(id.clone(), raw.clone())
+    let old = latest(mut w.texts, id)
+    if old != "" { let _ = w.known.messages.remove(old) }
+}
+
+fn has_files(mut w: Viewer, id: str, raw: str) {
+    w.known.files.insert(id.clone(), raw.clone())
+    let old = latest(mut w.files, id)
+    if old != "" { let _ = w.known.files.remove(old) }
+}
+
+fn has_agent(mut w: Viewer, id: str, raw: str) {
+    w.known.agents.insert(id.clone(), (t3.doc.raw(raw, "prompt"), t3.doc.raw(raw, "result")))
+    let old = latest(mut w.agents, id)
+    if old != "" { let _ = w.known.agents.remove(old) }
+}
+
+/// The payload as this client gets it.
+fn trimmed(mut w: Viewer, e: Event) -> str {
+    let p = e.payload.clone()
+    if w.short {
+        if e.kind == "turn-item.updated" { p = t3.item.shorten(p) }
+        if e.kind == "subagent.updated" { p = t3.item.subagent(p) }
+    }
+    if !w.dedupe { return p }
+    match e.kind {
+        "message.updated" => has_text(mut w, t3.doc.text(p, "id"), t3.doc.raw(p, "text"))
+        "checkpoint.captured" => has_files(mut w, t3.doc.text(p, "id"), t3.doc.raw(p, "files"))
+        "subagent.updated" => {
+            let id = t3.doc.text(p, "id")
+            let out = t3.item.dedupe_agent(p, id, w.known)
+            has_agent(mut w, id, p)
+            return out
+        }
+        "turn-item.updated" => return t3.item.dedupe(p, w.known)
+        _ => {}
+    }
+    p
+}
+
+/// Appends to `b` what the client needs to see of `all`.
+pub fn deliver(mut w: Viewer, all: Vec<Event>, mut b: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < all.len() {
+        let e: view Event = all[i]
+        if e.seq <= w.after { i += 1; continue }
+        if w.deltas {
+            let used = grow(mut w, all, i, mut b)
+            if used > 0 {
+                if w.dedupe && e.kind == "message.updated" && w.known.messages.contains(t3.doc.unquote(t3.doc.get(e.fields, "id"))) { has_text(mut w, t3.doc.unquote(t3.doc.get(e.fields, "id")), t3.doc.get(e.fields, "text")) }
+                i += used
+                w.after = all[i - 1].seq
+                continue
+            }
+        }
+        let p = trimmed(mut w, e)
+        t3.json.obj(mut b)
+        t3.json.kstr(mut b, "kind", "event")
+        t3.json.kint(mut b, "sequence", e.seq)
+        t3.json.key(mut b, "event")
+        b.push_str("{")
+        b.push_str(e.head)
+        b.push_str(",\"payload\":")
+        b.push_str(p)
+        b.push_str("}}")
+        w.after = e.seq
+        i += 1
+    }
+}
+
+/// Remembers what a snapshot gave the client.
+pub fn seed(mut w: Viewer, m: t3.snapshot.Made) {
+    if w.deltas {
+        for x in m.messages { if t3.doc.raw(x, "streaming") == "true" { note_message(mut w, make(t3.doc.fields(x))) } }
+        for x in m.plans { note_plan(mut w, make(t3.doc.fields(x))) }
+        for x in m.items {
+            if !texted(t3.doc.text(x, "type")) || t3.doc.raw(x, "streaming") != "true" { continue }
+            let f = t3.doc.fields(x)
+            if is(f, "textOmitted", "true") {
+                for y in m.messages { if t3.doc.raw(y, "id") == t3.doc.get(f, "messageId") { t3.doc.set(mut f, "text", t3.doc.raw(y, "text")); t3.doc.drop(mut f, "textOmitted"); break } }
+            }
+            note_item(mut w, make(f))
+        }
+    }
+    if w.dedupe {
+        for x in last(m.messages) { has_text(mut w, t3.doc.text(x, "id"), t3.doc.raw(x, "text")) }
+        for x in last(m.checkpoints) { has_files(mut w, t3.doc.text(x, "id"), t3.doc.raw(x, "files")) }
+        for x in last(m.subagents) { has_agent(mut w, t3.doc.text(x, "id"), x) }
+    }
+}
+
+fn last(v: Vec<str>) -> Vec<str> { if v.len() > HELD { v.slice(v.len() - HELD, v.len()) } else { v.clone() } }
+
+// ---- The job
+
+fn line(mut b: std.bytes.Bytes, s: str) { b.push_str("\n"); b.push_str(s) }
+
+fn records(v: Vec<Held>) -> str { t3.item.list(v.map(|h| t3.doc.encode(h.fields))) }
+
+/// Announces a client whose first answer is being made; what happens meanwhile waits for it.
+pub fn expect(w: Viewer) -> bool needs { t3.World } {
+    let b = std.bytes.of_str("w\n${w.slot}\n${w.rid}\n${std.json.encode(w.thread)}\n${if w.deltas { "d" } else { "" }}${if w.short { "s" } else { "" }}${if w.dedupe { "b" } else { "" }}")
+    t3.jobs.Jobs.post(BOX, b)
+}
+
+/// Hands over a client whose first answer is on its way.
+pub fn follow(w: Viewer) needs { t3.World } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("o\n${w.slot}\n${w.rid}\n${w.after}")
+    line(mut b, records(w.messages))
+    line(mut b, records(w.items))
+    line(mut b, records(w.plans))
+    let texts: Vec<str> = []
+    for i in w.texts { texts.push("{\"id\":${std.json.encode(i)},\"text\":${w.known.messages.lookup(i) ?? "\"\""}}") }
+    let files: Vec<str> = []
+    for i in w.files { files.push("{\"id\":${std.json.encode(i)},\"files\":${w.known.files.lookup(i) ?? "[]"}}") }
+    let agents: Vec<str> = []
+    for i in w.agents { let a = w.known.agents.lookup(i) ?? ("\"\"", "null"); agents.push("{\"id\":${std.json.encode(i)},\"prompt\":${a.0},\"result\":${a.1}}") }
+    line(mut b, t3.item.list(texts))
+    line(mut b, t3.item.list(files))
+    line(mut b, t3.item.list(agents))
+    let _ = t3.jobs.Jobs.post(BOX, b.view_of())
+}
+
+/// The event's fields around its payload.
+pub fn head(id: str, thread: str, run: str, node: str, driver: str, instance: str, raw: str, at: str, kind: str) -> str {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "id", id)
+    t3.json.kstr(mut b, "threadId", thread)
+    if run != "" { t3.json.kstr(mut b, "runId", run) }
+    if node != "" { t3.json.kstr(mut b, "nodeId", node) }
+    if driver != "" { t3.json.kstr(mut b, "driver", driver) }
+    if instance != "" { t3.json.kstr(mut b, "providerInstanceId", instance) }
+    if raw != "" { t3.json.kstr(mut b, "rawEventId", raw) }
+    t3.json.kstr(mut b, "occurredAt", at)
+    t3.json.kstr(mut b, "type", kind)
+    let s = std.bytes.Bytes.into_str_lossy(move b)
+    s[t3.cut.at(s, 1)..s.len].clone()
+}
+
+/// Posts an event to the threads' viewers; nothing when nobody has the thread open.
+pub fn publish(s: t3.events.Stored) needs { t3.events.Writing } {
+    if t3.hub.Hub.subs("thread:${s.event.thread}").len() == 0 { return }
+    let e = s.event.clone()
+    let b = std.bytes.Bytes.new()
+    b.push_str("e\n${s.seq}\n${e.kind}\n${std.json.encode(e.thread)}\n${e.at}\n")
+    b.push_str(head(e.id, e.thread, e.run ?? "", e.node ?? "", e.driver ?? "", e.instance ?? "", e.raw ?? "", e.at, e.kind))
+    line(mut b, s.payload)
+    let _ = t3.jobs.Jobs.post(BOX, b.view_of())
+}
+
+/// The message's first `n` lines, then the rest.
+fn parts(m: str, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while out.len() < n {
+        let at = m.find_from("\n", from) ?? break
+        out.push(m[t3.cut.from(m, from, at)..t3.cut.at(m, at)].clone())
+        from = at + 1
+    }
+    out.push(m[t3.cut.at(m, from)..m.len].clone())
+    out
+}
+
+/// A thread's events that have not gone out.
+struct Queue {
+    thread: str,
+    since: i64,
+    all: Vec<Event>,
+}
+
+fn due(q: Queue, now: i64) -> bool { q.all.len() >= MOST || now - q.since >= WINDOW || q.all[q.all.len() - 1].key == "" }
+
+fn send(mut w: Viewer, all: Vec<Event>) needs { t3.World } {
+    let b = std.bytes.Bytes.new()
+    deliver(mut w, all, mut b)
+    if b.len() > 0 { t3.hub.Hub.push(w.slot, w.rid, b.view_of()) }
+}
+
+pub fn run() needs { t3.World } {
+    if !t3.jobs.Jobs.open(BOX) { return }
+    defer t3.jobs.Jobs.close(BOX)
+    let viewers: Vec<Viewer> = []
+    let queues: Vec<Queue> = []
+    while !t3.jobs.Jobs.stopped() {
+        // ponytail: wakes every 5 ms while updates wait for their window; a mailbox that waits with a time limit would not.
+        let next: Option<std.bytes.Bytes> = if queues.len() == 0 { .Some(t3.jobs.Jobs.take(BOX)) } else { t3.jobs.Jobs.try_take(BOX) }
+        if move next is .Some(m) {
+            if m.len() == 0 { return }
+            take(mut viewers, mut queues, std.bytes.Bytes.into_str_lossy(move m))
+            // Records that change together are posted together: read all that waits before sending.
+            if queues.len() == 0 || queues[queues.len() - 1].all.len() < MOST { continue }
+        } else if !late(queues) {
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
+        flush(mut viewers, mut queues)
+    }
+}
+
+fn late(v: Vec<Queue>) -> bool needs { std.sys.Clock } {
+    let now = t3.core.now_ms()
+    for q in v { if due(q, now) { return true } }
+    false
+}
+
+fn flush(mut viewers: Vec<Viewer>, mut queues: Vec<Queue>) needs { t3.World } {
+    let now = t3.core.now_ms()
+    let rest: Vec<Queue> = []
+    for q in queues {
+        if !due(q, now) { rest.push(q.clone()); continue }
+        let all = coalesce(q.all)
+        for i in 0..viewers.len() {
+            if viewers[i].thread != q.thread { continue }
+            if viewers[i].ready { send(mut viewers[i], all) } else { for e in q.all { viewers[i].early.push(e.clone()) } }
+        }
+    }
+    queues = rest
+}
+
+fn take(mut viewers: Vec<Viewer>, mut queues: Vec<Queue>, m: str) needs { t3.World } {
+    if m.starts_with("e") {
+        let p = parts(m, 6)
+        let thread = t3.doc.unquote(p[3])
+        let shown = false
+        for w in viewers { if w.thread == thread { shown = true } }
+        if !shown { return }
+        let e = event(std.text.parse_i64(p[1]) ?? 0, p[2], thread, p[4], p[5], p[6])
+        for i in 0..queues.len() { if queues[i].thread == thread { queues[i].all.push(e.clone()); return } }
+        queues.push(Queue { thread, since: t3.core.now_ms(), all: [e] })
+        return
+    }
+    let p = parts(m, if m.starts_with("w") { 4 } else { 9 })
+    let slot: u64 = std.text.parse_u64(p[1]) ?? 0
+    if m.starts_with("w") {
+        // The place to forget clients that left: before one could take a former one's slot and id.
+        let open = t3.hub.Hub.subs("thread:")
+        let still: Vec<Viewer> = []
+        for w in viewers {
+            if w.slot == slot && w.rid == p[2] { continue }
+            for o in open { if o.slot == w.slot && o.rid == w.rid { still.push(w.clone()); break } }
+        }
+        still.push(Viewer { slot, rid: p[2].clone(), thread: t3.doc.unquote(p[3]), deltas: p[4].contains("d"), short: p[4].contains("s"), dedupe: p[4].contains("b"), known: t3.item.known() })
+        viewers = still
+        return
+    }
+    for i in 0..viewers.len() {
+        if viewers[i].slot != slot || viewers[i].rid != p[2] { continue }
+        viewers[i].after = std.text.parse_i64(p[3]) ?? 0
+        for x in t3.doc.items(p[4]) { hold(mut viewers[i].messages, make(t3.doc.fields(x))) }
+        for x in t3.doc.items(p[5]) { hold(mut viewers[i].items, make(t3.doc.fields(x))) }
+        for x in t3.doc.items(p[6]) { hold(mut viewers[i].plans, make(t3.doc.fields(x))) }
+        for x in t3.doc.items(p[7]) { has_text(mut viewers[i], t3.doc.text(x, "id"), t3.doc.raw(x, "text")) }
+        for x in t3.doc.items(p[8]) { has_files(mut viewers[i], t3.doc.text(x, "id"), t3.doc.raw(x, "files")) }
+        for x in t3.doc.items(p[9]) { has_agent(mut viewers[i], t3.doc.text(x, "id"), x) }
+        viewers[i].ready = true
+        let early = coalesce(viewers[i].early)
+        viewers[i].early = []
+        send(mut viewers[i], early)
+        return
+    }
+}

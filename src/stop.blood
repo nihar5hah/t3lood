@@ -1,0 +1,443 @@
+/// Stopping: interrupting a run, stopping a whole thread, and settling what a dead agent left open.
+namespace t3.stop
+
+const BY_USER: str = "Stopped by user"
+
+/// The request of a Stop, as the timeline shows it.
+priv fn request(run: t3.V, node: str, turn: str, ordinal: i64, why: str, now: str) -> t3.V {
+    t3.js("""
+        {"id":${t3.q(t3.ids.signal_item(run.str("id"), "interrupt-request"))},"threadId":${t3.q(run.str("threadId"))},"runId":${t3.q(run.str("id"))},"nodeId":${t3.q(node)},"providerThreadId":${t3.qn(run.str("providerThreadId"))},"providerTurnId":${t3.qn(turn)},"nativeItemRef":null,"parentItemId":null,"ordinal":$ordinal,"status":"completed","title":"Interrupt requested","startedAt":${t3.q(now)},"completedAt":${t3.q(now)},"updatedAt":${t3.q(now)},"type":"run_interrupt_request","message":${t3.q(if why.len > 0 { why } else { BY_USER })}}
+        """)
+}
+/// The end of an interrupted run, below its request.
+pub fn result(run: t3.V, node: str, home: str, turn: str, ordinal: i64, why: str, now: str) -> t3.V {
+    t3.js("""
+        {"id":${t3.q(t3.ids.signal_item(run.str("id"), "interrupt-result"))},"threadId":${t3.q(run.str("threadId"))},"runId":${t3.q(run.str("id"))},"nodeId":${t3.q(node)},"providerThreadId":${t3.qn(home)},"providerTurnId":${t3.qn(turn)},"nativeItemRef":null,"parentItemId":${t3.q(t3.ids.signal_item(run.str("id"), "interrupt-request"))},"ordinal":$ordinal,"status":"interrupted","title":"Interrupted","startedAt":${t3.q(now)},"completedAt":${t3.q(now)},"updatedAt":${t3.q(now)},"type":"run_interrupt_result","message":${t3.q(if why.len > 0 { why } else { "Stopped by the provider" })}}
+        """)
+}
+
+/// The reason given with a run's Stop; "" when nobody stopped it.
+pub fn reason(run: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$.type') = 'run_interrupt_request' order by ordinal desc limit 1", [.Text(run.clone())])?.str("message")
+}
+
+priv fn interrupt_effect(mut p: t3.orch.Plan, home: t3.V, turn: str) {
+    let id = "effect:${p.id}:provider-turn.interrupt:$turn"
+    for e in p.effects { if e.id == id { return } }
+    p.effect(t3.js("{\"type\":\"provider-turn.interrupt\",\"providerSessionId\":${t3.q(home.str("providerSessionId"))},\"providerThreadId\":${t3.q(home.str("id"))},\"providerTurnId\":${t3.q(turn)}}"), "", id)
+}
+/// The effect that keeps a run's files as a point to return to.
+pub fn capture(mut p: t3.orch.Plan, run: str, scope: str) {
+    if scope.len == 0 { return }
+    p.effect(t3.js("{\"type\":\"checkpoint.capture\",\"runId\":${t3.q(run)},\"scopeId\":${t3.q(scope)}}"), "", "effect:checkpoint.capture:$run")
+}
+
+/// `run.interrupt`. `c` holds `runId`, `reason`, `holdQueue` and `allowAlreadySettled`.
+pub fn interrupt(mut p: t3.orch.Plan, c: t3.V) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let id = c.str("runId")
+    let hold = c.bool("holdQueue")
+    let t = t3.orch.known(p.thread)?
+    let runs = t3.orch.all("runs", p.thread)?
+    let run = t3.orch.find(runs, id)
+    let root = t3.orch.one("nodes", "node_id", run.str("rootNodeId"))?
+    let home = t3.orch.one("provider_threads", "provider_thread_id", run.str("providerThreadId"))?
+    if run.is_null() || root.is_null() || home.is_null() { fail p.no("Run $id is not interruptible.") }
+    let s = run.str("status")
+    let node = root.str("id")
+    let background = t3.orch.latest_run(runs).str("id") == id && t3.background.tasks(t, runs)?.len() > 0
+    let u = t3.orch.row("select payload_json from orchestration_v2_projection_provider_turns where run_attempt_id = ?1 and (?2 or status = 'running') order by ordinal desc limit 1", [.Text(run.str("activeAttemptId")), .Int(if s == "running" || background { 1 } else { 0 })])?
+    if u.is_null() && background { u = t3.orch.row("select payload_json from orchestration_v2_projection_provider_turns where provider_thread_id = ? order by ordinal desc limit 1", [.Text(home.str("id"))])? }
+    let ask = request(run, node, u.str("id"), t3.orch.next_item(p.thread)?, c.str("reason"), p.now)
+    // Work other provider threads still do for this thread, each stopped at its latest turn.
+    let others: Vec<t3.V> = []
+    if background || hold {
+        for i in move t3.background.items(p.thread)? {
+            let x = t3.orch.one("provider_turns", "provider_turn_id", i.str("providerTurnId"))?
+            let owner = t3.orch.one("provider_threads", "provider_thread_id", x.str("providerThreadId"))?
+            if x.is_null() || owner.str("id") == home.str("id") || !t3.send.alive(owner.str("providerSessionId")) { continue }
+            let seen = false
+            for j in 0..others.len() { if others[j].str("home.id") == owner.str("id") { others[j].set("turn", x.get("id")); seen = true } }
+            if !seen { let o = t3.js("{}"); o.set("home", owner); o.set("turn", x.get("id")); others.push(o) }
+        }
+    }
+    let asked = home.str("providerSessionId")
+    if u.is_null() && (s == "preparing" || s == "starting" || s == "running") {
+        p.run_event("turn-item.updated", ask, run, node)
+        p.run_event("turn-item.updated", result(run, node, home.str("id"), "", ask.int("ordinal") + 1, "Run interrupted before provider start", p.now), run, node)
+        let prep = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and status = 'running' and json_extract(payload_json,'$.type') = 'command_execution' and json_extract(payload_json,'$.input') = 'Preparing workspace'", [.Text(id.clone())])?
+        if !prep.is_null() {
+            prep.sets("status", "interrupted")
+            prep.sets("title", "Workspace preparation interrupted")
+            prep.sets("output", if c.has("reason") { c.str("reason") } else { "Interrupted before provider start" })
+            prep.sets("completedAt", p.now)
+            prep.sets("updatedAt", p.now)
+            p.run_event("turn-item.updated", prep, run, node)
+        }
+        let a = t3.orch.one("run_attempts", "attempt_id", run.str("activeAttemptId"))?
+        if a.is_null() { fail p.no("Run $id has no active attempt to interrupt.") }
+        ended(mut p, "run-attempt.updated", a, run, node, "interrupted")
+        ended(mut p, "node.updated", root, run, node, "interrupted")
+        ended(mut p, "run.updated", run, run, node, "interrupted")
+        rest(mut p, t, runs, c, run)?
+        for o in others { interrupt_effect(mut p, o.get("home"), o.str("turn")) }
+        // A pending restart is dropped here, so the turn it could not stop is stopped now.
+        let old = t3.orch.row("select json_object('id', u.provider_turn_id, 'home', json(h.payload_json)) from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_run_attempts a on a.attempt_id = u.run_attempt_id join orchestration_v2_projection_provider_threads h on h.provider_thread_id = u.provider_thread_id where a.run_id = ? and u.status = 'running' order by u.ordinal desc limit 1", [.Text(id.clone())])?
+        if !old.is_null() && t3.send.alive(old.str("home.providerSessionId")) { interrupt_effect(mut p, old.get("home"), old.str("id")) }
+        capture(mut p, id, root.str("checkpointScopeId"))
+        p.cancel.push(t3.events.Cancel { threads: [p.thread.clone()], kinds: ["provider-turn.start", "provider-turn.restart"], reason: "Run $id was interrupted before its provider turn started." })
+        return
+    }
+    if u.is_null() {
+        if c.bool("allowAlreadySettled") && !background && !t3.orch.active(s) && s != "queued" { return }
+        fail p.no("Run $id is not interruptible.")
+    }
+    p.run_event("turn-item.updated", ask, run, node)
+    rest(mut p, t, runs, c, run)?
+    if !t3.send.alive(asked) {
+        let a = t3.orch.one("run_attempts", "attempt_id", u.str("runAttemptId"))?
+        if !a.is_null() { ended_run(mut p, runs, u, c.str("reason"))? }
+        background_ended(mut p, runs, home.str("id"), run.int("ordinal"))?
+    } else { interrupt_effect(mut p, home, u.str("id")) }
+    for o in others { interrupt_effect(mut p, o.get("home"), o.str("turn")) }
+}
+
+/// Emits `e` with `status`, ended now.
+priv fn ended(mut p: t3.orch.Plan, kind: str, e: t3.V, run: t3.V, node: str, status: str) {
+    let x = e.clone()
+    x.sets("status", status)
+    x.sets("completedAt", p.now)
+    if x.defined("updatedAt") { x.sets("updatedAt", p.now) }
+    p.run_event(kind, x, run, node)
+}
+
+/// What a Stop does besides the run: it holds the queue, or lets results nobody waits for go.
+priv fn rest(mut p: t3.orch.Plan, t: t3.V, runs: Vec<t3.V>, c: t3.V, run: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let m = t3.orch.one("messages", "message_id", run.str("userMessageId"))?
+    let from = m.str("delegatedCompletion.parentRunId")
+    if c.bool("holdQueue") { hold(mut p, t, runs, if from.len > 0 { from } else { run.str("id") })?; t3.cards.dismiss_secrets(mut p, run)?; return }
+    if from.len > 0 && from != run.str("id") { t3.delegate.dispose(mut p, runs, from, "stopped", true, m.get("delegatedCompletion.taskIds"))? }
+    t3.delegate.dispose(mut p, runs, run.str("id"))?
+    t3.cards.dismiss_secrets(mut p, run)?
+}
+
+/// `holdStoppedThread`: nothing starts by itself after Stop, and nobody waits for the results of `parent` any more.
+priv fn hold(mut p: t3.orch.Plan, t0: t3.V, runs: Vec<t3.V>, parent: str = "") needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t0.clone()
+    let old = t.get("limitRecovery")
+    let r = old.clone()
+    let hit = t3.queue.limited_run(p.thread, runs)?
+    if hit.has("resetAt") && (old.str("runId") != hit.str("runId") || old.str("resetAt") != hit.str("resetAt")) { r = hit; r.setb("autoResume", false); r.setb("snooze", false) }
+    if !r.is_null() && (!r.same(old) || r.bool("autoResume")) {
+        r.setb("autoResume", false)
+        r.sets("requestId", p.id)
+        t.set("limitRecovery", r)
+        t.sets("updatedAt", p.now)
+        p.emit("thread.metadata-updated", t)
+    }
+    for q in runs {
+        // A run that still waits to be continued after a restart is stopped too.
+        if (q.str("status") == "cancelled" || (q.str("status") == "failed" && q.has("restartContinuationOfRunId"))) && t3.recover.pending(q.str("id"))? { mark(mut p, q)? }
+        if q.str("status") != "queued" { continue }
+        let m = t3.orch.one("messages", "message_id", q.str("userMessageId"))?
+        if m.has("notification") && m.str("createdBy") == "agent" && m.str("creationSource") == "provider" { t3.queue.cancel(mut p, q)?; continue }
+        if q.bool("queueHeld") { continue }
+        let n = q.clone()
+        n.setb("queueHeld", true)
+        p.run_event("run.updated", n, n)
+    }
+    let links = t.get("pullRequests")
+    let watched = false
+    for i in 0..links.len() { if links.item(i).has("watch") { watched = true } }
+    if watched { t.set("pullRequests", t3.links.unwatched(links)); p.thread_event("thread.pull-request-synced", t) }
+    let owed: Vec<str> = []
+    if parent.len > 0 { owed.push(parent.clone()) }
+    for q in runs { if q.has("delegatedCompletion.delivery") && !owed.contains(q.str("id")) { owed.push(q.str("id")) } }
+    for a in move t3.orch.all("subagents", p.thread)? { if a.str("origin") == "app_owned" && a.has("runId") && !t3.delegate.settled(a) && !owed.contains(a.str("runId")) { owed.push(a.str("runId")) } }
+    for q in owed { t3.delegate.dispose(mut p, runs, q)? }
+    t3.cards.dismiss_links(mut p)?
+}
+
+/// `thread.stop`.
+pub fn thread(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let t = t3.orch.known(p.thread)?
+    if t.has("deletedAt") { return }
+    let runs = t3.orch.all("runs", p.thread)?
+    let target = t3.js_null()
+    for r in runs { let s = r.str("status"); if s == "preparing" || s == "starting" || s == "running" { target = r.clone() } }
+    if target.is_null() && t3.background.tasks(t, runs)?.len() > 0 { target = t3.orch.latest_run(runs) }
+    let done = false
+    if !target.is_null() {
+        let i = t3.js("{}")
+        i.set("runId", target.get("id"))
+        i.setb("holdQueue", true)
+        if c.has("reason") { i.set("reason", c.get("reason")) }
+        let n = p.clone()
+        done = try { interrupt(mut n, i)?; true } catch { t3.orch.Refused { .. } => false, t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message } }
+        if done { p = n }
+    }
+    if !done {
+        // A late tool call from an agent that could not be reached must start nothing.
+        let last = t3.queue.latest_executed(runs)
+        if !target.is_null() { mark(mut p, target)? }
+        if !last.is_null() && last.str("id") != target.str("id") && last.str("status") != "preparing" && last.str("status") != "starting" && last.str("status") != "running" {
+            // A run that ended with nothing left to continue loses no work to Stop, so the thread's activity time stays.
+            let first = p.events.len()
+            mark(mut p, last)?
+            if !t3.recover.pending(last.str("id"))? { for i in first..p.events.len() { p.events[i].cleanup = true } }
+        }
+        // An agent's own task that is still open without an item lost its end.
+        if target.is_null() {
+            for a in move t3.orch.rows("select payload_json from orchestration_v2_projection_subagents s where thread_id = ?1 and run_id is not null and status in ('pending','running','waiting') and json_extract(payload_json,'$.origin') = 'provider_native' and not exists (select 1 from orchestration_v2_projection_turn_items i where i.thread_id = ?1 and i.status in ('pending','running','waiting') and json_extract(i.payload_json,'$.type') = 'subagent' and json_extract(i.payload_json,'$.subagentId') = s.subagent_id) order by rowid", [.Text(p.thread.clone())])? { native_ended(mut p, a, "interrupted", p.now, t3.js_null(), "")? }
+        }
+        hold(mut p, t, runs)?
+    }
+    orphans(mut p)?
+    if !(c.defined("stopDelegatedTasks") && !c.bool("stopDelegatedTasks")) && t3.orch.count("select count(*) from orchestration_v2_projection_subagents where thread_id = ? and json_extract(payload_json,'$.origin') = 'app_owned' and (child_thread_id is not null or json_extract(payload_json,'$.remoteChild') is not null)", [.Text(p.thread.clone())])? > 0 { tasks_effect(mut p) }
+    if c.has("cancelledTask") {
+        // The thread that gave this work cancelled it: its record says so in the same commit.
+        let a = t3.orch.one("subagents", "subagent_id", c.str("cancelledTask.taskId"))?
+        if t3.orch.unfinished(a.str("status")) && a.str("childThreadId") == p.thread {
+            a.set("cancelledRunId", c.get("cancelledTask.runId"))
+            a.sets("updatedAt", p.now)
+            let own = p.thread.clone()
+            p.thread = a.str("threadId")
+            p.emit("subagent.updated", a, a.str("runId"), a.str("id"), a.str("driver"), a.str("providerInstanceId"))
+            p.thread = own
+        }
+    }
+}
+/// Stops the tasks this thread delegated, once its own turn is stopped.
+pub fn tasks_effect(mut p: t3.orch.Plan) {
+    let e = t3.js(r#"{"type":"delegated-tasks.stop"}"#)
+    if p.cmd.has("reason") { e.set("reason", p.cmd.get("reason")) }
+    p.effect(e)
+}
+
+/// Records that Stop reached a run.
+priv fn mark(mut p: t3.orch.Plan, run: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if !run.has("rootNodeId") || !run.has("providerThreadId") || t3.send.stopping(run.str("id"))? { return }
+    p.run_event("turn-item.updated", request(run, run.str("rootNodeId"), "", t3.orch.next_item(p.thread)?, p.cmd.str("reason"), p.now), run, run.str("rootNodeId"))
+}
+
+/// Ends what a run's own agents, nodes and text still show as open, when nothing else will.
+pub fn cascade(mut p: t3.orch.Plan, run: t3.V, status: str, texts: bool = true) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = run.str("id")
+    let own = t3.js("[]")
+    let children = t3.js("[]")
+    for a in move t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where run_id = ? order by rowid", [.Text(id.clone())])? {
+        if a.str("origin") == "app_owned" { own.push(a.get("id")); continue }
+        if a.has("childThreadId") { children.push(a.get("childThreadId")) }
+        if !t3.orch.unfinished(a.str("status")) { continue }
+        let n = a.clone()
+        n.sets("status", status)
+        n.sets("completedAt", p.now)
+        n.sets("updatedAt", p.now)
+        p.emit("subagent.updated", n, id, a.str("id"), a.str("driver"), a.str("providerInstanceId"))
+    }
+    for n in move t3.orch.rows("select payload_json from orchestration_v2_projection_nodes where run_id = ? and status in ('pending','running','waiting') order by rowid", [.Text(id.clone())])? {
+        if own.holds(n.str("id")) || n.str("id") == run.str("rootNodeId") { continue }
+        ended(mut p, "node.updated", n, run, n.str("id"), status)
+    }
+    for i in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and status in ('pending','running','waiting') order by ordinal", [.Text(id.clone())])? {
+        let k = i.str("type")
+        let agent = k == "subagent" && i.str("origin") != "app_owned"
+        if !agent && !(texts && (k == "assistant_message" || k == "reasoning" || k == "approval_request" || k == "user_input_request")) { continue }
+        if i.defined("streaming") { i.setb("streaming", false) }
+        ended(mut p, "turn-item.updated", i, run, i.str("nodeId"), status)
+    }
+    for j in 0..children.len() {
+        let child = children.item(j).text()
+        for (table, key, kind) in [("nodes", "node_id", "node.updated"), ("turn_items", "turn_item_id", "turn-item.updated")] {
+            let _ = key
+            for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_$table where thread_id = ? and run_id is null and status in ('pending','running','waiting') order by rowid", [.Text(child.clone())])? {
+                if x.defined("streaming") { x.setb("streaming", false) }
+                x.sets("status", status)
+                x.sets("completedAt", p.now)
+                if x.defined("updatedAt") { x.sets("updatedAt", p.now) }
+                p.events.push(t3.events.Event { kind: kind.clone(), thread: child.clone(), run: .Some(id.clone()), node: if x.has("nodeId") { .Some(x.str("nodeId")) } else if table == "nodes" { .Some(x.str("id")) } else { .None }, instance: .Some(run.str("providerInstanceId")), payload: x.bytes() })
+            }
+        }
+    }
+}
+
+/// `settleInterruptedRun`: ends the run of provider turn `u` when no agent is left to report its end.
+priv fn ended_run(mut p: t3.orch.Plan, runs: Vec<t3.V>, u: t3.V, why: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let a = t3.orch.one("run_attempts", "attempt_id", u.str("runAttemptId"))?
+    let run = t3.orch.find(runs, a.str("runId"))
+    let root = t3.orch.one("nodes", "node_id", run.str("rootNodeId"))?
+    if a.is_null() || root.is_null() || run.str("activeAttemptId") != a.str("id") || run.str("status") != "running" || a.str("status") == "pending" { return }
+    let node = root.str("id")
+    if u.str("status") == "running" { ended(mut p, "provider-turn.updated", u, run, node, "interrupted") }
+    if a.str("status") == "running" { ended(mut p, "run-attempt.updated", a, run, node, "interrupted") }
+    let home = t3.orch.one("provider_threads", "provider_thread_id", u.str("providerThreadId"))?
+    if home.str("status") == "active" && home.int("lastRunOrdinal") == run.int("ordinal") { home.sets("status", "idle"); home.sets("updatedAt", p.now); p.run_event("provider-thread.updated", home, run, node) }
+    for m in move t3.orch.rows("select payload_json from orchestration_v2_projection_messages where run_id = ? and json_extract(payload_json,'$.streaming') = 1", [.Text(run.str("id"))])? { m.setb("streaming", false); m.sets("updatedAt", p.now); p.run_event("message.updated", m, run, if m.has("nodeId") { m.str("nodeId") } else { node }) }
+    cascade(mut p, run, "interrupted")?
+    if t3.orch.unfinished(root.str("status")) { ended(mut p, "node.updated", root, run, node, "interrupted") }
+    for r in move t3.orch.rows("select r.payload_json from orchestration_v2_projection_runtime_requests r join orchestration_v2_projection_nodes n on n.node_id = r.node_id where n.run_id = ? and r.status = 'pending'", [.Text(run.str("id"))])? {
+        r.sets("status", "cancelled")
+        r.sets("resolvedAt", p.now)
+        r.set("responseCapability", t3.js(r#"{"type":"not_resumable","reason":"The run was interrupted."}"#))
+        p.run_event("runtime-request.updated", r, run, r.str("nodeId"))
+    }
+    if !home.is_null() { p.run_event("turn-item.updated", result(run, node, home.str("id"), root.str("providerTurnId"), run.int("ordinal") * 100 + 98, if why.len > 0 { why } else { let said = reason(run.str("id"))?; if said.len > 0 { said } else if p.kind == "run.interrupt" || p.kind == "thread.stop" { BY_USER } else { "" } }, p.now), run, node) }
+    let r = run.clone()
+    r.del("delegatedCompletion")
+    ended(mut p, "run.updated", r, run, node, "interrupted")
+    capture(mut p, run.str("id"), root.str("checkpointScopeId"))
+    p.cancel.push(t3.events.Cancel { threads: [p.thread.clone()], kinds: ["provider-turn.steer"], reason: "Run ${run.str("id")} was interrupted during steer delivery." })
+}
+
+/// `settleBackgroundWork`: ends the background work of a stopped provider thread, and of those whose process is gone.
+priv fn background_ended(mut p: t3.orch.Plan, runs: Vec<t3.V>, stopped: str, through: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for i in move t3.background.items(p.thread)? {
+        let run = t3.orch.find(runs, i.str("runId"))
+        if !run.is_null() && run.int("ordinal") > through { continue }
+        if i.has("providerThreadId") && i.str("providerThreadId") != stopped {
+            let h = t3.orch.one("provider_threads", "provider_thread_id", i.str("providerThreadId"))?
+            if t3.send.alive(h.str("providerSessionId")) { continue }
+        }
+        i.sets("status", "interrupted")
+        i.sets("completedAt", p.now)
+        i.sets("updatedAt", p.now)
+        p.emit("turn-item.updated", i, i.str("runId"), i.str("nodeId"), "", run.str("providerInstanceId"))
+        if i.str("type") == "subagent" && i.str("origin") != "app_owned" {
+            let a = t3.orch.one("subagents", "subagent_id", i.str("subagentId"))?
+            if !a.is_null() && t3.orch.unfinished(a.str("status")) { native_ended(mut p, a, "interrupted", p.now, t3.js_null(), "")? }
+        }
+    }
+    for h in move t3.orch.all("provider_threads", p.thread)? {
+        if h.get("pendingBackgroundTasks").len() == 0 || (h.str("id") != stopped && t3.send.alive(h.str("providerSessionId"))) { continue }
+        if h.str("status") == "active" && h.has("lastRunOrdinal") && h.int("lastRunOrdinal") <= through { h.sets("status", "idle") }
+        h.set("pendingBackgroundTasks", t3.js("[]"))
+        h.sets("updatedAt", p.now)
+        p.emit("provider-thread.updated", h, "", "", h.str("driver"), h.str("providerInstanceId"))
+    }
+}
+
+/// Ends one agent a provider ran, with its node, its card and its own thread's open work.
+pub fn native_ended(mut p: t3.orch.Plan, a: t3.V, status: str, at: str, result: t3.V, skip: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let n = a.clone()
+    n.sets("status", status)
+    if !result.is_null() { n.set("result", result) }
+    n.sets("completedAt", at)
+    n.sets("updatedAt", p.now)
+    p.emit("subagent.updated", n, a.str("runId"), a.str("id"), a.str("driver"), a.str("providerInstanceId"))
+    let node = t3.orch.one("nodes", "node_id", a.str("id"))?
+    if !node.is_null() && t3.orch.unfinished(node.str("status")) { node.sets("status", status); node.sets("completedAt", at); p.emit("node.updated", node, a.str("runId"), a.str("id"), "", a.str("providerInstanceId")) }
+    for i in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and status in ('pending','running','waiting') and json_extract(payload_json,'$.subagentId') = ?", [.Text(a.str("threadId")), .Text(a.str("id"))])? {
+        if i.str("id") == skip || !p.latest("turn-item", i.str("id")).is_null() { continue }
+        i.sets("status", status)
+        if !result.is_null() { i.set("result", result) }
+        i.sets("completedAt", at)
+        i.sets("updatedAt", p.now)
+        p.emit("turn-item.updated", i, i.str("runId"), i.str("nodeId"), "", a.str("providerInstanceId"))
+    }
+    let child = a.str("childThreadId")
+    if child.len == 0 { return }
+    for (table, kind) in [("provider_turns", "provider-turn.updated"), ("nodes", "node.updated"), ("turn_items", "turn-item.updated")] {
+        let where = if table == "provider_turns" { "node_id in (select node_id from orchestration_v2_projection_nodes where thread_id = ?1 and run_id is null)" } else { "thread_id = ?1 and run_id is null" }
+        for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_$table where $where and status in ('pending','running','waiting') order by rowid", [.Text(child.clone())])? {
+            x.sets("status", status)
+            x.sets("completedAt", at)
+            if x.defined("streaming") { x.setb("streaming", false) }
+            if x.defined("updatedAt") { x.sets("updatedAt", p.now) }
+            p.events.push(t3.events.Event { kind: kind.clone(), thread: child.clone(), instance: .Some(a.str("providerInstanceId")), node: if x.has("nodeId") { .Some(x.str("nodeId")) } else if table == "nodes" { .Some(x.str("id")) } else { .None }, payload: x.bytes() })
+        }
+    }
+}
+
+/// `thread.background-work.settle`: what a delivered interrupt leaves to write.
+pub fn settle(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    if c.has("subagent") {
+        let a = t3.orch.one("subagents", "subagent_id", c.str("subagent.id"))?
+        if a.str("origin") != "provider_native" || !t3.orch.unfinished(a.str("status")) || (a.has("startedAt") && a.str("startedAt") > c.str("subagent.stoppedAt")) { return }
+        let o = c.get("subagent.outcome")
+        native_ended(mut p, a, o.str("status"), o.str("completedAt"), o.get("result"), "")?
+        return
+    }
+    let u = t3.orch.one("provider_turns", "provider_turn_id", c.str("providerTurnId"))?
+    let a = t3.orch.one("run_attempts", "attempt_id", u.str("runAttemptId"))?
+    if a.is_null() { return }
+    let runs = t3.orch.all("runs", p.thread)?
+    let run = t3.orch.find(runs, a.str("runId"))
+    let live = run.str("status") == "preparing" || run.str("status") == "starting" || run.str("status") == "running"
+    if run.is_null() || (live && run.str("activeAttemptId") != a.str("id")) { return }
+    if run.str("status") == "running" { ended_run(mut p, runs, u, c.str("reason"))? }
+    for r in runs { let s = r.str("status"); if r.str("id") != run.str("id") && (s == "preparing" || s == "starting" || s == "running") { return } }
+    background_ended(mut p, runs, c.str("providerThreadId"), run.int("ordinal"))?
+}
+
+/// `thread.interrupt.unresponsive`: offers Force stop once an agent ignored Stop.
+pub fn unresponsive(mut p: t3.orch.Plan) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let u = t3.orch.one("provider_turns", "provider_turn_id", p.cmd.str("providerTurnId"))?
+    let run = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? and json_extract(payload_json,'$.activeAttemptId') = ?", [.Text(p.thread.clone()), .Text(u.str("runAttemptId"))])?
+    if run.is_null() || !u.has("runAttemptId") || !t3.orch.one("turn_items", "turn_item_id", t3.ids.signal_item(run.str("id"), "interrupt-result"))?.is_null() { return }
+    let i = t3.orch.one("turn_items", "turn_item_id", t3.ids.signal_item(run.str("id"), "interrupt-request"))?
+    if i.is_null() || i.has("unresponsiveAt") { return }
+    i.sets("unresponsiveAt", p.now)
+    i.sets("updatedAt", p.now)
+    p.run_event("turn-item.updated", i, run, i.str("nodeId"))
+}
+
+priv fn cancelled(mut a: t3.V, now: str) {
+    a.sets("status", "cancelled")
+    a.sets("completedAt", now)
+    a.sets("updatedAt", now)
+    a.set("completionDelivery", t3.js(r#"{"state":"disposed","observedByRunId":null}"#))
+}
+/// Writes a delegated task, with its node and items in the task's state. Only for a task nothing
+/// runs, so none of it counts as activity of the thread.
+priv fn write_task(mut p: t3.orch.Plan, a: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let first = p.events.len()
+    p.emit("subagent.updated", a, "", a.str("id"))
+    let n = t3.orch.one("nodes", "node_id", a.str("id"))?
+    if !n.is_null() { n.set("status", a.get("status")); n.set("completedAt", a.get("completedAt")); p.emit("node.updated", n, "", n.str("id")) }
+    for i in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') = 'subagent' and json_extract(payload_json,'$.subagentId') = ? order by ordinal", [.Text(p.thread.clone()), .Text(a.str("id"))])? { i.set("status", a.get("status")); i.set("completedAt", a.get("completedAt")); i.sets("updatedAt", p.now); p.emit("turn-item.updated", i, "", a.str("id")) }
+    for i in first..p.events.len() { p.events[i].cleanup = true }
+}
+/// Stop ends the delegated tasks whose thread does nothing any more (`cancelIdleOrphans`): no run
+/// of theirs is left that could bring a result.
+pub fn orphans(mut p: t3.orch.Plan) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for old in move t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where thread_id = ? and status in ('pending','running','waiting') and json_extract(payload_json,'$.origin') = 'app_owned' and child_thread_id is not null order by rowid", [.Text(p.thread.clone())])? {
+        let a = p.latest("subagent.", old.str("id"))
+        if a.is_null() { a = old } else if !t3.orch.unfinished(a.str("status")) { continue }
+        let child = t3.orch.thread(a.str("childThreadId"))?
+        if child.is_null() || child.str("lineage.parentThreadId") != p.thread || child.str("lineage.relationshipToParent") != "subagent" || (child.str("forkedFrom.type") == "node" && child.str("forkedFrom.nodeId") == a.str("id")) { continue }
+        let runs = t3.orch.all("runs", child.str("id"))?
+        let busy = t3.orch.count("""
+            select (select count(*) from orchestration_v2_projection_provider_threads where thread_id = ?1 and (status = 'active' or json_array_length(payload_json,'$.pendingBackgroundTasks') > 0))
+              + (select count(*) from orchestration_v2_projection_runtime_requests q join orchestration_v2_projection_nodes n on n.node_id = q.node_id where n.thread_id = ?1 and q.status = 'pending')
+              + (select count(*) from orchestration_v2_projection_turn_items where thread_id = ?1 and status in ('pending','running','waiting') and json_extract(payload_json,'$.type') in ('command_execution','dynamic_tool','subagent'))
+            """, [.Text(child.str("id"))])? > 0
+        for r in runs { if r.str("delegatedTaskId") == a.str("id") || r.str("status") == "queued" || t3.orch.active(r.str("status")) || t3.recover.pending(r.str("id"))? { busy = true } }
+        if busy { continue }
+        cancelled(mut a, p.now)
+        write_task(mut p, a)?
+    }
+}
+/// `subagent.stop`.
+pub fn subagent(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let _ = t3.orch.known(p.thread)?
+    let run = t3.orch.one("runs", "run_id", c.str("runId"))?
+    let a = if run.str("threadId") == p.thread { t3.orch.one("subagents", "subagent_id", c.str("subagentId"))? } else { t3.js_null() }
+    let open = t3.orch.unfinished(a.str("status"))
+    if a.str("origin") == "app_owned" && a.has("childThreadId") && a.str("runId") == c.str("runId") {
+        let child = t3.orch.thread(a.str("childThreadId"))?
+        if open && !child.is_null() && ((child.str("forkedFrom.type") == "node" && child.str("forkedFrom.nodeId") == a.str("id")) || t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ? and json_extract(payload_json,'$.delegatedTaskId') = ?", [.Text(child.str("id")), .Text(a.str("id"))])? > 0) { return }
+        if open { cancelled(mut a, p.now) }
+        write_task(mut p, a)?
+        return
+    }
+    if a.is_null() || a.str("runId") != c.str("runId") || a.str("origin") != "provider_native" || a.str("driver") != "claudeAgent" || a.str("nativeTaskRef.strength") != "strong" || !a.has("nativeTaskRef.nativeId") { fail p.no("The requested native subagent cannot be stopped on this run.") }
+    if !open { return }
+    let home = t3.orch.one("provider_threads", "provider_thread_id", run.str("providerThreadId"))?
+    let u = t3.orch.row("select payload_json from orchestration_v2_projection_provider_turns where provider_thread_id = ? order by ordinal desc limit 1", [.Text(home.str("id"))])?
+    if !home.has("providerSessionId") || u.is_null() || home.str("driver") != a.str("driver") || home.str("providerInstanceId") != a.str("providerInstanceId") { fail p.no("The requested native subagent has no owning provider session.") }
+    a.sets("updatedAt", p.now)
+    p.emit("subagent.updated", a, c.str("runId"), a.str("id"), "", a.str("providerInstanceId"))
+    p.effect(t3.js("{\"type\":\"provider-turn.interrupt\",\"providerSessionId\":${t3.q(home.str("providerSessionId"))},\"providerThreadId\":${t3.q(home.str("id"))},\"providerTurnId\":${t3.q(u.str("id"))},\"subagent\":{\"id\":${t3.q(a.str("id"))},\"nativeTaskId\":${t3.q(a.str("nativeTaskRef.nativeId"))}}}"), "", "effect:${p.id}:subagent.stop:${a.str("id")}")
+}

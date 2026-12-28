@@ -1,0 +1,756 @@
+/// Signs agents in and out. One sign-in per instance at a time; only the client that began it sees
+/// its link, its code and its fields. Codes and keys pass through memory and are never written or logged.
+namespace t3.provider_auth
+
+const LIMIT: i64 = 300_000
+
+const CLAUDE: str = r###"[{"id":"claudeai","name":"Claude subscription","description":"Use a Claude Pro, Max, Team, or Enterprise plan.","type":"agent"},{"id":"console","name":"Anthropic Console","description":"Use API usage billing from an Anthropic Console account.","type":"agent"},{"id":"sso","name":"Single sign-on","description":"Use your organization's SSO.","type":"agent"}]"###
+const CODEX: str = r###"[{"id":"chatgpt","name":"ChatGPT account","description":null,"type":"agent"},{"id":"apiKey","name":"API key","description":null,"type":"credentials"}]"###
+const CURSOR: str = r###"[{"id":"browser","name":"Sign in with Grok Build","description":null,"type":"agent"}]"###
+
+priv fn refused(id: str, operation: str, detail: str) -> t3.rpc.Reply { t3.provider_install.refused(id, operation, detail) }
+
+priv fn kept(key: str) -> std.json.Value needs { t3.World } {
+    if t3.memory.Memory.get(key) is .Some(b) { t3.dom.parse(std.text.from_utf8_lossy(b.view_of())) } else { .Null }
+}
+
+/// The instance when it can sign in, or the refusal.
+priv fn target(id: str, operation: str) -> Result<t3.instances.Instance, t3.rpc.Reply> needs { t3.World } {
+    let i = t3.instances.find(id) ?? return .Err(refused(id, operation, "This provider instance is no longer available."))
+    match i.driver {
+        "codex" | "claudeAgent" | "antigravity" | "cursor" | "acpRegistry" => .Ok(i)
+        _ => .Err(refused(id, operation, if t3.instances.known(i.driver) { "This provider does not support sign-in in T3 Code." } else { "This provider instance is no longer available." }))
+    }
+}
+
+priv fn methods(i: t3.instances.Instance) -> std.json.Value needs { t3.World } {
+    if i.driver == "acpRegistry" { return t3.acp_agent.known_methods(i.id) }
+    if t3.chatgpt.managed(i) { return (try t3.chatgpt.methods(kept_for(i))).ok() ?? t3.dom.of_list([]) }
+    match i.driver { "claudeAgent" => t3.dom.parse(CLAUDE), "codex" => t3.dom.parse(CODEX), "cursor" => t3.dom.parse(CURSOR), _ => .Null }
+}
+
+/// Nobody signing in, with `message`.
+priv fn empty(i: t3.instances.Instance, phase: str, message: Option<str>) -> std.json.Value needs { t3.World } {
+    let m = methods(i)
+    t3.dom.of([
+        ("instanceId", .Some(t3.dom.of_str(if i.id.starts_with(HANDOFF) { i.label } else { i.id }))), ("phase", .Some(t3.dom.of_str(phase))), ("flowId", .Some(.Null)), ("authorizationUrl", .Some(.Null)), ("expiresAt", .Some(.Null)),
+        ("message", .Some(if message is .Some(s) { t3.dom.of_str(s) } else { std.json.Value.Null })), ("methods", if m.is_array() { .Some(m) } else { .None }),
+        ("interaction", .Some(.Null)), ("credentialOwner", .Some(t3.dom.of_str(if i.driver == "cursor" || t3.chatgpt.managed(i) { "t3" } else { "provider" }))),
+    ])
+}
+
+/// `{owner, state}`: the session that began the sign-in, "" for none, and what it may see.
+priv fn current(i: t3.instances.Instance) -> (str, std.json.Value) needs { t3.World } {
+    let v = kept("providers:auth:${i.id}")
+    if v.is_object() { (t3.dom.text(v, "owner"), t3.dom.get(v, "state")) } else { ("", empty(i, "idle", .None)) }
+}
+
+/// What the answer to a call says of `state`; Grok Build and Antigravity leave the offers to the subscription.
+priv fn told(i: t3.instances.Instance, state: std.json.Value) -> std.bytes.Bytes {
+    let out = state.clone()
+    if i.driver == "cursor" || i.driver == "antigravity" { for key in ["methods", "interaction", "credentialOwner"] { t3.dom.remove(mut out, key) } }
+    t3.dom.bytes(out)
+}
+
+/// The state as `session` may see it.
+priv fn seen(owner: str, state: std.json.Value, session: str) -> std.json.Value {
+    if owner.len == 0 || owner == session { return state.clone() }
+    let out = state.clone()
+    for key in ["flowId", "authorizationUrl", "interaction", "expiresAt"] { t3.dom.set(mut out, key, .Null) }
+    if t3.dom.opt(state, "flowId") is .Some(_) && active(t3.dom.text(state, "phase")) { t3.dom.set(mut out, "message", t3.dom.of_str("Sign-in is in progress in another client.")) }
+    out
+}
+
+priv fn active(phase: str) -> bool { phase == "starting" || phase == "waiting" || phase == "verifying" }
+
+priv fn store(id: str, owner: str, state: std.json.Value) needs { t3.World } {
+    t3.memory.Memory.put("providers:auth:$id", t3.dom.bytes(t3.dom.of([("owner", .Some(t3.dom.of_str(owner))), ("state", .Some(state.clone()))])).view_of())
+}
+
+priv fn publish(id: str, owner: str, state: std.json.Value) needs { t3.World } {
+    store(id, owner, state)
+    if id.starts_with(HANDOFF) { handed(id, state); return }
+    let topic = "provider-auth:$id:"
+    for s in t3.hub.Hub.subs(topic) { t3.hub.Hub.push(s.slot, s.rid, t3.dom.bytes(seen(owner, state, s.topic[t3.cut.at(s.topic, topic.len)..s.topic.len].clone())).view_of()) }
+}
+
+/// Changes the state while `flow` is still going on.
+pub fn update(i: t3.instances.Instance, flow: str, patch: std.json.Value) -> bool needs { t3.World } {
+    enter()
+    let (owner, state) = current(i)
+    let mine = t3.dom.text(state, "flowId") == flow && active(t3.dom.text(state, "phase"))
+    if mine { publish(i.id, owner, t3.dom.merge(state, patch)) }
+    leave()
+    mine
+}
+
+priv fn enter() needs { t3.World } { while !t3.memory.Memory.claim("providers:auth-lock", []) { std.sys.Clock.sleep(std.time.millis(2)) } }
+priv fn leave() needs { t3.World } { let _ = t3.memory.Memory.remove("providers:auth-lock") }
+
+/// An instance is busy while its sign-in or sign-out still runs, also after it was cancelled.
+pub fn busy(id: str) -> bool needs { t3.World } { t3.memory.Memory.get("providers:auth-run:$id") is .Some(_) }
+
+/// Why no session of an instance may start now: its account, or the one it shares, is being changed. "" when it may.
+pub fn changing(id: str) -> str needs { t3.World } {
+    let i = t3.instances.find(id) ?? return ""
+    if !busy(id) && !shared_busy(i) { return "" }
+    if i.driver == "antigravity" { "Antigravity sign-in or sign-out is in progress. Try again after it finishes." } else { "This provider's sign-in is changing. Try again after it finishes." }
+}
+
+/// How far the sign-in of an instance is.
+pub fn phase(i: t3.instances.Instance) -> str needs { t3.World } { t3.dom.text(current(i).1, "phase") }
+
+/// The agent turned out to be signed in: a sign-in that failed earlier is no news any more.
+pub fn elsewhere(id: str) needs { t3.World } {
+    let i = t3.instances.find(id) ?? return
+    enter()
+    let was = phase(i)
+    if (was == "failed" || was == "cancelled") && !busy(id) { publish(id, "", empty(i, "idle", .None)) }
+    leave()
+}
+
+/// The other instances whose sign-in is the same as this one's. An ACP agent keeps one for all its instances.
+priv fn sharing(i: t3.instances.Instance) -> Vec<t3.instances.Instance> needs { t3.World } {
+    let acp = i.driver == "acpRegistry"
+    let agent = if acp { t3.acp_registry.wish(i).agent.clone() } else { "" }
+    let out: Vec<t3.instances.Instance> = []
+    for x in t3.instances.all() {
+        if x.id == i.id || x.driver != i.driver { continue }
+        let same = if acp { agent.len > 0 && !t3.acp_registry.wish(i).local && !t3.acp_registry.wish(x).local && t3.acp_registry.wish(x).agent == agent } else { x.home == i.home && x.home.len > 0 }
+        if same { out.push(x.clone()) }
+    }
+    out
+}
+
+/// Whether another instance with the same account is changing it.
+priv fn shared_busy(i: t3.instances.Instance) -> bool needs { t3.World } {
+    for x in sharing(i) { if busy(x.id) { return true } }
+    false
+}
+
+/// The settings of an instance changed or it is gone: whoever watches its sign-in starts anew or hears that.
+pub fn rebuilt(id: str) needs { t3.World } {
+    let had = kept("providers:auth:$id")
+    enter()
+    let _ = t3.memory.Memory.remove("providers:auth:$id")
+    leave()
+    if active(t3.dom.text(t3.dom.get(had, "state"), "phase")) { t3.acp_agent.stop(t3.dom.text(t3.dom.get(had, "state"), "flowId")) }
+    let subs = t3.hub.Hub.subs("provider-auth:$id:")
+    if subs.len() == 0 { return }
+    match target(id, "subscribe") {
+        .Ok(i) => { let now = t3.dom.bytes(empty(i, "idle", .None)); for s in subs { t3.hub.Hub.push(s.slot, s.rid, now.view_of()) } }
+        .Err(_) => for s in subs { if t3.hub.Hub.unsubscribe(s.slot, s.rid) { t3.rpc.answer(s.slot, s.rid, refused(id, "subscribe", "This provider instance is no longer available.")) } }
+    }
+}
+
+const SHARED: str = "Another provider instance is changing this shared sign-in. Finish or cancel it first."
+
+pub fn subscribe(c: t3.rpc.Call, id: str) -> t3.rpc.Reply needs { t3.World } {
+    let i = match target(id, "subscribe") { .Ok(i) => i, .Err(r) => return r }
+    enter()
+    let (owner, state) = current(i)
+    if i.driver == "acpRegistry" { t3.acp_agent.wondered(id) }
+    let r = t3.rpc.stream(c, "provider-auth:$id:${c.session.id}", t3.dom.bytes(seen(owner, state, c.session.id)).view_of())
+    leave()
+    r
+}
+
+pub fn start(c: t3.rpc.Call, id: str, method: str, mode: str, back: str) -> t3.rpc.Reply needs { t3.World } {
+    let i = match target(id, "start") { .Ok(i) => i, .Err(r) => return r }
+    if shared_busy(i) { return refused(id, "start", SHARED) }
+    if i.driver == "cursor" {
+        if !i.enabled { return refused(id, "start", "Enable Grok Build before signing in.") }
+        if t3.cursor.own_key(i).len > 0 { return refused(id, "start", "Remove CURSOR_API_KEY from this provider's environment before using browser sign-in.") }
+    }
+    enter()
+    defer { leave() }
+    let (owner, state) = current(i)
+    if active(t3.dom.text(state, "phase")) && owner == c.session.id { return .Ok(told(i, state)) }
+    let flow = t3.core.uuid()
+    if !t3.memory.Memory.claim("providers:auth-run:$id", flow) { return refused(id, "start", match i.driver { "cursor" => "Grok Build setup is already in progress.", "antigravity" => "Antigravity setup is already in progress.", _ => "Provider setup is already in progress." }) }
+    let s = empty(i, "starting", .Some(match i.driver { "cursor" => "Starting Grok Build sign-in.", "antigravity" => if t3.antigravity_home.browser(t3.antigravity.method(i)) { "Starting Google sign-in." } else { "Checking credentials." }, _ => "Starting sign-in." }))
+    t3.dom.set(mut s, "flowId", t3.dom.of_str(flow))
+    t3.dom.set(mut s, "expiresAt", t3.dom.of_str(t3.core.iso(t3.core.now_ms() + LIMIT)))
+    publish(id, c.session.id, s)
+    t3.jobs.Jobs.start("providers.auth", "$id\n$flow\n${method.replace("\n", " ")}\n$mode\n${back.replace("\n", "")}")
+    .Ok(told(i, s))
+}
+
+/// The running sign-in when `flow` is it and `session` began it.
+priv fn owned(i: t3.instances.Instance, session: str, flow: str) -> Option<std.json.Value> needs { t3.World } {
+    let (owner, state) = current(i)
+    if owner == session && flow.len > 0 && t3.dom.text(state, "flowId") == flow && active(t3.dom.text(state, "phase")) && t3.core.now_ms() < t3.core.parse_iso(t3.dom.text(state, "expiresAt")) { .Some(state) } else { .None }
+}
+
+const NOT_YOURS: str = "This sign-in is no longer active in this client."
+const GOOGLE_WAIT: str = "{\"phase\":\"verifying\",\"interaction\":null,\"authorizationUrl\":null,\"message\":\"Waiting for Google to finish sign-in.\"}"
+
+/// Why `flow` cannot go on: it is over or somebody else's, or, with Google, too old.
+priv fn foreign(i: t3.instances.Instance, session: str, flow: str, operation: str) -> t3.rpc.Reply needs { t3.World } {
+    if i.driver != "antigravity" { return refused(i.id, if i.driver == "cursor" { operation } else { "respond" }, NOT_YOURS) }
+    let (owner, state) = current(i)
+    let old = owner == session && flow.len > 0 && t3.dom.text(state, "flowId") == flow && active(t3.dom.text(state, "phase"))
+    refused(i.id, operation, if old { "Google sign-in expired. Start sign-in again." } else { NOT_YOURS })
+}
+
+/// Hands over what the person typed: a code for Claude.
+pub fn complete(c: t3.rpc.Call, id: str, flow: str, text: str) -> t3.rpc.Reply needs { t3.World } {
+    let i = match target(id, "complete") { .Ok(i) => i, .Err(r) => return r }
+    if i.driver == "cursor" { return refused(id, "complete", "Finish signing in on the page that opened. No redirect URL is needed.") }
+    if i.driver == "antigravity" { return google_page(i, c.session.id, flow, text) }
+    enter()
+    defer { leave() }
+    let state = owned(i, c.session.id, flow) ?? return foreign(i, c.session.id, flow, "complete")
+    let way = t3.dom.get(state, "interaction")
+    if t3.dom.text(state, "phase") != "waiting" || t3.dom.text(way, "type") != "browser" || !t3.dom.flag(way, "acceptsCallback") { return refused(id, "complete", "This sign-in does not accept a redirect URL.") }
+    if t3.chatgpt.managed(i) {
+        let url = t3.dom.text(way, "url")
+        let sent = url[t3.cut.at(url, (url.find("?") ?? url.len - 1) + 1)..url.len].clone()
+        if t3.chatgpt_sign_in.returned(text, t3.core.query(sent, "redirect_uri") ?? "", t3.core.query(sent, "state") ?? "") is .None { return refused(id, "complete", "This redirect URL does not belong to the active ChatGPT sign-in.") }
+        return if t3.jobs.Jobs.post("provider-auth:$flow", text) { .Ok(t3.dom.bytes(state)) } else { refused(id, "respond", NOT_YOURS) }
+    }
+    let code = text.trim().clone()
+    if code.len == 0 || code.len > 4096 || spaced(code) { return refused(id, "complete", "Paste the code that claude.ai shows, then try again.") }
+    if !t3.jobs.Jobs.post("provider-auth:$flow", code) { return refused(id, "respond", NOT_YOURS) }
+    let next = t3.dom.merge(state, t3.dom.parse(VERIFYING))
+    publish(id, c.session.id, next)
+    .Ok(t3.dom.bytes(next))
+}
+
+/// Takes the address Google led the browser to, and gives it to the agent that waits for it on this machine.
+priv fn google_page(i: t3.instances.Instance, session: str, flow: str, text: str) -> t3.rpc.Reply needs { t3.World } {
+    enter()
+    let state = owned(i, session, flow) ?? { leave(); return foreign(i, session, flow, "complete") }
+    let url = match t3.antigravity_auth.complete(flow, text) { .Ok(u) => u, .Err(why) => { leave(); return refused(i.id, "complete", why) } }
+    let next = t3.dom.merge(state, t3.dom.parse(GOOGLE_WAIT))
+    publish(i.id, session, next)
+    leave()
+    if t3.antigravity_auth.deliver(url) { return .Ok(told(i, next)) }
+    let why = "Could not deliver the sign-in response. Start sign-in again."
+    update(i, flow, t3.dom.of([("phase", .Some(t3.dom.of_str("failed"))), ("interaction", .Some(.Null)), ("authorizationUrl", .Some(.Null)), ("expiresAt", .Some(.Null)), ("message", .Some(t3.dom.of_str(why)))]))
+    t3.acp_agent.stop(flow)
+    refused(i.id, "complete", why)
+}
+
+priv fn spaced(s: str) -> bool { for k in 0..s.len { if s.byte(k) <= 32 { return true } }; false }
+
+const VERIFYING: str = "{\"phase\":\"verifying\",\"interaction\":null,\"authorizationUrl\":null,\"message\":\"Checking provider sign-in.\"}"
+
+/// Answers an interaction with fields: the API key for Codex.
+pub fn respond(c: t3.rpc.Call, p: std.json.Value) -> t3.rpc.Reply needs { t3.World } {
+    let id = t3.dom.text(p, "instanceId")
+    let i = match target(id, "respond") { .Ok(i) => i, .Err(r) => return r }
+    if i.driver == "cursor" { return refused(id, "respond", "This provider does not accept this sign-in interaction.") }
+    enter()
+    defer { leave() }
+    let flow = t3.dom.text(p, "flowId")
+    let state = owned(i, c.session.id, flow) ?? return foreign(i, c.session.id, flow, "respond")
+    let way = t3.dom.get(state, "interaction")
+    let said = t3.dom.get(p, "response")
+    if i.driver == "antigravity" {
+        let code = if t3.dom.text(p, "interactionId") == flow && t3.dom.text(said, "type") == "credentials" { t3.dom.text(t3.dom.get(said, "values"), "code") } else { "" }
+        if t3.antigravity_auth.respond(flow, code) is .Some(why) { return refused(id, "respond", why) }
+        let next = t3.dom.merge(state, t3.dom.parse(GOOGLE_WAIT))
+        publish(id, c.session.id, next)
+        return .Ok(told(i, next))
+    }
+    if !way.is_object() || t3.dom.text(way, "id") != t3.dom.text(p, "interactionId") || t3.dom.text(way, "type") != t3.dom.text(said, "type") || (t3.dom.text(way, "type") != "credentials" && !(i.driver == "acpRegistry" && (t3.dom.text(way, "type") == "browser" || t3.dom.text(way, "type") == "terminal"))) { return refused(id, "respond", "This sign-in interaction is no longer available.") }
+    if t3.dom.text(way, "type") == "browser" {
+        let _ = t3.jobs.Jobs.post("provider-auth:$flow", t3.dom.text(said, "action"))
+        return .Ok(t3.dom.bytes(state))
+    }
+    if t3.dom.text(way, "type") == "terminal" {
+        let _ = t3.jobs.Jobs.post("provider-auth:$flow", said.encode())
+        return .Ok(t3.dom.bytes(state))
+    }
+    let key = t3.dom.text(t3.dom.get(said, "values"), "apiKey").trim().clone()
+    if key.len == 0 { return refused(id, "respond", "Enter an OpenAI API key.") }
+    let _ = t3.jobs.Jobs.post("provider-auth:$flow", key)
+    .Ok(t3.dom.bytes(state))
+}
+
+pub fn cancel(c: t3.rpc.Call, id: str, flow: str) -> t3.rpc.Reply needs { t3.World } {
+    let i = match target(id, "cancel") { .Ok(i) => i, .Err(r) => return r }
+    enter()
+    let state = owned(i, c.session.id, flow) ?? { leave(); return foreign(i, c.session.id, flow, "cancel") }
+    let next = t3.dom.merge(state, cancelled(i))
+    publish(id, c.session.id, next)
+    leave()
+    t3.acp_agent.stop(flow)
+    settle(id)
+    .Ok(told(i, next))
+}
+
+priv fn cancelled(i: t3.instances.Instance) -> std.json.Value {
+    t3.dom.parse("{\"phase\":\"cancelled\",\"interaction\":null,\"authorizationUrl\":null,\"expiresAt\":null,\"message\":\"${match i.driver { "cursor" => "Grok Build sign-in was cancelled.", "antigravity" => "Google sign-in was cancelled.", _ => "Sign-in cancelled." }}\"}")
+}
+
+/// Waits until the sign-in's job noticed that it is over.
+priv fn settle(id: str) needs { t3.World } { while busy(id) { std.sys.Clock.sleep(std.time.millis(30)) } }
+
+pub fn remove_method(id: str, method: str) -> t3.rpc.Reply needs { t3.World } {
+    let i = match target(id, "removeMethod") { .Ok(i) => i, .Err(r) => return r }
+    if shared_busy(i) { return refused(id, "removeMethod", SHARED) }
+    if t3.chatgpt.managed(i) {
+        if busy(id) { return refused(id, "removeMethod", UNFINISHED) }
+        let done = try t3.chatgpt.remove_method(t3.chatgpt.of(id), method)
+        if done is .Err(e) { return refused(id, e.op, e.why) }
+        let s = empty(i, "idle", .None)
+        publish(id, "", s)
+        changed(i)
+        return .Ok(t3.dom.bytes(s))
+    }
+    refused(id, "removeMethod", "This provider does not support removing saved sign-in methods.")
+}
+
+pub fn logout(id: str) -> t3.rpc.Reply needs { t3.World } {
+    let i = match target(id, "logout") { .Ok(i) => i, .Err(r) => return r }
+    if shared_busy(i) { return refused(id, "logout", SHARED) }
+    if i.driver == "cursor" && t3.cursor.own_key(i).len > 0 { return refused(id, "logout", "Remove CURSOR_API_KEY from this provider's environment to disconnect it.") }
+    enter()
+    let (owner, state) = current(i)
+    if active(t3.dom.text(state, "phase")) {
+        let gone = t3.dom.merge(state, cancelled(i))
+        t3.dom.set(mut gone, "message", t3.dom.of_str("Google sign-in was cancelled by sign-out."))
+        // Only Antigravity tells its clients before the sign-out is done.
+        if i.driver == "antigravity" { publish(id, owner, gone) } else { store(id, owner, gone) }
+        t3.acp_agent.stop(t3.dom.text(state, "flowId"))
+    }
+    leave()
+    settle(id)
+    if !t3.memory.Memory.claim("providers:auth-run:$id", []) { return refused(id, "logout", match i.driver { "cursor" => "Grok Build setup is already stopping.", "antigravity" => "Antigravity setup is already stopping.", _ => "Provider setup is already stopping." }) }
+    release_sessions(id)
+    let wrong = "logout"
+    let done: Result<str, str> = match i.driver {
+        "claudeAgent" => {
+            let r = t3.instances.run([i.binary.clone(), "auth", "logout"], t3.core.Cfg.get().home, i.env, 30)
+            changed(i)
+            let good = r is .Done { code: 0, .. }
+            if good { Result<str, str>.Ok("Signed out of Claude Code.") } else { Result<str, str>.Err("Could not sign out of Claude Code.") }
+        }
+        "codex" => if t3.chatgpt.managed(i) {
+            let out = try t3.chatgpt.sign_out(t3.chatgpt.of(id))
+            match out { .Ok(said) => { changed(i); .Ok(said.clone()) }, .Err(e) => { wrong = e.op.clone(); .Err(e.why.clone()) } }
+        } else { codex_logout(i) }
+        "acpRegistry" => t3.acp_agent.sign_out(i)
+        "antigravity" => t3.antigravity_session.sign_out(i)
+        "cursor" => if t3.cursor.forget(i) { t3.provider_store.refresh(id, true); .Ok("Signed out of Grok Build.") } else { .Err("Could not clear the Grok Build sign-in. Try again.") }
+        _ => Result<str, str>.Err("Sign-out for this provider is not available in this server yet.")
+    }
+    let s = match done { .Ok(m) => empty(i, "idle", .Some(m.clone())), .Err(_) => empty(i, "failed", .Some(match i.driver { "cursor" => "Grok Build sign-out failed. Try again.", "antigravity" => "Antigravity sign-out failed. Try again.", _ => "Could not sign out. Try again." })) }
+    enter()
+    publish(id, "", s)
+    let _ = t3.memory.Memory.remove("providers:auth-run:$id")
+    leave()
+    match done { .Ok(_) => .Ok(told(i, s)), .Err(why) => refused(id, wrong, why) }
+}
+
+const UNFINISHED: str = "Finish or cancel the existing sign-in first."
+
+/// What another server needs to sign this instance in again with one of its saved ChatGPT connections.
+pub fn reconnect(id: str, method: str) -> t3.rpc.Reply needs { t3.World } {
+    let i = match target(id, "export") { .Ok(i) => i, .Err(r) => return r }
+    if !t3.chatgpt.managed(i) { return refused(id, "export", "This provider does not support ChatGPT profile transfer.") }
+    let r = try t3.chatgpt.reconnect(t3.chatgpt.of(id), method)
+    match r { .Ok(v) => .Ok(t3.dom.bytes(v)), .Err(e) => refused(id, e.op, e.why) }
+}
+
+/// Takes over a ChatGPT connection another server signed in to for this instance.
+pub fn adopt(id: str, profile: std.json.Value) -> t3.rpc.Reply needs { t3.World } {
+    let i = match target(id, "import") { .Ok(i) => i, .Err(r) => return r }
+    if shared_busy(i) { return refused(id, "start", SHARED) }
+    if !t3.chatgpt.managed(i) { return refused(id, "import", "This provider does not support ChatGPT profile transfer.") }
+    if (try t3.chatgpt.check(t3.chatgpt.of(id), profile)) is .Err(e) { return refused(id, e.op, e.why) }
+    if !t3.memory.Memory.claim("providers:auth-run:$id", []) { return refused(id, "import", UNFINISHED) }
+    release_sessions(id)
+    let r = try t3.chatgpt.adopt(t3.chatgpt.of(id), profile)
+    let s = match r { .Ok(_) => empty(i, "succeeded", .None), .Err(e) => empty(i, "failed", .Some(e.why.clone())) }
+    changed(i)
+    enter()
+    publish(id, "", s)
+    let _ = t3.memory.Memory.remove("providers:auth-run:$id")
+    leave()
+    if r is .Err(e) { return refused(id, e.op, e.why) }
+    .Ok(t3.dom.bytes(s))
+}
+
+// A sign-in this server's browser does for another server: nothing of it is saved here.
+
+const HANDOFF: str = "handoff:"
+
+priv fn kept_for(i: t3.instances.Instance) -> t3.chatgpt.Keep needs { t3.World } {
+    if !i.id.starts_with(HANDOFF) { return t3.chatgpt.of(i.id) }
+    let v = kept("chatgpt:${i.id}")
+    t3.chatgpt.Keep { id: i.label.clone(), spot: i.id.clone(), host: t3.dom.text(v, "environmentId"), back: t3.dom.text(v, "returnUrl"), hint: t3.dom.text(t3.dom.get(v, "profile"), "idTokenHint") }
+}
+
+priv const RECONNECT: str = "(clientId:s,subject?:s,email?:s|null,redirectUri?:s,connectionLabel?:s,sharingEnabled?:bool,idTokenHint?:s<16384)"
+const HANDED: str = "(instanceId:s,environmentId:n,attemptId:s<128,returnUrl:s<4096,profile:$RECONNECT|null)"
+const GIVEN: str = "(registration:$RECONNECT,credentials:(clientId:s,accessToken:n<16384,refreshToken:s<16384|null,idToken:n<16384,issuer:s,expiresAt:num,earliestRefreshAt:num|null,scopes:[s],subject:s,email:s|null))"
+
+pub fn given(v: std.json.Value) -> Option<std.json.Value> {
+    let p: Option<std.json.Value> = try t3.shape.decode(GIVEN, v)
+    let q = p ?? return .None
+    if real_profile(t3.dom.get(q, "registration")) { .Some(q) } else { .None }
+}
+
+priv fn real_profile(r: std.json.Value) -> bool { t3.chatgpt_sign_in.client(t3.dom.text(r, "clientId")) && (!t3.dom.has(r, "redirectUri") || t3.chatgpt.redirect(t3.dom.text(r, "redirectUri"))) }
+
+pub fn handoff(c: t3.rpc.Call, p: std.json.Value) -> t3.rpc.Reply needs { t3.World } {
+    let v = t3.shape.decode(HANDED, p) catch { t3.shape.Mismatch { at } => return .Die("Expected $at") }
+    let profile = t3.dom.get(v, "profile")
+    if profile.is_object() && !real_profile(profile) { return .Die("Expected a string matching the RegExp ^oaiapp_[\\w-]+$$\n  at [\"profile\"][\"clientId\"]") }
+    let flow = t3.core.uuid()
+    let id = "$HANDOFF$flow"
+    let i = guest(id, t3.dom.text(v, "instanceId"))
+    t3.memory.Memory.put("chatgpt:$id", t3.dom.bytes(v).view_of())
+    if profile.is_object() {
+        t3.dom.remove(mut profile, "idTokenHint")
+        let _ = try t3.chatgpt.save_registration(kept_for(i), profile)
+    }
+    let s = empty(i, "starting", .Some("Starting sign-in."))
+    t3.dom.set(mut s, "flowId", t3.dom.of_str(flow))
+    t3.dom.set(mut s, "expiresAt", t3.dom.of_str(t3.core.iso(t3.core.now_ms() + LIMIT)))
+    let r = t3.rpc.stream(c, "chatgpt-handoff:$id", t3.dom.bytes(t3.dom.of([("phase", .Some(t3.dom.of_str("auth"))), ("state", .Some(s.clone()))])).view_of())
+    store(id, c.session.id, s)
+    t3.jobs.Jobs.start("providers.auth", "$id\n$flow\nchatgpt\nserver\n${t3.dom.text(v, "instanceId")}")
+    r
+}
+
+priv fn guest(id: str, named: str) -> t3.instances.Instance { t3.instances.Instance { id: id.clone(), driver: "codex", label: named.clone(), config: t3.dom.parse("{\"setupMode\":\"managed\"}"), enabled: true, env: [], group: "", binary: "codex", home: "" } }
+
+/// Tells who asked for it how such a sign-in goes; its end carries the connection.
+priv fn handed(id: str, state: std.json.Value) needs { t3.World } {
+    let topic = "chatgpt-handoff:$id"
+    let phase = t3.dom.text(state, "phase")
+    let why: Option<t3.chatgpt.Bad> = .None
+    let news = t3.dom.of([("phase", .Some(t3.dom.of_str("auth"))), ("state", .Some(state.clone()))])
+    if phase == "succeeded" {
+        let r = try t3.chatgpt.exported(kept_for(guest(id, t3.dom.text(state, "instanceId"))))
+        match r { .Ok(v) => { news = t3.dom.of([("phase", .Some(t3.dom.of_str("finished"))), ("profile", .Some(v.clone()))]) }, .Err(e) => { why = .Some(e.clone()) } }
+    }
+    for s in t3.hub.Hub.subs(topic) {
+        if why is .None { t3.hub.Hub.push(s.slot, s.rid, t3.dom.bytes(news).view_of()) }
+        if active(phase) || !t3.hub.Hub.unsubscribe(s.slot, s.rid) { continue }
+        t3.rpc.answer(s.slot, s.rid, if why is .Some(e) { refused(t3.dom.text(state, "instanceId"), e.op, e.why) } else { t3.rpc.Reply.Done })
+    }
+}
+
+/// Asks the runs module to end the sessions of an instance whose account changes, and tells the instances that share it.
+priv fn release_sessions(id: str) needs { t3.World } {
+    t3.jobs.Jobs.start("runs.release-provider", id)
+    let i = t3.instances.find(id) ?? return
+    for x in sharing(i) {
+        t3.jobs.Jobs.start("runs.release-provider", x.id)
+        if busy(x.id) { continue }
+        enter()
+        publish(x.id, "", empty(x, "idle", .Some("This provider's shared sign-in changed.")))
+        leave()
+        if x.driver != "acpRegistry" { continue }
+        t3.acp_agent.confirm(x, false)
+        t3.acp_agent.try_again(x.id)
+        t3.jobs.Jobs.start("providers.check", x.id)
+    }
+}
+
+/// The account may be another one now.
+priv fn changed(i: t3.instances.Instance) needs { t3.World } {
+    let ids: Vec<str> = []
+    for x in t3.instances.all() { if x.driver == i.driver && x.home == i.home { t3.provider_status.forget(x.id); ids.push(x.id.clone()) } }
+    for id in ids { t3.jobs.Jobs.start("providers.check", id) }
+}
+
+/// The job behind `start`.
+pub fn run(id: str, flow: str, method: str, mode: str, back: str) needs { t3.World } {
+    let i = if id.starts_with(HANDOFF) { guest(id, back) } else { t3.instances.find(id) ?? { let _ = t3.memory.Memory.remove("providers:auth-run:$id"); return } }
+    let end = signed_in(i, flow, method, mode, back)
+    enter()
+    let (owner, state) = current(i)
+    if t3.dom.text(state, "flowId") == flow && active(t3.dom.text(state, "phase")) {
+        let (phase, words) = match end { .Ok(_) => ("succeeded", match i.driver { "cursor" => "Signed in with Grok Build.", "antigravity" => if t3.antigravity_home.browser(t3.antigravity.method(i)) { "Signed in with Google." } else { "Connected to Antigravity." }, _ => "Sign-in complete." }), .Err(why) => ("failed", why) }
+        if t3.chatgpt.managed(i) { t3.dom.set(mut state, "methods", methods(i)) }
+        publish(id, owner, t3.dom.merge(state, t3.dom.of([("phase", .Some(t3.dom.of_str(phase))), ("interaction", .Some(.Null)), ("authorizationUrl", .Some(.Null)), ("expiresAt", .Some(.Null)), ("message", .Some(t3.dom.of_str(words)))])))
+    }
+    let _ = t3.memory.Memory.remove("providers:auth-run:$id")
+    leave()
+    if t3.chatgpt.managed(i) && !id.starts_with(HANDOFF) { t3.jobs.Jobs.start("providers.check", id) }
+    if id.starts_with(HANDOFF) { for x in ["providers:auth:$id", "chatgpt:$id"] { for y in t3.memory.Memory.keys(x) { let _ = t3.memory.Memory.remove(y) } } }
+}
+
+/// This server's own welcome page.
+priv fn home_page() -> str needs { t3.World } {
+    let cfg = t3.core.Cfg.get()
+    "http://${t3.hosts.in_url(if cfg.host == "" || cfg.host == "0.0.0.0" { "127.0.0.1" } else if t3.hosts.is_wildcard(cfg.host) { "::1" } else { cfg.host.clone() })}:${cfg.port}/welcome"
+}
+
+priv fn signed_in(i: t3.instances.Instance, flow: str, method: str, mode: str, back: str) -> Result<bool, str> needs { t3.World } {
+    let offers = methods(i)
+    let wanted = method.clone()
+    if i.driver == "acpRegistry" {
+        offers = match t3.acp_agent.methods(i, true) { .Ok(m) => m, .Err(why) => return .Err(why) }
+        update(i, flow, t3.dom.of([("methods", .Some(offers.clone()))]))
+        if wanted.len == 0 { wanted = t3.acp_registry.wish(i).method.clone() }
+    }
+    let list = t3.dom.list(offers)
+    let chosen = if wanted.len > 0 { wanted } else if list.len() > 0 { t3.dom.text(list[0], "id") } else { "" }
+    let offered = false
+    for m in list { if t3.dom.text(m, "id") == chosen { offered = true } }
+    if !offered && i.driver != "antigravity" { return .Err("The provider did not advertise this sign-in method.") }
+    let box = "provider-auth:$flow"
+    if !t3.jobs.Jobs.open(box) { return .Err("Sign-in failed. Start again.") }
+    defer t3.jobs.Jobs.close(box)
+    if !i.id.starts_with(HANDOFF) { release_sessions(i.id) }
+    let until = t3.core.now_ms() + LIMIT
+    if t3.chatgpt.managed(i) {
+        let k = kept_for(i)
+        if k.spot.len == 0 { k.back = if t3.chatgpt_sign_in.return_url(back) is .Some(_) { back.clone() } else { home_page() } }
+        return t3.chatgpt_sign_in.run(k, i, flow, chosen, mode == "client", until)
+    }
+    match i.driver {
+        "claudeAgent" => claude(i, flow, chosen, mode == "server", until)
+        "codex" => codex(i, flow, chosen, mode == "server", until)
+        "cursor" => cursor(i, flow, until)
+        "acpRegistry" => t3.acp_agent.sign_in(i, flow, chosen, until)
+        "antigravity" => t3.antigravity_auth.run(i, flow, until)
+        _ => .Err("Sign-in for this provider is not available in this server yet.")
+    }
+}
+
+/// Whether the person still waits for this sign-in.
+pub fn going(i: t3.instances.Instance, flow: str) -> bool needs { t3.World } {
+    let (_, state) = current(i)
+    if i.id.starts_with(HANDOFF) && t3.hub.Hub.subs("chatgpt-handoff:${i.id}").len() == 0 { return false }
+    t3.dom.text(state, "flowId") == flow && active(t3.dom.text(state, "phase")) && !t3.jobs.Jobs.stopped()
+}
+
+pub fn waiting(i: t3.instances.Instance, flow: str, way: std.json.Value) -> bool needs { t3.World } {
+    let url = t3.dom.get(way, "url")
+    update(i, flow, t3.dom.of([("phase", .Some(t3.dom.of_str("waiting"))), ("interaction", .Some(way.clone())), ("authorizationUrl", .Some(url)), ("message", .Some(t3.dom.of_str("Complete sign-in to continue.")))]))
+}
+
+/// Tells the sign-in's client that the agent's answer is being checked; `false` when nobody waits for it any more.
+pub fn verifying(i: t3.instances.Instance, flow: str) -> bool needs { t3.World } { update(i, flow, t3.dom.parse(VERIFYING)) }
+
+/// Asks the person whether an agent may open `url` for the sign-in `flow`.
+pub fn consent(id: str, flow: str, page: str, url: str, until: i64) -> bool needs { t3.World } {
+    let i = t3.instances.find(id) ?? return false
+    waiting(i, flow, t3.dom.of([("type", .Some(t3.dom.of_str("browser"))), ("id", .Some(t3.dom.of_str(page))), ("url", .Some(t3.dom.of_str(url))), ("requiresConsent", .Some(t3.dom.of_bool(true)))]))
+    while going(i, flow) && t3.core.now_ms() < until {
+        if t3.jobs.Jobs.try_take("provider-auth:$flow") is .Some(b) { return std.text.from_utf8_lossy(b.view_of()) == "accept" }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Shows newly learned ways to sign in, or why they are not known.
+pub fn offer(i: t3.instances.Instance, list: std.json.Value, why: str) needs { t3.World } {
+    enter()
+    let (owner, state) = current(i)
+    let next = t3.dom.merge(state, t3.dom.of([("methods", .Some(list.clone())), ("message", if why.len > 0 { .Some(t3.dom.of_str(why)) } else { .None })]))
+    if next.encode() != t3.dom.get(kept("providers:auth:${i.id}"), "state").encode() { publish(i.id, owner, next) }
+    leave()
+}
+
+// Grok Build
+
+priv fn cursor(i: t3.instances.Instance, flow: str, until: i64) -> Result<bool, str> needs { t3.World } {
+    let (id, verifier, link) = t3.cursor.invite()
+    let way = t3.dom.of([("type", .Some(t3.dom.of_str("browser"))), ("id", .Some(t3.dom.of_str(flow))), ("url", .Some(t3.dom.of_str(link))), ("requiresConsent", .Some(t3.dom.of_bool(false)))])
+    update(i, flow, t3.dom.of([("phase", .Some(t3.dom.of_str("waiting"))), ("interaction", .Some(way)), ("authorizationUrl", .Some(t3.dom.of_str(link))), ("message", .Some(t3.dom.of_str("Open the Grok Build sign-in page and finish signing in. This page updates automatically.")))]))
+    let pause: i64 = 1000
+    let looks = t3.cursor.Looks {}
+    let token = ""
+    while token.len == 0 {
+        if !going(i, flow) { return .Err("") }
+        if t3.core.now_ms() > until { return .Err("Grok Build sign-in expired. Start sign-in again.") }
+        token = match t3.cursor.poll(id, verifier, mut looks) { .Ok(t) => t.clone(), .Err(why) => return .Err(why.clone()) }
+        let next = t3.core.now_ms() + pause
+        while token.len == 0 && t3.core.now_ms() < next { if !going(i, flow) { return .Err("") }; std.sys.Clock.sleep(std.time.millis(100)) }
+        pause = std.num.min(pause * 6 / 5, 10_000)
+    }
+    if t3.cursor.adopt(i, token) is .Err(why) { return .Err(why.clone()) }
+    if !update(i, flow, t3.dom.parse("{\"phase\":\"verifying\",\"interaction\":null,\"authorizationUrl\":null,\"message\":\"Checking Grok Build sign-in.\"}")) { t3.cursor.forget(i); return .Err("") }
+    t3.provider_store.refresh(i.id, true)
+    let p = t3.provider_store.one(i.id)
+    if t3.dom.text(t3.dom.get(p, "auth"), "status") == "authenticated" { return .Ok(true) }
+    if !t3.cursor.forget(i) { return .Err("Could not clear the rejected Grok Build sign-in. Try signing out.") }
+    .Err(t3.dom.opt(p, "message") ?? "Could not verify the Grok Build sign-in. Try again.")
+}
+
+const EXPIRED: str = "Sign-in expired. Start again."
+
+// Claude
+
+/// `value` when it is a link to Anthropic's own sign-in pages.
+pub fn claude_url(value: str) -> Option<str> {
+    let s = value.trim()
+    if s.len > 16_384 || spaced(s) || !s.starts_with("https://") { return .None }
+    let end: u64 = 8
+    while end < s.len && s.byte(end) != 47 && s.byte(end) != 63 && s.byte(end) != 35 && s.byte(end) != 92 { end += 1 }
+    let place = s[t3.cut.from(s, 8, end)..t3.cut.at(s, end)]
+    if place.contains("@") { return .None }
+    let host = std.text.ascii_lower_str(place[0..t3.cut.at(place, place.find(":") ?? place.len)].clone())
+    for h in ["claude.ai", "claude.com", "anthropic.com"] { if host == h || host.ends_with(".$h") { return .Some(s.clone()) } }
+    .None
+}
+
+/// The first such link in a line a terminal program printed.
+pub fn claude_link(text: str) -> Option<str> {
+    let from: u64 = 0
+    loop {
+        let at = text.find_from("https://", from) ?? return .None
+        let end = at
+        while end < text.len && text.byte(end) > 32 { end += 1 }
+        let stop = end
+        while stop > at && text.byte(stop - 1) < 128 && ".,;:!?)>]\"'".contains(text[t3.cut.from(text, t3.cut.less(stop, 1), stop)..t3.cut.at(text, stop)]) { stop -= 1 }
+        if claude_url(text[t3.cut.from(text, at, stop)..t3.cut.at(text, stop)].clone()) is .Some(u) { return .Some(u) }
+        from = end
+    }
+}
+
+/// Whether the browser itself brings the answer back to a program on this machine.
+pub fn loopback(url: str) -> bool {
+    let q = url.find("?") ?? return false
+    let back = std.text.ascii_lower_str(t3.core.query(url[t3.cut.at(url, q + 1)..url.len].clone(), "redirect_uri") ?? "")
+    for h in ["localhost", "127.0.0.1", "[::1]"] { for end in [":", "/", "?", ""] { let s = "http://$h$end"; if back == s || (end.len > 0 && back.starts_with(s)) { return !back.starts_with("http://$h:0/") } } }
+    false
+}
+
+priv fn quoted(s: str) -> str { "'${s.replace("'", "'\"'\"'")}'" }
+
+priv fn claude(i: t3.instances.Instance, flow: str, method: str, here: bool, until: i64) -> Result<bool, str> needs { t3.World } {
+    let tmp = t3.instances.get(i.env, "TMPDIR") ?? "/tmp"
+    let dir = "${if tmp.ends_with("/") { tmp[0..t3.cut.at(tmp, t3.cut.less(tmp.len, 1))].clone() } else { tmp }}/t3-claude-login-${t3.core.uuid()}"
+    // Claude opens the browser itself; this program notes the link instead.
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        std.sys.Fs.write("$dir/browser", std.bytes.of_str("#!/bin/sh\nprintf '%s\\n' \"$$@\" > ${quoted("$dir/url.partial")} && mv ${quoted("$dir/url.partial")} ${quoted("$dir/url")}\n"))?
+    } catch { std.sys.IoError { .. } => return .Err("Could not prepare Claude Code sign-in.") }
+    if !(t3.instances.run(["/bin/chmod", "700", "$dir/browser"], dir, i.env, 10) is .Done { code: 0, .. }) { return .Err("Could not prepare Claude Code sign-in.") }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let env = i.env.clone()
+    t3.instances.put(mut env, "BROWSER", "$dir/browser")
+    let t = t3.talk.open([i.binary.clone(), "auth", "login", "--$method"], dir, env) ?? return .Err("Could not start Claude Code sign-in.")
+    let printed: str = ""
+    let printed_at: i64 = 0
+    let shown = false
+    while !t.over {
+        let now = t3.core.now_ms()
+        if now > until || !going(i, flow) { let _ = t3.talk.close(move t); return .Err(if now > until { EXPIRED } else { "" }) }
+        if t3.talk.line(mut t, now + 150) is .Some(l) { if printed.len == 0 && claude_link(l) is .Some(u) { printed = u; printed_at = now } }
+        if !shown {
+            let opened: str = ""
+            if here { for l in std.text.split((try std.sys.Fs.read_text("$dir/url")).ok() ?? "", "\n") { if opened.len == 0 && claude_url(l.clone()) is .Some(u) { opened = u } } }
+            let url = if opened.len > 0 { opened.clone() } else if printed.len > 0 && (!here || now - printed_at > 1000) { printed.clone() } else { "" }
+            if url.len > 0 {
+                shown = true
+                let pasted = opened.len == 0 || !loopback(url)
+                waiting(i, flow, t3.dom.of([("type", .Some(t3.dom.of_str("browser"))), ("id", .Some(t3.dom.of_str(flow))), ("url", .Some(t3.dom.of_str(url))), ("requiresConsent", .Some(t3.dom.of_bool(false))), ("acceptsCallback", .Some(t3.dom.of_bool(pasted))), ("callbackKind", .Some(t3.dom.of_str("code")))]))
+            }
+        }
+        if t3.jobs.Jobs.try_take("provider-auth:$flow") is .Some(code) { let _ = t3.talk.say(t, std.text.from_utf8_lossy(code.view_of())) }
+    }
+    let code = t3.talk.finish(mut t)
+    if !shown { return .Err("Claude Code stopped before it showed a sign-in link.") }
+    update(i, flow, t3.dom.parse(VERIFYING))
+    changed(i)
+    if code != 0 { return .Err("Claude Code could not finish sign-in. Start sign-in again.") }
+    if t3.instances.run([i.binary.clone(), "auth", "status", "--json"], t3.core.Cfg.get().home, i.env, 30) is .Done { code: 0, out, .. } { if t3.dom.flag(t3.dom.parse(out), "loggedIn") { return .Ok(true) } }
+    .Err("Claude Code did not report a signed-in account. Start sign-in again.")
+}
+
+// Codex
+
+const CODEX_STOPPED: str = "Codex stopped before sign-in finished. Start again."
+
+priv fn codex_open(i: t3.instances.Instance, until: i64) -> Result<t3.codex_rpc.Rpc, str> needs { t3.World } {
+    match t3.codex_rpc.open(i, t3.core.Cfg.get().cwd, until) {
+        .Ok((r, _)) => .Ok(r)
+        .Err(why) => .Err(if why == "missing" { "Codex is not installed. Install Codex, then sign in." } else { "Could not start Codex. Try again." })
+    }
+}
+
+priv fn login_failure(message: str) -> str {
+    let m = std.text.ascii_lower_str(message)
+    if m.contains("device code login is not enabled") || m.contains("device code request failed with status 403") || m.contains("device code request failed with status 404") { "ChatGPT refused device code sign-in. Turn on device code sign-in for Codex in ChatGPT security settings, or use an API key." } else { "Codex could not finish ChatGPT sign-in. Start again." }
+}
+
+priv fn codex(i: t3.instances.Instance, flow: str, method: str, here: bool, until: i64) -> Result<bool, str> needs { t3.World } {
+    let r = match codex_open(i, std.num.min(until, t3.core.now_ms() + 30_000)) { .Ok(r) => r, .Err(why) => return .Err(why) }
+    let end = if method == "apiKey" { codex_key(i, flow, mut r, until) } else { codex_chatgpt(i, flow, mut r, here, until) }
+    if end is .Ok(_) { end = codex_confirm(i, flow, mut r) }
+    t3.codex_rpc.close(move r)
+    end
+}
+
+priv fn codex_confirm(i: t3.instances.Instance, flow: str, mut r: t3.codex_rpc.Rpc) -> Result<bool, str> needs { t3.World } {
+    update(i, flow, t3.dom.parse(VERIFYING))
+    let ask = t3.codex_rpc.ask(mut r, "account/read", "{\"refreshToken\":false}")
+    match t3.codex_rpc.answer(mut r, ask, t3.core.now_ms() + 30_000) {
+        .Got { value } => { if !t3.dom.get(value, "account").is_object() { return .Err("Codex did not report a signed-in account. Start again.") } }
+        _ => return .Err("Codex could not confirm the sign-in. Try again.")
+    }
+    changed(i)
+    .Ok(true)
+}
+
+priv fn codex_key(i: t3.instances.Instance, flow: str, mut r: t3.codex_rpc.Rpc, until: i64) -> Result<bool, str> needs { t3.World } {
+    waiting(i, flow, t3.dom.parse("{\"type\":\"credentials\",\"id\":\"apiKey\",\"fields\":[{\"name\":\"apiKey\",\"label\":\"OpenAI API key\",\"secret\":true}]}"))
+    loop {
+        if !going(i, flow) { return .Err("") }
+        if t3.core.now_ms() > until { return .Err(EXPIRED) }
+        if t3.jobs.Jobs.try_take("provider-auth:$flow") is .Some(b) {
+            let ask = t3.codex_rpc.ask(mut r, "account/login/start", "{\"type\":\"apiKey\",\"apiKey\":${std.json.encode(std.text.from_utf8_lossy(b.view_of()))}}")
+            return if t3.codex_rpc.answer(mut r, ask, t3.core.now_ms() + 30_000) is .Got { .. } { .Ok(true) } else { .Err("Codex did not accept the API key.") }
+        }
+        let _ = t3.codex_rpc.notice(mut r, "account/login/completed", t3.core.now_ms() + 150)
+        if r.talk.over { return .Err(CODEX_STOPPED) }
+    }
+}
+
+priv fn codex_chatgpt(i: t3.instances.Instance, flow: str, mut r: t3.codex_rpc.Rpc, here: bool, until: i64) -> Result<bool, str> needs { t3.World } {
+    let ask = t3.codex_rpc.ask(mut r, "account/login/start", "{\"type\":\"${if here { "chatgpt" } else { "chatgptDeviceCode" }}\"}")
+    let v = match t3.codex_rpc.answer(mut r, ask, until) {
+        .Got { value } => value
+        .Refused { message, .. } => return .Err(login_failure(message))
+        .Gone => return .Err(login_failure(""))
+        .Silent => return .Err(EXPIRED)
+    }
+    let kind = t3.dom.text(v, "type")
+    if kind != "chatgpt" && kind != "chatgptDeviceCode" { return .Err("Codex returned an unexpected sign-in response.") }
+    let login = t3.dom.text(v, "loginId")
+    let url = t3.dom.text(v, if kind == "chatgpt" { "authUrl" } else { "verificationUrl" })
+    let low = std.text.ascii_lower_str(url)
+    let bad = if !low.starts_with("https://") && !low.starts_with("http://") { "Codex returned an invalid sign-in link." } else { "" }
+    let code = t3.dom.text(v, "userCode").trim().clone()
+    if bad.len == 0 && kind != "chatgpt" && (code.len == 0 || code.len > 256) { bad = "Codex returned an invalid device code." }
+    if bad.len == 0 {
+        if kind == "chatgpt" { waiting(i, flow, t3.dom.of([("type", .Some(t3.dom.of_str("browser"))), ("id", .Some(t3.dom.of_str("browser"))), ("url", .Some(t3.dom.of_str(url))), ("requiresConsent", .Some(t3.dom.of_bool(false))), ("acceptsCallback", .Some(t3.dom.of_bool(false)))])) }
+        else { waiting(i, flow, t3.dom.of([("type", .Some(t3.dom.of_str("deviceCode"))), ("id", .Some(t3.dom.of_str("deviceCode"))), ("url", .Some(t3.dom.of_str(url))), ("userCode", .Some(t3.dom.of_str(code)))])) }
+        loop {
+            if !going(i, flow) { break }
+            if t3.core.now_ms() > until { bad = EXPIRED; break }
+            if t3.codex_rpc.notice(mut r, "account/login/completed", t3.core.now_ms() + 150) is .Some(n) {
+                if t3.dom.text(n, "loginId") != login { continue }
+                return if t3.dom.flag(n, "success") { .Ok(true) } else { .Err(login_failure(t3.dom.text(n, "error"))) }
+            }
+            if r.talk.over { return .Err(CODEX_STOPPED) }
+        }
+    }
+    let stop = t3.codex_rpc.ask(mut r, "account/login/cancel", "{\"loginId\":${std.json.encode(login)}}")
+    let _ = t3.codex_rpc.answer(mut r, stop, t3.core.now_ms() + 5000)
+    .Err(bad)
+}
+
+priv fn codex_logout(i: t3.instances.Instance) -> Result<str, str> needs { t3.World } {
+    let until = t3.core.now_ms() + 30_000
+    let r = match codex_open(i, until) { .Ok(r) => r, .Err(why) => return .Err(why) }
+    let ask = t3.codex_rpc.ask(mut r, "account/logout", "null")
+    let got = t3.codex_rpc.answer(mut r, ask, until)
+    t3.codex_rpc.close(move r)
+    match got {
+        .Got { .. } => { changed(i); .Ok("Signed out of Codex.") }
+        .Silent => .Err("Codex did not finish signing out in time.")
+        _ => .Err("Codex could not sign out. Try again.")
+    }
+}

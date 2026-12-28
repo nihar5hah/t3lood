@@ -1,0 +1,604 @@
+/// The managed tunnel: one `cloudflared` process at a time, kept running and connected.
+///
+/// `cloud:desired` is the tunnel this server should have, `cloud:active` the process that carries it.
+/// Each process has a job (`cloud.connector`) that reads its output and restarts it; what the job
+/// learns is in `cloud:c:<pid>:<what>`. The lock `connector` guards starting and replacing.
+namespace t3.cloud
+
+priv fn mem(key: str) -> str needs { t3.memory.Memory } { std.text.from_utf8_lossy((t3.memory.Memory.get(key) ?? return "").view_of()) }
+priv fn keep(key: str, v: str) needs { t3.memory.Memory } { t3.memory.Memory.put(key, std.bytes.of_str(v)) }
+priv fn drop_key(key: str) needs { t3.memory.Memory } { let _ = t3.memory.Memory.remove(key) }
+priv fn number_of(s: str) -> i64 { let n: Option<i64> = try std.text.parse_i64(s); n ?? 0 }
+
+/// Runs `job` once, `ms` from now. A later call moves it.
+priv fn later(job: str, ms: i64) needs { t3.World } { keep("cloud:at:$job", "${t3.core.now_ms() + ms}") }
+
+/// Sleeps in short steps; `false` when the server is stopping.
+pub fn pause(ms: i64) -> bool needs { t3.World } {
+    let end = t3.core.now_ms() + ms
+    while t3.core.now_ms() < end {
+        if t3.jobs.Jobs.stopped() { return false }
+        let left = end - t3.core.now_ms()
+        std.sys.Clock.sleep(std.time.millis(if left > 250 { 250 } else if left > 0 { left } else { 1 }))
+    }
+    !t3.jobs.Jobs.stopped()
+}
+
+/// The same tunnel with the same credential has the same key.
+priv fn tunnel_key(c: std.json.Value) -> str { "${text_of(c, "providerKind")}\n${text_of(c, "connectorToken")}\n${text_of(c, "tunnelId")}\n${text_of(c, "tunnelName")}" }
+priv fn text_of(v: std.json.Value, key: str) -> str { t3.shape.str_at(v, key) }
+priv fn is_tunnel(c: std.json.Value) -> bool { text_of(c, "providerKind") == "cloudflare_tunnel" }
+
+/// `status` fields first, then the tunnel's names, as every status has them.
+priv fn status_of(head: str, c: std.json.Value) -> std.json.Value {
+    let names = ""
+    for k in ["tunnelId", "tunnelName"] { if text_of(c, k).len > 0 { names.push(",\"$k\":${std.json.encode(text_of(c, k))}") } }
+    t3.shape.parse("{$head$names}")
+}
+priv fn failed_status(failure: str, reason: str, c: std.json.Value) -> std.json.Value { status_of("\"status\":\"failed\",\"providerKind\":\"cloudflare_tunnel\",\"failure\":\"$failure\",\"reason\":${std.json.encode(reason)}", c) }
+
+pub fn retryable(status: std.json.Value) -> bool { text_of(status, "status") == "failed" && (text_of(status, "failure") == "not-installed" || text_of(status, "failure") == "spawn-failed") }
+
+/// Makes `config` (`.Null` for none) the running tunnel and says how that went.
+pub fn apply_config(config: std.json.Value) -> std.json.Value needs { t3.World } {
+    locked("connector")
+    defer unlocked("connector")
+    let c = if forbidden() is .Some(_) { std.json.Value.Null } else { config.clone() }
+    let before = t3.shape.parse(mem("cloud:desired"))
+    // A recovery that hands back the same tunnel keeps the pause between restarts.
+    if before is .Null || c is .Null || tunnel_key(before) != tunnel_key(c) { drop_key("cloud:delay") }
+    keep("cloud:desired", c.encode())
+    reconcile(c, 0)
+}
+
+/// With `connector` locked. `old` keeps serving until the new process has connected.
+priv fn reconcile(c: std.json.Value, old: i64) -> std.json.Value needs { t3.World } {
+    if !is_tunnel(c) {
+        stop_active()
+        return t3.shape.parse(if c is .Null { "{\"status\":\"disabled\"}" } else { "{\"status\":\"unsupported\",\"providerKind\":${std.json.encode(text_of(c, "providerKind"))}}" })
+    }
+    let active = active_pid()
+    if active > 0 && mem("cloud:c:$active:key") == tunnel_key(c) {
+        let kept = if running(active) { active } else { restore_old(active) }
+        if kept > 0 { return running_status(kept, c) }
+    }
+    stop_active()
+    let found = client()
+    // The user's own program on PATH or by name is never replaced.
+    if found is .None || (found is .Some(x) && x.source == "managed" && !pinned(x)) {
+        if t3.core.now_ms() - number_of(mem("cloud:install-failed")) >= 600_000 { t3.jobs.Jobs.start("cloud.pin", "") }
+        later("cloud.pin", 600_000)
+    }
+    let .Some(x) = found else { return failed_status("not-installed", "The relay client is not installed.", c) }
+    let http2 = mem("cloud:http2") == "1"
+    let argv: Vec<str> = [x.path.clone(), "tunnel", "--no-autoupdate", "--loglevel", "info", "--output", "default", "--metrics", "127.0.0.1:0"]
+    if http2 { argv.push("--protocol"); argv.push("http2") }
+    argv.push("run")
+    // Without this, cloudflared still offers the edge a classical key agreement. The user's own value wins.
+    let quantum = t3.core.env("TUNNEL_POST_QUANTUM") ?? ""
+    let env = t3.child.environment([("TUNNEL_TOKEN", text_of(c, "connectorToken")), ("TUNNEL_POST_QUANTUM", if quantum.trim().len > 0 { quantum } else { "true" })])
+    let child = t3.child.spawn(argv, "", env) catch {
+        std.os.Errno { code } => {
+            client_log("WARN", "Failed to start relay client", 0, c, "")
+            if http2 { leave_http2("failed to start") }
+            return failed_status("spawn-failed", "The relay client could not be started (error $code).", c)
+        }
+    }
+    t3.child.close(child.stdin)
+    let pid = child.pid.to_i64()
+    keep("cloud:c:$pid:key", tunnel_key(c))
+    keep("cloud:c:$pid:config", c.encode())
+    keep("cloud:c:$pid:client", client_json(.Some(x.clone())))
+    if http2 { keep("cloud:c:$pid:http2", "1") }
+    if old > 0 { keep("cloud:c:$pid:old", "$old") }
+    keep("cloud:c:$pid:alive", "1")
+    keep("cloud:active", "$pid")
+    client_log("INFO", "Relay client process started; waiting for tunnel connection", pid, c, ",\"source\":\"${x.source}\",\"version\":\"${x.version}\",\"protocol\":\"${if http2 { "http2" } else { "auto" }}\"")
+    t3.jobs.Jobs.start("cloud.connector", "$pid ${child.stdout} ${child.stderr}")
+    record_client(child.pid)
+    running_status(pid, c)
+}
+
+priv fn running_status(pid: i64, c: std.json.Value) -> std.json.Value { status_of("\"status\":\"running\",\"providerKind\":\"cloudflare_tunnel\",\"pid\":$pid", c) }
+
+/// The process that carries the tunnel, 0 for none.
+priv fn active_pid() -> i64 needs { t3.memory.Memory } { number_of(mem("cloud:active")) }
+priv fn running(pid: i64) -> bool needs { t3.memory.Memory } { mem("cloud:c:$pid:alive") == "1" }
+priv fn registered(pid: i64) -> bool needs { t3.memory.Memory } { mem("cloud:c:$pid:registered") == "1" }
+
+priv fn stop_active() needs { t3.World } {
+    let pid = active_pid()
+    drop_key("cloud:active")
+    if pid > 0 { stop_connector(pid) }
+}
+
+/// Ends a process and the older one it was replacing. Its job sees the end and clears its notes.
+priv fn stop_connector(pid: i64) needs { t3.World } {
+    let old = number_of(mem("cloud:c:$pid:old"))
+    drop_key("cloud:c:$pid:old")
+    end_process(pid)
+    if old > 0 { end_process(old) }
+}
+
+priv fn end_process(pid: i64) needs { t3.World } {
+    if !running(pid) { return }
+    t3.child.signal(pid.to_i32(), t3.child.TERM)
+    for i in 0..350 {
+        if !running(pid) { return }
+        // cloudflared stuck on a dead socket can ignore TERM for minutes.
+        if i == 250 { t3.child.signal(pid.to_i32(), t3.child.KILL) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Gives the tunnel back to the process `pid` was replacing, when that one still runs. 0 when not.
+priv fn restore_old(pid: i64) -> i64 needs { t3.World } {
+    if registered(pid) { return 0 }
+    let old = number_of(mem("cloud:c:$pid:old"))
+    if old == 0 { return 0 }
+    drop_key("cloud:c:$pid:old")
+    if !running(old) { return 0 }
+    keep("cloud:active", "$old")
+    readiness_changed()
+    if mem("cloud:c:$pid:http2") == "1" && mem("cloud:c:$old:http2") != "1" && mem("cloud:c:$old:protocol") != "http2" {
+        leave_http2("exited before registering")
+        doubt_http2()
+    }
+    end_process(pid)
+    old
+}
+
+/// Starts the wanted tunnel anew while `old` keeps serving; puts `old` back when that fails.
+priv fn hand_over(c: std.json.Value, old: i64) needs { t3.World } {
+    let _ = reconcile(c, old)
+    if active_pid() > 0 { return }
+    if old > 0 && running(old) { keep("cloud:active", "$old"); readiness_changed(); return }
+    if old > 0 { end_process(old) }
+    request_recovery(c)
+}
+
+/// Asks the relay for a working tunnel in place of `c`. A second request before the first ran replaces it.
+pub fn request_recovery(c: std.json.Value) needs { t3.World } {
+    keep("cloud:recover", c.encode())
+    t3.jobs.Jobs.start("cloud.recover", "")
+}
+
+/// Several connections register within seconds and count as one change.
+priv fn readiness_changed() needs { t3.World } { later("cloud.check", 3000) }
+
+// Reading what the program prints.
+
+/// `word` in `line`, not as part of a longer word.
+priv fn has_word(line: str, word: str) -> bool {
+    let from: u64 = 0
+    while (try line.find_from(word, from)) is .Ok(at) {
+        let end = at + word.len
+        if (at == 0 || !word_byte(line.byte(at - 1))) && (end == line.len || !word_byte(line.byte(end))) { return true }
+        from = at + 1
+    }
+    false
+}
+
+/// The run of letters, digits and `_` after `name=`.
+priv fn value_after(line: str, name: str) -> str {
+    let from = (line.find("$name=") ?? return "") + name.len + 1
+    let end = from
+    while end < line.len && word_byte(line.byte(end)) { end += 1 }
+    line[t3.cut.from(line, from, end)..t3.cut.at(line, end)].clone()
+}
+
+/// `connected`, `unregistered`, `warning` or `debug`.
+pub fn output_kind(line: str) -> str {
+    if has_word(std.text.ascii_lower_str(line), "registered tunnel connection") { return "connected" }
+    // A browser that closes its request early is no fault of the tunnel.
+    let closed = "error=\"Incoming request ended abruptly: context canceled\""
+    if (try line.find(closed)) is .Ok(at) {
+        let head = line[0..t3.cut.at(line, at)].trim().clone()
+        let tail = at + closed.len
+        if (head.ends_with("ERR") || (head.ends_with("Request failed") && head[0..t3.cut.at(head, t3.cut.less(head.len, 14))].trim().ends_with("ERR"))) && (tail == line.len || line.byte(tail) == ' ') { return "debug" }
+    }
+    for w in ["ERR", "WRN", "FTL", "PNC"] { if has_word(line, w) { return "warning" } }
+    if has_word(line, "INF") && has_word(line, "Unregistered tunnel connection") { "unregistered" } else { "debug" }
+}
+
+/// The edge does not know this tunnel or its credential.
+pub fn is_rejected(line: str) -> bool {
+    let l = std.text.ascii_lower_str(line)
+    if !has_word(l, "register tunnel error from server side") { return false }
+    if (try l.find("error=\"unauthorized:")) is .Ok(at) { if (try l.find_from("\"", at + 7)) is .Ok(_) { return true } }
+    for e in ["failed to get tunnel", "tunnel not found", "record for tunnel not found", "invalid tunnel secret"] { if l.contains("error=\"$e\"") { return true } }
+    false
+}
+
+/// `127.0.0.1:PORT` when the line says where the metrics are.
+pub fn metrics_address(line: str) -> str {
+    let mark = "Starting metrics server on 127.0.0.1:"
+    let from = (line.find(mark) ?? return "") + mark.len
+    let end = line.find_from("/metrics", from) ?? return ""
+    if digits(line[t3.cut.from(line, from, end)..t3.cut.at(line, end)]) is .None { "" } else { "127.0.0.1:${line[t3.cut.from(line, from, end)..t3.cut.at(line, end)]}" }
+}
+
+// QUIC or HTTP/2.
+//
+// cloudflared stays on QUIC once it worked. When a network keeps swallowing it, this server switches
+// to HTTP/2 and remembers that for a day. `cloud:hint` is `saved`, or `suspect` after HTTP/2 failed too.
+
+priv const FALLBACK: str = "cloud-endpoint-http2-fallback"
+
+priv struct Outage { start: i64, connections: Vec<str> }
+
+pub struct Quic {
+    outages: Vec<Outage> = [],
+    /// A timeout came after the last registration, so more of them continue that outage.
+    open: bool = false,
+}
+
+/// Counts one timeout; `true` when there were enough to give up on QUIC.
+pub fn quic_stalled(mut q: Quic, mut stalls: Vec<i64>, line: str, registered: bool, now: i64) -> bool {
+    let index = value_after(line, "connIndex")
+    let recent: Vec<i64> = []
+    for s in stalls { if now - s < 300_000 { recent.push(s) } }
+    recent.push(now)
+    stalls = recent
+    let kept: Vec<Outage> = []
+    for o in q.outages { if now - o.start < 300_000 { kept.push(o.clone()) } }
+    let last = kept.len()
+    if last > 0 && (now - kept[last - 1].start < 10_000 || (registered && q.open)) {
+        if index.len > 0 && !kept[last - 1].connections.contains(index) { kept[last - 1].connections.push(index) }
+    } else { kept.push(Outage { start: now, connections: if index.len > 0 { [index] } else { [] } }) }
+    q.outages = kept
+    q.open = true
+    let counted: u64 = 0
+    for o in q.outages { if !registered || o.connections.len() >= 2 { counted += 1 } }
+    if counted < 3 && stalls.len() < 30 { return false }
+    q.outages = []
+    stalls = []
+    true
+}
+
+priv fn transport_is_the_users() -> bool needs { t3.core.Cfg } { t3.core.env("TUNNEL_TRANSPORT_PROTOCOL") is .Some(_) }
+
+priv fn recall_http2() needs { t3.World } {
+    if transport_is_the_users() { return }
+    let at = t3.shape.number(t3.shape.at(t3.shape.parse(t3.settings.read_secret(FALLBACK) ?? ""), "fellBackAt")) ?? return
+    let age = t3.core.now_ms().to_f64() - at
+    if age >= 0.0 && age < 86_400_000.0 { keep("cloud:http2", "1"); keep("cloud:hint", "saved") }
+}
+
+priv fn leave_http2(reason: str) needs { t3.World } {
+    for k in ["http2", "stalls", "quic-failures"] { drop_key("cloud:$k") }
+    client_log("WARN", "Relay client did not connect over HTTP/2; returning to auto", 0, .Null, ",\"reason\":\"$reason\"")
+}
+priv fn doubt_http2() needs { t3.World } { if mem("cloud:hint") == "saved" { keep("cloud:hint", "suspect") } }
+/// QUIC failing as well is an outage, not proof against the note.
+priv fn trust_http2() needs { t3.World } { if mem("cloud:hint") == "suspect" { keep("cloud:hint", "saved") } }
+
+priv fn connected_over(protocol: str) needs { t3.World } {
+    if transport_is_the_users() { return }
+    if protocol == "http2" {
+        keep("cloud:http2", "1")
+        let known = mem("cloud:hint").len > 0
+        keep("cloud:hint", "saved")
+        if !known { let _ = try t3.settings.write_secret(FALLBACK, .Some("{\"fellBackAt\":${t3.core.now_ms()}}")) }
+    } else if protocol == "quic" && mem("cloud:hint") == "suspect" {
+        drop_key("cloud:hint")
+        let _ = try t3.settings.write_secret(FALLBACK, .None)
+    }
+}
+
+/// Moves the running tunnel to HTTP/2.
+priv fn switch_to_http2(pid: i64, only_unregistered: bool) needs { t3.World } {
+    locked("connector")
+    defer unlocked("connector")
+    let c = t3.shape.parse(mem("cloud:desired"))
+    if (only_unregistered && registered(pid)) || mem("cloud:http2") == "1" || active_pid() != pid || c is .Null { return }
+    keep("cloud:http2", "1")
+    client_log("WARN", "Relay client keeps losing QUIC connections; switching to HTTP/2", pid, c, "")
+    let old = number_of(mem("cloud:c:$pid:old"))
+    drop_key("cloud:c:$pid:old")
+    stop_active()
+    hand_over(c, old)
+}
+
+// One process's job.
+
+/// Reads the output of process `pid` and looks after it until it ends.
+priv fn watch_connector(pid: i64, out: i32, err: i32) needs { t3.World } {
+    let c = t3.shape.parse(mem("cloud:c:$pid:config"))
+    let token = text_of(c, "connectorToken")
+    let started = t3.core.now_ms()
+    let (register_by, look_at) = (started + 180_000, started + 30_000)
+    let kill_at: i64 = 0
+    let (rejected, not_ready, was_ready) = (0i64, 0i64, -1i64)
+    let quic = Quic {}
+    let fds = [out, err]
+    let texts = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    while fds[0] >= 0 || fds[1] >= 0 {
+        let p = std.os.poll_batch(fds[0], std.os.POLLIN)
+        p.items[1] = std.os.PollFd { fd: fds[1], events: std.os.POLLIN, revents: 0 }
+        let _ = t3.child.ready(mut p, 2, 1000)
+        for i in 0..2u64 {
+            if fds[i] < 0 || p.items[i].revents == 0 { continue }
+            let more = t3.child.read(fds[i], mut texts[i]) > 0
+            if !more { t3.child.close(fds[i]); fds[i] = -1; texts[i].push_byte(10) }
+            let text = std.text.from_utf8_lossy(texts[i].view_of())
+            // A line that never ends is not kept for ever.
+            let cut = text.rfind("\n") ?? { if texts[i].len() > 65_536 { texts[i].clear() }; continue }
+            texts[i].clear()
+            texts[i].push_str(text[t3.cut.at(text, cut + 1)..text.len])
+            let whole = text[0..t3.cut.at(text, cut)].clone()
+            for l in std.text.split(whole, "\n") {
+                let line = l.trim().clone()
+                if line.len == 0 { continue }
+                let shown = ",\"output\":${std.json.encode(if token.len > 0 { line.replace(token, "<redacted>") } else { line })}"
+                match output_kind(line) {
+                    "connected" => {
+                        rejected = 0
+                        quic.open = false
+                        let first = !registered(pid)
+                        keep("cloud:c:$pid:registered", "1")
+                        drop_key("cloud:quic-failures")
+                        let protocol = value_after(line, "protocol")
+                        keep("cloud:c:$pid:protocol", protocol)
+                        if active_pid() == pid { connected_over(protocol) }
+                        client_log("INFO", "Relay client tunnel connection registered", pid, c, shown)
+                        later("cloud.hooks", 3000)
+                        readiness_changed()
+                        let mine = t3.shape.parse(mem("cloud:c:$pid:client"))
+                        if text_of(mine, "source") == "managed" && text_of(mine, "version") == CLIENT_VERSION && t3.memory.Memory.claim("cloud:pruned", "1") { prune_clients() }
+                        let old = number_of(mem("cloud:c:$pid:old"))
+                        if first && old > 0 { drop_key("cloud:c:$pid:old"); end_process(old) }
+                    }
+                    "unregistered" => client_log("INFO", "Relay client tunnel connection unregistered", pid, c, shown)
+                    "warning" => {
+                        client_log("WARN", "Relay client reported a transport warning", pid, c, shown)
+                        if line.contains("timeout: no recent network activity") || line.contains("timeout: handshake did not complete in time") {
+                            if !transport_is_the_users() && mem("cloud:http2") != "1" && active_pid() == pid {
+                                let stalls: Vec<i64> = []
+                                for s in std.text.split(mem("cloud:stalls"), " ") { if number_of(s) > 0 { stalls.push(number_of(s)) } }
+                                let known = registered(pid)
+                                let enough = quic_stalled(mut quic, mut stalls, line, known, t3.core.now_ms())
+                                let words = ""
+                                for s in stalls { words.push("$s ") }
+                                keep("cloud:stalls", words)
+                                if enough { t3.jobs.Jobs.start("cloud.http2", "$pid ${if known { "0" } else { "1" }}") }
+                            }
+                        } else if line.contains("initial tunnel connection failed") && (line.contains("context deadline exceeded") || line.contains("rpc: connection closed")) {
+                            if !transport_is_the_users() && mem("cloud:http2") != "1" && active_pid() == pid {
+                                trust_http2()
+                                // The restart after this process ends then picks HTTP/2.
+                                let failures = number_of(mem("cloud:quic-failures")) + 1
+                                keep("cloud:quic-failures", "${failures % 3}")
+                                if failures >= 3 { keep("cloud:http2", "1") }
+                            }
+                        } else if is_rejected(line) {
+                            rejected += 1
+                            // A new tunnel can be refused for a moment while Cloudflare spreads its credential.
+                            if rejected >= 4 { rejected = 0; request_recovery(c) }
+                        }
+                    }
+                    _ => {
+                        let address = metrics_address(line)
+                        if address.len > 0 { keep("cloud:c:$pid:metrics", address) }
+                    }
+                }
+            }
+        }
+        let now = t3.core.now_ms()
+        if t3.jobs.Jobs.stopped() && kill_at == 0 { t3.child.signal(pid.to_i32(), t3.child.TERM); kill_at = now + 5000 }
+        if kill_at > 0 && now >= kill_at { t3.child.signal(pid.to_i32(), t3.child.KILL); kill_at = now + 5000 }
+        if !registered(pid) && now >= register_by {
+            register_by = now + 180_000
+            if mem("cloud:c:$pid:http2") == "1" && kill_at == 0 { t3.child.signal(pid.to_i32(), t3.child.TERM); kill_at = now + 5000 } else { request_recovery(c) }
+        }
+        let address = mem("cloud:c:$pid:metrics")
+        if address.len > 0 && now >= look_at {
+            look_at = now + 30_000
+            let status = if t3.web.ask(.Get, "http://$address/ready", [], "", 5, 65_536) is .Some(a) { a.status.to_i64() } else { 0 }
+            if status == 200 || status == 503 {
+                let is_ready = if status == 200 { 1 } else { 0 }
+                if is_ready != was_ready { was_ready = is_ready; readiness_changed() }
+            }
+            if status == 200 { not_ready = 0; drop_key("cloud:patience") }
+            if status == 503 {
+                not_ready += 1
+                let most = if mem("cloud:patience").len > 0 { number_of(mem("cloud:patience")) } else { 6 }
+                // It can keep dialing addresses that a network change made useless; a restart looks them up again.
+                if not_ready >= most && kill_at == 0 {
+                    not_ready = 0
+                    keep("cloud:patience", "${if most * 2 > 60 { 60 } else { most * 2 }}")
+                    t3.child.signal(pid.to_i32(), t3.child.TERM)
+                    kill_at = now + 5000
+                }
+            }
+        }
+    }
+    let _ = t3.child.wait(pid.to_i32())
+    drop_key("cloud:c:$pid:alive")
+    let _ = try std.sys.Fs.remove(ledger_path(pid))
+    connector_ended(pid, c, t3.core.now_ms() - started)
+    for k in t3.memory.Memory.keys("cloud:c:$pid:") { drop_key(k) }
+}
+
+/// Whether `pid` still carries the tunnel this server wants.
+priv fn still_wanted(pid: i64) -> bool needs { t3.World } {
+    let want = t3.shape.parse(mem("cloud:desired"))
+    active_pid() == pid && !t3.jobs.Jobs.stopped() && is_tunnel(want) && tunnel_key(want) == mem("cloud:c:$pid:key")
+}
+
+priv fn connector_ended(pid: i64, c: std.json.Value, uptime: i64) needs { t3.World } {
+    if active_pid() != pid { return }
+    let known = registered(pid)
+    if !known && number_of(mem("cloud:c:$pid:old")) > 0 {
+        locked("connector")
+        let back = still_wanted(pid) && restore_old(pid) > 0
+        unlocked("connector")
+        if back { return }
+    }
+    if mem("cloud:c:$pid:http2") == "1" && !known { leave_http2("exited before registering"); doubt_http2() } else if !known { trust_http2() }
+    // Uptime alone is not stability: without a working resolver it only keeps looking for the edge.
+    let delay = if uptime >= 30_000 && known { 0 } else { number_of(mem("cloud:delay")) }
+    keep("cloud:delay", "${if delay == 0 { 1000 } else if delay * 2 > 60_000 { 60_000 } else { delay * 2 }}")
+    if !pause(delay) { return }
+    locked("connector")
+    defer unlocked("connector")
+    if active_pid() != pid { return }
+    let go = still_wanted(pid)
+    drop_key("cloud:active")
+    if !go { return }
+    client_log("WARN", "Relay client exited; restarting", pid, c, "")
+    request_recovery(c)
+    let _ = reconcile(c, 0)
+}
+
+/// Ends the process `pid` so that its job starts another. `false` when it no longer carries the tunnel.
+priv fn restart_connector(pid: i64) -> bool needs { t3.World } {
+    locked("connector")
+    defer unlocked("connector")
+    if active_pid() != pid || !running(pid) { return false }
+    end_process(pid)
+    true
+}
+
+/// Installs the pinned relay client and moves the tunnel to it; tried again every ten minutes while needed.
+priv fn pin() needs { t3.World } {
+    let want = t3.shape.parse(mem("cloud:desired"))
+    if !is_tunnel(want) { return }
+    let active = active_pid()
+    if active > 0 {
+        let mine = t3.shape.parse(mem("cloud:c:$active:client"))
+        if text_of(mine, "source") != "managed" || text_of(mine, "version") == CLIENT_VERSION { return }
+    }
+    later("cloud.pin", 600_000)
+    let made = install({ _ => () }) catch { NotInstalled { .. } => { keep("cloud:install-failed", "${t3.core.now_ms()}"); return } }
+    drop_key("cloud:install-failed")
+    locked("connector")
+    defer unlocked("connector")
+    let c = t3.shape.parse(mem("cloud:desired"))
+    if !is_tunnel(c) { return }
+    let now = active_pid()
+    let has = t3.shape.parse(mem("cloud:c:$now:client"))
+    if now > 0 && text_of(has, "executablePath") == made.path && text_of(has, "version") == made.version { return }
+    if client() is .Some(x) { if x.path != made.path || x.version != made.version { return } } else { return }
+    drop_key("cloud:active")
+    hand_over(c, now)
+}
+
+// Facts about the running process.
+
+pub struct Connector {
+    pid: i64,
+    /// How many connections it says are up; -1 while unknown.
+    ready: i64,
+    /// The tunnel's public name, "" while unknown.
+    hostname: str,
+    /// Where that name is sent on this machine.
+    origin: str,
+    protocol: str,
+}
+
+/// What the running connector says about itself, `None` when there is none.
+pub fn inspect() -> Option<Connector> needs { t3.World } {
+    let pid = active_pid()
+    if pid == 0 || !running(pid) { return .None }
+    let c = Connector { pid, ready: -1, hostname: "", origin: "", protocol: mem("cloud:c:$pid:protocol") }
+    let address = mem("cloud:c:$pid:metrics")
+    if address.len == 0 { return .Some(c) }
+    if t3.web.ask(.Get, "http://$address/ready", [], "", 5, 65_536) is .Some(a) {
+        if t3.shape.number(t3.shape.at(t3.shape.parse(std.text.from_utf8_lossy(a.body.view_of())), "readyConnections")) is .Some(n) { c.ready = n.to_i64() }
+    }
+    if t3.web.ask(.Get, "http://$address/config", [], "", 5, 1 << 20) is .Some(a) {
+        let rules = t3.shape.elements(t3.shape.at(t3.shape.at(t3.shape.parse(std.text.from_utf8_lossy(a.body.view_of())), "config"), "ingress")) ?? []
+        for r in rules { if text_of(r, "hostname").len > 0 { c.hostname = text_of(r, "hostname"); c.origin = text_of(r, "service"); break } }
+    }
+    .Some(c)
+}
+
+// The program's log, `relay-client.ndjson`: one file of 1 MiB and two older ones.
+
+priv fn client_log(level: str, message: str, pid: i64, c: std.json.Value, more: str) needs { t3.World } {
+    let path = "${t3.core.Cfg.get().state}/logs/relay-client.ndjson"
+    let names = ""
+    for k in ["tunnelId", "tunnelName"] { if text_of(c, k).len > 0 { names.push(",\"$k\":${std.json.encode(text_of(c, k))}") } }
+    let about = "${if pid > 0 { ",\"pid\":$pid" } else { "" }}$names$more"
+    let line = "{\"message\":[${std.json.encode(message)}${if about.len > 0 { ",{${about[t3.cut.at(about, 1)..about.len]}}" } else { "" }}],\"level\":\"$level\",\"timestamp\":\"${t3.core.now_iso()}\",\"annotations\":{},\"spans\":{}}\n"
+    locked("log")
+    defer unlocked("log")
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if st is .Some(s) && s.len + line.len > 1_048_576 {
+        for (from, to) in [("$path.1", "$path.2"), (path.clone(), "$path.1")] { let _ = try std.sys.Fs.rename(from, to) }
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = try std.sys.Fs.write_all(fd, line)
+}
+
+// Notes on disk about running processes, so that the next server ends one a crashed server left behind.
+
+priv fn ledger_path(pid: i64) -> str needs { t3.core.Cfg } { "${t3.core.Cfg.get().state}/relay-clients/$pid.json" }
+
+priv struct Seen { zombie: bool, started: str, command: str }
+
+/// One line of `ps -o pid=,stat=,lstart=,args=`.
+pub fn seen_in(text: str, pid: i64) -> Option<Seen> {
+    for l in std.text.split(text, "\n") {
+        let line = l.trim().clone()
+        let one = line.find(" ") ?? continue
+        if number_of(line[0..t3.cut.at(line, one)]) != pid { continue }
+        let rest = line[t3.cut.at(line, one)..line.len].trim().clone()
+        let two = rest.find(" ") ?? continue
+        let tail = rest[t3.cut.at(rest, two)..rest.len].trim().clone()
+        // `Wed Dec 23 08:57:39 2026`
+        if tail.len < 25 { continue }
+        return .Some(Seen { zombie: rest.starts_with("Z"), started: tail[0..t3.cut.at(tail, 24)].clone(), command: tail[t3.cut.at(tail, 24)..tail.len].trim().clone() })
+    }
+    .None
+}
+
+priv fn look_up(pid: i64) -> Option<Seen> needs { t3.World } {
+    let r = t3.instances.run(["/bin/ps", "-ww", "-o", "pid=,stat=,lstart=,args=", "-p", "$pid"], "/", t3.child.environment([("LC_ALL", "C"), ("TZ", "UTC")]), 5)
+    if r is .Done { out, .. } { seen_in(out, pid) } else { .None }
+}
+
+/// `same`, `gone`, or `unknown` when it exists but says nothing.
+priv fn compared(v: std.json.Value) -> str needs { t3.World } {
+    let pid = t3.shape.at(v, "pid").as_i64() ?? return "unknown"
+    let .Some(s) = look_up(pid) else { return if alive(pid.to_i32()) { "unknown" } else { "gone" } }
+    if !s.zombie && s.started == text_of(v, "startTime") && (!t3.shape.has(v, "command") || s.command == text_of(v, "command")) { "same" } else { "gone" }
+}
+
+priv fn record_client(pid: i32) needs { t3.World } {
+    let me = std.sys.Process.pid().to_i64()
+    let .Some(mine) = look_up(me) else { return }
+    let .Some(its) = look_up(pid.to_i64()) else { return }
+    if its.zombie { return }
+    let path = ledger_path(pid.to_i64())
+    let _ = try std.sys.Fs.make_dir_all("${t3.core.Cfg.get().state}/relay-clients")
+    let _ = try t3.settings.replace_file(path, "{\"version\":1,\"client\":{\"pid\":$pid,\"startTime\":\"${its.started}\",\"command\":${std.json.encode(its.command)}},\"owner\":{\"pid\":$me,\"startTime\":\"${mine.started}\"}}", 0o600)
+    if !running(pid.to_i64()) { let _ = try std.sys.Fs.remove(path) }
+}
+
+/// Ends processes whose server is gone, before a new one is started.
+priv fn reap_clients() needs { t3.World } {
+    let folder = "${t3.core.Cfg.get().state}/relay-clients"
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    for e in list ?? [] {
+        if !e.name.ends_with(".json") || digits(e.name[0..t3.cut.at(e.name, t3.cut.less(e.name.len, 5))]) is .None { continue }
+        let path = "$folder/${e.name}"
+        let text: Option<str> = try std.sys.Fs.read_text(path)
+        let v = t3.shape.parse(text ?? "")
+        if t3.shape.at(v, "version").as_i64() == .Some(1) {
+            if compared(t3.shape.at(v, "owner")) != "gone" { continue }
+            let its = t3.shape.at(v, "client")
+            let state = compared(its)
+            for sig in [t3.child.TERM, t3.child.KILL] {
+                if state != "same" { break }
+                let pid = (t3.shape.at(its, "pid").as_i64() ?? 0).to_i32()
+                let _ = std.sys.ProcSys.kill(pid, sig)
+                for _ in 0..40 { if state != "same" { break }; std.sys.Clock.sleep(std.time.millis(50)); state = compared(its) }
+            }
+            if state != "gone" { continue }
+        }
+        let _ = try std.sys.Fs.remove(path)
+    }
+}

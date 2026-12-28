@@ -1,0 +1,542 @@
+/// Webhooks: `/api/hooks/<task>/<token>`, their checks and limits, the delivery log, and the runs they start.
+namespace t3.tasks_hooks
+
+const MAX_BODY: u64 = 1048576
+const LOG_LIMIT: u64 = 65536
+const TOO_LONG: str = "The filled-in prompt is too long."
+const NEVER_STARTED: str = "The run failed to start."
+const RELAY: str = "delivery:relay:"
+
+/// One request to a hook.
+pub struct Incoming {
+    hook: str,
+    token: str,
+    /// `{method, path, query, headers, bodyText}`.
+    request: t3.V,
+    body: std.bytes.Bytes,
+    /// The relay's id for it and when the relay got it; "" for a direct request.
+    relay: str = "",
+    received: str = "",
+}
+
+/// What a sender is told.
+pub struct Reply {
+    status: u16,
+    body: str,
+    outcome: str,
+    headers: str = "",
+}
+pub fn refuse(status: u16, error: str, outcome: str, headers: str = "") -> Reply { Reply { status, body: "{\"error\":\"$error\"}", outcome: outcome.clone(), headers: headers.clone() } }
+pub fn Reply.response(r: Reply) -> t3.server.Response { t3.server.Response { status: r.status, headers: "${r.headers}x-t3-hook-outcome: ${r.outcome}\r\n", body: t3.json.bytes(r.body) } }
+
+/// Answers `/api/hooks/*`.
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    let c = match incoming(req)? { .Ok(c) => c, .Err(r) => return .Some(r.response()) }
+    if c.hook.starts_with("wf-") { return .Some(t3.flows_tools.hook(c)) }
+    let began = t3.spans.now()
+    let r = deliver(c) catch { _ => refuse(500, "internal_error", "error") }
+    t3.spans.timed("t3_webhook_delivery_duration", "{\"time_unit\":\"milliseconds\"}", began)
+    t3.spans.counted("t3_webhook_deliveries_total", "{\"outcome\":\"${r.outcome}\",\"source\":\"${if c.relay.len > 0 { "relay" } else { "direct" }}\"}")
+    .Some(r.response())
+}
+
+/// The parts of a path as the original's router reads it: doubled slashes and what follows a `;` make no difference.
+pub fn parts(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in std.text.split(path[0..t3.cut.at(path, path.find(";") ?? path.len)].clone(), "/") { if s.len > 0 { out.push(s.clone()) } }
+    out
+}
+/// Whether they begin with `/api/hooks`, in any capitals or escapes.
+pub fn ours(p: Vec<str>) -> bool { p.len() > 1 && std.text.ascii_lower_str(plain(p[0])) == "api" && std.text.ascii_lower_str(plain(p[1])) == "hooks" }
+
+/// Reads a request to any hook; `None` when the path is not one, `Err` when it is refused whatever it is for.
+pub fn incoming(req: t3.server.Request) -> Option<Result<Incoming, Reply>> needs { t3.World } {
+    let p = parts(req.path)
+    if p.len() != 4 || !ours(p) { return .None }
+    let method = match req.method { .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Patch => "PATCH", _ => return .None }
+    if method == "HEAD" { return .Some(.Err(refuse(405, "method_not_allowed", "method_not_allowed", "allow: GET, POST, PUT, PATCH\r\n"))) }
+    let size = req.header("content-length")
+    if size is .Some(n) { if (std.text.parse_u64(n) ?? MAX_BODY + 1) > MAX_BODY { return .Some(.Err(refuse(413, "body_too_large", "body_too_large"))) } }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(req.body())
+    if body.len() > MAX_BODY { return .Some(.Err(refuse(413, "body_too_large_or_unreadable", "body_too_large"))) }
+    let hook = plain(p[2])
+    let r = t3.js("{}")
+    r.sets("method", method)
+    r.sets("path", "/api/hooks/${t3.ids.enc(hook)}")
+    r.sets("query", req.query)
+    r.set("headers", headers(req))
+    r.sets("bodyText", words(body.view_of()))
+    let c = Incoming { hook, token: plain(p[3]), request: r, body }
+    let proof = relayed(c)
+    if proof is .Some((id, at)) { c.relay = id; c.received = at }
+    .Some(.Ok(c))
+}
+priv fn plain(s: str) -> str { let out = ""; std.enc.push_percent_decode(mut out, s) catch { _ => return s.clone() }; out }
+
+/// The headers as Node hands them on: lower-case names, repeats joined, no cookies.
+priv fn headers(req: t3.server.Request) -> t3.V {
+    let out = t3.js("{}")
+    let head = latin(req.raw.view_of()[0..req.body_at])
+    let first = true
+    for l in std.text.lines(head) {
+        if first { first = false; continue }
+        let cut = l.find(":") ?? break
+        let k = std.text.ascii_lower_str(l[0..t3.cut.at(l, cut)].clone())
+        let v = l[t3.cut.at(l, cut + 1)..l.len].trim().clone()
+        if k == "cookie" { continue }
+        if !out.defined(k) { out.sets(k, v); continue }
+        match k {
+            "age" | "authorization" | "content-length" | "content-type" | "etag" | "expires" | "from" | "host" | "if-modified-since" | "if-unmodified-since" | "last-modified" | "location" | "max-forwards" | "proxy-authorization" | "referer" | "retry-after" | "server" | "user-agent" => {}
+            _ => out.sets(k, "${out.get_key(k).text()}, $v")
+        }
+    }
+    out
+}
+priv fn latin(b: [u8]) -> str {
+    let out = std.text.Builder.with_capacity(b.len)
+    for i in 0..b.len { let _ = out.push_scalar(b[i].to_u32()) }
+    out.finish()
+}
+
+/// The relay's id and receive time, when the request carries the relay's signed proof of exactly this delivery.
+priv fn relayed(c: Incoming) -> Option<(str, str)> needs { t3.World } {
+    let h = c.request.get("headers")
+    let (id, at) = (h.str("x-t3-relay-delivery-id"), h.str("x-t3-relay-received-at"))
+    if id.len == 0 || at.len == 0 || !h.has("x-t3-relay-delivery") { return .None }
+    let key = t3.instances.secret("cloud-mint-ed25519-public-key")
+    let issuer = t3.instances.secret("cloud-relay-issuer")
+    if issuer.len == 0 { issuer = t3.instances.secret("cloud-relay-url") }
+    issuer = issuer.trim()
+    while issuer.ends_with("/") { issuer = issuer[0..t3.cut.at(issuer, t3.cut.less(issuer.len, 1))].clone() }
+    if key.len == 0 || issuer.len == 0 { return .None }
+    let env = t3.core.Cfg.get().environment_id
+    let v = t3.V { raw: t3.cloud.verify(h.str("x-t3-relay-delivery"), key, "t3-relay-hook-delivery+jwt", issuer, "t3-env:$env", t3.core.now_ms() / 1000, 90000) catch { _ => return .None } }
+    if v.str("environmentId") != env || v.str("deliveryId") != id || v.str("receivedAt") != at || v.str("hookId") != c.hook { return .None }
+    .Some((id, at))
+}
+
+// What one task remembers of its last minute: `{reject, run, dedupe, filter: [ms], rejectTold, runTold}`.
+priv fn recent(w: t3.V, name: str, now: i64) -> t3.V {
+    let out = t3.js("[]")
+    let l = w.get(name)
+    for i in 0..l.len() { let at = l.item(i).raw.as_i64() ?? 0; if now - at < 60000 { out.push(t3.js_int(at)) } }
+    out
+}
+/// Takes one of `most` places in the last minute: 0 taken, 1 none left for the first time, 2 none left.
+priv fn take(mut w: t3.V, name: str, now: i64, most: u64) -> i64 {
+    let l = recent(w, name, now)
+    let full = l.len() >= most
+    let told = w.bool("${name}Told")
+    if !full { l.push(t3.js_int(now)) }
+    w.set(name, l)
+    w.setb("${name}Told", full)
+    if !full { 0 } else if told { 2 } else { 1 }
+}
+/// Gives back the place taken at `now`.
+priv fn refund(mut w: t3.V, now: i64) {
+    let out = t3.js("[]")
+    let l = w.get("reject")
+    let given = false
+    for i in 0..l.len() { if !given && l.item(i).raw.as_i64() == .Some(now) { given = true } else { out.push(l.item(i)) } }
+    w.set("reject", out)
+}
+
+priv fn queue_key(t: t3.V) -> str { "tasks:queued:${t.str("id")}:${t.str("createdAt")}" }
+
+/// Why an admission was undone: nothing it wrote is kept.
+priv struct Full {
+    outcome: str,
+    tell: bool,
+}
+
+/// What is known about one delivery while it is judged.
+priv struct Delivery {
+    id: str,
+    task: t3.V,
+    c: Incoming,
+    now: i64,
+    received: i64,
+    signed: bool,
+}
+
+/// Judges a request, logs it, and starts or schedules its run.
+pub fn deliver(c: Incoming) -> Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    if t3.policy.denied("webhookTasks") { return refuse(403, "blocked_by_policy", "blocked_by_policy") }
+    let gone = refuse(404, "hook_not_found", "not_found")
+    let r = t3.tasks_store.row(t3.store.Store.reader(), c.hook.trim())?
+    if !r.has("_token") || !std.crypto.ct_eq(std.crypto.sha256(std.bytes.of_str(c.token)), std.crypto.sha256(std.bytes.of_str(r.str("_token")))) { return gone }
+    let task = t3.tasks_store.task(r, "") ?? return refuse(500, "internal_error", "error")
+    if task.str("schedule.type") != "webhook" { return gone }
+    let now = t3.core.now_ms()
+    let at = if c.received.len > 0 { t3.tasks_schedule.parse(c.received) ?? now } else { now }
+    let d = Delivery { id: if c.relay.len > 0 { "$RELAY${c.relay}" } else { "delivery:${t3.core.uuid()}" }, task: task.clone(), c: c.clone(), now, received: if at < now { at } else { now }, signed: task.has("schedule.signature") }
+    if c.relay.len > 0 {
+        let n = t3.store.tx { db =>
+            let n = db.exec("insert into scheduled_task_webhook_relay_deliveries (relay_delivery_id, task_id, seen_at) values (?, ?, ?) on conflict (relay_delivery_id) do nothing", [.Text(c.relay.clone()), .Text(task.str("id")), .Text(t3.core.iso(now))])?
+            let _ = db.exec("delete from scheduled_task_webhook_relay_deliveries where seen_at < ?", [.Text(t3.core.iso(now - 172800000))])?
+            n
+        }?
+        if n == 0 { return accepted(d, "duplicate") }
+    }
+    // One request per task at a time: its limits and windows are read and written as one.
+    let held = t3.orch.hold(["task-hook:${task.str("id")}"])
+    defer t3.orch.release(held)
+    let key = "tasks:hook:${task.str("id")}"
+    let w = t3.js_bytes((t3.memory.Memory.get(key) ?? std.bytes.Bytes.new()).view_of())
+    if w.is_null() { w = t3.js("{}") }
+    let out = judge(d, r.str("_secret"), mut w) catch { e => { forget_claim(d, true)?; fail e } }
+    t3.memory.Memory.put(key, w.bytes().view_of())
+    // A delivery the relay still holds must not look delivered when it is tried again.
+    match out.outcome { "rate_limited" | "queue_full" | "filtered" | "duplicate" | "prompt_too_long" => forget_claim(d, false)?, _ => {} }
+    out
+}
+priv fn accepted(d: Delivery, outcome: str) -> Reply { Reply { status: 202, body: "{\"deliveryId\":${t3.q(d.id)}}", outcome: outcome.clone() } }
+
+priv fn forget_claim(d: Delivery, replay: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if d.c.relay.len == 0 && !replay { return }
+    let _: i64 = t3.store.tx { db =>
+        let _ = db.exec("delete from scheduled_task_webhook_relay_deliveries where relay_delivery_id = ?", [.Text(d.c.relay.clone())])?
+        if replay { let _ = db.exec("delete from scheduled_task_webhook_replay_keys where delivery_id = ?", [.Text(d.id.clone())])? }
+        0
+    }?
+}
+
+priv fn judge(d: Delivery, secret: str, mut w: t3.V) -> Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let s = d.task.get("schedule")
+    let limited = refuse(429, "rate_limited", "rate_limited")
+    // Floods are refused before any signature work; a good delivery gives its place back.
+    let place = take(mut w, "reject", d.now, 60)
+    if place > 0 { if place == 1 { log(d, "rate_limited", false)? }; return limited }
+    if !d.task.bool("enabled") { log(d, "disabled", false)?; return refuse(409, "hook_disabled", "disabled") }
+    if d.signed && (secret.len == 0 || !t3.tasks_template.signed(s.get("signature"), secret, d.c.request.get("headers"), d.c.body.view_of())) { log(d, "rejected_signature", false)?; return refuse(401, "invalid_signature", "rejected_signature") }
+    if s.has("maxDeliveryAgeMinutes") && d.now - d.received > s.int("maxDeliveryAgeMinutes") * 60000 { log(d, "expired", d.signed)?; return refuse(410, "delivery_too_old", "expired") }
+    let hook = t3.tasks_template.read(d.c.request)
+    let why = t3.tasks_template.failed(s.get("filters"), hook)
+    if why.len > 0 {
+        if take(mut w, "filter", d.now, 10) == 0 { log(d, "filtered", d.signed, why)? }
+        refund(mut w, d.now)
+        return accepted(d, "filtered")
+    }
+    let dedupe = s.get("dedupe")
+    if dedupe.is_null() && recent(w, "run", d.now).len() >= 60 {
+        if take(mut w, "run", d.now, 60) == 1 { log(d, "rate_limited", false)? }
+        return limited
+    }
+    let replay = key_of(dedupe.str("replayKey"), hook)
+    if !dedupe.is_null() {
+        let (kind, after) = t3.store.tx { db => admit(db, d, w, replay, key_of(dedupe.str("coalesceKey"), hook))? } catch {
+            Full { outcome, tell } => { refund(mut w, d.now); if outcome == "rate_limited" { let _ = take(mut w, "run", d.now, 60) }; if tell { log(d, "rate_limited", false)? }; return refuse(429, outcome, outcome) }
+            _ => ?
+        }
+        w = after
+        if kind != "run" {
+            // A joined request keeps its place, which bounds how often one window can be rewritten.
+            if kind != "coalesced" { refund(mut w, d.now) }
+            return accepted(d, if kind == "pending" { "accepted" } else { kind })
+        }
+    }
+    let p = t3.tasks_template.render(d.task.str("prompt"), hook, frame(), false)
+    if t3.shape.units(t3.shape.trim(p.prompt)) > 120000 {
+        log(d, "dispatch_failed", d.signed, TOO_LONG, .Some(p))?
+        return accepted(d, "prompt_too_long")
+    }
+    refund(mut w, d.now)
+    let (kind, after) = t3.store.tx { db =>
+        let w = w.clone()
+        if replayed(db, d, replay)? {
+            if take(mut w, "dedupe", d.now, 10) == 0 { record(db, d, "duplicate", d.signed, "", .None)? }
+            ("duplicate", w)
+        } else {
+            reserve(db, d, mut w)?
+            claim(db, d, replay, d.id)?
+            record(db, d, "accepted", d.signed, "", .Some(p.clone()))?
+            ("accepted", w)
+        }
+    } catch {
+        Full { outcome, tell } => { if outcome == "rate_limited" { let _ = take(mut w, "run", d.now, 60) }; if tell { log(d, "rate_limited", false)? }; return refuse(429, outcome, outcome) }
+        _ => ?
+    }
+    w = after
+    if kind == "accepted" {
+        let _ = t3.memory.Memory.add(queue_key(d.task), 1)
+        let e = t3.js("{}")
+        e.sets("id", d.id)
+        e.sets("prompt", p.prompt)
+        e.set("task", d.task)
+        enqueue(d.task.str("id"), e)
+    }
+    accepted(d, kind)
+}
+fn frame() -> str needs { t3.World } { std.enc.hex_str((try std.sys.Random.bytes(6)).ok() ?? []) }
+
+/// The digest of a filled-in key; "" when the request lacks a part of it.
+priv fn key_of(template: str, h: t3.tasks_template.Hook) -> str {
+    if template.len == 0 { return "" }
+    let r = t3.tasks_template.render(template, h, "", true)
+    if r.missing.len() > 0 || r.prompt.len == 0 { "" } else { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(r.prompt))) }
+}
+priv fn replayed(db: t3.sqlite.Db, d: Delivery, key: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    key.len > 0 && t3.store.int(db, "select 1 from scheduled_task_webhook_replay_keys where task_id = ? and replay_key = ? and expires_at > ?", [.Text(d.task.str("id")), .Text(key.clone()), .Int(d.now)])? == 1
+}
+priv fn claim(db: t3.sqlite.Db, d: Delivery, key: str, owner: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if key.len == 0 { return }
+    let _ = db.exec("delete from scheduled_task_webhook_replay_keys where expires_at <= ?", [.Int(d.now)])?
+    let _ = db.exec("insert into scheduled_task_webhook_replay_keys (task_id, replay_key, delivery_id, expires_at) values (?, ?, ?, ?)", [.Text(d.task.str("id")), .Text(key.clone()), .Text(owner.clone()), .Int(d.now + 604800000)])?
+}
+/// Takes a place in the task's queue and in its minute.
+priv fn reserve(db: t3.sqlite.Db, d: Delivery, mut w: t3.V) needs { t3.World } fails { Full, t3.sqlite.SqlError } {
+    let waiting = t3.store.int(db, "select count(*) from scheduled_task_webhook_pending where task_id = ? and state in ('pending', 'dispatching', 'running')", [.Text(d.task.str("id"))])? + t3.memory.Memory.add(queue_key(d.task), 0)
+    if waiting >= 20 { fail Full { outcome: "queue_full", tell: false } }
+    let place = take(mut w, "run", d.now, 60)
+    if place > 0 { fail Full { outcome: "rate_limited", tell: place == 1 } }
+}
+/// A task that tells requests apart: whether this one is a repeat, joins or opens a window, or runs now.
+priv fn admit(db: t3.sqlite.Db, d: Delivery, w0: t3.V, replay: str, key: str) -> (str, t3.V) needs { t3.World } fails { Full, t3.sqlite.SqlError } {
+    let w = w0.clone()
+    if replayed(db, d, replay)? {
+        if take(mut w, "dedupe", d.now, 10) == 0 { record(db, d, "duplicate", d.signed, "", .None)? }
+        return ("duplicate", w)
+    }
+    if key.len == 0 { return ("run", w) }
+    let id = d.task.str("id")
+    let owner = t3.store.text(db, "select delivery_id from scheduled_task_webhook_pending where task_id = ? and coalesce_key = ? and state = 'pending' and due_at > ?", [.Text(id.clone()), .Text(key.clone()), .Int(d.now)])? ?? ""
+    let request = d.c.request.json()
+    if owner.len > 0 {
+        let logged = take(mut w, "dedupe", d.now, 10) == 0
+        claim(db, d, replay, owner)?
+        let _ = db.exec("update scheduled_task_webhook_pending set request_json = ?, delivery_ids_json = json_insert(delivery_ids_json, '$[#]', ?) where delivery_id = ?", [.Text(request), .Text(d.id.clone()), .Text(owner.clone())])?
+        let _ = db.exec("update scheduled_task_webhook_deliveries set method = ?, query = ?, headers_json = ?, body = ?, body_bytes = ?, body_truncated = ? where delivery_id = ?", [.Text(d.c.request.str("method")), .Text(t3.tasks_template.redacted_query(d.c.request.str("query"))), .Text(t3.tasks_template.redacted_headers(d.c.request.get("headers")).json()), .Text(logged_body(d.c)), .Int(d.c.body.len().to_i64()), .Int(if d.c.body.len() > LOG_LIMIT { 1 } else { 0 }), .Text(owner)])?
+        if logged { record(db, d, "coalesced", d.signed, "", .None)? }
+        return ("coalesced", w)
+    }
+    reserve(db, d, mut w)?
+    claim(db, d, replay, d.id)?
+    // A window that has closed takes nobody in, even before it is sent.
+    let _ = db.exec("update scheduled_task_webhook_pending set state = 'dispatching' where task_id = ? and coalesce_key = ? and state = 'pending' and due_at <= ?", [.Text(id.clone()), .Text(key.clone()), .Int(d.now)])?
+    let wait = d.task.get("schedule.dedupe.coalesceWindowSeconds")
+    let _ = db.exec("insert into scheduled_task_webhook_pending (delivery_id, task_id, coalesce_key, due_at, task_json, request_json, delivery_ids_json) values (?1, ?2, ?3, ?4, ?5, ?6, json_array(?1))", [.Text(d.id.clone()), .Text(id), .Text(key.clone()), .Int(d.now + (wait.raw.as_i64() ?? 120) * 1000), .Text(d.task.json()), .Text(request)])?
+    record(db, d, "accepted", d.signed, "", .None)?
+    ("pending", w)
+}
+
+/// The body as the log keeps it: its first 64 KiB, without a character cut in half.
+priv fn logged_body(c: Incoming) -> str {
+    let b = c.body.view_of()
+    if b.len <= LOG_LIMIT { return c.request.str("bodyText") }
+    let end = LOG_LIMIT
+    for k in 1..4 {
+        let lead = b[LOG_LIMIT - k]
+        if lead < 0x80 { break }
+        if lead >= 0xc0 { if k < (if lead >= 0xf0 { 4 } else if lead >= 0xe0 { 3 } else { 2 }) { end = LOG_LIMIT - k }; break }
+    }
+    words(b[0..end])
+}
+/// Bytes as `TextDecoder` reads them: without a byte order mark.
+priv fn words(b: [u8]) -> str { let s = std.text.from_utf8_lossy(b); if s.starts_with("\u{feff}") { s[t3.cut.at(s, 3)..s.len].clone() } else { s } }
+/// The first 64 Ki characters of a prompt, counted as JavaScript counts them.
+priv fn logged_prompt(s: str) -> str {
+    if s.len <= LOG_LIMIT { return s.clone() }
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let n = std.text.decode_char(s, i).len
+        units += if n == 4 { 2 } else { 1 }
+        if units > LOG_LIMIT { break }
+        i += n
+    }
+    s[0..t3.cut.at(s, i)].clone()
+}
+
+priv fn log(d: Delivery, outcome: str, signed: bool, error: str = "", p: Option<t3.tasks_template.Filled> = .None) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _: i64 = t3.store.tx { db => record(db, d, outcome, signed, error, p)?; 0 }?
+}
+/// Writes a delivery down. Only for a task that is still there, so none turn up under a later one with its id.
+priv fn record(db: t3.sqlite.Db, d: Delivery, outcome: str, signed: bool, error: str, p: Option<t3.tasks_template.Filled>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = d.c.request
+    let id = d.task.str("id")
+    let missing = t3.js("[]")
+    let prompt: t3.sqlite.Val = .Null
+    if p is .Some(p) { for m in p.missing { missing.push(t3.js_str(m)) }; prompt = .Text(logged_prompt(p.prompt)) }
+    let _ = db.exec("""
+        insert into scheduled_task_webhook_deliveries (delivery_id, task_id, received_at, method, query, headers_json, body, body_bytes, body_truncated, outcome, signature_verified, missing_fields_json, rendered_prompt, error)
+        select ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14 where exists (select 1 from scheduled_tasks where task_id = ?2)
+        on conflict (delivery_id) do update set outcome = excluded.outcome, signature_verified = excluded.signature_verified, missing_fields_json = excluded.missing_fields_json, rendered_prompt = excluded.rendered_prompt, error = excluded.error
+        """, [.Text(d.id.clone()), .Text(id.clone()), .Text(t3.core.iso(d.received)), .Text(r.str("method")), .Text(t3.tasks_template.redacted_query(r.str("query"))), .Text(t3.tasks_template.redacted_headers(r.get("headers")).json()), .Text(logged_body(d.c)),
+        .Int(d.c.body.len().to_i64()), .Int(if d.c.body.len() > LOG_LIMIT { 1 } else { 0 }), .Text(outcome.clone()), .Int(if signed { 1 } else { 0 }), .Text(missing.json()), prompt, if error.len > 0 { .Text(error.clone()) } else { .Null }])?
+    prune(db, id, bucket(outcome, error))?
+}
+priv fn bucket(outcome: str, error: str) -> str {
+    if outcome == "filtered" { "filtered" } else if outcome == "duplicate" || outcome == "coalesced" || outcome == "rate_limited" || error == TOO_LONG { "dedupe" } else { "main" }
+}
+/// Each kind of delivery keeps its own newest rows, so noise never pushes out real runs.
+priv fn prune(db: t3.sqlite.Db, task: str, bucket: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let kind = "case when outcome = 'filtered' then 'filtered' when outcome in ('duplicate', 'coalesced', 'rate_limited') or error = '$TOO_LONG' then 'dedupe' else 'main' end"
+    let _ = db.exec("delete from scheduled_task_webhook_deliveries where task_id = ?1 and $kind = ?2 and delivery_id not in (select delivery_id from scheduled_task_webhook_deliveries where task_id = ?1 and $kind = ?2 order by received_at desc, rowid desc limit ?3)", [.Text(task.clone()), .Text(bucket.clone()), .Int(if bucket == "main" { 50 } else { 20 })])?
+}
+
+/// Marks an accepted delivery as failed after all.
+fn failed(id: str, why: str) needs { t3.World } {
+    let _: Result<i64, t3.sqlite.SqlError> = try t3.store.tx { db =>
+        let task = t3.store.text(db, "select task_id from scheduled_task_webhook_deliveries where delivery_id = ?", [.Text(id.clone())])?
+        let _ = db.exec("update scheduled_task_webhook_deliveries set outcome = 'dispatch_failed', error = ? where delivery_id = ?", [.Text(why.clone()), .Text(id.clone())])?
+        if task is .Some(t) { prune(db, t, bucket("dispatch_failed", why))? }
+        0
+    }
+}
+/// A delivery that never ran may be sent again.
+fn release(id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _: i64 = t3.store.tx { db =>
+        let _ = db.exec("delete from scheduled_task_webhook_replay_keys where delivery_id = ?", [.Text(id.clone())])?
+        let _ = db.exec("delete from scheduled_task_webhook_relay_deliveries where relay_delivery_id in (select substr(value, ?1) from scheduled_task_webhook_pending, json_each(delivery_ids_json) where delivery_id = ?2 and value like 'delivery:relay:%')", [.Int(RELAY.len.to_i64() + 1), .Text(id.clone())])?
+        if id.starts_with(RELAY) { let _ = db.exec("delete from scheduled_task_webhook_relay_deliveries where relay_delivery_id = ?", [.Text(id[t3.cut.at(id, RELAY.len)..id.len].clone())])? }
+        0
+    }?
+}
+
+/// Adds a delivery to its task's queue and makes sure somebody works on it.
+priv fn enqueue(task: str, e: t3.V) needs { t3.World } {
+    let held = t3.orch.hold(["task-line:$task"])
+    let key = "tasks:line:$task"
+    let l = t3.js_bytes((t3.memory.Memory.get(key) ?? std.bytes.Bytes.new()).view_of())
+    if l.is_null() { l = t3.js("[]") }
+    l.push(e)
+    t3.memory.Memory.put(key, l.bytes().view_of())
+    t3.orch.release(held)
+    t3.jobs.Jobs.start("scheduled-tasks.hooks", task)
+}
+priv fn dequeue(task: str) -> t3.V needs { t3.World } {
+    let held = t3.orch.hold(["task-line:$task"])
+    defer t3.orch.release(held)
+    let key = "tasks:line:$task"
+    let l = t3.js_bytes((t3.memory.Memory.get(key) ?? std.bytes.Bytes.new()).view_of())
+    if l.len() == 0 { return t3.js_null() }
+    let rest = t3.js("[]")
+    for i in 1..l.len() { rest.push(l.item(i)) }
+    if rest.len() == 0 { let _ = t3.memory.Memory.remove(key) } else { t3.memory.Memory.put(key, rest.bytes().view_of()) }
+    l.item(0)
+}
+
+/// The job `scheduled-tasks.hooks`: a task's deliveries, one after another.
+pub fn work(task: str) needs { t3.World } {
+    let busy = "tasks:worker:$task"
+    while t3.memory.Memory.claim(busy, []) {
+        let more = true
+        while more && !t3.jobs.Jobs.stopped() {
+            let e = dequeue(task)
+            if e.is_null() { more = pending(task) catch { _ => false } } else {
+                let _ = run(e.get("task"), e.str("id"), e.str("prompt"))
+                let k = queue_key(e.get("task"))
+                if t3.memory.Memory.add(k, -1) <= 0 { let _ = t3.memory.Memory.remove(k) }
+            }
+        }
+        let _ = t3.memory.Memory.remove(busy)
+        // One may have come in between the last look and letting go.
+        if t3.jobs.Jobs.stopped() || t3.memory.Memory.get("tasks:line:$task") is .None { return }
+    }
+}
+
+/// Runs a delivery; `false` when its bookkeeping has to be finished later.
+priv fn run(task: t3.V, id: str, prompt: str) -> bool needs { t3.World } {
+    let r = t3.tasks_run.run(task, "webhook", id, prompt)
+    if r.why.len == 0 && !r.failed { return true }
+    if r.dispatched { failed(id, "The run started, but completion could not be recorded."); return false }
+    failed(id, if r.skipped { r.why } else { NEVER_STARTED })
+    if !r.skipped {
+        let _: Result<i64, t3.sqlite.SqlError> = try t3.store.tx { db =>
+            if db.exec("update scheduled_task_webhook_pending set state = 'failed' where delivery_id = ? and state = 'running'", [.Text(id.clone())])? > 0 { let _ = db.exec("update scheduled_tasks set run_count = run_count + 1 where task_id = ? and created_at = ?", [.Text(task.str("id")), .Text(task.str("createdAt"))])? }
+            0
+        }
+    }
+    let _ = try release(id)
+    true
+}
+
+/// Every second: closes windows whose time is up and starts their runs.
+pub fn tick(now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let due = t3.orch.rows("select distinct json_quote(task_id) from scheduled_task_webhook_pending where state != 'pending' or due_at <= ?", [.Int(now)])?
+    if due.len() == 0 { return }
+    let _ = t3.store.tx { db => db.exec("update scheduled_task_webhook_pending set state = 'dispatching' where state = 'pending' and due_at <= ?", [.Int(now)])? }?
+    for t in due { if t3.memory.Memory.get("tasks:worker:${t.text()}") is .None { t3.jobs.Jobs.start("scheduled-tasks.hooks", t.text()) } }
+}
+
+/// Takes a task's oldest closed window one step on; `false` when there is none, or it has to wait.
+priv fn pending(task: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let e = t3.orch.row("select json_object('id', delivery_id, 'task', task_json, 'request', request_json, 'state', state) from scheduled_task_webhook_pending where task_id = ? and state in ('dispatching', 'running', 'completed', 'failed') order by due_at, rowid limit 1", [.Text(task.clone())])?
+    if e.is_null() { return false }
+    let id = e.str("id")
+    let state = e.str("state")
+    if state == "completed" || state == "failed" {
+        if state == "failed" { failed(id, NEVER_STARTED); release(id)? }
+        drop_pending(id)?
+        return true
+    }
+    // An accepted command belongs to the thread it went to, even if the task was given another one since.
+    if state == "running" && finished(task, id)? { return true }
+    let snap = t3.js(e.str("task"))
+    let request = t3.js(e.str("request"))
+    if snap.is_null() || request.is_null() {
+        failed(id, "The pending webhook payload could not be prepared.")
+        release(id)?
+        drop_pending(id)?
+        return true
+    }
+    // The task as it was when the request came, with the prompt it has now.
+    let edited = false
+    if state == "dispatching" {
+        let now = t3.tasks_store.row(t3.store.Store.reader(), task)?
+        if now.str("createdAt") == snap.str("createdAt") && now.str("prompt") != snap.str("prompt") { snap.sets("prompt", now.str("prompt")); edited = true }
+    }
+    let p = t3.tasks_template.render(snap.str("prompt"), t3.tasks_template.read(request), frame(), false)
+    if t3.shape.units(t3.shape.trim(p.prompt)) > 120000 { failed(id, TOO_LONG); release(id)? } else {
+        let missing = t3.js("[]")
+        for m in p.missing { missing.push(t3.js_str(m)) }
+        let _: i64 = t3.store.tx { db =>
+            if edited { let _ = db.exec("update scheduled_task_webhook_pending set task_json = ? where delivery_id = ?", [.Text(snap.json()), .Text(id.clone())])? }
+            let _ = db.exec("update scheduled_task_webhook_deliveries set outcome = 'accepted', error = null, rendered_prompt = ?, missing_fields_json = ? where delivery_id = ?", [.Text(logged_prompt(p.prompt)), .Text(missing.json()), .Text(id.clone())])?
+            0
+        }?
+        if !run(snap, id, p.prompt) { return false }
+    }
+    drop_pending(id)?
+    true
+}
+priv fn drop_pending(id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = t3.store.tx { db => db.exec("delete from scheduled_task_webhook_pending where delivery_id = ?", [.Text(id.clone())])? }?
+}
+/// Finishes the bookkeeping of a delivery whose command went through before the server stopped.
+priv fn finished(task: str, id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let key = "$task:webhook:$id"
+    let thread = t3.store.text(t3.store.Store.reader(), "select aggregate_id from orchestration_command_receipts where command_id = ? and status = 'accepted'", [.Text("scheduled-task:$key")])? ?? return false
+    let _: i64 = t3.store.tx { db =>
+        if db.exec("update scheduled_tasks set run_count = run_count + 1 where task_id = ? and exists (select 1 from scheduled_task_webhook_pending where delivery_id = ? and state = 'running')", [.Text(task.clone()), .Text(id.clone())])? == 0 { return 0 }
+        let _ = db.exec("update scheduled_task_webhook_deliveries set outcome = 'accepted', error = null where delivery_id = ?", [.Text(id.clone())])?
+        let _ = db.exec("update scheduled_tasks set last_run_status = 'succeeded', last_run_error = null, thread_id = ${t3.tasks_run.RECOVERED}, pending_outcome_thread_id = ?, pending_outcome_message_id = ? where task_id = ? and last_run_webhook_delivery_id = ?", [.Text(thread.clone()), .Text("scheduled-task-message:$key"), .Text(task.clone()), .Text(id.clone())])?
+        let _ = db.exec("delete from scheduled_task_webhook_pending where delivery_id = ?", [.Text(id.clone())])?
+        0
+    }?
+    t3.tasks_store.changed()
+    true
+}
+
+/// Forgets what is kept in memory for a task that is gone.
+pub fn forget(id: str) needs { t3.World } { let _ = t3.memory.Memory.remove("tasks:hook:$id") }
+
+const DELIVERY: str = """
+    select json_object('id', delivery_id, 'taskId', task_id, 'receivedAt', received_at, 'method', method, 'contentType', iif(json_valid(headers_json), json_extract(headers_json, '$."content-type"'), null), 'bodyBytes', body_bytes, 'outcome', outcome,
+      'signatureVerified', json(iif(signature_verified = 1, 'true', 'false')), 'pendingWindow', json(iif(outcome = 'accepted' and exists (select 1 from scheduled_task_webhook_pending p where p.delivery_id = d.delivery_id and p.state in ('pending', 'dispatching')), 'true', 'false')),
+      'missingFields', json(iif(json_valid(missing_fields_json), missing_fields_json, '[]')), 'error', error
+    """
+/// Outcomes an older client does not know are kept from it.
+priv fn known(v: t3.V, any: bool) -> bool { any || match v.str("outcome") { "accepted" | "dispatch_failed" | "rejected_signature" | "disabled" | "rate_limited" | "expired" => true, _ => false } }
+
+pub fn deliveries(task: str, any: bool) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out = t3.js("[]")
+    for v in t3.orch.rows("$DELIVERY) from scheduled_task_webhook_deliveries d where task_id = ? order by received_at desc, rowid desc", [.Text(task.clone())])? { if known(v, any) { out.push(v) } }
+    out
+}
+pub fn delivery(task: str, id: str, any: bool) -> t3.V needs { t3.World } fails { t3.tasks_store.Failed, t3.sqlite.SqlError } {
+    let v = t3.orch.row("$DELIVERY, 'query', query, 'headers', json(iif(json_valid(headers_json), headers_json, '{}')), 'body', body, 'bodyTruncated', json(iif(body_truncated = 1, 'true', 'false')), 'renderedPrompt', rendered_prompt) from scheduled_task_webhook_deliveries d where task_id = ? and delivery_id = ?", [.Text(task.clone()), .Text(id.clone())])?
+    if v.is_null() || !known(v, any) { fail t3.tasks_store.Failed { message: "Webhook delivery not found.", task: task.clone() } }
+    v
+}

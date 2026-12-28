@@ -1,0 +1,307 @@
+/// `t3 usage`: the running server's limits, tokens and costs as JSON.
+namespace t3.cli_usage
+
+priv bundle Hands = { t3.cli.Hands }
+
+pub fn run(a: t3.cli_parse.Args, p: t3.cli.Place) needs { Hands } fails { t3.cli.Mistake, t3.sqlite.SqlError, t3.auth.Denied } {
+    let name = a.command[t3.cut.at(a.command, "usage ".len)..a.command.len].clone()
+    let today = t3.core.now_iso()[0..10].clone()
+    let (since, until) = (a.get("since") ?? today, a.get("until") ?? today)
+    if name != "limits" && since > until { fail t3.cli_thread.plain("--since must not be after --until.") }
+    t3.cli_env.check("")?
+    let r = t3.cli.running_record(p.state) ?? fail t3.cli_thread.plain("Usage requires a running T3 Code server. Start t3 or select its --base-dir.")
+    let me = t3.cli_server.enter(if name == "limits" { "[\"orchestration:read\"]" } else { "[\"diagnostics:read\"]" }, "t3 usage cli")?
+    defer t3.cli_server.leave(me.id)
+    let none = t3.cli_thread.plain("Could not read usage from the running T3 Code server. Check that it is running and up to date.")
+    if name != "limits" {
+        let q = t3.js("{\"timeZone\":\"UTC\"}")
+        q.sets("sinceDay", since)
+        q.sets("untilDay", until)
+        let s = t3.cli_server.rpc(r.origin, me.token, "server.getUsageSummary", q) { _ => true } ?? fail none
+        return t3.cli.say(report(name, s).json())
+    }
+    let c = t3.js_null()
+    let _ = t3.cli_server.rpc(r.origin, me.token, "subscribeServerConfig", t3.js("{\"usageLimitSources\":true}")) { e =>
+        match e.str("type") {
+            "snapshot" => { c = e.get("config") }
+            "settingsUpdated" => c.set("settings", e.get("payload.settings"))
+            "providerStatuses" => c.set("providers", e.get("payload.providers"))
+            "usageLimitSourcesUpdated" => c.set("usageLimitSources", e.get("payload.sources"))
+            _ => {}
+        }
+        !ready(c)
+    } ?? fail none
+    t3.cli.say(limits(c, t3.core.now_iso()).json())
+}
+
+/// Whether the snapshot has every hub the settings name.
+priv fn ready(c: t3.V) -> bool {
+    if c.is_null() { return false }
+    if !c.bool("environment.capabilities.usageLimitSources") { return true }
+    if !c.defined("usageLimitSources") { return false }
+    let wanted = c.get("settings.usageLimitSources")
+    for id in wanted.keys() {
+        if !wanted.get_key(id).bool("enabled") { continue }
+        let there = false
+        for s in list(c.get("usageLimitSources")) { if s.str("id") == id { there = true } }
+        if !there { return false }
+    }
+    true
+}
+
+priv fn list(v: t3.V) -> Vec<t3.V> { let out: Vec<t3.V> = []; for i in 0..v.len() { out.push(v.item(i)) }; out }
+priv fn num(v: t3.V, key: str) -> f64 { t3.shape.number(v.get(key).raw) ?? 0.0 }
+priv fn setf(mut v: t3.V, key: str, n: f64) { v.set(key, t3.V { raw: if n == n.floor() && n.abs() < 9.0e15 { std.json.Value.from_i64(n.to_i64()) } else { std.json.Value.from_f64(n) } }) }
+
+/// Tokens or costs over the buckets of a summary.
+priv fn report(name: str, s: t3.V) -> t3.V {
+    let v = s.clone()
+    let buckets = list(s.get("buckets"))
+    if name == "tokens" {
+        let totals = t3.js("{}")
+        let all = 0.0f64
+        for k in ["uncachedInputTokens", "cachedInputTokens", "cacheCreationTokens", "outputTokens", "reasoningTokens"] {
+            let n = 0.0f64
+            for b in buckets { n += num(b.get("totals"), k) }
+            setf(mut totals, k, n)
+            if k != "reasoningTokens" { all += n }
+        }
+        v.set("totals", totals)
+        setf(mut v, "totalTokens", all)
+        return v
+    }
+    let (cost, saved, unpriced) = (0.0f64, 0.0f64, 0.0f64)
+    let (records, priced, unknown) = (false, false, false)
+    for b in buckets {
+        cost += num(b, "costUsd")
+        unpriced += num(b, "unpricedRecords")
+        if num(b, "records") > 0.0 { records = true }
+        let cached = num(b, "totals.cachedInputTokens")
+        if cached == 0.0 { continue }
+        saved += num(b, "cacheSavingsUsd")
+        if b.defined("pricedCachedInputTokens") {
+            if num(b, "pricedCachedInputTokens") > 0.0 { priced = true }
+            if num(b, "pricedCachedInputTokens") < cached { unknown = true }
+            continue
+        }
+        // Older summaries price savings only for records split by category, so an unsplit cost is unknown.
+        let split = b.get("categoryCostUsd")
+        let known = num(b, "unpricedRecords") == 0.0 && (if split.is_null() { b.str("costSource") == "modelPriced" } else { num(b, "costUsd") - (num(split, "input") + num(split, "cacheRead") + num(split, "cacheWrite") + num(split, "output")) < 0.00001 })
+        if known || num(b, "cacheSavingsUsd") != 0.0 { priced = true }
+        if !known { unknown = true }
+    }
+    v.sets("costKind", "api-equivalent")
+    setf(mut v, "costUsd", cost)
+    setf(mut v, "cacheSavingsUsd", saved)
+    v.sets("cacheSavingsStatus", if !records { "unavailable" } else if !unknown { "complete" } else if priced { "partial" } else { "unavailable" })
+    setf(mut v, "unpricedRecords", unpriced)
+    v
+}
+
+// Limits
+
+/// Why a set of limits shows no bars, `None` when it does.
+priv fn notice(l: t3.V) -> Option<str> {
+    let why = l.str("unavailable.reason")
+    let said = l.str("unavailable.message")
+    if why.len > 0 { return .Some(if said.len > 0 { said } else if why == "unsupported" { "This account has no subscription limits." } else { "Could not read limits." }) }
+    if l.get("windows").len() == 0 { .Some("No limits reported.") } else { .None }
+}
+
+/// Which account a report is about: its driver and address, and its workspace when the address has several.
+priv fn base_key(driver: str, email: str, l: t3.V) -> str {
+    let mail = std.text.lower(email.trim().clone())
+    if mail.len > 0 { return "$driver:$mail" }
+    if l.str("credentialFingerprint").len > 0 { "$driver:credential:${l.str("credentialFingerprint")}" } else { "" }
+}
+priv struct Seen { key: str, workspace: str }
+priv fn known(c: t3.V) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    for p in list(c.get("providers")) { if p.bool("enabled") { out.push(Seen { key: base_key(p.str("driver"), p.str("auth.email"), p.get("usageLimits")), workspace: p.str("auth.workspaceId") }) } }
+    for s in list(c.get("usageLimitSources")) { for a in list(s.get("accounts")) { out.push(Seen { key: base_key(a.str("driver"), a.str("email"), a.get("usageLimits")), workspace: a.str("workspaceId") }) } }
+    out
+}
+priv fn row(seen: Vec<Seen>, driver: str, email: str, workspace: str, l: t3.V, otherwise: str) -> str {
+    let key = base_key(driver, email, l)
+    if key.len == 0 { return otherwise.clone() }
+    if workspace.len > 0 { return "$key:$workspace" }
+    let spaces: Vec<str> = []
+    for s in seen { if s.key == key && s.workspace.len > 0 && !spaces.contains(s.workspace) { spaces.push(s.workspace.clone()) } }
+    if spaces.len() == 0 { key } else if spaces.len() == 1 { "$key:${spaces[0]}" } else { otherwise.clone() }
+}
+
+/// A hub reached over the network is the same hub everywhere; a local one belongs to its environment.
+priv fn hub(env: str, s: t3.V) -> str {
+    let end = s.str("endpoint")
+    let own = "$env:${s.str("id")}"
+    let at = if end.starts_with("https://") { 8u64 } else if end.starts_with("http://") { 7u64 } else { return own }
+    let host = std.text.split(end[t3.cut.at(end, at)..end.len].clone(), "/")[0].clone()
+    let host = if host.starts_with("[") { host[0..(host.find("]") ?? return own) + 1].clone() } else { std.text.split(host, ":")[0].clone() }
+    let low = std.text.lower(host)
+    while low.ends_with(".") { low = low[0..t3.cut.at(low, t3.cut.less(low.len, 1))].clone() }
+    let mapped = low.starts_with("[::ffff:127.") || low.starts_with("[::ffff:7f")
+    if host.len == 0 || host.contains("@") || low == "localhost" || low.ends_with(".localhost") || low.starts_with("127.") || low is "0.0.0.0" | "[::]" | "[::1]" || mapped { own } else { end }
+}
+priv fn account_name(id: str) -> str { if std.text.lower(id).ends_with(".json") { id[0..t3.cut.at(id, t3.cut.less(id.len, 5))].clone() } else { id.clone() } }
+priv fn hub_key(a: t3.V, at: str) -> str { "$at:${a.str("id")}${if a.str("workspaceId").len > 0 { ":${a.str("workspaceId")}" } else { "" }}" }
+priv fn shown(p: t3.V) -> bool { p.bool("enabled") && p.bool("installed") && p.str("availability") != "unavailable" && p.has("usageLimits") }
+
+priv fn driver_name(d: str) -> str {
+    match d { "antigravity" => "Antigravity", "codex" => "Codex", "claudeAgent" => "Claude", "cursor" => "Grok Build", "grok" => "Grok Build (legacy ACP)", "fx" => "fx", "kiro" => "Kiro", "muse" => "Muse Code", "acpRegistry" => "ACP Registry", "pi" => "Pi", "opencode" => "OpenCode", _ => "" }
+}
+
+/// Whether a name is only the driver's own.
+priv fn usual(driver: str, name: str) -> bool { driver_name(driver).len > 0 && std.text.lower(name) == std.text.lower(driver_name(driver)) }
+
+/// One account as the report builds it; `at` is when its limits were read.
+priv struct Account { row: str, key: str, driver: str, name: str, email: str, plan: str, native: bool, source: Option<str>, limits: t3.V, at: i64, credits: t3.V, credits_at: i64, plan_at: i64 }
+
+priv fn add(mut all: Vec<Account>, n: Account) {
+    for i in 0..all.len() {
+        if all[i].row != n.row { continue }
+        let o = all[i].clone()
+        let name = if o.name.len > 0 && !usual(o.driver, o.name) { o.name.clone() } else if n.name.len > 0 && !usual(o.driver, n.name) { n.name.clone() } else if o.name.len > 0 { o.name.clone() } else { n.name.clone() }
+        // A hub's address names the account better than the driver's own name.
+        if usual(o.driver, name) && ((!o.native && o.email.len > 0) || (!n.native && n.email.len > 0)) { name = "" }
+        let m = o.clone()
+        m.name = name
+        if n.plan.len > 0 && (o.plan.len == 0 || n.plan_at > o.plan_at) { m.plan = n.plan.clone(); m.plan_at = n.plan_at }
+        if !n.credits.is_null() && (o.credits.is_null() || n.credits_at > o.credits_at) { m.credits = n.credits.clone(); m.credits_at = n.credits_at }
+        if n.at > o.at { m.limits = n.limits.clone(); m.at = n.at }
+        m.native = o.native || n.native
+        m.source = if m.native { .None } else if o.source.is_some() { o.source.clone() } else { n.source.clone() }
+        all[i] = m
+        return
+    }
+    all.push(n.clone())
+}
+
+priv fn when(at: str) -> i64 { t3.core.parse_iso(at) }
+
+priv fn window(w: t3.V) -> t3.V {
+    let v = w.clone()
+    let used = num(w, "usedPercent")
+    setf(mut v, "remainingPercent", (100.0 - (if used < 0.0 { 0.0 } else if used > 100.0 { 100.0 } else { used }) + 0.5).floor())
+    v
+}
+priv fn windows(l: t3.V) -> t3.V { let out = t3.js("[]"); for w in list(l.get("windows")) { out.push(window(w)) }; out }
+
+priv fn limits(c: t3.V, at: str) -> t3.V {
+    let env = c.str("environment.environmentId")
+    let seen = known(c)
+    let all: Vec<Account> = []
+    let rows: Vec<str> = []
+    let notes: Vec<str> = []
+    let say = t3.js("[]")
+    for p in list(c.get("providers")) {
+        if !shown(p) { continue }
+        let l = p.get("usageLimits")
+        let id = "$env:${p.str("instanceId")}"
+        let name = p.str("displayName").trim().clone()
+        if notice(l) is .Some(_) {
+            // An account with no limits has nothing to say; a link to its usage says it itself.
+            if l.str("unavailable.reason") == "unsupported" && (l.str("unavailable.message").len == 0 || l.has("externalUsage")) { continue }
+            notes.push("${if name.len > 0 { name } else { p.str("driver") }}: ${if l.bool("needsUsageAccess") { "Allow usage access to show this agent's limits." } else { notice(l) ?? "" }}")
+            continue
+        }
+        if l.bool("needsUsageAccess") { notes.push("${if name.len > 0 { name.clone() } else { p.str("driver") }}: Allow usage access to show this agent's limits.") }
+        let k = row(seen, p.str("driver"), p.str("auth.email"), p.str("auth.workspaceId"), l, id)
+        rows.push(k.clone())
+        let t = when(l.str("checkedAt"))
+        add(mut all, Account { row: k, key: id, driver: p.str("driver"), name, email: p.str("auth.email"), plan: p.str("auth.label"), native: true, source: .None, limits: l.clone(), at: t, credits: l.get("resetCredits"), credits_at: t, plan_at: t })
+    }
+    let sources = list(c.get("usageLimitSources"))
+    for s in sources {
+        for a in list(s.get("accounts")) {
+            let l = a.get("usageLimits")
+            if notice(l) is .Some(_) { continue }
+            let k = row(seen, a.str("driver"), a.str("email"), a.str("workspaceId"), l, hub_key(a, hub(env, s)))
+            rows.push(k.clone())
+            let own = if row(seen, a.str("driver"), a.str("email"), a.str("workspaceId"), l, "").len > 0 { "$env:${s.str("id")}" } else { hub(env, s) }
+            let t = when(l.str("checkedAt"))
+            add(mut all, Account { row: k, key: hub_key(a, own), driver: a.str("driver"), name: if a.str("email").len > 0 { "" } else { account_name(a.str("id")) }, email: a.str("email"), plan: a.str("plan"), native: false, source: .Some(s.str("label")), limits: l.clone(), at: t, credits: l.get("resetCredits"), credits_at: t, plan_at: t })
+        }
+    }
+    for s in sources {
+        let label = s.str("label")
+        let count = if s.str("kind") == "http" { s.get("quotaAccounts").len() } else { s.get("accounts").len() }
+        if s.str("error").len > 0 { notes.push("$label: ${s.str("error")}") }
+        else if s.get("accounts").len() == 0 && s.get("unreadProviders").len() > 0 {
+            let names: Vec<str> = []
+            for u in list(s.get("unreadProviders")) { names.push(u.text()) }
+            notes.push("$label: No Codex, Claude, or Grok accounts. Skipped ${std.text.join(names, ", ")}.")
+        } else if count == 0 { notes.push("$label: No accounts reported.") }
+        for a in list(s.get("accounts")) {
+            let l = a.get("usageLimits")
+            if l.str("unavailable.reason") != "probeFailed" { continue }
+            let k = row(seen, a.str("driver"), a.str("email"), a.str("workspaceId"), l, hub_key(a, hub(env, s)))
+            if rows.contains(k) { continue }
+            rows.push(k)
+            notes.push("$label · ${if a.str("email").len > 0 { a.str("email") } else { account_name(a.str("id")) }}: ${if l.bool("needsUsageAccess") { "Allow usage access to show this agent's limits." } else { notice(l) ?? "" }}")
+        }
+    }
+    let once: Vec<str> = []
+    for n in notes { if !once.contains(n) { say.push(t3.js_str(n)); once.push(n.clone()) } }
+    let v = t3.js("{\"cached\":true}")
+    let head = t3.js("{}")
+    head.sets("readAt", at)
+    head.merge(v)
+    let accounts = t3.js("[]")
+    for a in all {
+        let x = t3.js("{}")
+        x.sets("id", a.key)
+        x.sets("driver", a.driver)
+        x.setq("displayName", a.name)
+        if a.email.len > 0 { x.sets("email", a.email) }
+        if a.plan.len > 0 { x.sets("plan", a.plan) }
+        x.setq("sourceLabel", a.source ?? "")
+        let l = t3.js("{}")
+        l.set("checkedAt", a.limits.get("checkedAt"))
+        l.set("windows", windows(a.limits))
+        if !a.credits.is_null() {
+            let r = t3.js("{}")
+            r.set("availableCount", a.credits.get("availableCount"))
+            if a.credits.has("nextExpiresAt") { r.set("nextExpiresAt", a.credits.get("nextExpiresAt")) }
+            l.set("resetCredits", r)
+        }
+        x.set("limits", l)
+        accounts.push(x)
+    }
+    head.set("accounts", accounts)
+    let quotas = t3.js("[]")
+    let hubs: Vec<str> = []
+    for s in sources {
+        if s.str("kind") != "http" || s.get("quotaAccounts").len() == 0 || hubs.contains(hub(env, s)) { continue }
+        hubs.push(hub(env, s))
+        let best = s.clone()
+        for o in sources { if o.str("kind") == "http" && o.get("quotaAccounts").len() > 0 && hub(env, o) == hub(env, s) && when(o.str("checkedAt")) > when(best.str("checkedAt")) { best = o.clone() } }
+        let x = t3.js("{}")
+        for k in ["id", "label", "checkedAt"] { x.set(k, best.get(k)) }
+        let mine = t3.js("[]")
+        for a in list(best.get("quotaAccounts")) { let y = a.clone(); y.set("windows", windows(a)); mine.push(y) }
+        x.set("accounts", mine)
+        quotas.push(x)
+    }
+    head.set("quotaSources", quotas)
+    head.set("notices", say)
+    head
+}
+
+test "limits of one environment: the freshest read of an account, and what could not be read" {
+    let c = t3.js(r####"{"environment":{"environmentId":"env","capabilities":{"usageLimitSources":true}},"settings":{"usageLimitSources":{"h":{"enabled":true},"off":{"enabled":false}}},
+    "providers":[{"instanceId":"codex","driver":"codex","enabled":true,"installed":true,"displayName":"Codex","auth":{"status":"authenticated","email":"A@x.invalid","label":"Plus"},"usageLimits":{"checkedAt":"2026-01-01T00:00:00.000Z","windows":[{"id":"w","kind":"weekly","label":"Weekly","usedPercent":12.5}]}},
+      {"instanceId":"claudeAgent","driver":"claudeAgent","enabled":true,"installed":true,"auth":{},"usageLimits":{"checkedAt":"2026-01-01T00:00:00.000Z","windows":[],"unavailable":{"reason":"probeFailed"}}},
+      {"instanceId":"gone","driver":"pi","enabled":false,"installed":true,"auth":{},"usageLimits":{"checkedAt":"2026-01-01T00:00:00.000Z","windows":[]}}]}"####)
+    assert !ready(c)
+    c.set("usageLimitSources", t3.js(r####"[{"id":"h","kind":"cliproxy","label":"Hub","checkedAt":"2026-01-02T00:00:00.000Z","accounts":[{"id":"one.json","driver":"codex","email":"a@x.invalid","usageLimits":{"checkedAt":"2026-01-02T00:00:00.000Z","windows":[{"id":"w","kind":"weekly","label":"Weekly","usedPercent":40}]}},{"id":"two.JSON","driver":"codex","usageLimits":{"checkedAt":"2026-01-02T00:00:00.000Z","windows":[],"unavailable":{"reason":"probeFailed","message":"Signed out."}}}]}]"####))
+    assert ready(c)
+    let r = limits(c, "now")
+    assert r.json() == r####"{"readAt":"now","cached":true,"accounts":[{"id":"env:codex","driver":"codex","displayName":null,"email":"A@x.invalid","plan":"Plus","sourceLabel":null,"limits":{"checkedAt":"2026-01-02T00:00:00.000Z","windows":[{"id":"w","kind":"weekly","label":"Weekly","usedPercent":40,"remainingPercent":60}]}}],"quotaSources":[],"notices":["claudeAgent: Could not read limits.","Hub · two: Signed out."]}"####
+}
+
+test "costs and what the cache saved" {
+    let s = t3.js(r####"{"buckets":[{"records":2,"unpricedRecords":1,"costUsd":0.1,"cacheSavingsUsd":0.2,"pricedCachedInputTokens":5,"totals":{"uncachedInputTokens":1,"cachedInputTokens":10,"cacheCreationTokens":2,"outputTokens":3,"reasoningTokens":1}},{"records":1,"unpricedRecords":0,"costUsd":0.2,"cacheSavingsUsd":0,"totals":{"uncachedInputTokens":1,"cachedInputTokens":0,"cacheCreationTokens":0,"outputTokens":0,"reasoningTokens":0}}]}"####)
+    let c = report("cost", s)
+    assert c.get("costUsd").json() == "0.30000000000000004" && c.str("cacheSavingsStatus") == "partial" && c.int("unpricedRecords") == 1
+    assert report("tokens", s).get("totals").json() == r####"{"uncachedInputTokens":2,"cachedInputTokens":10,"cacheCreationTokens":2,"outputTokens":3,"reasoningTokens":1}"#### && report("tokens", s).int("totalTokens") == 17
+}

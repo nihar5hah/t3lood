@@ -1,0 +1,398 @@
+/// `permessage-deflate` (RFC 7692), the sending half: DEFLATE that remembers the last 32 KiB it sent, so
+/// that the many small, alike messages of a stream shrink too. The standard library's encoder starts
+/// over with every call and ends its stream, which a socket must not.
+namespace t3.deflate_socket
+
+priv const WINDOW: u64 = 32768
+priv const MASK: u64 = 32767
+priv const HASH: u64 = 32768
+/// How many earlier places are tried for a match, and the length that is good enough at once.
+priv const TRIES: u64 = 24
+priv const ENOUGH: u64 = 96
+priv const BLOCK: u64 = 32768
+
+/// One socket's compressor.
+pub struct Press {
+    /// The history, then the message at hand. `from` is how far into everything sent `buf` begins.
+    priv buf: Vec<u8>,
+    priv from: u64,
+    /// The last place each hash was seen, and before each place the one before; 0 for none.
+    priv head: Vec<u32>,
+    priv prev: Vec<u32>,
+    priv reach: u64,
+    priv fresh: bool,
+}
+
+pub struct Terms {
+    /// The value of the answer's `Sec-WebSocket-Extensions`.
+    answer: str,
+    /// The client's window for what it receives, and whether each message must stand alone.
+    window: u64 = 32768,
+    fresh: bool = false,
+}
+
+/// The first offer in a `Sec-WebSocket-Extensions` that can be met. What the client sends may never refer
+/// to its earlier messages, so there is nothing to remember for that side.
+pub fn agree(offers: str) -> Option<Terms> {
+    for offer in std.text.split(offers, ",") {
+        let parts = std.text.split(offer, ";")
+        if parts[0].trim() != "permessage-deflate" { continue }
+        let t = Terms { answer: "permessage-deflate; client_no_context_takeover" }
+        let good = true
+        for i in 1..parts.len() {
+            let eq = parts[i].find("=") ?? parts[i].len
+            let name = parts[i][0..t3.cut.at(parts[i], eq)].trim().clone()
+            let value = if eq < parts[i].len { parts[i][t3.cut.at(parts[i], eq + 1)..parts[i].len].trim().replace("\"", "") } else { "" }
+            match name {
+                "server_no_context_takeover" => { t.fresh = true; t.answer.push("; server_no_context_takeover") }
+                "server_max_window_bits" => {
+                    let bits = std.text.parse_u64(value) ?? 0
+                    if bits < 8 || bits > 15 { good = false; break }
+                    t.window = 1 << bits
+                    t.answer.push("; server_max_window_bits=$bits")
+                }
+                "client_no_context_takeover" | "client_max_window_bits" => {}
+                _ => { good = false; break }
+            }
+        }
+        if good { return .Some(t) }
+    }
+    .None
+}
+
+pub fn Press.new(t: Terms) -> Press {
+    let p = Press { buf: [], from: 1, head: Vec.with_capacity<u32>(HASH), prev: Vec.with_capacity<u32>(WINDOW), reach: t.window, fresh: t.fresh }
+    p.clear()
+    p
+}
+
+priv fn Press.clear(mut p: Press) {
+    p.buf.clear()
+    p.from = 1
+    p.head.clear()
+    p.prev.clear()
+    for _ in 0..HASH { p.head.push(0) }
+    for _ in 0..WINDOW { p.prev.push(0) }
+}
+
+/// A message as its client's own inflater reads it, for what a client sends: every message stands alone.
+pub fn expand(message: [u8], max: u64) -> Option<Vec<u8>> {
+    let whole = std.bytes.Bytes.with_capacity(message.len + 9)
+    whole.push_bytes(message)
+    // The four bytes RFC 7692 leaves out, then an empty last block.
+    whole.push_bytes(b"\x00\x00\xff\xff\x01\x00\x00\xff\xff")
+    (try std.compress.deflate.inflate(whole.view_of(), std.compress.deflate.Options { max_out: max })).ok()
+}
+
+// --- Bits, lowest first
+
+priv struct Bits { word: u64 = 0, n: u64 = 0 }
+
+@inline
+priv fn put(mut b: Bits, mut out: std.bytes.Bytes, value: u64, n: u64) {
+    b.word = b.word | (value << b.n)
+    b.n += n
+    while b.n >= 8 { out.push_byte((b.word & 255).to_u8()); b.word = b.word >> 8; b.n -= 8 }
+}
+
+// --- Matches
+
+@inline
+@overflow(wrap)
+priv fn hash(b: [u8], i: u64) -> u64 {
+    let v = b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16)
+    ((v * 0x9E3779B1u32) >> 17).to_u64()
+}
+
+@inline
+priv fn remember(mut head: Vec<u32>, mut prev: Vec<u32>, b: [u8], i: u64, from: u64) {
+    if i + 3 > b.len { return }
+    let h = hash(b, i)
+    let at = from + i
+    prev[at & MASK] = head[h]
+    head[h] = at.to_u32()
+}
+
+/// The longest earlier copy of what stands at `i`: length and distance, 0 for none.
+priv fn longest(head: [u32], prev: [u32], b: [u8], i: u64, from: u64, reach: u64) -> (u64, u64) {
+    if i + 3 > b.len { return (0, 0) }
+    let most = std.num.min(258, b.len - i)
+    let here = from + i
+    let at = head[hash(b, i)].to_u64()
+    let best: u64 = 2
+    let dist: u64 = 0
+    let left = TRIES
+    while at >= from && here > at && here - at <= reach && left > 0 {
+        let k = at - from
+        if best < most && b[k + best] == b[i + best] {
+            let n: u64 = 0
+            while n < most && b[k + n] == b[i + n] { n += 1 }
+            if n > best { best = n; dist = here - at; if n >= ENOUGH || n == most { break } }
+        }
+        let next = prev[at & MASK].to_u64()
+        if next >= at { break }
+        at = next
+        left -= 1
+    }
+    if dist == 0 { (0, 0) } else { (best, dist) }
+}
+
+/// Appends `message`, compressed, without the four bytes every message would end with.
+pub fn Press.message(mut p: Press, message: [u8], mut out: std.bytes.Bytes) {
+    if p.fresh || p.from > 0x7000_0000 { p.clear() }
+    if p.buf.len() > WINDOW {
+        let cut = p.buf.len() - WINDOW
+        let rest: Vec<u8> = Vec.with_capacity_u8(WINDOW + message.len)
+        rest.push_bytes(p.buf.view_of()[cut..p.buf.len()])
+        p.buf = rest
+        p.from += cut
+    }
+    let i = p.buf.len()
+    p.buf.push_bytes(message)
+    let bits = Bits {}
+    // A literal is its byte; a match is 1 << 24 | length << 15 | distance - 1.
+    let tokens: Vec<u32> = []
+    let b: [u8] = p.buf.view_of()
+    let pending: (u64, u64) = (0, 0)
+    let waiting = false
+    while i < b.len {
+        let found = longest(p.head, p.prev, b, i, p.from, p.reach)
+        remember(mut p.head, mut p.prev, b, i, p.from)
+        if waiting {
+            // The place before had a match: a longer one here wins, and then that place is a plain byte.
+            if pending.0 >= found.0 {
+                tokens.push(((1u64 << 24) | (pending.0 << 15) | (pending.1 - 1)).to_u32())
+                for k in i + 1..i + pending.0 - 1 { remember(mut p.head, mut p.prev, b, k, p.from) }
+                i += pending.0 - 1
+                waiting = false
+                if tokens.len() >= BLOCK { block(mut bits, mut out, tokens); tokens.clear() }
+                continue
+            }
+            tokens.push(b[i - 1].to_u32())
+            waiting = false
+        }
+        if found.0 >= 3 && !(found.0 == 3 && found.1 > 4096) { pending = found; waiting = true } else { tokens.push(b[i].to_u32()) }
+        i += 1
+        if tokens.len() >= BLOCK && !waiting { block(mut bits, mut out, tokens); tokens.clear() }
+    }
+    if waiting { tokens.push(((1u64 << 24) | (pending.0 << 15) | (pending.1 - 1)).to_u32()) }
+    if tokens.len() > 0 { block(mut bits, mut out, tokens) }
+    // An empty stored block brings the stream to a whole byte; its lengths are what is left out.
+    put(mut bits, mut out, 0, 3)
+    if bits.n > 0 { let pad = 8 - bits.n; put(mut bits, mut out, 0, pad) }
+}
+
+// --- Codes
+
+priv const LEN_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const DIST_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+priv const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The index of the last base that is not above `v`.
+priv fn step(bases: [u16], v: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = bases.len
+    while hi - lo > 1 { let mid = (lo + hi) / 2; if bases[mid].to_u64() <= v { lo = mid } else { hi = mid } }
+    lo
+}
+
+priv fn dist_extra(code: u64) -> u64 { if code < 4 { 0 } else { code / 2 - 1 } }
+
+/// Huffman code lengths for `freq`, none above `limit`.
+priv fn lengths(freq: [u32], limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let used: Vec<(u32, u32)> = []
+    for i in 0..freq.len { out.push(0); if freq[i] > 0 { used.push((freq[i], i.to_u32())) } }
+    let n = used.len()
+    if n == 0 { return out }
+    if n == 1 { out[used[0].1.to_u64()] = 1; return out }
+    used.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    // Two queues: the leaves in order, and the joined nodes, which come out in order by themselves.
+    let weight: Vec<u64> = []
+    let parent: Vec<u64> = []
+    for u in used { weight.push(u.0.to_u64()); parent.push(0) }
+    let leaf: u64 = 0
+    let node = n
+    while weight.len() < 2 * n - 1 {
+        let sum: u64 = 0
+        let made = weight.len()
+        for _ in 0..2 {
+            let from = if node >= made || (leaf < n && weight[leaf] <= weight[node]) { leaf += 1; leaf - 1 } else { node += 1; node - 1 }
+            sum += weight[from]
+            parent[from] = made
+        }
+        weight.push(sum)
+        parent.push(0)
+    }
+    let depth: Vec<u64> = []
+    for _ in 0..2 * n - 1 { depth.push(0) }
+    let count: [u64; 64] = [0; 64]
+    let k = 2 * n - 2
+    while k > 0 { k -= 1; depth[k] = depth[parent[k]] + 1; if k < n { count[std.num.min(depth[k], limit)] += 1 } }
+    // Codes cut to the limit take more room than there is; longer codes for others give it back.
+    let total: u64 = 0
+    for l in 1..limit + 1 { total += count[l] << (limit - l) }
+    while total > 1 << limit {
+        count[limit] -= 1
+        let l = limit - 1
+        while count[l] == 0 { l -= 1 }
+        count[l] -= 1
+        count[l + 1] += 2
+        total -= 1
+    }
+    let at: u64 = 0
+    let l = limit
+    while l > 0 { for _ in 0..count[l] { out[used[at].1.to_u64()] = l.to_u8(); at += 1 }; l -= 1 }
+    out
+}
+
+/// The codes for `len`, turned round, because a code goes out highest bit first.
+priv fn codes(len: [u8]) -> Vec<u16> {
+    let count: [u32; 16] = [0; 16]
+    for l in len { count[l.to_u64()] += 1 }
+    count[0] = 0
+    let next: [u32; 16] = [0; 16]
+    let code: u32 = 0
+    for l in 1u64..16 { code = (code + count[l - 1]) << 1; next[l] = code }
+    let out: Vec<u16> = []
+    for l in len {
+        let c = next[l.to_u64()]
+        if l > 0 { next[l.to_u64()] += 1 }
+        let turned: u32 = 0
+        for _ in 0..l.to_u64() { turned = (turned << 1) | (c & 1); c = c >> 1 }
+        out.push(turned.to_u16())
+    }
+    out
+}
+
+priv fn fixed_lengths() -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0u64..288 { v.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) }
+    v
+}
+
+/// The code lengths in the shorthand of a dynamic block: a symbol, and what follows it.
+priv fn shorthand(len: [u8]) -> Vec<(u8, u8)> {
+    let out: Vec<(u8, u8)> = []
+    let i: u64 = 0
+    while i < len.len {
+        let run: u64 = 1
+        while i + run < len.len && len[i + run] == len[i] { run += 1 }
+        let left = run
+        if len[i] == 0 {
+            while left >= 11 { let n = std.num.min(left, 138); out.push((18, (n - 11).to_u8())); left -= n }
+            if left >= 3 { out.push((17, (left - 3).to_u8())); left = 0 }
+        } else {
+            out.push((len[i], 0))
+            left -= 1
+            while left >= 3 { let n = std.num.min(left, 6); out.push((16, (n - 3).to_u8())); left -= n }
+        }
+        for _ in 0..left { out.push((len[i], 0)) }
+        i += run
+    }
+    out
+}
+
+/// Writes one block of tokens, with codes made for it when that is shorter.
+priv fn block(mut bits: Bits, mut out: std.bytes.Bytes, tokens: [u32]) {
+    let lit: [u32; 286] = [0; 286]
+    let dist: [u32; 30] = [0; 30]
+    let extra: u64 = 0
+    lit[256] = 1
+    for t in tokens {
+        if t < 256 { lit[t.to_u64()] += 1; continue }
+        let l = step(LEN_BASE, ((t >> 15) & 511).to_u64())
+        let d = step(DIST_BASE, (t & 32767).to_u64() + 1)
+        lit[257 + l] += 1
+        dist[d] += 1
+        extra += LEN_EXTRA[l].to_u64() + dist_extra(d)
+    }
+    let ll = lengths(lit, 15)
+    let dl = lengths(dist, 15)
+    let nl: u64 = 286
+    while nl > 257 && ll[nl - 1] == 0 { nl -= 1 }
+    let nd: u64 = 30
+    while nd > 1 && dl[nd - 1] == 0 { nd -= 1 }
+    let both: Vec<u8> = []
+    both.push_bytes(ll.view_of()[0..nl])
+    both.push_bytes(dl.view_of()[0..nd])
+    let short = shorthand(both)
+    let cf: [u32; 19] = [0; 19]
+    for (s, _) in short { cf[s.to_u64()] += 1 }
+    let cl = lengths(cf, 7)
+    let nc: u64 = 19
+    while nc > 4 && cl[ORDER[nc - 1].to_u64()] == 0 { nc -= 1 }
+    let flat = fixed_lengths()
+    let made: u64 = 14 + 3 * nc + extra
+    let plain: u64 = extra
+    for (s, _) in short { made += cl[s.to_u64()].to_u64() + (if s == 16 { 2 } else if s == 17 { 3 } else if s == 18 { 7 } else { 0 }) }
+    for i in 0u64..286 { made += lit[i].to_u64() * ll[i].to_u64(); plain += lit[i].to_u64() * flat[i].to_u64() }
+    for i in 0u64..30 { made += dist[i].to_u64() * dl[i].to_u64(); plain += dist[i].to_u64() * 5 }
+    if plain <= made {
+        put(mut bits, mut out, 2, 3)
+        let five: Vec<u8> = []
+        for _ in 0u64..30 { five.push(5) }
+        body(mut bits, mut out, tokens, flat, codes(flat), five, codes(five))
+        return
+    }
+    put(mut bits, mut out, 4, 3)
+    put(mut bits, mut out, nl - 257, 5)
+    put(mut bits, mut out, nd - 1, 5)
+    put(mut bits, mut out, nc - 4, 4)
+    for i in 0..nc { put(mut bits, mut out, cl[ORDER[i].to_u64()].to_u64(), 3) }
+    let cc = codes(cl)
+    for (s, more) in short {
+        put(mut bits, mut out, cc[s.to_u64()].to_u64(), cl[s.to_u64()].to_u64())
+        if s >= 16 { put(mut bits, mut out, more.to_u64(), if s == 16 { 2 } else if s == 17 { 3 } else { 7 }) }
+    }
+    body(mut bits, mut out, tokens, ll, codes(ll), dl, codes(dl))
+}
+
+priv fn body(mut bits: Bits, mut out: std.bytes.Bytes, tokens: [u32], ll: [u8], lc: [u16], dl: [u8], dc: [u16]) {
+    for t in tokens {
+        if t < 256 { put(mut bits, mut out, lc[t.to_u64()].to_u64(), ll[t.to_u64()].to_u64()); continue }
+        let n = ((t >> 15) & 511).to_u64()
+        let far = (t & 32767).to_u64() + 1
+        let l = step(LEN_BASE, n)
+        put(mut bits, mut out, lc[257 + l].to_u64(), ll[257 + l].to_u64())
+        put(mut bits, mut out, n - LEN_BASE[l].to_u64(), LEN_EXTRA[l].to_u64())
+        let d = step(DIST_BASE, far)
+        put(mut bits, mut out, dc[d].to_u64(), dl[d].to_u64())
+        put(mut bits, mut out, far - DIST_BASE[d].to_u64(), dist_extra(d))
+    }
+    put(mut bits, mut out, lc[256].to_u64(), ll[256].to_u64())
+}
+
+test "messages come back, each with the memory of those before" {
+    let p = Press.new(agree("permessage-deflate; client_max_window_bits") ?? Terms { answer: "" })
+    let stream = std.bytes.Bytes.new()
+    let want = std.bytes.Bytes.new()
+    let seed: u64 = 7
+    let last: u64 = 0
+    for round in 0u64..61 {
+        let m = std.bytes.Bytes.new()
+        if round == 20 { for i in 0u64..90_000 { m.push_str("{\"id\":${i * 7},\"t\":\"x\"},") } }
+        else if round % 7 == 3 { for _ in 0u64..round * 90 { seed = (seed * 1103515245 + 12345) & 0x7fffffff; m.push_byte((seed >> 16 & 255).to_u8()) } }
+        else if round != 5 { m.push_str("{\"_tag\":\"Chunk\",\"requestId\":4,\"values\":[{\"kind\":\"event\",\"sequence\":$round,\"text\":\"a word\"}]}") }
+        want.push_bytes(m.view_of())
+        let before = stream.len()
+        p.message(m.view_of(), mut stream)
+        last = stream.len() - before
+        stream.push_bytes(b"\x00\x00\xff\xff")
+    }
+    // A message like the ones before costs little.
+    assert last < 30
+    stream.push_bytes(b"\x01\x00\x00\xff\xff")
+    let back = std.compress.deflate.inflate(stream.view_of(), std.compress.deflate.Options { max_out: 1 << 26 }) catch { _ => [] }
+    assert back.view_of() == want.view_of()
+    assert want.len() / stream.len() > 5
+}
+
+test "offers are met or passed over" {
+    let t = agree("x-other, permessage-deflate; server_max_window_bits=9, permessage-deflate") ?? Terms { answer: "" }
+    assert t.answer == "permessage-deflate; client_no_context_takeover; server_max_window_bits=9" && t.window == 512
+    assert (agree("permessage-deflate; server_no_context_takeover") ?? t).fresh
+    assert agree("permessage-deflate; server_max_window_bits=7") is .None
+    assert agree("permessage-deflate; odd") is .None
+}

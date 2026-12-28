@@ -1,0 +1,485 @@
+/// Runs `git` (and other short commands) without a shell, and turns its failures into the
+/// original's typed errors.
+namespace t3.git
+
+/// A failed step, ready to send. `tag` is `GitCommandError`, `GitManagerError`,
+/// `TextGenerationError` or another of the original's error names. A `GitPullRequestMaterializationError`
+/// keeps its number in `op`, repository in `kind`, head in `command` and local branch in `reason`.
+@derive(std.Show)
+pub struct Failed {
+    pub tag: str = "GitCommandError",
+    pub op: str,
+    pub cwd: str = "",
+    pub detail: str,
+    pub reason: str = "",
+    /// Words after `git`; -1 leaves the field out.
+    pub argc: i64 = -1,
+    pub code: i64 = -1,
+    pub out_len: u64 = 0,
+    pub err_len: u64 = 0,
+    /// Leaves both lengths out.
+    pub no_len: bool = false,
+    /// Of a `SourceControlProviderError`: `github`.
+    pub provider: str = "",
+    /// Of a `VcsUnsupportedOperationError`.
+    pub kind: str = "",
+    /// Another command than `git`.
+    pub command: str = "git",
+    /// Of a `SourceControlProviderError`: what it was about, `reference` or `repository`, and its value.
+    pub about: str = "",
+    pub subject: str = "",
+    /// The error behind it, as JSON.
+    pub cause: str = "",
+}
+
+pub struct Options {
+    /// A non-zero exit comes back in `Out.code` instead of failing.
+    any_exit: bool = false,
+    /// 0 waits for as long as it takes.
+    timeout_ms: i64 = 30_000,
+    max: u64 = 1_000_000,
+    /// Output over `max` is cut and marked instead of failing.
+    cut: bool = false,
+    env: Vec<(str, str)> = [],
+    stdin: str = "",
+    /// What the error says when the exit is not zero.
+    fallback: str = "",
+    /// Linux ends it before the server when memory runs out.
+    expendable: bool = false,
+    /// Calls `each(0, [])` at least this often, after the output there was; 0 never does.
+    every_ms: i64 = 0,
+    /// A `Memory` key whose appearance ends the command, which then is `late`; so does the server's end. "" for neither.
+    stop: str = "",
+    /// Kills the command when the server stops, for an answer nobody waits for then.
+    leaves: bool = false,
+}
+
+pub struct Out {
+    code: i64,
+    out: std.bytes.Bytes,
+    err: std.bytes.Bytes,
+    cut: bool = false,
+    late: bool = false,
+}
+
+pub const CUT: str = "\n\n[truncated]"
+
+/// `args` behind the settings that keep a repository's own configuration from starting programs
+/// on a plain read.
+pub fn hard(args: Vec<str>) -> Vec<str> {
+    let v: Vec<str> = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]
+    for a in args { v.push(a.clone()) }
+    v
+}
+
+pub fn text(o: Out) -> str { std.text.from_utf8_lossy(o.out.view_of()) }
+
+/// `env` with the server's own settings for every Git command, after those already in it. A bare repository
+/// inside a project, whose configuration can start programs, opens only when it is named. And no command starts
+/// Git's garbage collection: one that fails runs again after every fetch and leaves a pack as big as the repository.
+pub fn guarded(env: Vec<str>) -> Vec<str> {
+    let had = t3.program.env_of(env, "GIT_CONFIG_COUNT")
+    let out: Vec<str> = env.clone()
+    let n: u64 = if had.len == 0 { 0 } else { std.text.parse_u64(had.trim()) catch { _ => return out } }
+    out.retain { e => !e.starts_with("GIT_CONFIG_COUNT=") }
+    for (k, v) in [("safe.bareRepository", "explicit"), ("maintenance.auto", "false"), ("gc.auto", "0")] {
+        out.push("GIT_CONFIG_KEY_$n=$k")
+        out.push("GIT_CONFIG_VALUE_$n=$v")
+        n += 1
+    }
+    out.push("GIT_CONFIG_COUNT=$n")
+    out
+}
+
+/// Runs `argv` in `cwd` and waits. `each(1, bytes)` sees stdout and `each(2, bytes)` stderr as they come.
+pub fn exec(argv: Vec<str>, cwd: str, o: Options, each: |u8, [u8]|) -> Out needs { t3.World } fails { std.os.Errno } {
+    let env: Vec<(str, str)> = [
+        ("GIT_DIR", ""), ("GIT_WORK_TREE", ""), ("GIT_COMMON_DIR", ""), ("GIT_INDEX_FILE", ""), ("GIT_PREFIX", ""),
+        ("GIT_NAMESPACE", ""), ("GIT_OBJECT_DIRECTORY", ""), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", ""),
+        ("GIT_OPTIONAL_LOCKS", "0"),
+    ]
+    for (k, v) in o.env {
+        env.retain { e => e.0 != k }
+        env.push((k.clone(), v.clone()))
+    }
+    let full = t3.child.environment(env)
+    // A script or an agent has the user's own settings: Git's are for the server's own calls.
+    let c = t3.child.spawn(if o.expendable { t3.agent_scopes.raised(argv) } else { argv.clone() }, cwd, if t3.paths.base(argv[0]) == "git" { guarded(full) } else { full })?
+    let r = Out { code: 0, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+    let give = std.bytes.of_str(o.stdin)
+    let sent: u64 = 0
+    let in_fd = c.stdin
+    if give.len() == 0 { t3.child.close(in_fd); in_fd = -1 } else {
+        // O_NONBLOCK: a child that writes before it has read everything must not wedge us.
+        let _ = std.os.Libc.fcntl(in_fd, 4, std.os.O_NONBLOCK) catch { std.os.Errno { .. } => 0 }
+    }
+    let out_fd = c.stdout
+    let err_fd = c.stderr
+    let began = t3.core.now_ms()
+    let over: i64 = 0
+    let buf: [u8; 65536] = [0; 65536]
+    while out_fd >= 0 || err_fd >= 0 {
+        let fds = std.os.poll_batch(out_fd, std.os.POLLIN)
+        fds.items[1] = std.os.PollFd { fd: err_fd, events: std.os.POLLIN, revents: 0 }
+        fds.items[2] = std.os.PollFd { fd: in_fd, events: std.os.POLLOUT, revents: 0 }
+        let wait: i64 = 60_000
+        let now = t3.core.now_ms()
+        if !r.late {
+            if o.timeout_ms > 0 { wait = o.timeout_ms - (now - began) }
+            let asked = o.stop.len > 0 || o.leaves
+            if wait <= 0 || asked && (t3.jobs.Jobs.stopped() || (o.stop.len > 0 && t3.memory.Memory.get(o.stop) is .Some(_))) {
+                // Git takes its lock files away when it is asked to end; one that will not is killed below.
+                r.late = true
+                over = now + 1000
+                t3.child.signal(c.pid, t3.child.TERM)
+            } else if asked && wait > 200 { wait = 200 }
+        }
+        if r.late { wait = over - now; if wait <= 0 { break } }
+        if o.every_ms > 0 && wait > o.every_ms { wait = o.every_ms }
+        let n = t3.child.ready(mut fds, 3, wait.to_i32())
+        if n > 0 && in_fd >= 0 && fds.items[2].revents != 0 {
+            let w = std.os.Libc.write(in_fd, give[sent..give.len()]) catch { std.os.Errno { code } => if code == std.os.EAGAIN { 0 } else { -1 } }
+            if w > 0 { sent += w.to_u64() }
+            if w < 0 || sent == give.len() { t3.child.close(in_fd); in_fd = -1 }
+        }
+        for k in 0..2 {
+            let fd = if k == 0 { out_fd } else { err_fd }
+            if n == 0 || fd < 0 || fds.items[k].revents == 0 { continue }
+            let got = std.os.Libc.read(fd, mut buf[0..65536]) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+            if got <= 0 {
+                t3.child.close(fd)
+                if k == 0 { out_fd = -1 } else { err_fd = -1 }
+                continue
+            }
+            let piece = buf[0..got.to_u64()]
+            each((k + 1).to_u8(), piece)
+            if k == 0 { if keep(mut r.out, piece, o.max) { r.cut = true } } else { let _ = keep(mut r.err, piece, 1_000_000) }
+        }
+        if o.every_ms > 0 { each(0, []) }
+    }
+    for fd in [in_fd, out_fd, err_fd] { if fd >= 0 { t3.child.close(fd) } }
+    if r.late { t3.child.signal(c.pid, t3.child.KILL) }
+    r.code = t3.child.wait(c.pid).to_i64()
+    r
+}
+
+/// Appends up to `max` bytes in all; `true` when some were dropped.
+priv fn keep(mut b: std.bytes.Bytes, piece: [u8], max: u64) -> bool {
+    let room = max - b.len()
+    if piece.len <= room { b.push_bytes(piece); return false }
+    b.push_bytes(piece[0..room])
+    true
+}
+
+/// The Git to start. Apple's `/usr/bin/git` only looks up the real one, for 10 ms each time, so the
+/// one it would find is started instead. Another `git` on PATH still wins.
+pub fn program() -> str needs { t3.World } {
+    if t3.memory.Memory.get("git:program") is .Some(b) {
+        let known = std.text.from_utf8_lossy(b.view_of())
+        // An Xcode update takes the program away.
+        if known == "git" || (std.sys.Fs.exists(known) ?? false) { return known }
+    }
+    let found = "git"
+    if !std.os.linux() && t3.program.located("git", t3.core.Cfg.get().env) == "/usr/bin/git" {
+        let r: Option<Out> = try exec(["/usr/bin/xcrun", "--find", "git"], "/", Options { timeout_ms: 5000 }, { _, _ => () })
+        if r is .Some(o) { let at = text(o).trim(); if o.code == 0 && at.starts_with("/") && (std.sys.Fs.exists(at) ?? false) { found = at.clone() } }
+    }
+    t3.memory.Memory.put("git:program", std.bytes.of_str(found).view_of())
+    found
+}
+
+/// `git args` in `cwd`, failing as the original's driver does.
+pub fn run(op: str, cwd: str, args: Vec<str>, o: Options) -> Out needs { t3.World } fails { Failed } {
+    watch(op, cwd, args, o) { _, _ => {} }?
+}
+
+pub fn watch(op: str, cwd: str, args: Vec<str>, o: Options, each: |u8, [u8]|) -> Out needs { t3.World } fails { Failed } {
+    let argv: Vec<str> = [program()]
+    for a in args { argv.push(a.clone()) }
+    let base = Failed { op: op.clone(), cwd: cwd.clone(), argc: args.len().to_i64(), detail: "Failed to spawn Git process." }
+    let given = Options { any_exit: true, timeout_ms: o.timeout_ms, max: o.max, cut: o.cut, env: o.env.clone(), stdin: o.stdin.clone(), every_ms: o.every_ms, stop: o.stop.clone() }
+    given.env.push(("LANGUAGE", "C"))
+    let began = t3.spans.now()
+    let r = exec(argv, cwd, given, each) catch { std.os.Errno { .. } => fail base }
+    t3.spans.timed("t3_git_command_duration", "{\"time_unit\":\"milliseconds\",\"operation\":${t3.q(op)}}", began)
+    t3.spans.counted("t3_git_commands_total", "{\"operation\":${t3.q(op)},\"outcome\":\"${if r.late || (r.code != 0 && !o.any_exit) { "failure" } else { "success" }}\"}")
+    if r.late { base.detail = "Git command timed out."; fail base }
+    if r.cut {
+        if !o.cut { base.detail = "Git output exceeded ${o.max} bytes and was truncated."; fail base }
+        r.out.push_str(CUT)
+    }
+    if r.code != 0 && !o.any_exit { fail bad(op, cwd, args.len(), r, o.fallback) }
+    r
+}
+
+pub const INDEX_LOCKED: str = "Git's index is locked. Wait for other Git operations to finish, then try again."
+
+/// Whether Git gave up because another one holds the checkout's index.
+priv fn index_locked(err: str) -> bool {
+    for l in std.text.split(std.text.ascii_lower_str(err), "\n") {
+        let s = l.trim_end()
+        if (s.starts_with("fatal: unable to create '") || s.starts_with("fatal: unable to create \"")) && (s.contains("/index.lock': file exists") || s.contains("/index.lock\": file exists")) { return true }
+    }
+    false
+}
+
+/// The error for a finished command that did not exit zero.
+pub fn bad(op: str, cwd: str, argc: u64, r: Out, fallback: str) -> Failed {
+    let err = std.text.from_utf8_lossy(r.err.view_of())
+    let reason = classify(err)
+    let known = if op.starts_with("GitVcsDriver.checkpoints.") && index_locked(err) { INDEX_LOCKED.clone() } else if fallback.len > 0 { fallback.clone() } else { advice(reason) }
+    Failed {
+        op: op.clone(), cwd: cwd.clone(), argc: argc.to_i64(), code: r.code, out_len: r.out.len(), err_len: r.err.len(),
+        reason, detail: known,
+    }
+}
+
+/// Stdout of a command that must succeed, without surrounding white space.
+pub fn line(op: str, cwd: str, args: Vec<str>) -> str needs { t3.World } fails { Failed } {
+    text(run(op, cwd, args, Options {})?).trim()
+}
+
+/// Trimmed stdout, or "" when the command fails.
+pub fn ask(cwd: str, args: Vec<str>) -> str needs { t3.World } {
+    let r: Option<Out> = try run("GitVcsDriver.read", cwd, args, Options {})
+    if r is .Some(o) { text(o).trim() } else { "" }
+}
+
+/// Whether the command exits zero.
+pub fn holds(cwd: str, args: Vec<str>) -> bool needs { t3.World } {
+    let r: Option<Out> = try run("GitVcsDriver.read", cwd, args, Options { cut: true })
+    r is .Some(_)
+}
+
+pub fn config(cwd: str, key: str) -> str needs { t3.World } { ask(cwd, ["config", "--get", key.clone()]) }
+
+/// A manager-level failure: nothing about the command, only what went wrong.
+pub fn manager(op: str, cwd: str, detail: str) -> Failed {
+    Failed { tag: "GitManagerError", op: op.clone(), cwd: cwd.clone(), detail: detail.clone() }
+}
+
+/// The manager's failure for a change asked for outside a repository.
+pub fn unrouted(op: str, cwd: str) -> Failed {
+    let f = manager(op, cwd, "Failed to resolve the VCS driver for this Git workflow.")
+    f.cause = "{\"name\":\"VcsUnsupportedOperationError\",\"message\":${t3.q("VCS operation is unsupported for unknown in VcsDriverRegistry.resolve: No supported VCS repository was detected at $cwd.")}}"
+    f
+}
+
+priv fn advice(reason: str) -> str {
+    match reason {
+        "push_rejected_by_remote" => "The remote rejected the push. Push this branch from a terminal to see the server's message."
+        "push_rejected_non_fast_forward" => "The remote has commits this branch doesn't have. Pull or rebase, then push again."
+        "config_locked" => "Another Git process kept the repository's config locked. Wait for it to finish, then retry."
+        _ => "Git command exited with a non-zero status."
+    }
+}
+
+/// Names the failure from Git's own diagnostic lines, or "". Hook output never counts.
+pub fn classify(stderr: str) -> str {
+    let all = ""
+    for l in std.text.split(strip_ansi(stderr), "\n") {
+        let t = l.trim()
+        let low = std.text.ascii_lower_str(l)
+        let own = l.starts_with("fatal:") || l.starts_with("error:") || t.starts_with("! ")
+        let ssh = low.contains("permission denied (publickey") || low.contains("permission denied (password") || low.contains("permission denied (keyboard-interactive") || low.contains("permission denied, please try again") || low.contains("host key verification failed")
+        if own || (ssh && !l.starts_with("remote:")) { all.push(low.trim()); all.push("\n") }
+    }
+    if all.contains("not a git repository") && !all.contains("does not appear to be a git repository") || all.contains("gitfile does not point to a valid repository") { return "not_a_repository" }
+    if all.contains("would clobber existing tag") { return "tag_would_be_clobbered" }
+    if all.contains("is already used by worktree at") || all.contains("is already checked out at") { return "branch_checked_out_in_worktree" }
+    if after(all, "a branch named ", " already exists") { return "branch_already_exists" }
+    if all.contains("' exists; cannot create 'refs/") { return "ref_name_conflict" }
+    if after(all, "could not lock config file ", ": file exists") { return "config_locked" }
+    if all.contains("authentication failed") || all.contains("could not read username") || all.contains("could not read password") || all.contains("permission denied (") || all.contains("permission denied, please try again") { return "authentication_failed" }
+    if all.contains("host key verification failed") { return "host_key_unverified" }
+    if all.contains("could not read from remote repository") || all.contains("does not appear to be a git repository") || after(all, "repository ", " not found") { return "remote_unreachable" }
+    if after(all, "fatal: '", "' already exists") || after(all, "destination path ", " already exists") { return "path_already_exists" }
+    if (all.contains("fatal: invalid reference: ") || all.contains("fatal: not a valid object name") || all.contains("fatal: needed a single revision") || all.contains("fatal: bad revision ") || (after(all, "fatal: '", "' is not a commit and a branch '") && all.contains("cannot be created from it")))
+        && !(all.contains(", not a commit") || all.contains("expected commit type")) { return "ref_not_found" }
+    if after(all, "! ", "[remote rejected]") { return "push_rejected_by_remote" }
+    if all.contains("[rejected]") && (all.contains("(non-fast-forward)") || all.contains("(fetch first)")) && all.contains("error: failed to push some refs") { return "push_rejected_non_fast_forward" }
+    ""
+}
+
+/// Whether some line holds `a` and later `b`.
+priv fn after(s: str, a: str, b: str) -> bool {
+    for l in std.text.split(s, "\n") {
+        let i = l.find(a) ?? continue
+        if (try l.find_from(b, i + a.len)) is .Ok(_) { return true }
+    }
+    false
+}
+
+/// Drops terminal colour and cursor codes.
+pub fn strip_ansi(s: str) -> str {
+    if !s.contains("\u{1b}") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len {
+        if s.byte(i) == 27 && i + 1 < s.len && s.byte(i + 1) == 91 {
+            i += 2
+            while i < s.len && (s.byte(i) < 64 || s.byte(i) > 126) { i += 1 }
+            i += 1
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn encode(e: Failed) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "_tag", e.tag)
+    if e.tag == "GitPullRequestMaterializationError" {
+        t3.json.kstr(mut b, "cwd", e.cwd)
+        t3.json.kint(mut b, "pullRequestNumber", (std.text.parse_u64(e.op) ?? 1).to_i64())
+        t3.json.key(mut b, "headRepository")
+        if e.kind.len > 0 { t3.json.str(mut b, e.kind) } else { t3.json.null(mut b) }
+        t3.json.kstr(mut b, "headBranch", e.command)
+        t3.json.kstr(mut b, "localBranch", e.reason)
+        t3.json.kraw(mut b, "cause", std.bytes.of_str("{}"))
+        t3.json.end_obj(mut b)
+        return b
+    }
+    if e.provider.len > 0 { t3.json.kstr(mut b, "provider", e.provider) }
+    t3.json.kstr(mut b, "operation", e.op)
+    if e.tag == "GitCommandError" || (e.tag == "SourceControlProviderError" && e.command != "" && e.command != "git" && e.command != t3.repositories.SHOWN) { t3.json.kstr(mut b, "command", e.command) }
+    if e.kind.len > 0 { t3.json.kstr(mut b, "kind", e.kind) }
+    if e.tag != "TextGenerationError" && e.tag != "VcsUnsupportedOperationError" { t3.json.kstr(mut b, "cwd", e.cwd) }
+    if e.about.len > 0 { t3.json.kstr(mut b, e.about, e.subject) }
+    if e.argc >= 0 { t3.json.kint(mut b, "argumentCount", e.argc) }
+    if e.code >= 0 {
+        t3.json.kint(mut b, "exitCode", e.code)
+        if !e.no_len {
+            t3.json.kint(mut b, "stdoutLength", e.out_len.to_i64())
+            t3.json.kint(mut b, "stderrLength", e.err_len.to_i64())
+        }
+    }
+    if e.reason.len > 0 { t3.json.kstr(mut b, "reason", e.reason) }
+    t3.json.kstr(mut b, "detail", e.detail)
+    if e.cause.len > 0 { t3.json.kraw(mut b, "cause", std.bytes.of_str(e.cause)) }
+    t3.json.end_obj(mut b)
+    b
+}
+
+/// The sentence JavaScript's `error.message` holds for `e`.
+pub fn message(e: Failed) -> str {
+    match e.tag {
+        "GitManagerError" => "Git manager failed in ${e.op}: ${e.detail}"
+        "TextGenerationError" => "Text generation failed in ${e.op}: ${e.detail}"
+        "SourceControlProviderError" => "Source control provider ${e.provider} failed in ${e.op}: ${e.detail}"
+        "GitCommandError" => "Git command failed in ${e.op} (${e.cwd}): ${e.detail}${if e.reason.len > 0 { " (${e.reason})" } else { "" }}"
+        _ => e.detail.clone()
+    }
+}
+
+/// The SHA-256 of `b` in hex.
+pub fn sha(b: [u8]) -> str {
+    let digest = std.crypto.sha256(std.text.from_utf8_lossy(b))
+    let h = std.bytes.Bytes.new()
+    for x in digest { h.push_hex(x.to_u64(), 2, .Lower) }
+    std.bytes.Bytes.into_str_lossy(move h)
+}
+
+/// The value of an environment variable of this server, or "".
+pub fn env(name: str) -> str needs { t3.core.Cfg } {
+    for e in t3.core.Cfg.get().env { if e.starts_with("$name=") { return e[t3.cut.at(e, name.len + 1)..e.len].clone() } }
+    ""
+}
+
+/// A new private folder for scratch files; the caller removes it.
+pub fn scratch(prefix: str) -> str needs { t3.World } fails { std.sys.IoError } {
+    let base = env("TMPDIR")
+    if base.len == 0 { base = "/tmp" }
+    let dir = std.path.join(base, "$prefix${t3.core.uuid()}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    dir
+}
+
+/// A private copy of the index of the checkout at `cwd`, as `to`. It keeps the time of the original:
+/// Git looks again at files written in that very second.
+pub fn copy_index(op: str, cwd: str, to: str) needs { t3.World } fails { Failed } {
+    let own: Vec<(str, str)> = [("GIT_INDEX_FILE", to.clone())]
+    let from = ask(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "index"])
+    if !(std.sys.Fs.exists(from) ?? false) {
+        let _ = run(op, cwd, ["read-tree", "--empty"], Options { env: own })?
+        return
+    }
+    let done: Option<Out> = try exec(["/bin/cp", "-p", from, to.clone()], cwd, Options {}, { _, _ => () })
+    let good = if done is .Some(o) { o.code == 0 } else { false }
+    if !good { fail Failed { op: op.clone(), cwd: cwd.clone(), detail: "Could not copy the Git index." } }
+    // A split index only works beside its shared part.
+    let _ = run(op, cwd, ["-c", "core.splitIndex=false", "-c", "splitIndex.sharedIndexExpire=never", "update-index", "--no-split-index"], Options { env: own })?
+}
+
+/// Waits until nobody else holds `key`, then holds it until `unlock`.
+pub fn lock(key: str) needs { t3.World } {
+    while !t3.memory.Memory.claim("vcs:lock:$key", []) { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+pub fn unlock(key: str) needs { t3.memory.Memory } { let _ = t3.memory.Memory.remove("vcs:lock:$key") }
+
+/// One value of the server's settings by its SQLite JSON path, as text; "" when it is not set.
+pub fn setting(path: str) -> str needs { t3.World } {
+    let r: Option<str> = t3.store.text(t3.store.Store.reader(), "select cast(json_extract(?1, ?2) as text)", [t3.sqlite.Val.Text(t3.settings.file().encode()), t3.sqlite.Val.Text(path.clone())]) catch { t3.sqlite.SqlError { .. } => .None }
+    r ?? ""
+}
+
+/// Splits NUL-separated output, dropping the empty tail.
+pub fn split0(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for i in 0..b.len {
+        if b[i] == 0 { out.push(std.text.from_utf8_lossy(b[at..i])); at = i + 1 }
+    }
+    if at < b.len { out.push(std.text.from_utf8_lossy(b[at..b.len])) }
+    out
+}
+
+/// The order `localeCompare` gives: punctuation, digits, then letters without regard to case,
+/// lower case first between equals.
+// ponytail: ASCII only; other scripts compare by code point.
+pub fn locale_cmp(x: str, y: str) -> std.Ordering {
+    let a = fold(x)
+    let b = fold(y)
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        let x = weight(a.byte(i))
+        let y = weight(b.byte(i))
+        if x < y { return .Less }
+        if x > y { return .Greater }
+    }
+    if a.len < b.len { return .Less }
+    if a.len > b.len { return .Greater }
+    for i in 0..n {
+        if a.byte(i) > b.byte(i) { return .Less }
+        if a.byte(i) < b.byte(i) { return .Greater }
+    }
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+// ponytail: only the accents of Western European languages sort by their base letter.
+priv const PLAIN: str = "AAAAAAACEEEEIIIIDNOOOOO*OUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty"
+
+pub fn fold(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len {
+        let c = s.byte(i)
+        if c == 195 && i + 1 < s.len { i += 1; b.push_byte(PLAIN.byte((s.byte(i) - 128).to_u64())) } else { b.push_byte(c) }
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv const PUNCTUATION: str = "\t\n\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+
+priv fn weight(c: u8) -> u64 {
+    if c >= 128 { return 1000 + c.to_u64() }
+    if c >= 48 && c <= 57 { return 100 + c.to_u64() }
+    if c >= 97 && c <= 122 { return 200 + c.to_u64() }
+    if c >= 65 && c <= 90 { return 232 + c.to_u64() }
+    for i in 0..PUNCTUATION.len { if PUNCTUATION.byte(i) == c { return i + 1 } }
+    0
+}

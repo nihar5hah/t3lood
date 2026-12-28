@@ -1,0 +1,287 @@
+/// What the CLI asks T3: tool permissions, questions, MCP forms, the resume dialog and hooks. Also the
+/// plans and to-do lists it reports through tools.
+namespace t3.claude
+
+/// A question the user has not answered yet.
+priv struct Ask {
+    /// The CLI's request id.
+    cli: str,
+    /// `tool`, `questions`, `form` or `resume`.
+    form: str,
+    kind: str,
+    node: str,
+    request: str,
+    item: str,
+    tool: str = "",
+    use_id: str = "",
+    input: str = "{}",
+    suggestions: str = "",
+    ceiling: bool = false,
+    grant: str = "",
+    accept: str = "",
+    /// The message of a question T3's own tools asked: only the person's answer here approves it.
+    own: str = "",
+}
+
+priv const FORM_OPTIONS: str = "[{\"decision\":\"cancel\",\"label\":\"Cancel\"},{\"decision\":\"decline\",\"label\":\"Decline\"},{\"decision\":\"acceptForSession\",\"label\":\"Always allow this session\"},{\"decision\":\"accept\",\"label\":\"Approve\"}]"
+priv const OWN_OPTIONS: str = "[{\"decision\":\"cancel\",\"label\":\"Cancel\"},{\"decision\":\"decline\",\"label\":\"Decline\"},{\"decision\":\"accept\",\"label\":\"Approve\"}]"
+priv const ONCE_OPTIONS: str = "[{\"decision\":\"decline\",\"label\":\"Decline\"},{\"decision\":\"accept\",\"label\":\"Approve\"}]"
+priv const PLAN_TAKEN: str = "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn."
+
+priv fn reply(mut l: Live, id: str, value: str) needs { t3.World } {
+    let _ = send(mut l, o([("type", "\"control_response\""), ("response", o([("subtype", "\"success\""), ("request_id", q(id)), ("response", value.clone())]))]))
+}
+
+priv fn deny(why: str, use_id: str) -> str { o([("behavior", "\"deny\""), ("message", q(why)), ("toolUseID", if use_id.len > 0 { q(use_id) } else { "" })]) }
+
+/// A request from the CLI.
+priv fn cli_request(mut s: Sess, l: str) needs { t3.World } {
+    let id = text(l, "request_id")
+    let r = raw(l, "request")
+    match text(r, "subtype") {
+        "can_use_tool" => can_use(mut s, id, r),
+        "hook_callback" => hook(mut s, id, r),
+        "elicitation" => form_asked(mut s, id, r),
+        "request_user_dialog" => dialog(mut s, id, r),
+        _ => { let _ = send(mut s.live, o([("type", "\"control_response\""), ("response", o([("subtype", "\"error\""), ("request_id", q(id)), ("error", q("Unsupported control request: ${text(r, "subtype")}"))]))])) }
+    }
+}
+
+priv fn hook(mut s: Sess, id: str, r: str) needs { t3.World } {
+    let input = raw(r, "input")
+    if text(input, "hook_event_name") == "SubagentStart" {
+        reply(mut s.live, id, o([("hookSpecificOutput", o([("hookEventName", "\"SubagentStart\""), ("additionalContext", q(subagent_prompt(s.live.mcp)))]))]))
+        return
+    }
+    if has(input, "session_crons") { s.crons = raw(input, "session_crons") }
+    let goal = s.goals.lookup(s.live.native) ?? "null"
+    reply(mut s.live, id, if text(goal, "status") == "active" && t3.runs_mcp.will_wake(text(s.live.mcp, "threadId")) { "{\"continue\":false}" } else { "{}" })
+}
+
+priv fn needs_ask(p: Policy) -> bool { p.ask || p.mode == "bypassPermissions" }
+
+priv fn can_use(mut s: Sess, id: str, r: str) needs { t3.World } {
+    let tool = text(r, "tool_name")
+    let use_id = text(r, "tool_use_id")
+    let input = or(raw(r, "input"), "{}")
+    if !s.turn.on { reply(mut s.live, id, deny("Claude V2 adapter has no active turn for this tool request.", use_id)); return }
+    let held = s.turn.held_frames.len() > 0
+    if tool == "Agent" { note_launch(mut s, use_id, input, "") } else if !held { start_tool(mut s, use_id, tool, input, "", "") }
+    if held && tool != "ExitPlanMode" && (tool == "AskUserQuestion" || needs_ask(s.live.policy)) {
+        release_frames(mut s)
+        if tool != "Agent" { start_tool(mut s, use_id, tool, input, "", "") }
+    }
+    let rp = raw(s.turn.input, "runtimePolicy")
+    if tool == "AskUserQuestion" {
+        ask(mut s, Ask { cli: id.clone(), form: "questions", kind: "user_input", node: "", request: "", item: "", tool, use_id: use_id.clone(), input: input.clone() }, use_id, node_id(use_id), [("questions", questions(input))])
+        return
+    }
+    if tool == "ExitPlanMode" {
+        let plan = text(input, "plan").trim().clone()
+        if plan.len > 0 {
+            if held && holds_tool(s.turn.held_frames, use_id) { s.turn.held_plans.insert(use_id.clone(), plan) } else { show_plan(mut s, use_id, "proposed_plan", "", plan) }
+        }
+        reply(mut s.live, id, deny(PLAN_TAKEN, use_id))
+        return
+    }
+    if text(rp, "interactionMode") == "plan" && text(rp, "approvalPolicy") == "never" { reply(mut s.live, id, deny("This tool requires approval in Plan mode, but approvals are disabled for this thread.", use_id)); return }
+    if !needs_ask(s.live.policy) { reply(mut s.live, id, o([("behavior", "\"allow\""), ("updatedInput", input), ("toolUseID", q(use_id))])); return }
+    let why = plain(text(r, "decision_reason")).trim().clone()
+    let rule = has(r, "matched_ask_rule")
+    let low = lower(why)
+    if tool == "Bash" && s.live.mode == "bypassPermissions" && !rule && (word_after(low, "dangerous rm") || word_after(low, "dangerous rmdir") || low.contains("dangerous removal") || why == "This shell -c script runs rm and could not be checked" || why == "A permission rule denies a command in this shell -c script") {
+        reply(mut s.live, id, deny("Claude Code's removal safety check denied this command; the user did not reject it. The command did not run. Do not bypass the check by splitting the removal, putting it in a script, or using another tool or shell. If the warning below supplies a safe rewrite, use it and let the same check evaluate it. Otherwise continue the rest of the task without the removal and tell the user what you needed to delete and why. Warning: $why", use_id))
+        return
+    }
+    let command = text(input, "command")
+    let prompt = if !blank(command) { command } else { or(or(or(text(r, "title"), text(r, "description")), text(r, "decision_reason")), summary_of(tool, input)) }
+    let bypass = s.live.policy.mode == "bypassPermissions"
+    let extra: [(str, str); 4] = [("prompt", q(prompt)), ("options", if flag(r, "suppress_always_allow_rule") { ONCE_OPTIONS } else { "" }), ("reason", if why.len > 0 && why != prompt { q(why) } else { "" }), ("fullAccessOverride", if !bypass { "" } else if rule { "\"ask_rule\"" } else { "\"provider_check\"" })]
+    ask(mut s, Ask { cli: id.clone(), form: "tool", kind: request_kind(tool), node: "", request: "", item: "", tool: tool.clone(), use_id: use_id.clone(), input, suggestions: raw(r, "permission_suggestions"), ceiling: has(rp, "maxRuntimeMode") }, use_id, node_id(use_id), extra)
+}
+
+priv fn word_after(t: str, start: str) -> bool { t.starts_with(start) && (t.len == start.len || !(t.byte(start.len) >= 97 && t.byte(start.len) <= 122)) }
+
+priv fn holds_tool(held: Vec<str>, id: str) -> bool { for f in held { for u in tool_uses(f) { if text(u, "id") == id { return true } } }; false }
+
+/// Shows a request to the user and keeps it until `respond`.
+priv fn ask(mut s: Sess, move a: Ask, native: str, parent: str, extra: [(str, str)]) needs { t3.World } {
+    let now = now_q()
+    let rid = "runtime-request:provider:claudeAgent:provider-turn:${enc(s.turn.id)}:native-request:${enc(native)}:${t3.core.uuid()}"
+    let nid = q("node:runtime-request:${enc(rid)}")
+    let user = a.kind == "user_input"
+    let at = here(s.turn)
+    let n = ordinal(mut s.turn, "$native:approval:$native")
+    at.parent = q(parent)
+    a.node = with(node(at, native, if user { "user_input_request" } else { "approval_request" }, "waiting", now, "", q(rid)), [("id", nid.clone())])
+    a.request = o([("id", q(rid)), ("nodeId", nid.clone()), ("providerTurnId", q(s.turn.id)), ("nativeRequestRef", ref_of(native, "strong")), ("kind", q(a.kind)), ("status", "\"pending\""), ("responseCapability", o([("type", "\"live\""), ("providerSessionId", q(s.id)), ("supportsFeedback", if user || a.kind == "mcp-elicitation" { "" } else { "true" })])), ("createdAt", now.clone()), ("resolvedAt", "null")])
+    a.item = with(with(item(at, native, nid, n, "waiting", "", now, "", now, "strong", if user { "user_input_request" } else { "approval_request" }), [("id", q("turn-item:runtime-request:${enc(rid)}")), ("requestId", q(rid)), ("requestKind", if user { "" } else { q(a.kind) })]), extra)
+    emit(s.id, "node.updated", [("node", a.node.clone())])
+    emit(s.id, "runtime_request.updated", [("runtimeRequest", a.request.clone())])
+    emit(s.id, "turn_item.updated", [("turnItem", a.item.clone())])
+    s.asks.insert(rid, a)
+}
+
+/// The CLI no longer waits for an answer.
+priv fn withdraw(mut s: Sess, cli: str) needs { t3.World } {
+    for k in s.asks.keys() {
+        let a = s.asks.lookup(k) ?? continue
+        if a.cli == cli { cancel_ask(mut s, k) }
+    }
+}
+
+priv fn drop_asks(mut s: Sess) needs { t3.World } { for k in s.asks.keys() { cancel_ask(mut s, k) } }
+
+priv fn cancel_ask(mut s: Sess, id: str) needs { t3.World } {
+    let a = s.asks.shift_remove(id) ?? return
+    let now = now_q()
+    emit(s.id, "runtime_request.updated", [("runtimeRequest", with(a.request, [("status", "\"cancelled\""), ("resolvedAt", now.clone())]))])
+    emit(s.id, "node.updated", [("node", with(a.node, [("status", "\"cancelled\""), ("completedAt", now.clone())]))])
+    emit(s.id, "turn_item.updated", [("turnItem", with(a.item, [("status", "\"cancelled\""), ("completedAt", now.clone()), ("updatedAt", now)]))])
+}
+
+/// The user's answer to a request.
+priv fn respond(mut s: Sess, m: str) needs { t3.World } {
+    let input = raw(m, "input")
+    let id = text(input, "requestId")
+    let to = text(m, "reply")
+    let decision = text(input, "decision")
+    if !s.asks.contains(id) { refuse(to, id, "No pending Claude runtime request $id."); return }
+    let a = s.asks.lookup(id) ?? return
+    if a.form != "questions" && a.form != "resume" && decision.len == 0 { refuse(to, id, "Claude ${a.kind} request $id requires an approval decision."); return }
+    if (a.form == "questions" || a.form == "resume") && !has(input, "answers") { refuse(to, id, "Claude user-input request $id requires answers."); return }
+    let _ = s.asks.shift_remove(id)
+    // Left with the question before the CLI carries a reply back.
+    if a.own.len > 0 { t3.mcp_input.answer(s.turn.thread, a.own, decision == "accept" || decision == "acceptForSession") }
+    let v = match a.form {
+        "questions" => o([("behavior", "\"allow\""), ("updatedInput", o([("questions", raw(a.input, "questions")), ("answers", answers(raw(input, "answers")))])), ("toolUseID", q(a.use_id))]),
+        "resume" => resume_choice(raw(input, "answers")),
+        "form" => match decision {
+            "accept" | "acceptForSession" => { if decision == "acceptForSession" && a.own.len == 0 { s.grants.push(a.grant.clone()) }; a.accept.clone() }
+            "decline" => "{\"action\":\"decline\"}",
+            _ => "{\"action\":\"cancel\"}",
+        },
+        _ => permission(a, decision, text(input, "feedback").trim()),
+    }
+    reply(mut s.live, a.cli, v)
+    t3.adapter.answer(to, true, std.bytes.of_str("null"))
+}
+
+priv fn refuse(to: str, id: str, why: str) needs { t3.World } {
+    t3.adapter.answer(to, false, std.bytes.of_str(o([("_tag", "\"ProviderAdapterRuntimeRequestResponseError\""), ("driver", q(DRIVER)), ("requestId", q(id)), ("cause", protocol(why, ""))])))
+}
+
+priv fn protocol(why: str, reason: str) -> str { o([("_tag", "\"ProviderAdapterProtocolError\""), ("driver", q(DRIVER)), ("detail", q(why)), ("reason", if reason.len > 0 { q(reason) } else { "" })]) }
+
+/// The CLI's form of a decision about a tool.
+priv fn permission(a: Ask, decision: str, feedback: str) -> str {
+    if decision == "accept" || decision == "acceptForSession" {
+        let session = decision == "acceptForSession"
+        let up = ""
+        if session {
+            let kept: Vec<str> = []
+            for x in items(a.suggestions) { if !(a.ceiling && text(x, "type") == "setMode") { kept.push(with(x, [("destination", "\"session\"")])) } }
+            up = if items(a.suggestions).len() > 0 { list(kept) } else { "[{\"type\":\"addRules\",\"rules\":[{\"toolName\":${q(a.tool)}}],\"behavior\":\"allow\",\"destination\":\"session\"}]" }
+        }
+        return o([("behavior", "\"allow\""), ("updatedInput", a.input.clone()), ("updatedPermissions", up), ("toolUseID", q(a.use_id)), ("decisionClassification", if session { "\"user_permanent\"" } else { "\"user_temporary\"" })])
+    }
+    let cancel = decision == "cancel"
+    let why = if feedback.len > 0 { "The user declined this tool call and said:\n$feedback" } else if cancel { "User cancelled tool execution." } else { "User declined tool execution." }
+    o([("behavior", "\"deny\""), ("message", q(why)), ("toolUseID", q(a.use_id)), ("decisionClassification", "\"user_reject\""), ("interrupt", if cancel { "true" } else { "" })])
+}
+
+/// An MCP server's form. Only forms whose every field has a default can be approved with one press.
+priv fn form_asked(mut s: Sess, id: str, r: str) needs { t3.World } {
+    let accept = form_accept(r)
+    if accept.len == 0 || !s.turn.on { reply(mut s.live, id, "{\"action\":\"cancel\"}"); return }
+    let server = text(r, "mcp_server_name")
+    let grant = "$server\n${text(r, "message")}"
+    let own = server == "t3-code"
+    let mine = if own { t3.mcp_input.find(s.turn.thread, text(r, "message")) } else { t3.js_null() }
+    let asked = !mine.is_null()
+    if !asked && s.grants.contains(grant) { reply(mut s.live, id, accept); return }
+    if s.turn.held_frames.len() > 0 { release_frames(mut s) }
+    let app = or(or(text(r, "display_name"), text(r, "title")), server)
+    let root = s.turn.root.clone()
+    ask(mut s, Ask { cli: id.clone(), form: "form", kind: "mcp-elicitation", node: "", request: "", item: "", grant, accept, own: if asked { text(r, "message") } else { "" } }, "mcp-elicitation:$id", root, [("prompt", raw(r, "message")), ("appName", if asked { "" } else { q(app) }), ("pushHooks", if mine.has("pushHooks") { mine.get("pushHooks").json() } else { "" }), ("options", if asked { OWN_OPTIONS } else { FORM_OPTIONS })])
+}
+
+/// The answer that approves a form: an option that allows once for each choice, and nothing kept for
+/// later. "" when a required field cannot be filled that way.
+priv fn form_accept(r: str) -> str {
+    if text(r, "mode") == "url" || !has(r, "requested_schema") { return "" }
+    let content = "{}"
+    for (k, v) in fields(raw(r, "requested_schema.properties")) {
+        let choices: Vec<str> = []
+        if is_arr(raw(v, "oneOf")) { for x in items(raw(v, "oneOf")) { choices.push(text(x, "const")) } } else { for x in items(raw(v, "enum")) { choices.push(unq(x)) } }
+        let pick = ""
+        for c in choices { if pick.len == 0 && allows_once(c) { pick = c.clone() } }
+        if pick.len > 0 { content = with(content, [(k.clone(), q(pick))]) }
+        else if text(v, "type") == "boolean" && (keeps(k) || lower(k) == "persist" || keeps(text(v, "title")) || keeps(text(v, "description"))) { content = with(content, [(k.clone(), "false")]) }
+    }
+    for k in items(raw(r, "requested_schema.required")) { if !has(content, unq(k)) { return "" } }
+    o([("action", "\"accept\""), ("content", content)])
+}
+
+priv fn keeps(v: str) -> bool { let t = lower(v); t.contains("session") || t.contains("always") || t.contains("permanent") || t.contains("forever") || t.contains("persistent") }
+
+priv fn allows_once(v: str) -> bool {
+    let t = std.text.replace(std.text.replace(std.text.replace(lower(v.trim()), "_", ""), "-", ""), " ", "")
+    for w in ["once", "accept", "approve", "allow"] { if t.starts_with(w) && one_of(t[t3.cut.at(t, w.len)..t.len], ["", "once", "onceonly", "thistime"]) { return true } }
+    false
+}
+
+/// Asks whether to compact a long conversation before resuming it.
+priv fn dialog(mut s: Sess, id: str, r: str) needs { t3.World } {
+    if text(r, "dialog_kind") != "resume_return" { reply(mut s.live, id, "{\"behavior\":\"cancelled\"}"); return }
+    if !s.turn.on { reply(mut s.live, id, "{\"behavior\":\"cancelled\"}"); return }
+    if text(s.config, "idleCompaction") == "off" { reply(mut s.live, id, "{\"behavior\":\"completed\",\"result\":\"continue\"}"); return }
+    let age = num(r, "payload.sessionAgeMinutes") ?? 0
+    if age < 0 { age = 0 }
+    let old = if age >= 60 { "${age / 60}h ${age % 60}m" } else { "${age}m" }
+    let words = "This session is $old old and uses ${thousands(num(r, "payload.estimatedTokens") ?? 0)} tokens. Compact it before continuing?"
+    let native = or(text(r, "tool_use_id"), id)
+    let input = o([("questions", list([o([("question", q(words)), ("header", "\"Resume session\""), ("options", list([o([("label", "\"Compact and continue\""), ("description", "\"Resume with a summary and use fewer tokens.\"")]), o([("label", "\"Keep full history\""), ("description", "\"Resume without changing the conversation.\"")]), o([("label", "\"Don't ask again\""), ("description", "\"Keep full history and skip future resume prompts.\"")])])), ("multiSelect", "false")])]))])
+    ask(mut s, Ask { cli: id.clone(), form: "resume", kind: "user_input", node: "", request: "", item: "" }, native, node_id(native), [("questions", questions(input))])
+}
+
+priv fn thousands(n: i64) -> str {
+    let d = "$n"
+    let out = ""
+    for i in 0..d.len { if i > 0 && (d.len - i) % 3 == 0 { out.push(",") }; out.push(d[t3.cut.from(d, i, i + 1)..t3.cut.at(d, i + 1)]) }
+    out
+}
+
+priv fn resume_choice(a: str) -> str {
+    let pick = ""
+    for (_, v) in fields(a) { pick = if is_arr(v) { text(v, "0") } else { unq(v) } }
+    "{\"behavior\":\"completed\",\"result\":${q(match pick { "Compact and continue" => "compact", "Don't ask again" => "never", _ => "continue" })}}"
+}
+
+// Plans and to-do lists.
+
+/// Shows a to-do list (`steps`) or a proposed plan (`markdown`). A newer one of its kind replaces the last.
+priv fn show_plan(mut s: Sess, native: str, kind: str, steps: str, markdown: str) needs { t3.World } {
+    let todo = kind == "todo_list"
+    let own = "$kind:$native"
+    let id = s.turn.plans.lookup(own) ?? ""
+    if id.len == 0 {
+        id = "plan:thread:${enc(s.turn.thread)}:provider:claudeAgent:run:${enc(s.turn.run)}:${t3.core.uuid()}"
+        s.turn.plans.insert(own.clone(), id.clone())
+    }
+    let done = todo
+    for x in items(steps) { if text(x, "status") != "completed" { done = false } }
+    let now = now_q()
+    let at = here(s.turn)
+    let nid = q(node_id(own))
+    let plan = o([("id", q(id)), ("threadId", at.thread.clone()), ("runId", at.run.clone()), ("nodeId", nid.clone()), ("kind", q(kind)), ("status", if done { "\"completed\"" } else { "\"active\"" }), ("steps", steps.clone()), ("markdown", if todo { "" } else { q(markdown) })])
+    let last = s.shown_plans.lookup(kind) ?? ""
+    if last.len > 0 && text(last, "id") != id && !(kind == "proposed_plan" && text(last, "status") == "completed") {
+        emit(s.id, "plan.updated", [("plan", with(last, [("status", "\"superseded\"")]))])
+    }
+    s.shown_plans.insert(kind.clone(), plan.clone())
+    let n = ordinal(mut s.turn, own)
+    emit(s.id, "node.updated", [("node", with(node(at, own, if todo { "todo_list" } else { "plan" }, "completed", now, now, ""), [("nativeItemRef", ref_of(native, "strong"))]))])
+    emit(s.id, "plan.updated", [("plan", plan)])
+    emit(s.id, "turn_item.updated", [("turnItem", with(item(at, own, nid, n, "completed", "", now, now, now, "strong", kind), [("nativeItemRef", ref_of(native, "strong")), ("planId", q(id)), ("steps", steps.clone()), ("markdown", if todo { "" } else { q(markdown) }), ("streaming", if todo { "" } else { "false" })]))])
+}

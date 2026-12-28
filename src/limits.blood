@@ -1,0 +1,186 @@
+/// Threads a usage limit stopped: tried again when the limit resets, when the person or the settings
+/// ask for it. The original's are `UsageLimitRecoveryWorker.ts` and `usageLimitRecovery.ts`.
+namespace t3.limits
+
+const DAY: i64 = 86400000
+
+/// Takes note of a stored event that can make a thread due; streamed items cannot.
+pub fn stored(s: t3.events.Stored) needs { t3.events.Writing } {
+    let k = s.event.kind
+    if k.starts_with("thread.") || k.starts_with("provider-session.") || k is "run.created" | "run.updated" | "runtime-request.updated" || (k == "turn-item.updated" && t3.doc.text(s.payload, "type") == "error") { wake() }
+}
+
+/// The next tick looks again.
+pub fn wake() needs { t3.memory.Memory } { let _ = t3.memory.Memory.remove("limits:rest") }
+
+/// Once a second: looks when something changed or a reset is due.
+pub fn tick(now: i64) needs { t3.World } {
+    let rest = t3.memory.Memory.get("limits:rest")
+    if rest is .Some(b) { if now < (std.text.parse_i64(std.text.from_utf8_lossy(b.view_of())) ?? 0) { return } }
+    if t3.memory.Memory.claim("limits:sweep", []) { t3.jobs.Jobs.start("runs.limits", "") }
+}
+
+/// The job behind `tick`.
+pub fn sweep() needs { t3.World } fails { t3.sqlite.SqlError } {
+    defer { let _ = t3.memory.Memory.remove("limits:sweep") }
+    let now = t3.core.now_ms()
+    // Looks once a minute whatever happens, so a note lost to a race costs no more than that.
+    t3.memory.Memory.put("limits:rest", std.bytes.of_str("${now + 60000}"))
+    let s = t3.settings.now()
+    let resume = t3.shape.bool_at(s, "autoResumeLimitedThreads")
+    let snooze = t3.shape.bool_at(s, "snoozeLimitedThreads")
+    let acted = false
+    for c in candidates("", now, resume, snooze, false)? {
+        let v = command(c, resume, now, snooze)
+        if v.is_null() { continue }
+        acted = true
+        let r = if v.str("type") == "thread.metadata.update" { arm(v)? } else { t3.commands.dispatch(v)? }
+        if r is .Err(e) { std.sys.Stdio.eprintln("a limited thread was not resumed: ${e.text()}") }
+    }
+    if acted { wake(); return }
+    let next = t3.orch.row("select json_object('at', min(at)) from (select json_extract(payload_json,'$.limitRecovery.resetAt') at from orchestration_v2_projection_threads where deleted_at is null and json_extract(payload_json,'$.limitRecovery.autoResume') = 1 union all select json_extract(payload_json,'$.snoozedUntil') from orchestration_v2_projection_threads where deleted_at is null and json_extract(payload_json,'$.limitRecovery.autoResume') = 1) where at > ?", [.Text(t3.core.iso(now))])?
+    let at = t3.core.parse_iso(next.str("at"))
+    if next.has("at") && at < now + 60000 && t3.memory.Memory.get("limits:rest") is .Some(_) { t3.memory.Memory.put("limits:rest", std.bytes.of_str("$at")) }
+}
+
+/// Failed threads a limit stopped: `{id, run, ended, resetAt, refused?, recovery, snoozedUntil}` (`getLimitRecoveryCandidates`).
+pub fn candidates(thread: str, now: i64, resume: bool, snooze: bool, pending: bool) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let found = t3.orch.rows("""
+        select json_object('id', t.thread_id, 'thread', json(t.payload_json), 'error', (
+            select json_extract(s.payload_json,'$.lastError') from orchestration_v2_projection_provider_session_bindings b cross join orchestration_v2_projection_provider_sessions s on s.provider_session_id = b.provider_session_id
+            where b.thread_id = t.thread_id and s.provider_instance_id = t.provider_instance_id order by s.updated_at desc, s.provider_session_id desc limit 1))
+        from orchestration_v2_projection_threads t
+        where t.thread_id in (select f.thread_id from orchestration_v2_projection_turn_items f where f.type = 'error' and f.status = 'failed' and case when json_valid(f.payload_json) then json_extract(f.payload_json, '$.failure.class') = 'usage_limit' else 0 end)
+          and (?1 = '' or t.thread_id = ?1) and t.deleted_at is null and t.archived_at is null and json_extract(t.payload_json,'$.settledOverride') is not 'settled'
+          and (select r.status from orchestration_v2_projection_runs r where r.thread_id = t.thread_id and r.status <> 'queued' and not (r.status = 'cancelled' and json_extract(r.payload_json,'$.startedAt') is null)
+               order by r.completed_at is null desc, r.completed_at desc, r.ordinal desc, r.run_id desc limit 1) = 'failed'
+          and not exists (select 1 from orchestration_v2_projection_runtime_requests q where q.thread_id = t.thread_id and q.status = 'pending')
+        order by t.thread_id
+        """, [.Text(thread.clone())])?
+    let out: Vec<t3.V> = []
+    for f in found {
+        let t = f.get("thread")
+        let id = f.str("id")
+        let runs = t3.orch.all("runs", id)?
+        let hit = t3.queue.limited_run(id, runs)?
+        if !hit.has("resetAt") { continue }
+        let r = t3.orch.find(runs, hit.str("runId"))
+        if r.str("providerInstanceId") != t.str("providerInstanceId") { continue }
+        if f.has("error") && f.str("error") != t3.queue.failure(r)?.str("message") { continue }
+        let v = hit.clone()
+        v.sets("id", id)
+        v.set("ended", if r.has("completedAt") { r.get("completedAt") } else { r.get("requestedAt") })
+        v.set("recovery", t.get("limitRecovery"))
+        v.set("snoozedUntil", t.get("snoozedUntil"))
+        let own = v.str("recovery.runId") == v.str("runId") && v.str("recovery.resetAt") == v.str("resetAt")
+        if !own {
+            let carried = v.has("refused") && v.str("recovery.runId") == v.str("refused") && v.bool("recovery.autoResume")
+            if !resume && !(snooze && t3.core.parse_iso(v.str("resetAt")) > now) && !carried { continue }
+            // A subagent of a settled, archived or deleted parent is abandoned work.
+            if t.str("lineage.relationshipToParent") == "subagent" { let up = t3.orch.thread(t.str("lineage.parentThreadId"))?; if up.str("settledOverride") == "settled" || up.has("archivedAt") || up.has("deletedAt") { continue } }
+        } else if !v.bool("recovery.autoResume") || !(pending || t3.core.parse_iso(v.str("resetAt")) <= now) { continue }
+        out.push(v)
+    }
+    out
+}
+
+/// What to do for a candidate now: arm it, send it on, or nothing (`limitRecoveryCommand`).
+pub fn command(c: t3.V, resume: bool, now: i64, snooze: bool) -> t3.V {
+    let reset = t3.core.parse_iso(c.str("resetAt"))
+    // An already-expired window reported with a fresh failure cannot start a retry loop.
+    if reset == 0 || reset <= t3.core.parse_iso(c.str("ended")) { return t3.js_null() }
+    let own = c.get("recovery")
+    let run = c.str("runId")
+    let who = "${c.str("id")}:$run:$reset"
+    let v = t3.js("{}")
+    v.set("threadId", c.get("id"))
+    if own.str("runId") != run || own.str("resetAt") != c.str("resetAt") {
+        if now - reset > DAY { return t3.js_null() }
+        let on = resume || (own.bool("autoResume") && c.has("refused") && own.str("runId") == c.str("refused"))
+        if !on && (!snooze || reset <= now) { return t3.js_null() }
+        v.sets("type", "thread.metadata.update")
+        v.sets("commandId", "limit-arm:$who")
+        let r = t3.js("{}")
+        r.sets("runId", run)
+        r.set("resetAt", c.get("resetAt"))
+        r.setb("autoResume", on)
+        r.setb("snooze", snooze && reset > now)
+        v.set("limitRecovery", r)
+        return v
+    }
+    if !own.bool("autoResume") || reset > now || (c.has("snoozedUntil") && t3.core.parse_iso(c.str("snoozedUntil")) > now) { return t3.js_null() }
+    let id = "limit-resume:$who:${if own.has("requestId") { own.str("requestId") } else { "legacy" }}"
+    v.sets("type", "message.dispatch")
+    v.sets("commandId", id)
+    v.sets("messageId", id)
+    v.sets("usageLimitContinuationOfRunId", run)
+    if own.has("requestId") { v.set("usageLimitRecoveryRequestId", own.get("requestId")) }
+    v.sets("text", "Continue where you left off.")
+    v.set("attachments", t3.js("[]"))
+    v.set("dispatchMode", t3.js(r#"{"type":"start_immediately"}"#))
+    v.sets("createdBy", "agent")
+    v.sets("creationSource", "server")
+    v
+}
+
+/// Whether Stop reached the run before it ended.
+priv fn stopped(thread: str, run: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where thread_id = ? and run_id = ? and type = 'run_interrupt_request' and status <> 'cancelled'", [.Text(thread.clone()), .Text(run.clone())])? > 0 }
+
+/// Stores that a thread goes on by itself, unless Stop or the person said otherwise since (`autoArmLimitRecovery`).
+priv fn arm(v0: t3.V) -> Result<t3.commands.Done, t3.orch.Refused> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let v = v0.clone()
+    let id = v.str("threadId")
+    let r = v.get("limitRecovery")
+    let t = t3.orch.thread(id)?
+    if t.str("limitRecovery.runId") == r.str("runId") && t.str("limitRecovery.resetAt") == r.str("resetAt") { return .Ok(t3.commands.Done { sequence: 0 }) }
+    // An automatic arm never shortens a snooze the person chose.
+    if t.has("snoozedUntil") && t3.core.parse_iso(t.str("snoozedUntil")) > t3.core.parse_iso(r.str("resetAt")) { r.setb("snooze", false) }
+    if stopped(id, r.str("runId"))? { r.setb("autoResume", false); r.setb("snooze", false) }
+    v.set("limitRecovery", r)
+    if t3.orch.count("select count(*) from orchestration_command_receipts where command_id = ?", [.Text(v.str("commandId"))])? > 0 { v.sets("commandId", "command:usage-limit-recovery:retry-arm:${t3.core.uuid()}") }
+    t3.commands.dispatch(v)?
+}
+
+/// Whether a delegated thread waits for its limit to reset, or is about to.
+pub fn waits(thread: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let s = t3.settings.now()
+    let resume = t3.shape.bool_at(s, "autoResumeLimitedThreads")
+    let snooze = t3.shape.bool_at(s, "snoozeLimitedThreads")
+    let now = t3.core.now_ms()
+    for c in candidates(thread, now, resume, snooze, true)? {
+        if c.bool("recovery.autoResume") && c.str("recovery.runId") == c.str("runId") && c.str("recovery.resetAt") == c.str("resetAt") { return true }
+        let v = command(c, resume, now, snooze)
+        return v.bool("limitRecovery.autoResume") && !stopped(thread, c.str("runId"))?
+    }
+    false
+}
+
+/// A resume the server sent is off when anything changed since; what the thread keeps of it then, or null to go on.
+pub fn off(p: t3.orch.Plan, t: t3.V, runs: Vec<t3.V>) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let r = t.get("limitRecovery")
+    let hit = t3.queue.limited_run(p.thread, runs)?
+    let run = t3.orch.find(runs, hit.str("runId"))
+    let mine = r.bool("autoResume") && r.str("requestId") == c.str("usageLimitRecoveryRequestId")
+    let asks = t3.orch.count("select count(*) from orchestration_v2_projection_runtime_requests where thread_id = ? and status = 'pending'", [.Text(p.thread.clone())])? > 0
+    let asleep = t.has("snoozedUntil") && t3.core.parse_iso(t.str("snoozedUntil")) > t3.core.parse_iso(p.now)
+    let elsewhere = t.str("providerInstanceId") != run.str("providerInstanceId")
+    if mine && !run.is_null() && run.str("id") == c.str("usageLimitContinuationOfRunId") && r.str("runId") == run.str("id") && hit.has("resetAt") && r.str("resetAt") == hit.str("resetAt") && t3.core.parse_iso(r.str("resetAt")) <= t3.core.parse_iso(p.now) && t.str("settledOverride") != "settled" && !elsewhere && !asks && !asleep { return t3.js_null() }
+    let n = t.clone()
+    if mine && r.str("runId") == c.str("usageLimitContinuationOfRunId") && (elsewhere || asks || asleep) { r.sets("requestId", p.id); n.set("limitRecovery", r) }
+    n
+}
+
+test "limits: a limited thread is armed, then sent on once its limit resets" {
+    let c = t3.js(r#"{"id":"t","runId":"r","ended":"2026-01-01T00:00:00.000Z","resetAt":"2026-01-01T01:00:00.000Z","recovery":null,"snoozedUntil":null}"#)
+    let reset = t3.core.parse_iso("2026-01-01T01:00:00.000Z")
+    assert command(c, false, reset - 5, false).is_null()
+    let a = command(c, true, reset - 5, false)
+    assert a.bool("limitRecovery.autoResume") && !a.bool("limitRecovery.snooze") && a.str("commandId") == "limit-arm:t:r:$reset"
+    assert command(c, true, reset + DAY + 1, false).is_null()
+    c.set("recovery", t3.js(r#"{"runId":"r","resetAt":"2026-01-01T01:00:00.000Z","autoResume":true,"requestId":"q"}"#))
+    assert command(c, false, reset - 5, false).is_null()
+    assert command(c, false, reset, false).str("commandId") == "limit-resume:t:r:$reset:q"
+    c.sets("ended", "2026-01-01T02:00:00.000Z")
+    assert command(c, false, reset + 1, false).is_null()
+}

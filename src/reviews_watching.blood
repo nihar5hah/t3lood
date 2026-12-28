@@ -1,0 +1,527 @@
+/// Reads the pull requests that threads watch, every two minutes and when something here may have changed one, and
+/// wakes each thread once with everything new. The original's `PullRequestWatchReactor`.
+namespace t3.reviews_watching
+
+const SWEEP: i64 = 120_000
+const CHECKS: i64 = 30_000
+/// A push can go to another branch, so an unchanged head cannot hold the thread forever.
+const GRACE: i64 = 30_000
+const READS: i64 = 8
+const CURSORS: i64 = 3
+// A quiet pull request is read again after this long: without a fingerprint, and with one, which misses edits in threads.
+const QUIET: i64 = 600_000
+const KNOWN: i64 = 1_800_000
+
+struct Target { thread: t3.V, link: t3.V }
+struct Group { key: str, pr: str, targets: Vec<Target>, print: str = "" }
+/// A wake kept back so that each thread gets one for everything a pass found. `next` is `null` when the watch ends.
+struct Held { key: str, target: Target, next: t3.V, ended: t3.V, wake: t3.V }
+
+fn Target.id(t: Target) -> str { t.thread.str("id") }
+fn Target.name(t: Target) -> str { "${t.id()} ${t.link.str("watch.startedAt")}" }
+fn Target.life(t: Target) -> str { lived(t.id(), t.link) }
+fn lived(thread: str, link: t3.V) -> str { "reviews:watch:known:$thread ${t3.links.key(link)} ${link.str("watch.startedAt")}" }
+fn slot(key: str) -> str { "reviews:watch:read:$key" }
+fn tails(key: str) -> str { "reviews:watch:tails:$key" }
+fn failures(key: str) -> str { "reviews:watch:failed:$key" }
+fn drop(key: str) needs { t3.World } { let _ = t3.memory.Memory.remove(key) }
+
+/// Reads a watched pull request soon; `again` even when nothing about it looks changed.
+pub fn want(pr: str, again: bool) needs { t3.World } { if again { t3.memory.Memory.put("reviews:watch:want:$pr", std.bytes.of_str("again")) } else { let _ = t3.memory.Memory.claim("reviews:watch:want:$pr", []); } }
+
+pub fn tick(now: i64) needs { t3.World } {
+    let all = now >= t3.reviews_sync.number("reviews:watch:next")
+    let checks = now >= t3.reviews_sync.number("reviews:watch:checks")
+    if (all || checks || t3.memory.Memory.keys("reviews:watch:want:").len() > 0) && t3.memory.Memory.claim("reviews:watch:busy", []) { t3.jobs.Jobs.start("reviews.watch", if all { "all" } else if checks { "checks" } else { "" }) }
+}
+
+pub fn work(what: str) needs { t3.World } {
+    let all = what == "all"
+    let over = t3.memory.Memory.keys("reviews:watch:done:")
+    if all {
+        let _ = try pass("", false)
+        t3.reviews_sync.note("reviews:watch:next", t3.core.now_ms() + SWEEP)
+    }
+    if what != "" {
+        if !all { let _ = try pass("", true) }
+        t3.reviews_sync.note("reviews:watch:checks", t3.core.now_ms() + CHECKS)
+    }
+    for k in t3.memory.Memory.keys("reviews:watch:want:") {
+        let again = if t3.memory.Memory.get(k) is .Some(b) { b.len() > 0 } else { false }
+        drop(k)
+        let pr = k[t3.cut.at(k, "reviews:watch:want:".len)..k.len].clone()
+        if again { for r in t3.memory.Memory.keys("reviews:watch:read:") { if r.ends_with(" $pr") { drop(r) } } }
+        let _ = try pass(pr, false)
+    }
+    // What those commands merged or closed has been read, so anything ending later is news.
+    for k in over { drop(k); let p = std.text.split_once(k[t3.cut.at(k, "reviews:watch:done:".len)..k.len], "\n") catch { _ => continue }; forget_end(p.before.clone(), p.after.clone()) }
+    drop("reviews:watch:busy")
+}
+
+/// A watch's first read is its baseline, and a push clears its answer about checks: both are read now, or CI that
+/// finishes before the next sweep would be taken as old news.
+pub fn fresh(thread: str, v: t3.V) needs { t3.World } {
+    for l in t3.reviews_target.visible(t3.links.of(v)) { if l.has("watch") && (t3.memory.Memory.get(lived(thread, l)) is .None || !l.get("watch").defined("checksPending")) { want(t3.links.key(l), false) } }
+}
+
+fn ends(thread: str) -> str { "reviews:watch:ends:$thread" }
+fn forget_end(thread: str, item: str) needs { t3.World } { let d = t3.reviews_sync.doc(ends(thread)); d.del(item); if d.keys().len() > 0 { t3.reviews_sync.keep(ends(thread), d) } else { drop(ends(thread)) } }
+
+/// Notes an agent's own merge or close, and reads the thread's watched pull requests when it ends. The agent needs no
+/// wake for it. It counts while it runs and, if it worked, until that read is done.
+pub fn ran(thread: str, v: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = v.str("id")
+    if t3.memory.Memory.get("reviews:watch:over:$id") is .Some(_) { return }
+    let named = t3.js_null()
+    let command = v.str("type") == "command_execution"
+    if command {
+        if t3.reviews_shell.closes(v.str("input")) { named = if t3.reviews_shell.closed(v.str("input")) is .Some(l) { let a = t3.js("[]"); for n in l { a.push(t3.js_int(n)) }; a } else { t3.js_str("any") } }
+    } else if t3.tool.t3_name(v.str("toolName")) == "pull_request_merge" {
+        let i = if v.has("input.args.number") || v.get("input.args").keys().len() > 0 { v.get("input.args") } else { v.get("input") }
+        // The host makes an `auto` merge later; a stack merge also merges the layers below.
+        if !i.bool("auto") { named = if i.int("number") > 0 && !i.bool("stack") { t3.js("[${i.int("number")}]") } else { t3.js_str("any") } }
+    }
+    let d = t3.reviews_sync.doc(ends(thread))
+    if named.is_null() { if d.defined(id) { forget_end(thread, id) }; return }
+    d.set(id, named)
+    t3.reviews_sync.keep(ends(thread), d)
+    if t3.orch.unfinished(v.str("status")) { return }
+    t3.memory.Memory.put("reviews:watch:over:$id", [])
+    let bad = if command { t3.tool.command_failed(t3.doc.fields(v.json())) } else { t3.js(t3.tool.compact(v.get("output").json(), v.str("toolName"))).bool("isError") }
+    if v.str("status") != "completed" || bad { forget_end(thread, id) }
+    for t in t3.reviews_sync.threads(thread)? { for l in t3.reviews_target.visible(t3.links.of(t)) { if l.has("watch") { want(t3.links.key(l), true) } } }
+    t3.memory.Memory.put("reviews:watch:done:$thread\n$id", [])
+}
+
+/// A run can stop before its command says that it ended.
+pub fn stopped(thread: str) needs { t3.World } {
+    for id in t3.reviews_sync.doc(ends(thread)).keys() { if t3.memory.Memory.get("reviews:watch:over:$id") is .None { forget_end(thread, id) } }
+}
+
+fn by_agent(t: Target) -> bool needs { t3.World } {
+    let d = t3.reviews_sync.doc(ends(t.id()))
+    for k in d.keys() { let n = d.get_key(k); if n.text() == "any" { return true }; for i in 0..n.len() { if n.item(i).raw.as_i64() == .Some(t.link.int("number")) { return true } } }
+    false
+}
+
+fn reference(g: Group) -> t3.V {
+    let r = t3.js("{\"projectId\":${t3.q(g.targets[0].thread.str("projectId"))}}")
+    for k in ["host", "repository", "number"] { r.set(k, g.targets[0].link.get(k)) }
+    r
+}
+
+/// The watch's part of a sync command: which one it is, and what it said when it was read.
+fn entry(t: Target, next: t3.V, ended: t3.V) -> t3.V {
+    let o = t3.js("{}")
+    for k in ["host", "repository", "number"] { o.set(k, t.link.get(k)) }
+    let w = t.link.get("watch")
+    o.set("startedAt", w.get("startedAt"))
+    o.set("watch", next)
+    // A push can overtake a read even when the push before it already cleared the checks.
+    if w.defined("checksPending") { o.set("checksPendingBefore", w.get("checksPending")) }
+    if w.defined("pushedAt") { o.set("pushedAtBefore", w.get("pushedAt")) }
+    if !ended.is_null() { o.set("endedWatch", ended) }
+    o
+}
+
+fn send(t: Target, mut c: t3.V, wake: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = t3.core.uuid()
+    c.sets("type", "thread.pull-request-watch.sync")
+    c.sets("commandId", "server:pr-watch:${t.id()}:$id")
+    c.sets("threadId", t.id())
+    if !wake.is_null() { let w = wake.clone(); w.sets("messageId", "message:pr-watch:$id"); c.set("wake", w) }
+    !(t3.commands.dispatch(c)? is .Err(_))
+}
+
+/// Stores a watch, or ends it with `null`. The thread takes it only while the same watch is on.
+fn record(t: Target, next: t3.V, wake: t3.V, ended: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { send(t, mut entry(t, next, ended), wake)? }
+
+fn give_up(t: Target, e: t3.forge.Refusal) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let n = t.link.int("number")
+    let url = t.link.str("url")
+    let j = e.wire.clone()
+    let unusable = j.str("_tag") == "PullRequestUnavailableError" && j.str("reason") != "provider-unsupported"
+    let text = if unusable { "T3 Code stopped watching pull request #$n ($url) because the T3 Code server cannot use the host: ${t3.reviews_tools.words(e)} Fix that on the server, then call watch_pull_request only if it is still open." } else { "T3 Code stopped watching pull request #$n ($url) because it failed to read it from the host $READS times in a row. Check it yourself, and call watch_pull_request only if it is still open." }
+    let w = t3.reviews_watch.wake(text, "failed", "#$n: stopped watching, ${if unusable { "host not set up on the server" } else { "could not read it" }}")
+    record(t, t3.js_null(), w, t3.js_null())? || record(t, t3.js_null(), t3.js_null(), t3.js_null())?
+}
+
+/// Ends a watch whose pull request merged or closed.
+fn finished(key: str, t: Target, detail: t3.V, mut held: Vec<Held>) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    if by_agent(t) { return record(t, t3.js_null(), t3.js_null(), t3.js_null())? }
+    held.push(Held { key: key.clone(), target: t.clone(), next: t3.js_null(), ended: t3.js_null(), wake: t3.reviews_watch.ending(t.link.int("number"), t.link.str("url"), detail) })
+    true
+}
+
+/// A merged pull request's watch keeps its thread from settling, so it does not wait for the host.
+fn end_merged(mut g: Group, mut held: Vec<Held>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let left: Vec<Target> = []
+    for t in g.targets { if t.link.str("snapshot.state") == "merged" { let _ = finished(g.key, t, t.link.get("snapshot"), mut held)?; } else { left.push(t.clone()) } }
+    g.targets = left
+}
+
+/// Everything the snapshot shows of the state of things.
+fn print_of(l: t3.V) -> str {
+    let s = l.get("snapshot")
+    let out = ""
+    if !s.is_null() { for k in ["state", "updatedAt", "checksState", "mergeability", "rebaseRequired", "reviewDecision", "isDraft"] { out.push(s.get(k).json()); out.push(" ") } }
+    out
+}
+
+/// Every group's fingerprint, asked for together so that the host can answer them in one go: the answer, null without one, or "paused".
+fn prints_of(groups: Vec<Group>) -> Vec<t3.V> needs { t3.World } {
+    let out: Vec<t3.V> = []
+    let at: u64 = 0
+    while at < groups.len() {
+        // Every one holds a thread while it waits.
+        let end = std.num.min(at + 100, groups.len())
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for i in at..end { tasks.push_linear(fork { print_now(groups[i]) }) }
+            std.Vec.drain_with(move tasks) { move t => out.push(t3.js(std.tasks.Task.join_ok(move t))) }
+        }
+        at = end
+    }
+    out
+}
+fn print_now(g: Group) -> str needs { t3.World } {
+    let r: Result<t3.V, t3.forge.Refusal> = try { t3.forge.fingerprint_now(t3.forge.open(reference(g))?)? }
+    match r { .Ok(v) => v.json(), .Err(e) => if e.reason() == "rate-limited" { "\"paused\"" } else { "null" } }
+}
+
+/// Checks as one line each, to see that one ended.
+fn checks_of(l: t3.V) -> str { let s: Vec<str> = []; for c in t3.github.items_of(l) { s.push("[${c.get("name").json()},${c.get("status").json()},${c.get("required").json()}]") }; s.sort(); std.text.join(s, "\n") }
+
+/// Between the rounds: looks at the pending checks of a host that does not tell of changes itself.
+fn poll(g: Group, mut held: Vec<Held>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let last = t3.reviews_sync.doc(slot(g.key))
+    let waits = false
+    for t in g.targets { if t.link.bool("watch.checksPending") { waits = true } }
+    if !waits { return }
+    if last.has("status") {
+        let now = t3.js(print_now(g))
+        if now.text() == "paused" || (!now.is_null() && now.str("status") == last.str("status")) { return }
+        if !now.is_null() { read(g, now, mut held)?; return }
+    }
+    let r: Option<t3.V> = try { t3.forge.checks(t3.forge.open(reference(g))?)? }
+    let c = r ?? return
+    if c.str("state") == "open" && checks_of(c.get("checks")) == last.str("pending") { return }
+    // Checks come without their head: only a fresh detail says that these are the watched one's.
+    t3.forge.refresh(reference(g), false, false)
+    read(g, t3.js_null(), mut held)?
+}
+
+/// Reads every watched pull request, or only `only`, and sends what is new. `checks` only looks at the pending checks.
+fn pass(only: str, checks: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if checks && !t3.memory.Memory.keys("reviews:watch:read:").any({ k => t3.reviews_sync.doc(k).has("pending") }) { return }
+    let groups: Vec<Group> = []
+    let at: Map<str, u64> = Map.new()
+    let here: Map<str, bool> = Map.new()
+    let ending: Vec<Target> = []
+    for t in t3.reviews_sync.threads()? {
+        for l in move t3.reviews_target.visible(t3.links.of(t)) {
+            let pr = t3.links.key(l)
+            if !l.has("watch") || (only.len > 0 && pr != only) { continue }
+            let x = Target { thread: t.clone(), link: l }
+            // By project, because each reads with its own account: one's failure must not end another's watches.
+            let key = "${t.str("projectId")} $pr"
+            if checks { let was = t3.reviews_sync.doc(slot(key)); if !was.has("pending") || !was.get("watches").holds(x.name()) { continue } }
+            let _ = here.insert(x.life(), true)
+            t3.memory.Memory.put(x.life(), [])
+            if t.str("handoff.state") == "departed" || t.str("settledOverride") == "settled" || t.has("settledAt") || t.str("lineage.relationshipToParent") == "subagent" { ending.push(x); continue }
+            // The watch must survive a move that fails, but it cannot wake the thread during one.
+            if t.str("handoff.state") == "departing" { continue }
+            let i = if at.lookup(key) is .Some(n) { n } else { let n = groups.len(); let _ = at.insert(key.clone(), n); groups.push(Group { key, pr, targets: [] }); n }
+            groups[i].targets.push(x)
+        }
+    }
+    for i in 0..groups.len() { let p: Vec<str> = []; for t in groups[i].targets { let s = print_of(t.link); if !p.contains(s) { p.push(s) } }; p.sort(); groups[i].print = std.text.join(p, "\n") }
+    if only.len == 0 && !checks {
+        for k in t3.memory.Memory.keys("reviews:watch:known:") { if !here.contains(k) { drop(k) } }
+        for kind in ["read", "tails", "failed"] { let head = "reviews:watch:$kind:"; for k in t3.memory.Memory.keys(head) { if !at.contains(k[t3.cut.at(k, head.len)..k.len].clone()) { drop(k) } } }
+    }
+    for t in ending { let _ = record(t, t3.js_null(), t3.js_null(), t3.js_null())?; }
+    let held: Vec<Held> = []
+    if checks { for g in groups { poll(g, mut held)? }; deliver(held)?; return }
+    if only.len > 0 { for g in groups { t3.forge.refresh(reference(g), false, false) } }
+    let prints = prints_of(groups)
+    // ponytail: one after another where the original reads four at once; use jobs if someone watches dozens.
+    for i in 0..groups.len() {
+        let g = groups[i].clone()
+        let now = prints[i].clone()
+        if now.text() == "paused" { end_merged(mut g, mut held)?; continue }
+        if only.len > 0 && !now.is_null() {
+            let last = t3.reviews_sync.doc(slot(g.key))
+            if last.str("status") != now.str("status") || last.str("remarks") != now.str("remarks") { t3.forge.refresh(reference(g), false, true) }
+        }
+        read(g, now, mut held)?
+    }
+    deliver(held)?
+    if only.len > 0 { return }
+    let prs: Vec<str> = []
+    for g in groups { if !prs.contains(g.pr) { prs.push(g.pr.clone()) } }
+    t3.forge.follow_only(prs)
+    for g in groups { if (try t3.forge.open(reference(g))) is .Ok(c) { t3.forge.follow(c, g.pr) } }
+}
+
+fn looked(ref: t3.V) -> Result<t3.V, t3.forge.Refusal> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let v = t3.reviews_tools.get("detail", ref) catch { e => return .Err(e) }
+    .Ok(v)
+}
+
+fn talked(ref: t3.V, cursors: t3.V) -> Result<t3.V, t3.forge.Refusal> needs { t3.World } { try { t3.forge.conversation(t3.forge.open(ref)?, cursors)? } }
+
+fn gathered(key: str, ref: t3.V, comments: t3.V, threads: t3.V, now: i64, keep: i64) -> Result<t3.V, t3.forge.Refusal> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let v = all_remarks(key, ref, comments, threads, now, keep) catch { t3.forge.Refusal { wire, failed } => return .Err(t3.forge.Refusal { wire, failed }), _ => ? }
+    .Ok(v)
+}
+
+fn sum(l: t3.V) -> i64 { l.len().to_i64() }
+
+/// Reads one pull request if anything about it may have changed, and holds back the wakes for what is new.
+fn read(g0: Group, print: t3.V, mut held: Vec<Held>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let g = g0.clone()
+    let now = t3.core.now_ms()
+    let last = t3.js_null()
+    if t3.memory.Memory.get(slot(g.key)) is .Some(b) { last = t3.js_bytes(b.view_of()) }
+    let new = last.is_null()
+    let due = false
+    for t in g.targets {
+        if !last.get("watches").holds(t.name()) { new = true }
+        let w = t.link.get("watch")
+        // Nothing changes at the host when the wait for a first check ends, or when a push elsewhere clears an answer.
+        if !w.defined("checksPending") || (w.has("checksAwaitedSince") && now - t3.core.parse_iso(w.str("checksAwaitedSince")) >= t3.reviews_watch.NO_CHECKS) { due = true }
+    }
+    let talk = new
+    let look = new
+    if !new && print.is_null() {
+        talk = last.bool("inFlight") || !last.bool("complete") || last.str("print") != g.print || now - last.int("at") >= QUIET
+        look = talk || due
+    } else if !new {
+        talk = last.str("remarks") != print.str("remarks") || !last.bool("complete") || now - last.int("at") >= KNOWN
+        look = talk || due || last.str("status") != print.str("status") || (last.bool("inFlight") && !print.bool("coversDetail"))
+    }
+    if !look { return }
+    // A long talk is read over several passes; `scan` is how far it has come.
+    let scan = if new { t3.js_null() } else { last.get("scan") }
+    let restart = !new && !last.bool("complete") && scan.is_null()
+    if new || restart || (!print.is_null() && last.str("remarks") != print.str("remarks")) { drop(tails(g.key)) }
+    let ref = reference(g)
+    if !print.is_null() || restart { t3.forge.refresh(ref, false, false) }
+    let ask = ref.clone()
+    ask.setb("allowStale", false)
+    let seen: Result<t3.V, t3.forge.Refusal> = looked(ask)?
+    let detail = t3.js_null()
+    match seen {
+        .Ok(d) => { detail = d.clone() }
+        .Err(e) => {
+            if scan.is_null() { drop(slot(g.key)) }
+            end_merged(mut g, mut held)?
+            if g.targets.len() == 0 { drop(failures(g.key)); return }
+            if e.reason() == "rate-limited" { return }
+            // A host that is down can stay so longer than the limit; the watch waits for it.
+            if e.reason() == "failed" { drop(failures(g.key)); return }
+            let n = t3.reviews_sync.number(failures(g.key)) + 1
+            t3.reviews_sync.note(failures(g.key), n)
+            if n < READS { return }
+            let ok = true
+            for t in g.targets { if !give_up(t, e)? { ok = false } }
+            if ok { drop(failures(g.key)) }
+            return
+        }
+    }
+    drop(failures(g.key))
+    if detail.str("state") != "open" {
+        drop(slot(g.key))
+        for t in g.targets { let _ = finished(g.key, t, detail, mut held)?; }
+        return
+    }
+    let remarks = t3.js_null()
+    let again = false
+    let deferred = last.int("deferred")
+    if talk {
+        let page: Option<t3.V> = .None
+        let limited = false
+        match talked(ref, scan.get("next")) { .Ok(x) => { page = .Some(x) }, .Err(e) => { limited = e.reason() == "rate-limited" } }
+        let bad = page is .None
+        let stamp = if print.is_null() { g.print.clone() } else { print.str("remarks") }
+        // Only top remarks go on with a cursor; missing threads need a fresh read.
+        if page is .Some(a) {
+            if !a.bool("commentsTruncated") || !a.bool("reviewThreadsTruncated") {
+                let next = a.get("nextRemarks")
+                if !next.is_null() && scan.is_null() {
+                    scan = t3.js("{\"failures\":0,\"seen\":[],\"comments\":[]}")
+                    // Without the host's time, only what was already seen before this scan is safe to pass.
+                    scan.seti("startedAt", if a.int("remarksReadAt") > deferred { a.int("remarksReadAt") } else { deferred })
+                    scan.sets("print", stamp)
+                    scan.set("threads", a.get("reviewThreads"))
+                }
+                if !next.is_null() && scan.get("seen").holds(next.json()) { scan = t3.js_null() }
+                else if !scan.is_null() {
+                    let since = t3.core.parse_iso(g.targets[0].link.str("watch.remarksThrough"))
+                    for t in g.targets { let x = t3.core.parse_iso(t.link.str("watch.remarksThrough")); if x < since { since = x } }
+                    let kept = scan.get("comments")
+                    let l = a.get("comments")
+                    for i in 0..l.len() { if t3.core.parse_iso(t3.reviews_watch.at(l.item(i))) >= since { put(mut kept, l.item(i)) } }
+                    scan.set("comments", kept)
+                    if !next.is_null() { let s = scan.get("seen"); s.push(t3.js_str(next.json())); scan.set("seen", s); scan.set("next", next); scan.seti("failures", 0) }
+                }
+                if next.is_null() {
+                    let whole: Option<t3.V> = .None
+                    match gathered(g.key, ref, if scan.is_null() { a.get("comments") } else { scan.get("comments") }, if scan.is_null() { a.get("reviewThreads") } else { scan.get("threads") }, now, if print.is_null() { QUIET } else { KNOWN })? { .Ok(x) => { whole = .Some(x) }, .Err(e) => { limited = e.reason() == "rate-limited"; bad = true } }
+                    if whole is .Some(x) {
+                        remarks = x.clone()
+                        if x.is_null() { scan = t3.js_null() }
+                        else if !scan.is_null() {
+                            // A newer remark must not pass an edit to a page that was read in an earlier sweep.
+                            let safe = t3.js("[]")
+                            for i in 0..x.len() { let when = t3.core.parse_iso(t3.reviews_watch.at(x.item(i))); if when <= scan.int("startedAt") { safe.push(x.item(i)) } else if when > deferred { deferred = when } }
+                            again = safe.len() != x.len() || scan.str("print") != stamp
+                            remarks = safe
+                            scan = t3.js_null()
+                        }
+                    }
+                }
+            }
+        }
+        if bad {
+            drop(tails(g.key))
+            if !limited && !scan.is_null() { let n = scan.int("failures") + 1; if n >= CURSORS { scan = t3.js_null() } else { scan.seti("failures", n) } }
+        }
+    }
+    // The host can still show the commit from before a push. Such a watch stays unread, so the next pass looks again.
+    let ready: Vec<Target> = []
+    let names = t3.js("[]")
+    for t in g.targets {
+        let w = t.link.get("watch")
+        if !w.has("pushedAt") || !w.has("headSha") || (detail.has("headSha") && detail.str("headSha") != w.str("headSha")) || now - t3.core.parse_iso(w.str("pushedAt")) >= GRACE { names.push(t3.js_str(t.name())); ready.push(t.clone()) }
+    }
+    let running = detail.str("mergeability") == "unknown"
+    let pending = t3.github.items_of(detail.get("checks")).any({ c => c.str("status") == "pending" })
+    let read = t3.js("{}")
+    if !scan.is_null() { read.set("scan", scan) }
+    if deferred > 0 { read.seti("deferred", deferred) }
+    let tail = t3.reviews_sync.doc(tails(g.key))
+    read.seti("at", if talk || last.is_null() { if tail.has("fetchedAt") { tail.int("fetchedAt") } else { now } } else { last.int("at") })
+    read.sets("print", g.print)
+    read.setb("inFlight", running || pending)
+    if pending && t3.forge.polls_checks(detail.str("provider")) { read.sets("pending", checks_of(detail.get("checks"))) }
+    read.setb("complete", if talk { !remarks.is_null() && !again } else { last.bool("complete") })
+    read.set("watches", names)
+    if !print.is_null() { read.set("status", print.get("status")); read.set("remarks", print.get("remarks")) }
+    t3.reviews_sync.keep(slot(g.key), read)
+    for t in move ready {
+        let w = t.link.get("watch")
+        let r = t3.reviews_watch.evaluate(w, detail, remarks, now)
+        if r.changes.len() == 0 {
+            if !t3.reviews_watch.same(r.next, w) { if !record(t, r.next, t3.js_null(), t3.js_null())? { drop(slot(g.key)) } }
+            continue
+        }
+        let m = t3.reviews_watch.message(t.link.int("number"), t.link.str("url"), detail.str("baseBranch"), r)
+        let talks = false
+        for c in r.changes { if c.kind == "remarks" { talks = true } }
+        m.setb("includesRemarks", talks)
+        // A watch that ends keeps what this pass saw, so watching again goes on from it.
+        held.push(Held { key: g.key.clone(), target: t, next: if r.exhausted { t3.js_null() } else { r.next.clone() }, ended: if r.exhausted { r.next.clone() } else { t3.js_null() }, wake: m })
+    }
+}
+
+/// Adds a remark, in place of an older copy of it.
+fn put(mut l: t3.V, x: t3.V) {
+    let out = t3.js("[]")
+    let done = false
+    for i in 0..l.len() { if l.item(i).str("id") == x.str("id") { out.push(x); done = true } else { out.push(l.item(i)) } }
+    if !done { out.push(x) }
+    l = out
+}
+
+/// The remarks with those a page left out of long threads; `null` when they do not add up.
+fn all_remarks(key: str, ref: t3.V, comments: t3.V, threads: t3.V, now: i64, keep: i64) -> t3.V needs { t3.World } fails { t3.forge.Refusal, t3.sqlite.SqlError } {
+    let long: Vec<t3.V> = []
+    for i in 0..threads.len() { if threads.item(i).has("nextCommentsCursor") { long.push(threads.item(i)) } }
+    let through: i64 = 0
+    for i in 0..comments.len() { let t = t3.core.parse_iso(t3.reviews_watch.at(comments.item(i))); if t > through { through = t } }
+    let had = t3.reviews_sync.doc(tails(key))
+    // All of them share one watermark, so a newer remark or a changed thread asks for each again.
+    let reuse = had.has("fetchedAt") && now - had.int("fetchedAt") < keep && had.int("through") == through && had.get("tails").keys().len() == long.len()
+    for t in long { if had.get("tails").get_key(t.str("id")).is_null() || had.get("tails").get_key(t.str("id")).int("count") != t.int("commentCount") { reuse = false } }
+    drop(tails(key))
+    let all: Vec<(str, t3.V)> = []
+    for i in 0..comments.len() { all.push((comments.item(i).str("createdAt"), comments.item(i))) }
+    let kept = t3.js("{}")
+    for t in long {
+        let id = t.str("id")
+        let tail = if reuse { had.get("tails").get_key(id) } else { t3.js_null() }
+        if tail.is_null() {
+            let more = t3.js("[]")
+            let hidden: i64 = 0
+            let cursor = t.get("nextCommentsCursor")
+            let seen: Vec<str> = []
+            while !cursor.is_null() {
+                if seen.contains(cursor.text()) { return t3.js_null() }
+                seen.push(cursor.text())
+                let q = ref.clone()
+                q.sets("threadId", id)
+                q.set("cursor", cursor)
+                let page = t3.reviews_tools.get("threadComments", q)?
+                let l = page.get("comments")
+                for i in 0..l.len() { let c = l.item(i); c.sets("kind", "review-comment"); c.set("path", t.get("path")); c.setn("reviewState"); put(mut more, c) }
+                hidden += page.int("hiddenCount")
+                cursor = page.get("nextCursor")
+            }
+            if sum(t.get("comments")) + sum(more) + hidden < t.int("commentCount") { return t3.js_null() }
+            tail = t3.js("{}")
+            tail.set("count", t.get("commentCount"))
+            tail.set("comments", more)
+        }
+        let l = tail.get("comments")
+        for i in 0..l.len() { all.push((l.item(i).str("createdAt"), l.item(i))) }
+        kept.set(id, tail)
+    }
+    let d = t3.js("{}")
+    d.seti("fetchedAt", if reuse { had.int("fetchedAt") } else { now })
+    d.seti("through", through)
+    d.set("tails", kept)
+    t3.reviews_sync.keep(tails(key), d)
+    all.sort_by({ a, b => let (x, _) = a; let (y, _) = b; if x < y { std.Ordering.Less } else if x > y { std.Ordering.Greater } else { std.Ordering.Equal } })
+    let out = t3.js("[]")
+    for (_, x) in all { out.push(x) }
+    out
+}
+
+/// Sends each thread one wake for everything the pass found.
+fn deliver(held: Vec<Held>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let done: Vec<str> = []
+    for h in held {
+        let id = h.target.id()
+        if done.contains(id) { continue }
+        done.push(id.clone())
+        let mine: Vec<Held> = []
+        for x in held { if x.target.id() == id { mine.push(x.clone()) } }
+        // A watch that ended or moved meanwhile refuses the whole command; then each goes alone.
+        if mine.len() > 1 && together(mine)? { continue }
+        for x in mine { if !record(x.target, x.next, x.wake, x.ended)? { drop(slot(x.key)) } }
+    }
+}
+
+fn together(l: Vec<Held>) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let c = entry(l[0].target, l[0].next, l[0].ended)
+    let others = t3.js("[]")
+    let wakes: Vec<t3.V> = []
+    let sections = t3.js("[]")
+    for i in 0..l.len() {
+        let w = l[i].wake.clone()
+        let s = t3.js("{}")
+        s.set("text", w.get("text"))
+        s.set("outcome", w.get("notification.outcome"))
+        s.set("summary", w.get("notification.summary"))
+        sections.push(s)
+        if i > 0 { let e = entry(l[i].target, l[i].next, l[i].ended); if w.bool("includesRemarks") { e.setb("includesRemarks", true) }; others.push(e) }
+        wakes.push(w)
+    }
+    c.set("others", others)
+    let w = t3.reviews_watch.together(wakes)
+    if l[0].wake.bool("includesRemarks") { w.setb("includesRemarks", true) }
+    w.set("sections", sections)
+    send(l[0].target, mut c, w)?
+}

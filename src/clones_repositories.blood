@@ -1,0 +1,400 @@
+/// Repositories on a source control host: looking them up, cloning them and publishing a project to a new one.
+/// The original's `SourceControlRepositoryService`; the hosts' own part is in `t3.source`.
+namespace t3.repositories
+
+/// Where a repository is on its host.
+pub struct Urls { name: str, url: str, ssh: str }
+
+/// The `command` of a host's failure whose `detail` is fixed text the user can act on; any other may quote the host.
+pub const SHOWN: str = "shown"
+
+/// `SourceControlRepositoryError`. `reason` is git's own word for it, `cause` the wire's JSON.
+pub struct Refused { op: str, provider: str, detail: str, reason: str = "", cause: str = "" }
+
+pub fn Refused.json(e: Refused) -> str {
+    "{\"_tag\":\"SourceControlRepositoryError\",\"provider\":${t3.q(e.provider)},\"operation\":${t3.q(e.op)},\"detail\":${t3.q(e.detail)}${if e.cause != "" { ",\"cause\":${e.cause}" } else { "" }}}"
+}
+fn no(op: str, detail: str, provider: str = "unknown") -> Refused { Refused { op: op.clone(), provider: provider.clone(), detail: detail.clone() } }
+/// A file standing where a folder should be, as the original's file system says it.
+fn trouble(what: str, call: str, path: str) -> str { "{\"name\":\"PlatformError\",\"message\":${t3.q("BadResource: FileSystem.$what ($path)")},\"cause\":{\"name\":\"Error\",\"message\":${t3.q("ENOTDIR: not a directory, $call '$path'")}}}" }
+fn because(op: str, provider: str, detail: str, e: t3.git.Failed) -> Refused {
+    let own = e.clone()
+    if e.command == SHOWN && e.subject != "" { own.detail = e.subject.clone() }
+    Refused { op: op.clone(), provider: provider.clone(), detail: detail.clone(), reason: e.reason.clone(), cause: "{\"name\":${t3.q(e.tag)},\"message\":${t3.q(t3.git.message(own))}${if e.cause == "" { "" } else { ",\"cause\":${e.cause}" }}}" }
+}
+priv const GENERIC: str = "The source control operation could not be completed."
+
+fn info(kind: str, u: Urls) -> t3.V { t3.js("{\"provider\":${t3.q(kind)},\"nameWithOwner\":${t3.q(u.name)},\"url\":${t3.q(u.url)},\"sshUrl\":${t3.q(u.ssh)}}") }
+
+/// The checkout at `cwd` when it is on a host of `kind`, else that kind alone. `host` wins over both, and Forgejo's tools say themselves which server is meant.
+priv fn there(kind: str, cwd: str, host: str) -> t3.source.At needs { t3.World } {
+    let a = t3.source.at(cwd)
+    if host != "" || a.kind != kind || kind == "forgejo" { t3.source.of_kind(kind, cwd, host) } else { a }
+}
+
+/// `sourceControl.lookupRepository`. `op` names the operation it is part of.
+pub fn lookup(i: t3.V, op: str = "lookupRepository") -> t3.V needs { t3.World } fails { Refused } {
+    let kind = i.str("provider")
+    if kind == "unknown" { fail no("lookupRepository", "Choose a source control provider before continuing.") }
+    let cwd = if i.str("cwd") != "" { i.str("cwd") } else { t3.core.Cfg.get().cwd }
+    let u = t3.source.clone_urls(there(kind, cwd, i.str("host")), i.str("repository").trim().clone()) catch { e => fail because(op, kind, if e.command == SHOWN { e.detail } else { GENERIC }, e) }
+    info(kind, u)
+}
+
+// ---- Cloning
+
+/// A clone that can start. `url` may hold credentials and never leaves the server; `shown` holds none.
+pub struct Prepared { path: str, shown: str, url: str, repository: t3.V }
+
+fn wanted(i: t3.V) -> str { if i.str("provider") == "" { "unknown" } else { i.str("provider") } }
+
+pub fn prepare(i: t3.V) -> Prepared needs { t3.World } fails { Refused } {
+    let op = "cloneRepository"
+    let given = i.str("destinationPath").trim().clone()
+    if given == "" { fail no(op, "Choose a destination path before cloning.") }
+    let path = t3.projects.absolute(given)
+    let odd = Refused { cause: trouble("access", "access", path), ..no(op, GENERIC, wanted(i)) }
+    if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail odd.clone() } {
+        let has = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => fail Refused { cause: trouble("readDirectory", "scandir", path), ..no(op, "Destination path already exists and is not a directory.") } }
+        if has.len() > 0 { fail no(op, "Destination path already exists and is not empty.") }
+    } else { std.sys.Fs.make_dir_all(t3.paths.dir(path)) catch { std.sys.IoError { .. } => fail odd } }
+    let url = i.str("remoteUrl").trim().clone()
+    let found = t3.js_null()
+    if i.str("provider") != "" && i.str("repository").trim() != "" {
+        let q = t3.js("{}")
+        q.set("provider", i.get("provider"))
+        q.set("repository", i.get("repository"))
+        q.sets("cwd", t3.paths.dir(path))
+        found = lookup(q, op)?
+        url = found.str(if i.str("protocol") == "https" { "url" } else { "sshUrl" })
+    }
+    if url == "" { fail no(op, "Enter a repository path or clone URL before cloning.", wanted(i)) }
+    Prepared { path, shown: plain(url), url, repository: found }
+}
+
+/// How far git is: `stage` as `ProjectCloneStage`, `percent` -1 for none. A `stage` of "" is only a sign of time passing.
+pub struct Step { stage: str, percent: i64 = -1, detail: str = "" }
+
+/// Clones `p`, trying the other transport when the first is refused and nobody asked for it. Returns the address used.
+/// `seconds` 0 waits for as long as it takes; a value under the `Memory` key `stop` ends it.
+pub fn clone(i: t3.V, p: Prepared, seconds: i64, stop: str, each: |Step|) -> str needs { t3.World } fails { Refused } {
+    let first = try run(wanted(i), p.path, p.url, seconds, stop, false, each)
+    if first is .Err(e) {
+        let (to, ssh) = other_way(i.str("protocol"), p)
+        let again = to != "" && (e.reason == "authentication_failed" || (!ssh && e.reason == "host_key_unverified"))
+        if !again { fail e.clone() }
+        run(wanted(i), p.path, to, seconds, stop, ssh, each) catch { s => {
+            let detail = if ssh { "${ended(e.detail)} Cloning over SSH instead also failed: ${ended(s.detail)} Run `gh auth setup-git` on the server or add an SSH key to your GitHub account, then retry." } else { "${e.detail} Cloning over HTTPS instead also failed: ${s.detail}" }
+            fail Refused { op: s.op.clone(), provider: s.provider.clone(), detail, reason: s.reason.clone(), cause: s.cause.clone() }
+        } }
+        return plain(to)
+    }
+    p.shown.clone()
+}
+fn ended(s: str) -> str { if s.ends_with(".") || s.ends_with("!") || s.ends_with("?") { s.clone() } else { "$s." } }
+
+/// The address to try after a refusal and whether it is SSH; "" when there is none that is safe to guess.
+fn other_way(protocol: str, p: Prepared) -> (str, bool) {
+    let .Some(a) = address(p.url) else { return ("", false) }
+    if a.ssh {
+        if protocol == "ssh" { return ("", false) }
+        let to = if p.repository.str("sshUrl") == p.url { p.repository.str("url") } else { with_protocol(p.url, false) }
+        return (if to == p.url { "" } else { to }, false)
+    }
+    if protocol == "https" || !p.url.starts_with("https://") || p.shown != p.url { return ("", true) }
+    if t3.pulls.host(p.url) is .Some(h) { if h.kind == "github" { let to = with_protocol(p.url, true); return (if to == p.url { "" } else { to }, true) } }
+    ("", true)
+}
+
+fn run(provider: str, path: str, url: str, seconds: i64, stop: str, quiet_ssh: bool, each: |Step|) needs { t3.World } fails { Refused } {
+    let op = "SourceControlRepositoryService.cloneRepository"
+    // Git takes an @ in the query of an address without a path for a login.
+    let to = url.clone()
+    if (try url.find("://")) is .Ok(i) { if (try url.find("?")) is .Ok(q) { if q > i + 3 && !url[t3.cut.from(url, i + 3, q)..t3.cut.at(url, q)].contains("/") && !url[t3.cut.from(url, i + 3, q)..t3.cut.at(url, q)].contains("#") { to = "${url[0..t3.cut.at(url, q)]}/${url[t3.cut.at(url, q)..url.len]}" } } }
+    // LANGUAGE rather than LC_ALL: a global post-checkout hook inherits it.
+    let env: Vec<(str, str)> = [("GIT_PROGRESS_DELAY", "0"), ("GIT_TERMINAL_PROMPT", "0"), ("LANGUAGE", "C")]
+    if quiet_ssh { env.push(("SSH_ASKPASS", "")); env.push(("SSH_ASKPASS_REQUIRE", "never")) }
+    let said: Vec<str> = []
+    let line = ""
+    let filtered: i64 = -1
+    let partial: u64 = 0
+    let polled = t3.core.now_ms()
+    let args: Vec<str> = ["git", "clone", "--progress", "--", to, t3.paths.base(path)]
+    let o = t3.git.Options { timeout_ms: seconds * 1000, max: 262_144, cut: true, env, every_ms: 1000, stop: stop.clone() }
+    let r = t3.git.exec(args, t3.paths.dir(path), o) { from, bytes =>
+        if from == 2 {
+            line.push(std.text.from_utf8_lossy(bytes).replace("\r", "\n"))
+            // A burst of redraws counts as its last one.
+            let last: Option<Step> = .None
+            while (try line.find("\n")) is .Ok(n) {
+                let l = line[0..t3.cut.at(line, n)].clone()
+                line = line[t3.cut.at(line, n + 1)..line.len].clone()
+                if heard(l, mut said, mut filtered) is .Some(s) { last = .Some(s) }
+            }
+            if last is .Some(s) { each(s) }
+        } else if from == 0 {
+            each(Step { stage: "" })
+            let now = t3.core.now_ms()
+            if now - polled >= 2000 {
+                polled = now
+                // Nothing is printed while one LFS object comes in: its growing file is the only sign of life.
+                let size = lfs_bytes(path)
+                if size > 0 && size != partial { each(Step { stage: "checkout", percent: filtered, detail: lfs(size) }) }
+                partial = size
+            }
+        }
+    } catch { std.os.Errno { .. } => fail because("cloneRepository", provider, "The repository could not be cloned.", t3.git.Failed { op, cwd: t3.paths.dir(path), detail: "Failed to spawn Git process." }) }
+    if r.late { fail no("cloneRepository", if stop != "" && t3.memory.Memory.get(stop) is .Some(_) { "Cancelled." } else { "The clone timed out after ${if seconds % 60 == 0 { "${seconds / 60}m" } else { "${seconds}s" }}." }, provider) }
+    if heard(line, mut said, mut filtered) is .Some(s) { each(s) }
+    if r.code != 0 { fail because("cloneRepository", provider, if said.len() > 0 { std.text.join(said, " ") } else { "The repository could not be cloned." }, t3.git.bad(op, t3.paths.dir(path), args.len() - 1, r, "")) }
+}
+
+/// One line of git's diagnostics: a step, or text to keep for a failure.
+fn heard(l: str, mut said: Vec<str>, mut filtered: i64) -> Option<Step> {
+    if progress(l) is .Some(s) {
+        if l.trim().starts_with("Filtering content") { filtered = s.percent }
+        return .Some(s)
+    }
+    let t = l.trim().clone()
+    if t == "" || t.starts_with("Cloning into") { return .None }
+    said.push(redact(t))
+    if said.len() > 4 { let _ = try said.remove(0) }
+    .None
+}
+
+fn lfs_bytes(path: str) -> u64 needs { t3.World } {
+    let n: u64 = 0
+    let all: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("$path/.git/lfs/incomplete")
+    for e in all ?? [] { let s: Option<std.sys.Stat> = try std.sys.Fs.stat("$path/.git/lfs/incomplete/${e.name}"); if s is .Some(x) { n += x.len } }
+    n
+}
+fn lfs(size: u64) -> str {
+    // Rounded in the last shown place.
+    let g = size >= 1_073_741_824
+    let k: u64 = if g { (size * 100 + 536_870_912) / 1_073_741_824 } else { (size * 10 + 524_288) / 1_048_576 }
+    let shown = if g { "${k / 100}.${if k % 100 < 10 { "0" } else { "" }}${k % 100} GiB" } else { "${k / 10}.${k % 10} MiB" }
+    "Downloading Git LFS objects: $shown in progress"
+}
+
+fn digits(s: str) -> bool { for i in 0..s.len { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }; s != "" }
+
+/// What a progress line of git says; `None` for any other line.
+fn progress(line: str) -> Option<Step> {
+    let l = line.trim().clone()
+    let stage = ""
+    for (start, name) in [("remote: Enumerating objects", "counting"), ("remote: Counting objects", "counting"), ("remote: Compressing objects", "counting"), ("Receiving objects", "receiving"), ("Resolving deltas", "resolving"), ("Updating files", "checkout"), ("Checking out files", "checkout"), ("Filtering content", "checkout")] {
+        if l.starts_with(start) { stage = name.clone() }
+    }
+    if stage == "" { return .None }
+    let none = Step { stage: stage.clone() }
+    let pct = l.find("% (") ?? return .Some(none)
+    let from = pct
+    while from > 0 && l.byte(from - 1) >= '0' && l.byte(from - 1) <= '9' { from -= 1 }
+    let close = l.find_from(")", pct) ?? return .Some(none)
+    let n = std.text.parse_i64(l[t3.cut.from(l, from, pct)..t3.cut.at(l, pct)]) ?? return .Some(none)
+    let counts = std.text.split(l[t3.cut.from(l, pct + 3, close)..t3.cut.at(l, close)].clone(), "/")
+    if !l[0..t3.cut.at(l, from)].trim_end().ends_with(":") || counts.len() != 2 || !digits(counts[0]) || !digits(counts[1]) { return .Some(none) }
+    let tail = l[t3.cut.at(l, close + 1)..l.len].trim_end().clone()
+    if tail.ends_with(", done.") { tail = tail[0..t3.cut.at(tail, t3.cut.less(tail.len, 7))].trim_end().clone() }
+    if tail != "" && !tail.starts_with(",") { return .Some(none) }
+    let detail = if tail == "" { "" } else { tail[t3.cut.at(tail, 1)..tail.len].trim().clone() }
+    .Some(Step { stage, percent: if n > 100 { 100 } else { n }, detail: if detail == "done." { "" } else { detail } })
+}
+
+/// `sourceControl.cloneRepository` and the `t3_project_clone` tool.
+pub fn clone_now(i: t3.V, seconds: i64, stop: str, each: |Step|) -> t3.V needs { t3.World } fails { Refused } {
+    let p = prepare(i)?
+    let shown = clone(i, p, seconds, stop, each)?
+    let v = t3.js("{}")
+    v.sets("cwd", p.path)
+    v.sets("remoteUrl", shown)
+    v.set("repository", p.repository)
+    v
+}
+
+/// Empties the folder of an unfinished clone. Files without a `.git` beside them came from somebody else.
+pub fn discard(path: str) needs { t3.World } fails { Refused } {
+    let has: Vec<std.sys.DirEntry> = std.sys.Fs.list(path) catch { std.sys.IoError { kind, .. } => { if kind is .NotFound { [] } else { fail no("discardClone", "The clone destination could not be inspected.") } } }
+    if has.len() > 0 && !has.any({ e => e.name == ".git" }) { fail no("discardClone", "Destination path contains files that are not from the clone.") }
+    for n in 0..6 {
+        let done: Option<()> = try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }; std.sys.Fs.make_dir_all(path)? }
+        if done is .Some(_) { return }
+        // A git that was just stopped may still be closing files.
+        if n < 5 { std.sys.Clock.sleep(std.time.millis(200)) }
+    }
+    fail no("discardClone", "The partial clone could not be removed.")
+}
+
+// ---- Publishing
+
+/// `sourceControl.publishRepository`.
+pub fn publish(i: t3.V) -> t3.V needs { t3.World } fails { Refused } {
+    let op = "publishRepository"
+    let kind = i.str("provider")
+    if kind == "unknown" { fail no(op, "Choose a source control provider before continuing.") }
+    let cwd = i.str("cwd")
+    let to = there(kind, cwd, "")
+    to.asked = i.str("expectedHost")
+    let u = t3.source.create_repository(to, i.str("repository").trim().clone(), i.str("visibility") == "private") catch { e => fail because(op, kind, if e.command == SHOWN { e.detail } else { GENERIC }, e) }
+    let url = if i.str("protocol") == "https" { u.url.clone() } else { u.ssh.clone() }
+    let name = i.str("remoteName").trim().clone()
+    let remote = t3.pull_threads.ensure_remote(cwd, if name == "" { "origin" } else { name }, url) catch { e => fail because(op, kind, GENERIC, e) }
+    let v = t3.js("{}")
+    v.set("repository", info(kind, u))
+    v.sets("remoteName", remote)
+    if !t3.git.holds(cwd, ["rev-parse", "--verify", "HEAD"]) {
+        // Nothing to push yet; the remote is there all the same.
+        let now = t3.refs.current(cwd)
+        v.sets("remoteUrl", url)
+        v.sets("branch", if now == "" { "main" } else { now })
+        v.sets("status", "remote_added")
+        return v
+    }
+    let pushed = try t3.commit.push_to(cwd, remote)
+    // An SSH remote that is refused would go on failing every later fetch and push.
+    if pushed is .Err(e) { if i.str("protocol") != "ssh" && url == u.ssh && (e.reason == "authentication_failed" || e.reason == "host_key_unverified") && t3.git.holds(cwd, ["remote", "set-url", remote.clone(), u.url.clone()]) { url = u.url.clone(); pushed = try t3.commit.push_to(cwd, remote) } }
+    let branch = match pushed { .Ok(b) => b.clone(), .Err(e) => {
+        let made = "Created ${u.name} and added it as remote \"$remote\", but the push failed"
+        let https = "git remote set-url $remote ${u.url}"
+        fail because(op, kind, match e.reason {
+            "authentication_failed" => if url == u.ssh { "$made because SSH authentication was rejected. Add an SSH key to your account, or switch the remote to HTTPS with \"$https\", then push again." } else { "$made because Git could not authenticate. Check your Git credentials, then push again." }
+            "host_key_unverified" => "$made because the host's SSH key is not trusted yet. Verify it by connecting once with ssh, or switch the remote to HTTPS with \"$https\", then push again."
+            _ => "$made. Fix the problem, then push again."
+        }, e)
+    } }
+    v.sets("remoteUrl", url)
+    v.sets("branch", branch)
+    v.sets("status", "pushed")
+    v
+}
+
+// ---- Addresses
+
+/// An address without its login and query, as clients may see it.
+pub fn plain(url: str) -> str {
+    let i = url.find("://") ?? return url.clone()
+    let from = i + 3
+    let q = url.find("?") ?? url.len
+    let slash = url.find_from("/", from) ?? url.len
+    if slash > q { slash = q }
+    let host = url[t3.cut.from(url, from, slash)..t3.cut.at(url, slash)].clone()
+    let at = (try host.rfind("@")).ok()
+    if at is .None && q == url.len { return url.clone() }
+    if at is .Some(a) { host = host[t3.cut.at(host, a + 1)..host.len].clone() }
+    let hash = url.find_from("#", q) ?? url.len
+    "${url[0..t3.cut.at(url, from)]}$host${if slash == q { "/" } else { url[t3.cut.from(url, slash, q)..t3.cut.at(url, q)].clone() }}${url[t3.cut.at(url, hash)..url.len]}"
+}
+
+fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// The same for every address within git's own words.
+fn redact(text: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    while (try rest.find("://")) is .Ok(i) {
+        let s = i
+        while s > 0 { let c = rest.byte(s - 1); if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-' { s -= 1 } else { break } }
+        let quote: u8 = if s > 0 { rest.byte(s - 1) } else { 0 }
+        let end = i + 3
+        while end < rest.len && !blank(rest.byte(end)) && rest.byte(end) != '?' { end += 1 }
+        let kept = rest[t3.cut.from(rest, i + 3, end)..t3.cut.at(rest, end)].clone()
+        if end < rest.len && rest.byte(end) == '?' {
+            let stop = end
+            while stop < rest.len && !blank(rest.byte(stop)) { stop += 1 }
+            // Git leaves quotes within a quoted address as they are: it ends at the last one.
+            if quote == '\'' || quote == '"' { for k in end..rest.len { if rest.byte(k) == quote && (k + 1 == rest.len || blank(rest.byte(k + 1)) || rest.byte(k + 1) == ':') { stop = k } } }
+            end = stop
+        }
+        let host = 0
+        while host < kept.len && kept.byte(host) != '/' && kept.byte(host) != '#' { host += 1 }
+        if (try kept[0..t3.cut.at(kept, host)].rfind("@")) is .Ok(a) { kept = kept[t3.cut.at(kept, a + 1)..kept.len].clone() }
+        out.push("${rest[0..t3.cut.at(rest, i + 3)]}$kept")
+        rest = rest[t3.cut.at(rest, end)..rest.len].clone()
+    }
+    "$out$rest"
+}
+
+struct Address { ssh: bool, host: str, path: str, port: bool, scp: bool }
+
+fn address(url: str) -> Option<Address> {
+    let t = url.trim().clone()
+    let ssh = t.starts_with("ssh://")
+    if ssh || t.starts_with("https://") || t.starts_with("http://") {
+        let rest = t[t3.cut.at(t, (t.find("://") ?? 0) + 3)..t.len].clone()
+        let slash = rest.find("/") ?? return .None
+        let host = rest[0..t3.cut.at(rest, slash)].clone()
+        if (try host.rfind("@")) is .Ok(a) { host = host[t3.cut.at(host, a + 1)..host.len].clone() }
+        let port = false
+        if !host.ends_with("]") { if (try host.rfind(":")) is .Ok(c) { port = true; host = host[0..t3.cut.at(host, c)].clone() } }
+        let path = rest[t3.cut.at(rest, slash + 1)..rest.len].clone()
+        if host == "" || path == "" || host.contains(" ") { return .None }
+        return .Some(Address { ssh, host, path, port, scp: false })
+    }
+    // user@host:path
+    let colon = t.find(":") ?? return .None
+    if t[t3.cut.at(t, colon + 1)..t.len].starts_with("//") || colon + 1 == t.len || t[0..t3.cut.at(t, colon)].contains("/") || t[0..t3.cut.at(t, colon)].contains(" ") { return .None }
+    let host = t[0..t3.cut.at(t, colon)].clone()
+    if (try host.find("@")) is .Ok(a) { host = host[t3.cut.at(host, a + 1)..host.len].clone() }
+    if host == "" { return .None }
+    .Some(Address { ssh: true, host, path: t[t3.cut.at(t, colon + 1)..t.len].clone(), port: false, scp: true })
+}
+
+/// The same repository over SSH or HTTPS; "" when it cannot be rewritten safely.
+fn with_protocol(url: str, ssh: bool) -> str {
+    let a = address(url) ?? return ""
+    if a.ssh == ssh { return url.trim().clone() }
+    if a.port || (a.scp && a.path.starts_with("/")) || (!a.ssh && (url.contains("?") || url.contains("#"))) { return "" }
+    let host = std.text.ascii_lower_str(a.host)
+    let p: Vec<str> = []
+    for s in a.path.split("/") { if s != "" { p.push(s.clone()) } }
+    // Azure keeps the repository's marker in another place on each transport.
+    if a.ssh && (host == "ssh.dev.azure.com" || host == "vs-ssh.visualstudio.com") {
+        if p.len() != 4 || p[0] != "v3" { return "" }
+        return if host == "ssh.dev.azure.com" { "https://dev.azure.com/${p[1]}/${p[2]}/_git/${p[3]}" } else { "https://${p[1]}.visualstudio.com/${p[2]}/_git/${p[3]}" }
+    }
+    if !a.ssh && host == "dev.azure.com" {
+        if p.len() == 4 && p[2] == "_git" { return "git@ssh.dev.azure.com:v3/${p[0]}/${p[1]}/${p[3]}" }
+        return if p.len() == 3 && p[1] == "_git" { "git@ssh.dev.azure.com:v3/${p[0]}/${p[2]}/${p[2]}" } else { "" }
+    }
+    if !a.ssh && host.ends_with(".visualstudio.com") {
+        let org = a.host[0..t3.cut.at(a.host, t3.cut.less(a.host.len, 17))].clone()
+        if !org.contains(".") {
+            if p.len() > 0 && std.text.ascii_lower_str(p[0]) == "defaultcollection" { let _ = try p.remove(0) }
+            if p.len() == 3 && p[1] == "_git" { return "$org@vs-ssh.visualstudio.com:v3/$org/${p[0]}/${p[2]}" }
+            return if p.len() == 2 && p[0] == "_git" { "$org@vs-ssh.visualstudio.com:v3/$org/${p[1]}/${p[1]}" } else { "" }
+        }
+    }
+    let to = a.host.clone()
+    if host == "bitbucket.org" || host == "ssh.bitbucket.org" || host == "altssh.bitbucket.org" { to = if ssh { "ssh.bitbucket.org" } else { "bitbucket.org" } }
+    // SCP paths are literal, those of addresses are escaped.
+    if ssh {
+        let raw = std.enc.percent_decode_bytes(a.path) catch { std.Malformed { .. } => return "" }
+        return "git@$to:${std.bytes.to_str(raw) catch { std.Malformed { .. } => return "" }}"
+    }
+    if a.scp { let out: Vec<str> = []; for s in a.path.split("/") { out.push(t3.media.component(s)) }; return "https://$to/${std.text.join(out, "/")}" }
+    "https://$to/${a.path.replace("#", "%23").replace("?", "%3F").replace(" ", "%20")}"
+}
+
+test "clone addresses change protocol and lose their credentials" {
+    assert(with_protocol("git@github.com:a/b c.git", false) == "https://github.com/a/b%20c.git")
+    assert(with_protocol("https://github.com/a/b.git", true) == "git@github.com:a/b.git")
+    assert(with_protocol("ssh://git@h.invalid:22/a/b", false) == "")
+    assert(with_protocol("git@ssh.dev.azure.com:v3/o/p/r", false) == "https://dev.azure.com/o/p/_git/r")
+    assert(with_protocol("https://o.visualstudio.com/DefaultCollection/_git/r", true) == "o@vs-ssh.visualstudio.com:v3/o/r/r")
+    assert(with_protocol("https://bitbucket.org/a/b", true) == "git@ssh.bitbucket.org:a/b")
+    assert(plain("https://u:p@h.invalid/a/b?token=1") == "https://h.invalid/a/b")
+    assert(plain("https://h.invalid?t=u@x") == "https://h.invalid/")
+    assert(plain("git@h.invalid:a/b") == "git@h.invalid:a/b")
+    assert(redact("fatal: unable to access 'https://u:p@h.invalid/a?t='x'': no") == "fatal: unable to access 'https://h.invalid/a': no")
+    assert(redact("see https://a@b.invalid/c and ssh://git@d.invalid/e") == "see https://b.invalid/c and ssh://d.invalid/e")
+}
+
+test "git's clone progress" {
+    let s = progress("Receiving objects:  45% (9/20), 1.20 MiB | 2.00 MiB/s") ?? Step { stage: "" }
+    assert(s.stage == "receiving" && s.percent == 45 && s.detail == "1.20 MiB | 2.00 MiB/s")
+    let d = progress("remote: Counting objects: 100% (3/3), done.") ?? Step { stage: "" }
+    assert(d.stage == "counting" && d.percent == 100 && d.detail == "")
+    assert((progress("remote: Enumerating objects: 3, done.") ?? d).percent == -1)
+    assert(progress("fatal: nothing") is .None)
+    assert(lfs(1_572_864) == "Downloading Git LFS objects: 1.5 MiB in progress")
+}

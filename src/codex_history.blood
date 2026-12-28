@@ -1,0 +1,206 @@
+/// A Codex thread's past: reading, rewinding, copying and filling it.
+namespace t3.codex
+
+priv fn rollback_refused(provider: str, why: str) -> str {
+    t3.wire.ob([("_tag", "\"ProviderAdapterRollbackThreadError\""), ("driver", "\"codex\""), ("providerThreadId", t3.wire.q(provider)), ("cause", t3.wire.q(why))])
+}
+
+priv fn fork_refused(provider: str, why: str) -> str {
+    t3.wire.ob([("_tag", "\"ProviderAdapterForkThreadError\""), ("driver", "\"codex\""), ("providerThreadId", t3.wire.q(provider)), ("cause", t3.wire.q(why))])
+}
+
+/// The finished turns after the turn `id`; `None` when it is not among them.
+priv fn turns_after(turns: Vec<str>, id: str) -> Option<Vec<str>> {
+    let at: Option<i64> = .None
+    for t in turns { if peek(t, "id") == id { at = int_of(t, "ordinal") } }
+    let from = at ?? return .None
+    let out: Vec<str> = []
+    for t in turns { if (int_of(t, "ordinal") ?? 0) > from && is_over(t) { out.push(t.clone()) } }
+    .Some(out)
+}
+
+priv fn is_over(turn: str) -> bool {
+    peek_raw(turn, "nativeTurnRef").starts_with("{") && has(["completed", "interrupted", "failed", "cancelled"], peek(turn, "status"))
+}
+
+priv fn turn_ref(turn: str) -> str { peek(t3.wire.or_null(peek_raw(turn, "nativeTurnRef")), "nativeId") }
+
+/// What `thread/read` says about a thread: whether its history can be rewound, whether it is loaded, and its folder.
+priv fn metadata(mut s: Session, native: str) -> (bool, bool, str) needs { t3.World } fails { Refused } {
+    let t = peek_raw(call(mut s, "thread/read", t3.wire.ob([("threadId", t3.wire.q(native)), ("includeTurns", "false")]), SLOW)?, "thread")
+    (peek(t, "historyMode") == "paginated", peek(t3.wire.or_null(peek_raw(t, "status")), "type") != "notLoaded", peek(t, "cwd"))
+}
+
+/// Rewinds a thread. Goes back page by page until `kept` (when given), or all of `known`, or `count` turns are found.
+priv fn revert(mut s: Session, native: str, kept: str, known: Vec<str>, count: u64) -> str needs { t3.World } fails { Refused } {
+    let oldest = ""
+    let left = known.clone()
+    let n = count
+    let cursor = "null"
+    let visited: Vec<str> = []
+    let reached = false
+    while !reached && (kept.len > 0 || left.len() > 0 || (known.len() == 0 && n > 0)) {
+        if has(visited, cursor) { fail Refused { cause: inside("Thread history pagination repeated a cursor.") } }
+        visited.push(cursor.clone())
+        let limit: u64 = if kept.len > 0 { count + 1 } else if known.len() > 0 { 100 } else { n }
+        let page = call(mut s, "thread/turns/list", t3.wire.ob([
+            ("threadId", t3.wire.q(native)), ("cursor", cursor.clone()), ("limit", "${if limit < 100 { limit } else { 100 }}"), ("sortDirection", "\"desc\""), ("itemsView", "\"summary\""),
+        ]), SLOW)?
+        let b = t3.wire.own(page)
+        for t in t3.wire.items(over(b), "data") {
+            let id = peek(t, "id")
+            if kept.len > 0 { if id == kept { reached = true; break }; oldest = id }
+            else if known.len() > 0 { if drop(mut left, id) { oldest = id } }
+            else { oldest = id; n -= 1; if n == 0 { break } }
+        }
+        cursor = t3.wire.or_null(peek_raw(page, "nextCursor"))
+        if cursor == "null" { break }
+    }
+    if kept.len > 0 && !reached { fail Refused { cause: inside("Turn $kept is not in Codex thread $native.") } }
+    peek_raw(if oldest.len == 0 { call(mut s, "thread/read", t3.wire.ob([("threadId", t3.wire.q(native)), ("includeTurns", "false")]), SLOW)? }
+        else { call(mut s, "thread/revert", t3.wire.ob([("threadId", t3.wire.q(native)), ("beforeTurnId", t3.wire.q(oldest))]), SLOW)? }, "thread")
+}
+
+priv fn inside(message: str) -> str { t3.wire.ob([("_tag", "\"CodexAppServerRequestError\""), ("code", "-32603"), ("errorMessage", t3.wire.q(message)), ("method", "\"thread/turns/list\""), ("operation", "\"decode-payload\"")]) }
+
+priv fn snapshot_of(thread: str, payload: str) -> str { t3.wire.ob([("providerThread", thread.clone()), ("messages", "[]"), ("runtimeRequests", "[]"), ("providerPayload", payload.clone())]) }
+
+priv fn read_snapshot(mut s: Session, input: str) -> str needs { t3.World } fails { Refused } {
+    let given = peek_raw(input, "providerThread")
+    let native = native_or_fail(given)?
+    let t = peek_raw(call(mut s, "thread/read", t3.wire.ob([("threadId", t3.wire.q(native)), ("includeTurns", "true")]), SLOW)?, "thread")
+    snapshot_of(t3.wire.with(given, [("nativeThreadRef", strong(peek(t, "id"))), ("updatedAt", t3.wire.q(when(int_of(t, "updatedAt"), t3.core.now_iso())))]), t)
+}
+
+priv fn rollback(mut s: Session, input: str) -> str needs { t3.World } fails { Refused } {
+    let given = peek_raw(input, "providerThread")
+    let provider = peek(given, "id")
+    let native = native_or_fail(given)?
+    let b = t3.wire.own(input)
+    let turns = t3.wire.items(over(b), "providerThreadTurns")
+    let target = peek_raw(input, "target")
+    let kept_turn = peek_raw(target, "providerTurn")
+    let removed: Vec<str> = []
+    if peek(target, "type") == "provider_turn" {
+        let id = peek(kept_turn, "id")
+        let owner = peek(kept_turn, "providerThreadId")
+        if owner != provider { fail Refused { cause: rollback_refused(provider, "Cannot roll back Codex thread $provider to provider turn $id: target turn belongs to provider thread $owner.") } }
+        removed = turns_after(turns, id) ?? fail Refused { cause: rollback_refused(provider, "Cannot roll back Codex thread $provider to provider turn $id: target turn was not found in durable provider turn history.") }
+    } else { for t in turns { if is_over(t) { removed.push(t.clone()) } } }
+    let head = t3.wire.or_null(peek_raw(kept_turn, "nativeTurnRef"))
+    if removed.len() == 0 { return snapshot_of(t3.wire.with(given, [("nativeConversationHeadRef", head.clone()), ("status", "\"idle\"")]), "") }
+    let kept = peek(head, "nativeId")
+    let known: Vec<str> = []
+    for t in removed { let r = turn_ref(t); if r.len > 0 { known.push(r) } }
+    if kept.len == 0 && known.len() == 0 { fail Refused { cause: rollback_refused(provider, "Cannot roll back Codex thread $native: no recorded native turn IDs are available for the turns being removed.") } }
+    stop_subagents(mut s, provider)?
+    let (paged, loaded, cwd) = metadata(mut s, native)?
+    if !paged { fail Refused { cause: rollback_refused(provider, "Cannot roll back Codex thread $native: the thread uses legacy history, which Codex 0.156 cannot revert.") } }
+    if !loaded {
+        refresh(mut s)
+        let servers = servers_of(config_read(mut s, cwd))
+        let app = peek(given, "appThreadId")
+        let params = thread_params(s, app, servers, "", "{}", "")
+        let _ = load_thread(mut s, native, params, servers, app)?
+    }
+    let t = revert(mut s, native, kept, known, removed.len())?
+    s.meters.retain(|m| m.thread != native)
+    snapshot_of(t3.wire.with(given, [("nativeThreadRef", strong(peek(t, "id"))), ("nativeConversationHeadRef", head.clone()), ("status", "\"idle\""), ("updatedAt", t3.wire.q(when(int_of(t, "updatedAt"), t3.core.now_iso())))]), t)
+}
+
+/// Stops the subagents a thread still runs, so that none writes to the history about to go.
+priv fn stop_subagents(mut s: Session, provider: str) needs { t3.World } fails { Refused } {
+    for i in 0..s.turns.len() {
+        if !s.turns[i].live || !under(s, i, provider) { continue }
+        s.turns[i].interrupting = true
+        let r: Result<str, Refused> = try call(mut s, "turn/interrupt", t3.wire.ob([("threadId", t3.wire.q(s.turns[i].native_thread)), ("turnId", t3.wire.q(s.turns[i].native))]), CONFIRM)
+        if r is .Err(e) && s.turns[i].live {
+            s.turns[i].interrupting = false
+            fail Refused { cause: if peek(e.cause, "_tag") == "TimeoutError" { protocol("Codex did not confirm stopping the thread's running subagents within 10 seconds; rollback was not applied.") } else { e.cause.clone() } }
+        }
+        for c in s.turns[i].commands.clone() { if c.process.len > 0 { end_terminal(mut s, s.turns[i].native_thread.clone(), c.process)? } }
+        finish(mut s, End { turn: i, status: "interrupted", at: t3.core.now_iso() })
+        s.turns[i].interrupting = false
+        s.turns[i].commands = []
+    }
+}
+
+priv fn under(s: Session, i: u64, provider: str) -> bool {
+    let p = parent_turn(s, i)
+    for _ in 0..64 {
+        let k = p ?? return false
+        if s.turns[k].provider_id == provider { return true }
+        p = parent_turn(s, k)
+    }
+    false
+}
+
+priv fn fork(mut s: Session, input: str) -> str needs { t3.World } fails { Refused } {
+    refresh(mut s)
+    let source = peek_raw(input, "sourceProviderThread")
+    let provider = peek(source, "id")
+    let native = native_or_fail(source)?
+    let at = peek(input, "providerTurnId")
+    let last = ""
+    let count: u64 = 0
+    if at.len > 0 && peek_raw(input, "sourceProviderTurns").len > 0 {
+        let b = t3.wire.own(input)
+        let turns: Vec<str> = []
+        for t in t3.wire.items(over(b), "sourceProviderTurns") { if peek(t, "providerThreadId") == provider { turns.push(t.clone()) } }
+        let after = turns_after(turns, at) ?? fail Refused { cause: fork_refused(provider, "Cannot fork Codex thread from provider turn $at: source turn was not found in provider thread $provider.") }
+        for t in turns { if peek(t, "id") == at { last = turn_ref(t) } }
+        if last.len == 0 { count = after.len() }
+    }
+    let app = peek(input, "targetThreadId")
+    let policy = peek_raw(input, "runtimePolicy")
+    let selection = peek_raw(input, "modelSelection")
+    let servers = servers_of(config_read(mut s, peek(policy, "cwd")))
+    let fields: Vec<(str, str)> = [("threadId", t3.wire.q(native)), ("excludeTurns", "true"), ("lastTurnId", if last.len > 0 { t3.wire.q(last) } else { "" })]
+    for p in thread_params(s, app, servers, peek(selection, "model"), policy, if selection.len > 0 { effort_of(s, selection) } else { "" }) { fields.push(p.clone()) }
+    let request = t3.wire.ob(fields.view_of())
+    let r: Result<str, Refused> = try call(mut s, "thread/fork", request, SLOW)
+    if r is .Err(e) {
+        if !is_archived(e.cause) { fail Refused { cause: e.cause.clone() } }
+        let _ = call(mut s, "thread/unarchive", t3.wire.ob([("threadId", t3.wire.q(native))]), SLOW)?
+        unarchived(mut s, native)
+        r = .Ok(call(mut s, "thread/fork", request, SLOW)?)
+    }
+    let t = if r is .Ok(v) { peek_raw(v, "thread") } else { "{}" }
+    record_load(mut s, peek(t, "id"), servers, app)
+    if count > 0 {
+        if !metadata(mut s, peek(t, "id"))?.0 {
+            fail Refused { cause: fork_refused(provider, "Cannot fork Codex thread $native at provider turn $at: the source turn has no native Codex turn reference, and the forked thread uses legacy history which Codex 0.156 cannot revert.") }
+        }
+        t = revert(mut s, peek(t, "id"), "", [], count)?
+    }
+    provider_thread(s, t, app, peek(input, "ownerNodeId"), t3.wire.ob([("providerThreadId", t3.wire.q(provider)), ("providerTurnId", if at.len > 0 { t3.wire.q(at) } else { "" })]))
+}
+
+/// Puts earlier messages into a thread's history. `false` when Codex is too old to take them.
+priv fn inject(mut s: Session, input: str) -> bool needs { t3.World } fails { Refused } {
+    let native = native_or_fail(peek_raw(input, "providerThread"))?
+    let items: Vec<str> = [said("user", "input_text", peek(input, "context"))]
+    let b = t3.wire.own(input)
+    let before = ""
+    for m in t3.wire.items(over(b), "messages") {
+        let role = peek(m, "role")
+        items.push(said(role, if role == "user" { "input_text" } else { "output_text" }, historical(m, before)))
+        before = m.clone()
+    }
+    let r: Result<str, Refused> = try call(mut s, "thread/inject_items", t3.wire.ob([("threadId", t3.wire.q(native)), ("items", t3.wire.list(items))]), SLOW)
+    if r is .Err(e) {
+        if refusal(e.cause).0 == -32601 { return false }
+        fail Refused { cause: e.cause.clone() }
+    }
+    true
+}
+
+priv fn historical(m: str, before: str) -> str {
+    let same = peek(m, "runId").len > 0 && before.len > 0
+    for k in ["runId", "threadId", "providerThreadId"] { if peek(m, k) != peek(before, k) { same = false } }
+    let run = peek(m, "runId")
+    let provider = peek(m, "providerThreadId")
+    let source = if same { "same thread and run" } else { "thread=${peek(m, "threadId")}; run=${if run.len > 0 { run } else { "imported" }}; provider-thread=${if provider.len > 0 { provider } else { "none" }}" }
+    let ended = peek(m, "runStatus")
+    "[Historical ${peek(m, "role")}; ${peek(m, "kind")}; $source; item=${peek(m, "itemId")}; status=${peek(m, "status")}${if ended.len > 0 { "; run-status=$ended" } else { "" }}]\n${peek(m, "text")}"
+}

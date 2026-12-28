@@ -1,0 +1,102 @@
+/// Which files of a change request a reader has seen: the host's own record, or this environment's for hosts without one.
+/// The original's `pullRequestViewedFiles` and `PullRequestFilesViewed`.
+namespace t3.forge
+
+priv const UNTRACKED: str = "This host does not track which files a reader has seen."
+priv const UNREACHED: str = "This environment could not reach its record of which files you have seen."
+priv const ROWS: u64 = 500
+
+/// What names the marks of one reader: kind, host, the repository's whole key, number and login.
+priv fn marks_of(c: Ctx, op: str) -> Vec<t3.sqlite.Val> needs { t3.World } fails { Refusal } {
+    let who = viewer_of(c.place, true) catch { e => fail told(op, e) }
+    [.Text(c.place.kind.clone()), .Text(c.place.host.clone()), .Text(whole_key(c.place)), .Int(c.number), .Text(who)]
+}
+priv fn whole_key(p: Place) -> str { if p.exact != "" { p.exact.clone() } else { t3.remotes.canonical_key(std.text.lower("${p.host}/${p.repository}")) } }
+
+pub fn files_viewed(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } {
+    let by = c.can().str("viewedFiles")
+    if by != "host" && by != "environment" { fail no("filesViewed", UNTRACKED) }
+    cached("pulls:viewed", "${c.key()} ${viewed_epoch(c)}", 128, { _ => 15_000 }, { _ => if by == "host" { try ask(c, "filesViewed", "getFilesViewed", t3.js("{}")) } else { try marked(c) } })?
+}
+
+priv fn marked(c: Ctx) -> t3.V needs { t3.World } fails { Refusal } {
+    let who = marks_of(c, "filesViewed")?
+    let rows = t3.orch.rows("select json_object('path', path, 'revision', revision) from pull_request_files_viewed where provider = ?1 and host = ?2 and repository = ?3 and number = ?4 and viewer = ?5 order by path limit ${ROWS + 1}", who) catch { _ => fail no("filesViewed", UNREACHED) }
+    let cut = rows.len() > ROWS
+    if cut { rows.truncate(ROWS) }
+    let paths: Vec<str> = []
+    for r in rows { paths.push(r.str("path")) }
+    let now: Option<t3.V> = if paths.len() == 0 { Option<t3.V>.None } else { try revisions(c, "filesViewed", paths, false) }
+    let out: Vec<t3.V> = []
+    for r in rows {
+        let changed = r.has("revision") && now is .Some(n) && n.defined(r.str("path")) && n.get_key(r.str("path")).text() != r.str("revision")
+        out.push(t3.js("{\"path\":${t3.q(r.str("path"))},\"state\":\"${if changed { "dismissed" } else { "viewed" }}\"}"))
+    }
+    let o = t3.js("{\"truncated\":$cut}")
+    o.set("files", t3.github.list_of(out))
+    o
+}
+
+/// What the head has of `paths`, `{path:revision}`, "" for a file it deleted. `press`: the answer becomes what a mark is held against.
+// ponytail: asks again after a minute while the reader waits, where the original answers with up to ten minutes old ones and asks behind it.
+priv fn revisions(c: Ctx, op: str, paths: Vec<str>, press: bool) -> t3.V needs { t3.World } fails { Refusal } {
+    let key = "pulls:revisions\t${c.key()} ${mark("revisions ${c.scope()}")}"
+    let held = t3.github.recall(key) ?? t3.js("{\"asked\":{},\"known\":{}}")
+    let now = t3.core.now_ms()
+    let asked = held.get("asked")
+    let known = held.get("known")
+    if paths.all({ p => now - (asked.get_key(p).raw.as_i64() ?? 0) <= MINUTE }) { return known }
+    let a = ask(c, op, "getFileRevisions", t3.js("{\"paths\":${texts(paths).json()}}"))?
+    for p in asked.keys() { if now - (asked.get_key(p).raw.as_i64() ?? 0) > 10 * MINUTE { asked.del(p); known.del(p) } }
+    let said = a.get("revisions")
+    let learned = paths.clone()
+    if a.bool("complete") { for p in said.keys() { if !learned.contains(p) { learned.push(p.clone()) } } }
+    for p in learned {
+        if said.defined(p) { known.set(p, said.get_key(p)) } else if press { known.del(p) }
+        if asked.keys().len() < 1000 || asked.defined(p) { asked.seti(p, now) } else { known.del(p) }
+    }
+    held.set("asked", asked)
+    held.set("known", known)
+    t3.github.note(key, 10 * MINUTE, held, 64)
+    known
+}
+
+/// Ticks files on or off; `i` has `files:[{path,viewed,revision?}]`.
+pub fn set_viewed(c: Ctx, i: t3.V) needs { t3.World } fails { Refusal } {
+    let op = "setFilesViewed"
+    defer {
+        stale_viewed(c)
+        if t3.github.items_of(i.get("files")).any({ f => f.bool("viewed") && f.has("revision") }) { set_mark("revisions ${c.scope()}", next_mark()) }
+    }
+    match c.can().str("viewedFiles") {
+        "host" => { let _ = ask(c, op, op, i)?; }
+        "environment" => {
+            // In the order they were pressed: a slow look at a tick must not undo the untick after it.
+            let gate = "forge:viewed:${c.place.id} ${whole_key(c.place)} ${c.number}"
+            t3.github.hold(gate)
+            let r = try press(c, op, i)
+            t3.github.let_go(gate)
+            r?
+        }
+        _ => fail no(op, UNTRACKED)
+    }
+}
+
+priv fn press(c: Ctx, op: str, i: t3.V) needs { t3.World } fails { Refusal } {
+    let who = marks_of(c, op)?
+    let files = t3.github.items_of(i.get("files"))
+    let bare: Vec<str> = []
+    for f in files { if f.bool("viewed") && !f.has("revision") { bare.push(f.str("path")) } }
+    let now: Option<t3.V> = if bare.len() == 0 { Option<t3.V>.None } else { try revisions(c, op, bare, true) }
+    let at = t3.core.now_iso()
+    let r: Result<(), t3.sqlite.SqlError> = try t3.store.tx { db => for f in files {
+        let all = who.clone()
+        all.push(.Text(f.str("path")))
+        if !f.bool("viewed") { let _ = db.exec("delete from pull_request_files_viewed where provider = ?1 and host = ?2 and repository = ?3 and number = ?4 and viewer = ?5 and path = ?6", all)?; continue }
+        let seen = if f.has("revision") { f.get("revision") } else if now is .Some(n) { n.get_key(f.str("path")) } else { t3.js_null() }
+        all.push(if seen.is_null() { .Null } else { .Text(seen.text()) })
+        all.push(.Text(at.clone()))
+        let _ = db.exec("insert into pull_request_files_viewed (provider, host, repository, number, viewer, path, revision, viewed_at) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) on conflict (provider, host, repository, number, viewer, path) do update set revision = excluded.revision, viewed_at = excluded.viewed_at", all)?
+    } }
+    if r is .Err(_) { fail no(op, UNREACHED) }
+}

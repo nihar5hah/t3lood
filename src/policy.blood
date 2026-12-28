@@ -1,0 +1,299 @@
+/// The managed policy: one JSON file an administrator puts on the machine, read once at startup.
+/// A file this build cannot fully enforce stops the server.
+///
+/// Other modules ask `denial("webhookTasks")`, `mode_denial(mode)`, `clamp(mode)`,
+/// `driver_refusal(driver)` and `update_refusal(channel)`: each answers the sentence to show, or
+/// nothing when it is allowed.
+namespace t3.policy
+
+/// Which builds this is: `dev`, `nightly` or `stable`. Only a dev build takes a policy from
+/// T3CODE_DEV_MANAGED_POLICY_PATH: any override a user can set is a way around the policy.
+pub const CHANNEL: str = "dev"
+const PROFILE: str = "/Library/Managed Preferences/com.t3tools.t3code.plist"
+
+/// Exit code 77 tells the service manager not to try again.
+pub struct Broken { path: str, reason: str }
+
+pub struct Loaded {
+    /// Where it was read, or would be.
+    path: str,
+    /// Null when there is none.
+    doc: std.json.Value,
+}
+
+priv fn at(v: std.json.Value, key: str) -> std.json.Value { t3.shape.at(v, key) }
+priv fn put(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value { t3.shape.put(v, key, x) }
+priv fn items(v: std.json.Value) -> Vec<std.json.Value> { t3.shape.elements(v) ?? [] }
+priv fn words(v: std.json.Value) -> Vec<str> { items(v).map({ x => x.as_str() ?? "" }) }
+
+// Reading it
+
+/// The machine's policy, from the file or a macOS configuration profile. Both at once are refused.
+pub fn read(dev: Option<str>) -> Loaded needs { std.sys.Fs, std.sys.Process } fails { Broken } {
+    if CHANNEL == "dev" { if dev is .Some(p) { return checked(p, from_file(p)?)? } }
+    let path = if (std.sys.Fs.exists("/System/Library") ?? false) { "/Library/Application Support/T3Code/policy.json" } else { "/etc/t3code/policy.json" }
+    let file = from_file(path)?
+    if !present(PROFILE, "the profile cannot be checked")? { return checked(path, file)? }
+    if !(file is .Null) { fail Broken { path: PROFILE, reason: "a policy file at $path also exists; deploy the policy one way" } }
+    let c = std.sys.command("/usr/bin/plutil")
+    for a in ["-convert", "json", "-o", "-", PROFILE] { c.args.push(a.clone()) }
+    c.timeout_ns = 10_000_000_000
+    let out: Option<std.sys.Output> = try std.sys.Process.run(c)
+    let json = if out is .Some(o) { if o.status == .Code(0) { std.text.from_utf8_lossy(o.stdout) } else { "" } } else { "" }
+    if json.len == 0 { fail Broken { path: PROFILE, reason: "the profile cannot be read" } }
+    checked(PROFILE, document(PROFILE, unwrapped(json))?)?
+}
+
+/// Reads and checks one file, the way `t3 policy check` does.
+pub fn read_file(path: str) -> Loaded needs { std.sys.Fs } fails { Broken } { checked(path, from_file(path)?)? }
+
+priv fn present(path: str, reason: str) -> bool needs { std.sys.Fs } fails { Broken } {
+    let _ = std.sys.Fs.stat(path) catch { std.sys.IoError { kind, .. } => { if kind is .NotFound || kind is .NotDir { return false } else { fail Broken { path: path.clone(), reason: reason.clone() } } } }
+    true
+}
+
+priv fn from_file(path: str) -> std.json.Value needs { std.sys.Fs } fails { Broken } {
+    if !present(path, "the file cannot be checked")? { return .Null }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let raw = text ?? fail Broken { path: path.clone(), reason: "the file cannot be read" }
+    let v: Option<std.json.Value> = try std.json.Value.parse(raw)
+    document(path, v ?? fail Broken { path: path.clone(), reason: "it is not valid JSON or does not match the policy schema (Expected a valid JSON string)" })?
+}
+
+/// Unknown keys may be limits of a later release, so they are refused too.
+priv fn document(path: str, v: std.json.Value) -> std.json.Value fails { Broken } {
+    t3.payload.strict("managed-policy", v) catch {
+        t3.shape.Mismatch { at } => {
+            let lines = std.text.split(at, "\n").map({ l => l.trim().clone() })
+            fail Broken { path: path.clone(), reason: "it is not valid JSON or does not match the policy schema (${std.text.join(lines, " ")})" }
+        }
+    }
+}
+
+/// What the profile itself holds, without the keys macOS adds.
+priv fn unwrapped(json: str) -> std.json.Value {
+    let v = plain_keys(t3.shape.parse(json))
+    let forced = items(at(v, "Forced"))
+    if t3.shape.keys(v).len() != 1 || forced.len() != 1 || t3.shape.keys(forced[0]).len() != 1 { return v }
+    if !t3.shape.has(forced[0], "mcx_preference_settings") { return v }
+    plain_keys(at(forced[0], "mcx_preference_settings"))
+}
+
+priv fn plain_keys(v: std.json.Value) -> std.json.Value {
+    let out = v.clone()
+    for k in t3.shape.keys(v) { if k.starts_with("Payload") || k.starts_with("_") { out = t3.shape.without(out, k) } }
+    out
+}
+
+/// Refuses what this build could not enforce.
+priv fn checked(path: str, v: std.json.Value) -> Loaded fails { Broken } {
+    if v is .Null { return Loaded { path: path.clone(), doc: .Null } }
+    let doc = v.clone()
+    // Links were once a setting; a policy that locked it off still switches them off.
+    let retired = at(at(doc, "settings"), "linkedEnvironmentsEnabled")
+    if !(retired is .Null) {
+        doc = put(doc, "settings", t3.shape.without(at(doc, "settings"), "linkedEnvironmentsEnabled"))
+        if t3.shape.bool_at(retired, "locked") && at(retired, "value") == std.json.Value.Bool(false) && !t3.shape.has(at(doc, "limits"), "linkedEnvironments") {
+            doc = put(doc, "limits", t3.shape.spread(at(doc, "limits"), t3.shape.parse("{\"linkedEnvironments\":false}")))
+        }
+    }
+    let why = settings_fault(doc) ?? (providers_fault(doc) ?? "")
+    if why.len > 0 { fail Broken { path: path.clone(), reason: why } }
+    Loaded { path: path.clone(), doc: ordered(doc) }
+}
+
+// Asking
+
+pub fn install(l: Loaded) needs { t3.memory.Memory } {
+    t3.memory.Memory.put("policy:path", std.bytes.of_str(l.path))
+    if !(l.doc is .Null) { t3.memory.Memory.put("policy:doc", std.bytes.of_str(l.doc.encode())) }
+}
+
+/// The document; null when nothing is managed.
+pub fn now() -> std.json.Value needs { t3.memory.Memory } {
+    let b = t3.memory.Memory.get("policy:doc") ?? return .Null
+    let v: Option<std.json.Value> = try std.json.Value.parse_bytes(b.view_of())
+    v ?? .Null
+}
+
+/// Who manages this machine, `""` when nobody does.
+pub fn organization() -> str needs { t3.memory.Memory } { t3.shape.str_at(now(), "organization") }
+
+priv fn off(doc: std.json.Value, capability: str) -> bool { at(at(doc, "limits"), capability) == std.json.Value.Bool(false) }
+
+/// Whether the policy switches `webhookTasks`, `telemetry`, `previewTunnel` or `worktreeLayoutCommands` off.
+pub fn denied(capability: str) -> bool needs { t3.memory.Memory } { off(now(), capability) }
+
+/// Why a capability is unavailable: `remoteClients`, `connect`, `webhookTasks`, `browserCookieImport`,
+/// `previewTunnel`, `worktreeLayoutCommands` or `linkedEnvironments`.
+pub fn denial(capability: str) -> Option<str> needs { t3.memory.Memory } {
+    let doc = now()
+    if doc is .Null { return .None }
+    let no = match capability {
+        "remoteClients" => !allows(doc, "remote")
+        "connect" => !connect_in(doc)
+        _ => off(doc, capability)
+    }
+    if !no { return .None }
+    let label = match capability {
+        "remoteClients" => "connecting from other devices"
+        "connect" => "T3 Connect"
+        "webhookTasks" => "webhook tasks"
+        "browserCookieImport" => "importing browser cookies"
+        "previewTunnel" => "opening this machine's local servers on other devices"
+        "worktreeLayoutCommands" => "project worktree layout commands"
+        "linkedEnvironments" => "linked environments"
+        _ => capability
+    }
+    .Some(refusal(doc, label, ""))
+}
+
+/// The one shape every refusal has; `detail` says what it means here, `""` for nothing.
+pub fn refusal(doc: std.json.Value, action: str, detail: str) -> str {
+    "${t3.shape.str_at(doc, "organization")}'s policy does not allow $action${if detail.len > 0 { ", $detail" } else { "" }}."
+}
+
+/// `desktop`, `local-browser` or `remote`.
+pub fn allows(doc: std.json.Value, client: str) -> bool {
+    let clients = at(at(doc, "limits"), "clients")
+    clients is .Null || words(clients).contains(client)
+}
+
+priv fn connect_in(doc: std.json.Value) -> bool { !off(doc, "connect") && allows(doc, "remote") }
+
+/// Whether anything off this machine may pair.
+pub fn allows_remote() -> bool needs { t3.memory.Memory } { allows(now(), "remote") }
+/// T3 Connect lets remote clients in, so a policy without them turns it off too.
+pub fn allows_connect() -> bool needs { t3.memory.Memory } { connect_in(now()) }
+/// `ManagedPolicyRefusedError`'s message, as pairing and T3 Connect answer it.
+pub fn remote_refusal(detail: str) -> str needs { t3.memory.Memory } { refusal(now(), "remote clients", detail) }
+
+/// The address to bind when asked for `host`. Without remote clients that is never a name: what it
+/// stands for could change after this check. `private_only` when the host was chosen for the user.
+pub fn bind_address(doc: std.json.Value, host: str, private_only: bool) -> Result<str, str> {
+    if doc is .Null { return .Ok(host.clone()) }
+    if t3.hosts.loopback(host) is .Some(here) {
+        if !allows(doc, "local-browser") { return .Err(refusal(doc, "browsers on this machine", "")) }
+        return .Ok(if allows(doc, "remote") { host.clone() } else { here })
+    }
+    if allows(doc, "remote") { return .Ok(host.clone()) }
+    .Err(refusal(doc, "remote clients", if private_only { "so the background service cannot listen on private networks; set T3CODE_HOST=127.0.0.1 in its service.env" } else { "so the server cannot listen on $host" }))
+}
+
+const MODES: [str; 4] = ["approval-required", "auto-accept-edits", "auto", "full-access"]
+
+priv fn rank(mode: str) -> u64 {
+    for i in 0..4 { if MODES[i] == mode { return i } }
+    4
+}
+
+priv fn ceiling(doc: std.json.Value) -> str { t3.shape.str_at(at(doc, "limits"), "maxRuntimeMode") }
+
+priv fn above(mode: str, most: str) -> bool { most.len > 0 && rank(mode) > rank(most) }
+
+/// The broadest mode threads may run in, `""` for any.
+pub fn max_mode() -> str needs { t3.memory.Memory } { ceiling(now()) }
+
+/// Why `mode` is not allowed.
+pub fn mode_denial(mode: str) -> Option<str> needs { t3.memory.Memory } {
+    let doc = now()
+    let most = ceiling(doc)
+    if !above(mode, most) { return .None }
+    let labels = ["Supervised", "Auto-accept edits", "Auto", "Full access"]
+    .Some("${t3.shape.str_at(doc, "organization")} limits threads to ${labels[rank(most)]}.")
+}
+
+/// `mode`, or the broadest one allowed below it.
+pub fn clamp(mode: str) -> str needs { t3.memory.Memory } {
+    let most = max_mode()
+    if above(mode, most) { most } else { mode.clone() }
+}
+
+priv fn driver_ok(doc: std.json.Value, driver: str) -> bool {
+    let list = at(at(at(doc, "limits"), "providers"), "allowedDrivers")
+    list is .Null || words(list).contains(driver)
+}
+
+/// Why a provider may not run.
+pub fn driver_refusal(driver: str) -> Option<str> needs { t3.memory.Memory } {
+    let doc = now()
+    if driver_ok(doc, driver) { .None } else { .Some(refusal(doc, "the ${label(driver)} provider", "")) }
+}
+
+priv fn label(driver: str) -> str { if t3.instances.known(driver) { t3.instances.title(driver) } else { driver.clone() } }
+
+/// Why an update somebody asked for is refused; `channel` is the release's, `""` when it is not theirs to pick.
+pub fn update_refusal(channel: str) -> Option<str> needs { t3.memory.Memory } {
+    let doc = now()
+    let updates = at(at(doc, "limits"), "updates")
+    let who = "${t3.shape.str_at(doc, "organization")} manages T3 Code updates."
+    if t3.shape.str_at(updates, "mode") == "off" { return .Some(who) }
+    if at(updates, "allowNightly") == std.json.Value.Bool(false) && channel.len > 0 && channel != "stable" { return .Some("$who Only stable releases can be installed.") }
+    .None
+}
+
+/// What clients are told: enough to explain a locked control, no values. Null when nothing is managed.
+pub fn summary() -> std.json.Value needs { t3.memory.Memory } { summary_of(now()) }
+
+priv fn summary_of(doc: std.json.Value) -> std.json.Value {
+    if doc is .Null { return .Null }
+    let o = std.json.object()
+    o.push("organization", at(doc, "organization"))
+    if t3.shape.has(doc, "supportUrl") { o.push("supportUrl", at(doc, "supportUrl")) }
+    o.push("lockedSettings", t3.shape.list_of(entries(doc, true).map({ e => std.json.Value.Str(e.path.clone()) })))
+    let limits = at(doc, "limits")
+    if limits is .Null { return o.finish() }
+    let l = std.json.object()
+    for k in ["maxRuntimeMode", "clients"] { if t3.shape.has(limits, k) { l.push(k, at(limits, k)) } }
+    if !connect_in(doc) { l.push("connect", .Bool(false)) }
+    for k in ["webhookTasks", "telemetry", "browserCookieImport", "previewTunnel", "worktreeLayoutCommands", "linkedEnvironments"] { if t3.shape.has(limits, k) { l.push(k, at(limits, k)) } }
+    let providers = std.json.object()
+    let some = false
+    if t3.shape.has(at(limits, "providers"), "allowedDrivers") { providers.push("allowedDrivers", at(at(limits, "providers"), "allowedDrivers")); some = true }
+    let locked = locked_fields(doc)
+    if t3.shape.keys(locked).len() > 0 { providers.push("lockedInstanceFields", locked); some = true }
+    if some { l.push("providers", providers.finish()) }
+    if t3.shape.has(limits, "updates") { l.push("updates", t3.shape.without(at(limits, "updates"), "feedUrl")) }
+    o.push("limits", l.finish())
+    o.finish()
+}
+
+/// Which policy a server loaded, for `t3 policy show` to compare; null for none.
+pub fn mark(l: Loaded) -> std.json.Value {
+    if l.doc is .Null { return .Null }
+    let o = std.json.object()
+    o.push("source", .Str(l.path.clone()))
+    o.push("organization", at(l.doc, "organization"))
+    o.push("fingerprint", .Str(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(l.doc.encode())))[0..12].clone()))
+    o.finish()
+}
+
+/// The document with its keys in the schema's order, in which `t3 policy show` prints them and the fingerprint is made.
+priv fn ordered(doc: std.json.Value) -> std.json.Value {
+    let out = in_order(doc, ["schemaVersion", "organization", "supportUrl", "settings", "limits"])
+    let settings = at(out, "settings")
+    for k in t3.shape.keys(settings) { settings = put(settings, k, in_order(at(settings, k), ["value", "locked"])) }
+    if !(settings is .Null) { out = put(out, "settings", settings) }
+    let limits = in_order(at(out, "limits"), ["maxRuntimeMode", "clients", "connect", "webhookTasks", "telemetry", "browserCookieImport", "previewTunnel", "worktreeLayoutCommands", "linkedEnvironments", "providers", "updates"])
+    if limits is .Null { return out }
+    if t3.shape.has(limits, "updates") { limits = put(limits, "updates", in_order(at(limits, "updates"), ["mode", "feedUrl", "allowNightly"])) }
+    if t3.shape.has(limits, "providers") {
+        let providers = in_order(at(limits, "providers"), ["allowedDrivers", "instances"])
+        let instances = at(providers, "instances")
+        for k in t3.shape.keys(instances) {
+            let one = in_order(at(instances, k), ["locked", "environment", "binaryPath", "launchArgs"])
+            if t3.shape.has(one, "environment") { one = put(one, "environment", t3.shape.list_of(items(at(one, "environment")).map({ e => in_order(e, ["name", "value"]) }))) }
+            instances = put(instances, k, one)
+        }
+        if !(instances is .Null) { providers = put(providers, "instances", instances) }
+        limits = put(limits, "providers", providers)
+    }
+    put(out, "limits", limits)
+}
+
+priv fn in_order(v: std.json.Value, names: [str]) -> std.json.Value {
+    if !(v is .Object { .. }) { return v.clone() }
+    let o = std.json.object()
+    for n in names { if v.get_view(n) is .Some(x) { o.push(n, x) } }
+    o.finish()
+}

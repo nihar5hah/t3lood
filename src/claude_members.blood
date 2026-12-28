@@ -1,0 +1,408 @@
+/// The members of a workflow: each has a thread of its own, filled from the transcript file Claude keeps for it.
+namespace t3.claude
+
+/// How long Claude may take to write a member's last lines.
+const FLUSH_MS: i64 = 500
+const TRANSCRIPT_CAP: u64 = 524_288
+
+priv struct Member {
+    status: str = "",
+    attempt: i64 = 1,
+    agent: str = "",
+    result: str = "",
+    label: str = "",
+    prompt: str = "",
+    model: str = "",
+    tries: i64 = 0,
+    /// Read to its end after the run ended.
+    final: bool = false,
+    offset: u64 = 0,
+    file: Option<std.sys.FileId> = .None,
+    message: str = "",
+    effort: str = "",
+    speed: str = "",
+    /// A reused answer's closing reply so far, and the message it is from.
+    reply: str = "",
+    reply_of: str = "",
+    next: i64 = 100,
+    tools: Map<str, Tool>,
+    texted: bool = false,
+    ended: bool = false,
+    resulted: bool = false,
+    created: str = "",
+    started: str = "null",
+    completed: str = "null",
+}
+
+/// What a workflow's agents had come to when its Stop was asked for.
+priv struct Stop {
+    at: i64,
+    failed: Vec<str>,
+    accepted: bool = false,
+}
+
+priv fn attempt_key(a: str) -> str { "${raw(a, "index")}:${num(a, "attempt") ?? 1}" }
+
+priv fn failed_attempts(flow: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in items(raw(flow, "agents")) { if text(a, "state") == "failed" { out.push(attempt_key(a)) } }
+    out
+}
+
+/// Marks what a Stop that took effect ended: every attempt first seen failed after it was asked for.
+priv fn mark_stopped(s: Sess, task: str, flow: str, ended: bool) -> str {
+    let stop = s.stops.lookup(task) ?? return flow.clone()
+    if !stop.accepted && !ended { return flow.clone() }
+    let agents: Vec<str> = []
+    for a in items(raw(flow, "agents")) {
+        agents.push(if text(a, "state") == "failed" && !stop.failed.contains(attempt_key(a)) { with(a, [("stopped", "true")]) } else { a.clone() })
+    }
+    with(flow, [("agents", list(agents))])
+}
+
+priv fn member_key(child: str, a: str) -> str { "$child:agent:${raw(a, "index")}" }
+
+/// Gives every agent the thread it is shown in.
+priv fn with_threads(flow: str, child: str) -> str {
+    let agents: Vec<str> = []
+    for a in items(raw(flow, "agents")) { agents.push(with(a, [("childThreadId", q(sub_thread(member_key(child, a))))])) }
+    with(flow, [("agents", list(agents))])
+}
+
+/// A subagent's thread, made from its parent's.
+priv fn child_app(parent: str, id: str, node: str, title: str, instance: str, pick: str, at: str) -> str {
+    with(without(parent, ["delegatedFrom", "handoff", "group", "historyOrigin"]), [("createdBy", "\"agent\""), ("creationSource", "\"provider\""), ("id", q(id)), ("title", q(title)), ("titleRegeneration", "null"), ("titleRenamed", "false"), ("linkedPullRequest", "null"), ("pullRequests", "[]"), ("issues", "[]"), ("providerInstanceId", instance.clone()), ("modelSelection", pick.clone()), ("activeProviderThreadId", "null"), ("lineage", o([("parentThreadId", raw(parent, "id")), ("relationshipToParent", "\"subagent\""), ("rootThreadId", raw(parent, "lineage.rootThreadId"))])), ("forkedFrom", o([("type", "\"node\""), ("nodeId", node.clone())])), ("createdAt", at.clone()), ("updatedAt", at.clone()), ("archivedAt", "null"), ("settledOverride", "null"), ("settledAt", "null"), ("snoozedUntil", "null"), ("snoozedAt", "null"), ("pinnedAt", "null"), ("pinOrderKey", "null"), ("autoSettleDisabledAt", "null"), ("guestShare", "null"), ("lastVisitedAt", "null"), ("deletedAt", "null")])
+}
+
+priv fn ms_q(v: str, d: str) -> str { let n = num(v, "") ?? return d.clone(); q(t3.core.iso(n)) }
+
+/// Reports what changed about a workflow's members and what they said.
+priv fn show_members(mut s: Sess, task: str, only_running: bool) needs { t3.World } {
+    let b = s.subs.lookup(task) ?? return
+    if b.app.len == 0 { return }
+    let flow = raw(b.json, "workflow")
+    let whole = text(b.json, "status")
+    let dir = text(flow, "runHandles.transcriptDir")
+    let agents: Vec<str> = []
+    let told = false
+    for a in items(raw(flow, "agents")) {
+        let next = show_member(mut s, task, b, whole, dir, a, only_running)
+        if next.len > 0 { told = true; agents.push(next) } else { agents.push(a.clone()) }
+    }
+    if !told { return }
+    s.subs.modify(task) { mut x => x.json = with(x.json, [("workflow", with(raw(x.json, "workflow"), [("agents", list(agents))]))]) }
+    if s.subs.lookup(task) is .Some(x) { emit(s.id, "subagent.updated", [("subagent", x.json.clone())]) }
+}
+
+/// Reports one member; the agent with its effort and speed when its transcript says something new about them.
+priv fn show_member(mut s: Sess, task: str, b: Sub, whole: str, dir: str, a: str, only_running: bool) -> str needs { t3.World } {
+    let key = member_key(b.child_thread, a)
+    let was = s.members.lookup(key)
+    let known = was is .Some(_)
+    let p = if was is .Some(x) { x.clone() } else { Member { tools: Map.new() } }
+    let state = text(a, "state")
+    let status = if one_of(state, ["queued", "running"]) && whole != "running" { whole.clone() }
+        else if state == "queued" { "pending" } else if flag(a, "stopped") { "cancelled" } else { state.clone() }
+    let settled = status != "pending" && status != "running"
+    if only_running && status != "running" { return "" }
+    let label = text(a, "label")
+    let prompt = or(text(a, "prompt"), label)
+    let model = or(text(a, "model"), text(b.app, "modelSelection.model"))
+    let attempt = num(a, "attempt") ?? p.attempt
+    let restarted = known && attempt > p.attempt
+    let result = raw(a, "result")
+    let agent = text(a, "agentId")
+    let now = now_q()
+    let created = or(p.created, now)
+    let started = if status == "pending" { "null" } else { ms_q(raw(a, "startedAt"), if !restarted && p.started != "null" { p.started } else if status == "running" { now } else { "null" }) }
+    let completed = if !settled { "null" } else { ms_q(raw(a, "completedAt"), if !restarted && p.completed != "null" { p.completed } else { now }) }
+    let changed = !known || restarted || p.status != status || p.started != started || p.completed != completed || p.result != result || p.label != label || p.prompt != prompt || p.model != model
+    // A reused answer's transcript belongs to the earlier run, so only its closing reply is taken.
+    let own = !flag(a, "cached")
+    let file = dir.len > 0 && agent.len > 0
+    let read = settled && file && if whole == "running" { restarted || p.tries < 3 } else { restarted || !p.final }
+    let live = own && status == "running" && file
+    if !changed && !read && !live { return "" }
+
+    let id = q(node_id(key))
+    let root = q(node_id("$key:thread-root"))
+    let thread = text(a, "childThreadId")
+    let instance = raw(b.app, "providerInstanceId")
+    if !known || p.label != label || p.model != model {
+        emit(s.id, "app_thread.created", [("appThread", child_app(b.app, thread, id, label, instance, o([("instanceId", instance.clone()), ("model", q(model))]), created))])
+    }
+    let place = Where { thread: q(thread), run: "null", parent: root.clone(), root: root.clone(), pthread: "null", pturn: "null" }
+    if !known || p.prompt != prompt { talk(s.id, place, "$key:prompt", "user", prompt, 100, "", "", now) }
+    if changed {
+        let over = if completed == "null" { "" } else { completed.clone() }
+        let up = q(b.child_root)
+        emit(s.id, "node.updated", [("node", node(Where { thread: q(b.child_thread), run: "null", parent: up.clone(), root: up.clone(), pthread: "null", pturn: "null" }, key, "subagent", status, started, over, ""))])
+        emit(s.id, "node.updated", [("node", with(node(place, key, "root_turn", status, started, over, ""), [("id", root.clone()), ("parentNodeId", "null")]))])
+        emit(s.id, "subagent.updated", [("subagent", o([("id", id), ("threadId", q(b.child_thread)), ("runId", "null"), ("parentNodeId", up), ("origin", "\"provider_native\""), ("createdBy", "\"agent\""), ("driver", q(DRIVER)), ("providerInstanceId", instance), ("providerThreadId", "null"), ("childThreadId", q(thread)), ("nativeTaskRef", ref_of(key, "strong")), ("prompt", q(prompt)), ("title", q(label)), ("model", q(model)), ("status", q(status)), ("result", nul(result)), ("startedAt", started.clone()), ("completedAt", completed.clone()), ("updatedAt", now.clone())]))])
+    }
+
+    let m = p.clone()
+    if restarted {
+        end_member_tools(mut s, mut m, now)
+        m.texted = false; m.resulted = false; m.ended = false; m.final = false; m.tries = 0
+    }
+    if restarted || p.agent != agent { m.offset = 0; m.file = .None; m.message = ""; m.effort = ""; m.speed = ""; m.reply = ""; m.reply_of = "" }
+    let shown = m.reply.clone()
+    m.status = status.clone(); m.attempt = attempt; m.agent = agent; m.result = result.clone(); m.label = label; m.prompt = prompt; m.model = model
+    m.created = created; m.started = started; m.completed = completed.clone()
+    let done_ms = if completed == "null" { 0 } else { t3.core.parse_iso(unq(completed)) }
+    let was_read = false
+    let drained = true
+    let read_at = t3.core.now_ms()
+    if read || live {
+        let stopped_at = if s.stops.lookup(task) is .Some(x) { x.at } else { 0 }
+        if read_member(mut s, mut m, place, dir, own, stopped_at, mut drained) { was_read = true }
+        // No more frames come once the run has ended, so wait for the last lines before using the excerpt.
+        let left = done_ms + FLUSH_MS - read_at
+        if whole != "running" && settled && was_read && !m.ended && !m.resulted && (result.len > 0 || !own) && left > 0 {
+            // ponytail: the session waits here for at most half a second, once per member without a last line.
+            std.sys.Clock.sleep(std.time.millis(left))
+            read_at = t3.core.now_ms()
+            let _ = read_member(mut s, mut m, place, dir, own, stopped_at, mut drained)
+        }
+    }
+    let more = if was_read && (m.effort != text(a, "effort") || m.speed != text(a, "speed")) { with(without(a, ["effort", "speed"]), [("effort", qn_none(m.effort)), ("speed", qn_none(m.speed))]) } else { "" }
+    if settled {
+        end_member_tools(mut s, mut m, now)
+        let fresh = m.reply.len > 0 && m.reply != shown
+        if fresh || (!m.texted && !m.resulted && result.len > 0 && (!was_read || done_ms + FLUSH_MS <= read_at)) {
+            m.next += 1
+            talk(s.id, place, "$key:result:$attempt", "assistant", if fresh { m.reply.clone() } else { "Partial answer from workflow progress:\n\n${unq(result)}" }, m.next, "", "", now)
+            if fresh { m.texted = true } else { m.resulted = true }
+        }
+    }
+    if read { m.tries += 1 }
+    if read && was_read && drained && m.texted && (own || m.ended) && whole != "running" { m.final = true }
+    s.members.insert(key, m)
+    more
+}
+
+/// Open calls get no result once their member has ended.
+priv fn end_member_tools(mut s: Sess, mut m: Member, now: str) needs { t3.World } {
+    for t in m.tools.values() { show_tool(mut s, t, Out {}, "interrupted", "", now) }
+    m.tools = Map.new()
+}
+
+/// Reads what a member's transcript has gained; false when there is none to read.
+priv fn read_member(mut s: Sess, mut m: Member, at: Where, dir: str, own: bool, stopped_at: i64, mut drained: bool) -> bool needs { t3.World } {
+    let read = false
+    loop {
+        drained = false
+        let from = m.offset
+        let part = transcript_part(s.dir, dir, m.agent, m.offset, m.file) ?? return read
+        read = true
+        if part.start < from { m.reply = ""; m.reply_of = "" }
+        m.offset = part.end
+        m.file = part.file
+        for l in std.text.split(part.lines, "\n") {
+            let kind = text(l, "type")
+            if (kind != "assistant" && kind != "user") || flag(l, "isMeta") || text(l, "uuid").len == 0 { continue }
+            member_facts(mut m, l)
+            if !own { member_reply(mut m, l) } else { member_line(mut s, mut m, at, l, stopped_at) }
+            m.ended = kind == "assistant" && text(l, "message.stop_reason").len > 0 && text(l, "message.stop_reason") != "tool_use"
+        }
+        // A line longer than the limit cannot be passed.
+        drained = !part.more || m.offset == from
+        if drained { return true }
+    }
+}
+
+/// The effort and speed its latest message was made with.
+priv fn member_facts(mut m: Member, l: str) {
+    if text(l, "type") != "assistant" || flag(l, "isApiErrorMessage") { return }
+    let id = text(l, "message.id")
+    if id.len == 0 || id != m.message { m.effort = ""; m.speed = "" }
+    m.message = id
+    if text(l, "effort").len > 0 { m.effort = text(l, "effort") }
+    if text(l, "message.usage.speed").len > 0 { m.speed = text(l, "message.usage.speed") }
+}
+
+priv fn spoken(l: str) -> bool { let c = raw(l, "message.content"); is_arr(c) || (text(l, "type") == "user" && is_str(c)) }
+
+/// The text of the last message, unless other work follows it.
+priv fn member_reply(mut m: Member, l: str) {
+    if !spoken(l) { return }
+    let t = if text(l, "type") == "assistant" { content_text(raw(l, "message.content")) } else { "" }
+    let id = text(l, "message.id")
+    m.reply = if t.len > 0 && id.len > 0 && id == m.reply_of && m.reply.len > 0 { "${m.reply}\n$t" } else { t.clone() }
+    m.reply_of = if t.len > 0 { id } else { "" }
+}
+
+/// Shows a transcript line in the member's thread.
+priv fn member_line(mut s: Sess, mut m: Member, at: Where, l: str, stopped_at: i64) needs { t3.World } {
+    if !spoken(l) { return }
+    let ms = t3.core.parse_iso(text(l, "timestamp"))
+    if ms == 0 { ms = t3.core.now_ms() }
+    let now = q(t3.core.iso(ms))
+    for u in tool_uses(l) {
+        let id = text(u, "id")
+        if m.tools.contains(id) { continue }
+        let name = text(u, "name")
+        let meta = "{}"
+        for e in items(raw(l, "tool_use_meta")) { if text(e, "id") == id { meta = e.clone() } }
+        open_member_tool(mut s, mut m, at, id, name, or(raw(u, "input"), "{}"), presentation(name, text(meta, "display_name"), text(meta, "server_display_name"), text(meta, "icon_url")), now)
+    }
+    for r in results(l) {
+        let id = text(r.result, "tool_use_id")
+        if !m.tools.contains(id) { open_member_tool(mut s, mut m, at, id, result_tool(r.result), "{}", "", now) }
+        let t = m.tools.shift_remove(id) ?? continue
+        let skipped = not_run_kind(l, id)
+        // A denial written before the Stop is not the Stop's.
+        let stopped = stopped_at > 0 && has(l, "toolDenialKind") && ms >= stopped_at
+        show_tool(mut s, t, r.out, if skipped == "cancelled" || skipped == "interrupted" { skipped } else if result_failed(r.result) { if stopped { "interrupted" } else { "failed" } } else { "completed" }, skipped, now)
+    }
+    if text(l, "type") != "assistant" { return }
+    let i: i64 = 0
+    for c in items(raw(l, "message.content")) {
+        if text(c, "type") != "thinking" || blank(text(c, "thinking")) { continue }
+        let native = "${text(l, "uuid")}:thinking:$i"
+        i += 1
+        m.next += 1
+        emit(s.id, "turn_item.updated", [("turnItem", with(item(at, native, at.root, m.next, "completed", "Thinking", now, now, now, "strong", "reasoning"), [("text", raw(c, "thinking")), ("streaming", "false")]))])
+    }
+    let body = content_text(raw(l, "message.content"))
+    if body.len == 0 { return }
+    m.next += 1
+    talk(s.id, at, text(l, "uuid"), "assistant", body, m.next, "", "", now)
+    m.texted = true
+}
+
+priv fn open_member_tool(mut s: Sess, mut m: Member, at: Where, id: str, name: str, input: str, present: str, now: str) needs { t3.World } {
+    m.next += 1
+    let t = Tool { id: id.clone(), name: name.clone(), key: tool_key(name), input: input.clone(), at: at.clone(), ordinal: m.next, started: now.clone(), present: present.clone() }
+    show_tool(mut s, t, Out {}, "running", "", now)
+    m.tools.insert(id.clone(), t)
+}
+
+/// Whole lines of a member's transcript.
+priv struct Part {
+    lines: str,
+    start: u64,
+    end: u64,
+    file: Option<std.sys.FileId>,
+    more: bool,
+}
+
+/// The whole lines after `offset` of the member's file, from its start when it was replaced or cut.
+/// The file has to be inside Claude's own `projects` folder.
+priv fn transcript_part(config: str, dir: str, agent: str, offset: u64, file: Option<std.sys.FileId>) -> Option<Part> needs { t3.World } {
+    if !dir.starts_with("/") || agent.len == 0 || agent.len > 128 { return .None }
+    for i in 0..agent.len { let c = agent.byte(i); if !(digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95) { return .None } }
+    let root: Option<str> = try std.sys.Fs.resolve("$config/projects")
+    let path: Option<str> = try std.sys.Fs.resolve("$dir/agent-$agent.jsonl")
+    let .Some(r) = root else { return .None }
+    let .Some(p) = path else { return .None }
+    if !p.starts_with("$r/") || !p.ends_with(".jsonl") { return .None }
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(p)
+    let .Some(st) = stat else { return .None }
+    if !(st.kind is .File) { return .None }
+    let now = st.file_id()
+    let start: u64 = if now is .Some(_) && now == file && offset <= st.len { offset } else { 0 }
+    let want = if st.len - start > TRANSCRIPT_CAP { TRANSCRIPT_CAP } else { st.len - start }
+    let b = std.bytes.Bytes.new()
+    if want > 0 { let _ = read_range(p, start, want, mut b) }
+    let v = b.view_of()
+    let end = v.len
+    while end > 0 && v[end - 1] != 10 { end -= 1 }
+    let used = if end == 0 && v.len == TRANSCRIPT_CAP { v.len } else { end }
+    .Some(Part { lines: std.text.from_utf8_lossy(v[0..end]), start, end: start + used, file: now, more: st.len - start > TRANSCRIPT_CAP })
+}
+
+/// A workflow's frame while no turn runs.
+priv fn idle_progress(mut s: Sess, m: str) needs { t3.World } {
+    if text(m, "subtype") != "task_progress" || items(raw(m, "workflow_progress")).len() == 0 { return }
+    let task = text(m, "task_id")
+    let b = s.subs.lookup(task) ?? return
+    if !has(b.json, "workflow") || text(b.json, "status") != "running" { return }
+    let flow = with_threads(mark_stopped(s, task, workflow(raw(b.json, "workflow"), frame_of(m)), false), b.child_thread)
+    let words = text(m, "description").trim()
+    let next = with(b.json, [("progress", if words.len > 0 { q(words) } else { "" }), ("workflow", flow), ("updatedAt", now_q())])
+    s.subs.modify(task) { mut x => x.json = next.clone() }
+    emit(s.id, "subagent.updated", [("subagent", next)])
+    show_members(mut s, task, false)
+}
+
+/// Claude sends whole snapshots seldom, so what running members write is read every second.
+priv fn follow_members(mut s: Sess, now: i64) needs { t3.World } {
+    if now < s.members_due { return }
+    s.members_due = now + 1000
+    for k in s.subs.keys() {
+        let b = s.subs.lookup(k) ?? continue
+        if has(b.json, "workflow") && text(b.json, "status") == "running" { show_members(mut s, k, true) }
+    }
+    for k in s.skills.keys() { read_skill(mut s, k) }
+}
+
+/// A skill that runs as a fork. Claude streams its messages only once it has ended, and its report never,
+/// so its transcript is shown while it runs; a frame that was shown already is dropped when it comes.
+priv struct Skill {
+    /// What its frames name as their call.
+    call: str,
+    member: Member,
+    dir: str = "",
+    shown: Vec<str> = [],
+    /// Its ending, held until its frames are in.
+    held: str = "",
+}
+
+priv fn read_skill(mut s: Sess, task: str) needs { t3.World } {
+    let k = s.skills.lookup(task) ?? return
+    if s.subs.lookup(task) is .Some(b) { if text(b.json, "status") != "running" { return } } else { return }
+    if k.dir.len == 0 { k.dir = transcript_dir(s, task) }
+    if k.dir.len == 0 { return }
+    loop {
+        let from = k.member.offset
+        let part = transcript_part(s.dir, k.dir, task, from, k.member.file) ?? break
+        k.member.offset = part.end
+        k.member.file = part.file
+        for l in std.text.split(part.lines, "\n") {
+            let id = text(l, "uuid")
+            let b = s.subs.lookup(task) ?? break
+            if id.len == 0 || k.shown.contains(id) { continue }
+            k.member.next = b.next
+            member_line(mut s, mut k.member, sub_place(b), l, if s.stops.lookup(task) is .Some(x) { x.at } else { 0 })
+            let body = if text(l, "type") == "assistant" { content_text(raw(l, "message.content")) } else { "" }
+            let mid = text(l, "message.id")
+            let next = k.member.next
+            s.subs.modify(task) { mut x => x.next = next; if body.len > 0 { x.said = if mid.len > 0 && mid == x.said_message { "${x.said}\n$body" } else { body.clone() }; x.said_message = mid.clone() } }
+            k.shown.push(id)
+            k.member.ended = text(l, "type") == "assistant" && text(l, "message.stop_reason").len > 0 && text(l, "message.stop_reason") != "tool_use"
+        }
+        if !part.more || k.member.offset == from { break }
+    }
+    s.skills.insert(task.clone(), k)
+}
+
+/// Whether a frame waits or was shown already because of a skill that runs as a fork.
+priv fn skill_frame(mut s: Sess, m: str) -> bool needs { t3.World } {
+    if s.skills.len() == 0 { return false }
+    let kind = text(m, "type")
+    let call = text(m, "parent_tool_use_id")
+    // The fork's frames end where the turn goes on.
+    if kind == "result" || (call.len == 0 && one_of(kind, ["user", "assistant", "stream_event"])) {
+        for t in s.skills.keys() {
+            let k = s.skills.lookup(t) ?? continue
+            if k.held.len > 0 { passed(mut s, k.held); let _ = s.skills.shift_remove(t) }
+        }
+        return false
+    }
+    if kind == "system" && text(m, "subtype") == "task_notification" {
+        let task = text(m, "task_id")
+        if s.skills.lookup(task) is .Some(k) { if k.held.len > 0 { return false } } else { return false }
+        read_skill(mut s, task)
+        if s.skills.lookup(task) is .Some(k) { if k.dir.len > 0 && !k.member.ended {
+            // The report can land just after the notice. ponytail: the session waits here for it, half a second once per skill.
+            std.sys.Clock.sleep(std.time.millis(FLUSH_MS))
+            read_skill(mut s, task)
+        } }
+        s.skills.modify(task) { mut k => k.held = m.clone() }
+        return true
+    }
+    if call.len > 0 { for k in s.skills.values() { if k.call == call && k.shown.contains(text(m, "uuid")) { return true } } }
+    false
+}

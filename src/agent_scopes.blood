@@ -1,0 +1,446 @@
+/// On Linux each agent, terminal and preview browser runs in a systemd scope of its own: together they leave memory for
+/// the server and yield processor and disk to it, one that runs out of memory ends alone, and what an agent leaves
+/// behind ends with it. Without a systemd user session they are only the first to go when memory runs out.
+namespace t3.agent_scopes
+
+priv const SLICE: str = "app-t3code-agents.slice"
+/// Holds every slice of agents and competes with the server.
+priv const PARENT: str = "app-t3code.slice"
+priv const GIB: i64 = 1_073_741_824
+
+/// The kernel ends these before the user's session (200) and long before the server.
+priv const RAISE: str = "{ echo 300 >/proc/self/oom_score_adj; } 2>/dev/null\n"
+priv const PLAIN: str = "${RAISE}exec \"$$@\""
+/// `systemd-run` finds the user's manager through this folder.
+priv const SCOPED: str = "$RAISE: \"$${XDG_RUNTIME_DIR:=$$1}\"\nexport XDG_RUNTIME_DIR\nshift\nexec \"$$@\""
+
+priv struct On {
+    run: str,
+    ctl: str,
+    dir: str,
+    /// Whether systemd takes an `OOMPolicy` for scopes (253 and later).
+    policy: bool,
+}
+
+priv fn on() -> Option<On> needs { t3.memory.Memory } {
+    let v = std.text.split(kept("scopes:on"), "\n")
+    if v.len() < 4 { .None } else { .Some(On { run: v[0].clone(), ctl: v[1].clone(), dir: v[2].clone(), policy: v[3] == "yes" }) }
+}
+
+priv fn kept(key: str) -> str needs { t3.memory.Memory } { std.text.from_utf8_lossy((t3.memory.Memory.get(key) ?? std.bytes.Bytes.new()).view_of()) }
+
+/// The slice of this data directory's agents.
+priv fn owned(state: str) -> str { "app-t3code-agents-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(state)))[0..12]}.slice" }
+
+/// `MemoryHigh` and `MemoryMax`: about 6 GB stay free before agents are slowed down and 4 GB before one is ended.
+/// Without swap being slowed down never ends.
+priv fn limits(total: i64, swap: bool) -> (str, i64) {
+    (if swap { "${std.num.max(total - 6 * GIB, total / 2)}" } else { "infinity" }, std.num.max(total - 4 * GIB, total * 3 / 4))
+}
+
+/// The value of `key=…` in what `systemctl show` prints.
+priv fn value(text: str, key: str) -> str {
+    for l in std.text.split(text, "\n") { if l.starts_with("$key=") { return l[t3.cut.at(l, key.len + 1)..l.len].trim().clone() } }
+    ""
+}
+
+/// The words for a command that runs as it is, only sooner given up when memory runs out.
+pub fn raised(argv: Vec<str>) -> Vec<str> {
+    if !std.os.linux() { return argv.clone() }
+    let out: Vec<str> = ["/bin/sh", "-c", PLAIN, "t3-agent"]
+    for a in argv { out.push(a.clone()) }
+    out
+}
+
+/// The words for a command in the scope `unit`.
+priv fn scoped(s: On, slice: str, unit: str, policy: str, collect: bool, argv: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["/bin/sh", "-c", SCOPED, "t3-agent", s.dir.clone(), s.run.clone(), "--user", "--scope", "--quiet", "--no-ask-password", "--slice=$slice", "--unit=$unit", "--property=TimeoutStopSec=10s", "--property=Delegate=yes"]
+    if s.policy { out.push("--property=OOMPolicy=$policy") }
+    if collect { out.push("--collect") }
+    out.push("--")
+    for a in argv { out.push(a.clone()) }
+    out
+}
+
+/// Asks systemd something; a code other than 0 when it did not answer.
+priv fn ask(program: str, args: [str], ms: u64 = 5000) -> (i32, str, str) needs { t3.World } {
+    let argv: Vec<str> = [program.clone(), "--user"]
+    for a in args { argv.push(a.clone()) }
+    let r = t3.paths.run(argv[0..argv.len()], "/", 1_048_576, ms)
+    (r.code, std.text.from_utf8_lossy(r.out.view_of()), std.text.from_utf8_lossy(r.err.view_of()).trim().clone())
+}
+
+/// Something about a unit or slice for the log, in the original's words.
+priv fn note(level: str, text: str, fields: [(str, str)]) needs { t3.World } {
+    let line = ""
+    for (k, v) in fields { line.push("${if line.len > 0 { ", " } else { "" }}$k: $v") }
+    if line.len <= 72 { t3.cli.log(level, "$text { $line }") } else { t3.cli.log(level, "$text {\n  ${std.text.replace(line, ", ", ",\n  ")}\n}") }
+}
+
+/// Before anything of the last server goes on: finds out what systemd offers, and ends agents that outlived a server that was
+/// killed, so no two copies of a session work in one folder.
+pub fn begin() needs { t3.World } {
+    if !std.os.linux() { return }
+    abandoned()
+    let env = t3.core.Cfg.get().env
+    let dir = t3.program.env_of(env, "XDG_RUNTIME_DIR")
+    if dir.len == 0 { t3.cli.log("INFO", "Agent scopes are off: XDG_RUNTIME_DIR is not set"); return }
+    let run = t3.instances.which("systemd-run", env) ?? ""
+    let ctl = t3.instances.which("systemctl", env) ?? ""
+    if run.len == 0 || ctl.len == 0 { t3.cli.log("INFO", "Agent scopes are off: systemd-run or systemctl not found"); return }
+    leftovers(ctl)
+    let policy = probe(run, ["--property=OOMPolicy=stop"])
+    if !policy && !probe(run, []) { t3.cli.log("INFO", "Agent scopes are off: no systemd user manager"); return }
+    t3.memory.Memory.put("scopes:on", std.bytes.of_str("$run\n$ctl\n$dir\n${if policy { "yes" } else { "no" }}"))
+    limit(ctl)
+    let _ = set(ctl, PARENT, ["CPUWeight=10", "IOWeight=10", "TasksMax=25%"])
+    let (high, max) = limits(t3.procs.memory(), swap())
+    note("INFO", "Agent scopes are on", [("slice", "'$SLICE'"), ("high", if high == "infinity" { "'infinity'" } else { high }), ("max", "$max"), ("oomPolicy", "$policy")])
+}
+
+priv fn probe(run: str, more: [str]) -> bool needs { t3.World } {
+    let args: Vec<str> = ["--scope", "--quiet", "--collect", "--slice=$SLICE", "--property=TimeoutStopSec=10s", "--property=Delegate=yes"]
+    for m in more { args.push(m.clone()) }
+    args.push("--")
+    args.push("true")
+    let (code, _, _) = ask(run, args[0..args.len()])
+    code == 0
+}
+
+/// When a process started, with the boot it belongs to: a process number alone may be another's by now. "" when it is over.
+priv fn born(pid: i64) -> str needs { std.sys.Fs } {
+    let ticks = ticks_of(t3.here.text("/proc/$pid/stat"))
+    if ticks.len == 0 { "" } else { "${t3.here.text("/proc/sys/kernel/random/boot_id").trim()}:$ticks" }
+}
+
+/// The 22nd word of `/proc/PID/stat`; the name, in brackets, may hold anything. "" for one that is over.
+priv fn ticks_of(stat: str) -> str {
+    let tail = stat[(stat.rfind(") ") ?? return "")..stat.len].clone()
+    let words = std.text.split(tail, " ")
+    if words.len() < 21 || words[1] == "Z" { "" } else { words[20].clone() }
+}
+
+priv fn machine() -> str needs { std.sys.Fs } { t3.here.text("/proc/sys/kernel/hostname").trim().clone() }
+priv fn records() -> str needs { t3.core.Cfg } { "${t3.core.Cfg.get().state}/provider-processes" }
+
+/// Notes an agent down, so that the next server can end it should this one be killed. The files are the original's own.
+// ponytail: a server killed within the millisecond before this leaves its agent unrecorded; the original holds the agent back until then.
+priv fn record(pid: i32) needs { t3.World } {
+    let (own, id) = (std.sys.Process.pid().to_i64(), t3.core.uuid())
+    let (since, mine) = (born(pid.to_i64()), born(own))
+    if since.len == 0 || mine.len == 0 { return }
+    let who = "{\"pid\":$pid,\"startTime\":${t3.q(since)},\"pgid\":$pid}"
+    let text = "{\"version\":1,\"instanceId\":\"$id\",\"hostname\":${t3.q(machine())},\"stateDir\":${t3.q(t3.core.Cfg.get().state)},\"owner\":{\"pid\":$own,\"startTime\":${t3.q(mine)}},\"processes\":[$who]}"
+    try { std.sys.Fs.make_dir_all(records())?; std.sys.Fs.write_atomic("${records()}/$id.json", std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => return }
+    t3.memory.Memory.put("scopes:record:$pid", std.bytes.of_str(id))
+}
+
+/// Ends the recorded agents of a server that is gone; also where systemd does not hold them together.
+priv fn abandoned() needs { t3.World } {
+    for f in (try std.sys.Fs.list(records())).ok() ?? [] {
+        if !f.name.ends_with(".json") { continue }
+        let path = "${records()}/${f.name}"
+        let v = t3.js(t3.here.text(path))
+        // What cannot be read, or is another machine's, never ends anything.
+        if v.int("version") != 1 || v.str("hostname") != machine() || v.str("stateDir") != t3.core.Cfg.get().state { continue }
+        if v.int("owner.pid") < 2 || born(v.int("owner.pid")) == v.str("owner.startTime") { continue }
+        let alive = false
+        let all = v.get("processes")
+        for i in 0..all.len() {
+            let p = all.item(i)
+            let (pid, since) = (p.int("pid"), p.str("startTime"))
+            if pid < 2 || since.len == 0 || born(pid) != since { continue }
+            t3.child.signal(pid.to_i32(), t3.child.KILL)
+            for _ in 0..100 { if born(pid) != since { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            alive = alive || born(pid) == since
+        }
+        // One that will not end stays noted for the next start.
+        if alive { note("WARN", "Could not stop a provider left by a previous server", [("file", "'${f.name}'")]) } else { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+
+priv fn leftovers(ctl: str) needs { t3.World } {
+    let slice = owned(t3.core.Cfg.get().state)
+    let (_, shown, _) = ask(ctl, ["show", slice.clone(), "--property=ActiveState,ControlGroup"])
+    if value(shown, "ActiveState") != "active" { return }
+    let group = value(shown, "ControlGroup")
+    if group.len > 0 && count(group, "cgroup.events", "populated") == 0 { return }
+    note("WARN", "Stopping agents left by a previous server", [("slice", "'$slice'")])
+    let (code, _, why) = ask(ctl, ["stop", slice.clone()], 30_000)
+    if code != 0 { note("WARN", "Could not stop agents left by a previous server", [("slice", "'$slice'"), ("stderr", "'$why'")]) }
+}
+
+/// A number in one of the files of a control group, -1 when it is not known.
+priv fn count(group: str, file: str, name: str) -> i64 needs { std.sys.Fs } { if group.len == 0 { -1 } else { t3.host_linux.word(t3.here.text("${t3.host_linux.TOP}$group/$file"), name) } }
+
+priv fn set(ctl: str, slice: str, properties: [str]) -> bool needs { t3.World } {
+    let args: Vec<str> = ["set-property", "--runtime", slice.clone()]
+    for p in properties { args.push(p.clone()) }
+    let (code, _, why) = ask(ctl, args[0..args.len()])
+    if code == 0 { return true }
+    let list = ""
+    for p in properties { list.push("${if list.len > 0 { ", " } else { "" }}'$p'") }
+    t3.cli.log("WARN", "Could not set resource limits on an agents slice {\n  slice: '$slice',\n  properties: [ $list ],\n  stderr: '$why'\n}")
+    false
+}
+
+priv fn swap() -> bool needs { std.sys.Fs } { t3.here.line(t3.here.text("/proc/meminfo"), "SwapTotal") != "0 kB" }
+
+/// Limits what all agents hold together. A virtual machine's memory can change while it runs, so every start looks again.
+priv fn limit(ctl: str) needs { t3.World } {
+    while !t3.memory.Memory.claim("scopes:limiting", []) { std.sys.Clock.sleep(std.time.millis(5)) }
+    defer { let _ = t3.memory.Memory.remove("scopes:limiting") }
+    let (total, swaps) = (t3.procs.memory(), swap())
+    let was = kept("scopes:limits")
+    if was == "$total $swaps" { return }
+    let (high, max) = limits(total, swaps)
+    if !set(ctl, SLICE, ["MemoryHigh=$high", "MemoryMax=$max"]) { return }
+    if was.len > 0 { note("INFO", "Agent memory limits follow a memory change", [("slice", "'$SLICE'"), ("previousTotal", std.text.split(was, " ")[0].clone()), ("total", "$total"), ("high", if high == "infinity" { "'infinity'" } else { high }), ("max", "$max")]) }
+    t3.memory.Memory.put("scopes:limits", std.bytes.of_str("$total $swaps"))
+}
+
+/// How `argv` is started, and in which scope, "" for none. `name` says what it is, `thread` whose it is. One that is `shared`
+/// serves other threads too; one that `survives` is not ended by the next server.
+pub fn wrap(name: str, argv: Vec<str>, env: Vec<str>, thread: str = "", shared: bool = false, survives: bool = false) -> (Vec<str>, str) needs { t3.World } {
+    if !std.os.linux() { return (argv.clone(), "") }
+    // One that cannot run is refused as it would be without all this.
+    let program = t3.instances.which(argv[0], env) ?? return (argv.clone(), "")
+    let full = argv.clone()
+    full[0] = program
+    let s = on() ?? return (raised(full), "")
+    limit(s.ctl)
+    let unit = "t3code-$name-${t3.core.uuid()[0..8]}.scope"
+    // Such a scope goes on when one of its programs is ended, and does not tell whose that was.
+    let goes_on = shared && s.policy
+    let owns = thread.len > 0 && !goes_on
+    if thread.len > 0 { track(s.ctl, thread, if owns { unit } else { "" }, shared) }
+    // Nobody asks how a scope without a thread ended, so systemd may forget it.
+    (scoped(s, if survives { SLICE } else { owned(t3.core.Cfg.get().state) }, unit, if goes_on { "continue" } else { "stop" }, !owns, full), unit)
+}
+
+/// `t3.child.spawn` in a scope; `ended` is to be told when it is over.
+pub fn spawn(name: str, argv: Vec<str>, cwd: str, env: Vec<str>, thread: str = "", shared: bool = false) -> t3.child.Child needs { t3.World } fails { std.os.Errno } {
+    let (full, unit) = wrap(name, argv, env, thread, shared)
+    let c = t3.child.spawn(full, cwd, env)?
+    if std.os.linux() { record(c.pid) }
+    if unit.len > 0 { t3.memory.Memory.put("scopes:pid:${c.pid}", std.bytes.of_str(unit)) }
+    c
+}
+
+/// A program of `spawn` is over: what it left behind in its scope ends too. `false` when it had none.
+pub fn ended(pid: i32) -> bool needs { t3.World } {
+    if !std.os.linux() { return false }
+    if t3.memory.Memory.take("scopes:record:$pid") is .Some(id) { let _ = try std.sys.Fs.remove("${records()}/${std.text.from_utf8_lossy(id.view_of())}.json") }
+    let unit = std.text.from_utf8_lossy((t3.memory.Memory.take("scopes:pid:$pid") ?? return false).view_of())
+    let s = on() ?? return true
+    let u = look(s.ctl, unit) ?? return true
+    if u.load != "loaded" || u.active != "active" || u.result == "oom-kill" || u.populated == 0 { return true }
+    // The kernel counts before it ends a program, and systemd then writes down why; stopping first would hide that.
+    if s.policy && u.policy != "continue" && u.kills != 0 { return true }
+    let (code, _, _) = ask(s.ctl, ["stop", "--no-block", unit.clone()])
+    if code != 0 { note("WARN", "Could not stop an exited agent's scope", [("unit", "'$unit'"), ("exitCode", if code < 0 { "undefined" } else { "$code" })]) }
+    true
+}
+
+priv struct Unit {
+    load: str = "loaded",
+    active: str = "active",
+    result: str = "success",
+    policy: str = "",
+    group: str = "",
+    /// Below 0 is not known.
+    kills: i64 = -1,
+    populated: i64 = -1,
+}
+
+priv fn look(ctl: str, unit: str) -> Option<Unit> needs { t3.World } {
+    let (code, shown, _) = ask(ctl, ["show", unit.clone(), "--property=LoadState,ActiveState,Result,OOMPolicy,ControlGroup"])
+    if code != 0 { return .None }
+    let group = value(shown, "ControlGroup")
+    .Some(Unit { load: value(shown, "LoadState"), active: value(shown, "ActiveState"), result: value(shown, "Result"), policy: value(shown, "OOMPolicy"), kills: count(group, "memory.events", "oom_kill"), populated: count(group, "cgroup.events", "populated"), group })
+}
+
+priv enum End { OutOfMemory, Gone, Running, Stopping }
+
+/// A program's pipes can close before systemd knows why it ended; until then its scope counts as stopping.
+priv fn end_of(u: Unit) -> End {
+    if u.result == "oom-kill" { return .OutOfMemory }
+    if u.load != "loaded" || u.active == "inactive" || u.active == "failed" { return .Gone }
+    if u.active == "deactivating" || u.kills > 0 || u.populated == 0 { .Stopping } else { .Running }
+}
+
+/// The scope a thread's agent runs in, or ran in last.
+priv struct Held {
+    /// Counts up, so the oldest is known.
+    at: i64,
+    unit: str,
+    shared: bool,
+    killed: bool,
+}
+
+priv fn held(thread: str) -> Option<Held> needs { t3.memory.Memory } {
+    let v = std.text.split(kept("scopes:thread:$thread"), "\t")
+    if v.len() < 4 { .None } else { .Some(Held { at: std.text.parse_i64(v[0]) ?? 0, unit: v[1].clone(), shared: v[2] == "true", killed: v[3] == "true" }) }
+}
+
+priv fn hold(thread: str, unit: str, shared: bool, killed: bool = false) needs { t3.memory.Memory } {
+    t3.memory.Memory.put("scopes:thread:$thread", std.bytes.of_str("${t3.memory.Memory.add("scopes:held", 1)}\t$unit\t$shared\t$killed"))
+}
+
+priv fn track(ctl: str, thread: str, unit: str, shared: bool) needs { t3.World } {
+    let was = held(thread)
+    if unit.len > 0 { hold(thread, unit, shared) } else { let _ = t3.memory.Memory.remove("scopes:thread:$thread") }
+    if was is .Some(w) { forget(w.unit) }
+    let all = t3.memory.Memory.keys("scopes:thread:")
+    if all.len() <= 500 { return }
+    let oldest = ""
+    let least = std.i64.MAX
+    for k in all {
+        let name = k[t3.cut.at(k, 14)..k.len].clone()
+        if held(name) is .Some(h) && h.at < least { least = h.at; oldest = name }
+    }
+    let h = held(oldest) ?? return
+    let u = look(ctl, h.unit)
+    if (held(oldest) ?? return).at != h.at { return }
+    let over = if u is .Some(x) { match end_of(x) { .Running | .Stopping => false, _ => true } } else { false }
+    if over { let _ = t3.memory.Memory.remove("scopes:thread:$oldest"); forget(h.unit) } else { hold(oldest, h.unit, h.shared, h.killed) }
+}
+
+/// systemd keeps a unit that failed until somebody has read why.
+priv fn forget(unit: str) needs { t3.World } { t3.jobs.Jobs.start("scopes.forget", unit) }
+
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    if kind != "scopes.forget" { return false }
+    let s = on() ?? return true
+    for _ in 0..120 {
+        let u = look(s.ctl, arg) ?? return true
+        if u.active == "failed" { let _ = ask(s.ctl, ["reset-failed", arg.clone()]) }
+        if u.active != "deactivating" || t3.jobs.Jobs.stopped() { return true }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    true
+}
+
+/// Whether the thread's agent ended because memory ran out.
+pub fn out_of_memory(thread: str) -> bool needs { t3.World } {
+    if !std.os.linux() { return false }
+    let h = held(thread) ?? return false
+    if h.killed { return true }
+    let s = on() ?? return false
+    for _ in 0..20 {
+        match end_of(look(s.ctl, h.unit) ?? return false) {
+            .Running => return false
+            .Stopping => std.sys.Clock.sleep(std.time.millis(100))
+            .Gone => { forget(h.unit); return false }
+            .OutOfMemory => {
+                forget(h.unit)
+                note("WARN", "Agent scope was killed: out of memory", [("threadId", "'$thread'"), ("unit", "'${h.unit}'")])
+                if (held(thread) ?? return true).at == h.at { hold(thread, h.unit, h.shared, true) }
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn try_end(file: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(file, .Append) catch { std.sys.IoError { .. } => return false }
+    let done = (try std.sys.Fs.write_all(fd, std.bytes.of_str("1")[..])) is .Ok(_)
+    let _ = try std.sys.Fs.close(move fd)
+    done
+}
+
+/// Ends the thread's agent and everything it started, at once; `false` when that was not done here. Not one that serves other threads too.
+pub fn kill(thread: str) -> bool needs { t3.World } {
+    if !std.os.linux() { return false }
+    let h = held(thread) ?? return false
+    let s = on() ?? return false
+    if h.shared { return false }
+    let (code, shown, _) = ask(s.ctl, ["show", h.unit.clone(), "--property=ActiveState,ControlGroup"])
+    if code != 0 || value(shown, "ActiveState") != "active" { return false }
+    let group = value(shown, "ControlGroup")
+    // `cgroup.kill` came with Linux 5.14. `Fs.write` would ask to read it too, which nobody may.
+    if group.len > 0 && try_end("${t3.host_linux.TOP}$group/cgroup.kill") { return true }
+    let (killed, _, _) = ask(s.ctl, ["kill", "--signal=SIGKILL", h.unit.clone()])
+    killed == 0
+}
+
+/// A session starts anew for the thread: how its last agent ended no longer counts.
+pub fn clear(thread: str) needs { t3.World } {
+    if !std.os.linux() { return }
+    if held(thread) is .Some(h) { let _ = t3.memory.Memory.remove("scopes:thread:$thread"); forget(h.unit) }
+}
+
+/// One agent's control group: its folder, whose it is ("" for several threads) and what was started.
+pub struct Group { path: str, thread: str, agent: str }
+
+/// The folder of the slice all agents are in, "" while there is none, and the scopes of this server.
+pub fn groups() -> (str, Vec<Group>) needs { t3.World } {
+    let out: Vec<Group> = []
+    let s = on() ?? return ("", out)
+    let slice = kept("scopes:group")
+    if slice.len == 0 {
+        let (_, shown, _) = ask(s.ctl, ["show", SLICE, "--property=ControlGroup"])
+        slice = value(shown, "ControlGroup")
+        // Until the first agent starts.
+        if slice.len == 0 { return ("", out) }
+        t3.memory.Memory.put("scopes:group", std.bytes.of_str(slice))
+    }
+    let dir = "${t3.host_linux.TOP}$slice/${owned(t3.core.Cfg.get().state)}"
+    let whose: Map<str, str> = Map.new()
+    for k in t3.memory.Memory.keys("scopes:thread:") {
+        let name = k[t3.cut.at(k, 14)..k.len].clone()
+        if held(name) is .Some(h) && !h.shared { whose.insert(h.unit, name) }
+    }
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        let agent = agent_of(e.name)
+        if agent.len > 0 { out.push(Group { path: "$dir/${e.name}", thread: whose.lookup(e.name) ?? "", agent }) }
+    }
+    ("${t3.host_linux.TOP}$slice", out)
+}
+
+/// `claude` of `t3code-claude-0a1b2c3d.scope`, "" for another name.
+priv fn agent_of(unit: str) -> str {
+    if !unit.starts_with("t3code-") || !unit.ends_with(".scope") || unit.len < 23 { return "" }
+    let at = unit.len - 15
+    if unit.byte(at) != '-' || at < 8 { return "" }
+    for i in at + 1..at + 9 { if !std.text.is_ascii_digit(unit.byte(i)) && !(unit.byte(i) >= 'a' && unit.byte(i) <= 'f') { return "" } }
+    unit[t3.cut.at(unit, 7)..t3.cut.at(unit, at)].clone()
+}
+
+test "agents leave memory for the server" {
+    let gib = GIB
+    assert limits(64 * gib, true) == ("${58 * gib}", 60 * gib)
+    assert limits(8 * gib, true) == ("${4 * gib}", 6 * gib)
+    assert limits(8 * gib, false) == ("infinity", 6 * gib)
+}
+
+test "a scope's name and folder are read back" {
+    assert agent_of("t3code-claude-0a1b2c3d.scope") == "claude" && agent_of("t3code-preview-browser-0a1b2c3d.scope") == "preview-browser"
+    assert agent_of("t3code-claude-0a1b2c3g.scope") == "" && agent_of("t3code--0a1b2c3d.scope") == "" && agent_of("run-u12.scope") == "" && agent_of("t3code-claude-0a1b2c3d.service") == ""
+    assert owned("/home/theo/.t3/userdata").len == "app-t3code-agents-.slice".len + 12
+    assert value("LoadState=loaded\nControlGroup=/a=b\n", "ControlGroup") == "/a=b" && value("ActiveState=active", "State") == ""
+}
+
+test "how an agent's scope ended" {
+    assert end_of(Unit {}) is .Running && end_of(Unit { kills: 0, populated: 1 }) is .Running
+    // systemd has not noticed yet.
+    assert end_of(Unit { kills: 1, populated: 1 }) is .Stopping && end_of(Unit { populated: 0 }) is .Stopping && end_of(Unit { active: "deactivating" }) is .Stopping
+    assert end_of(Unit { result: "oom-kill", active: "failed" }) is .OutOfMemory && end_of(Unit { result: "oom-kill", active: "deactivating" }) is .OutOfMemory
+    assert end_of(Unit { active: "failed", result: "exit-code" }) is .Gone && end_of(Unit { load: "not-found", active: "inactive" }) is .Gone
+}
+
+test "the command that starts an agent in its scope" {
+    let s = On { run: "/usr/bin/systemd-run", ctl: "", dir: "/run/user/1", policy: true }
+    let words = scoped(s, "a.slice", "u.scope", "continue", true, ["/bin/x", "-v"])
+    assert std.text.join(words, " ").ends_with(" /run/user/1 /usr/bin/systemd-run --user --scope --quiet --no-ask-password --slice=a.slice --unit=u.scope --property=TimeoutStopSec=10s --property=Delegate=yes --property=OOMPolicy=continue --collect -- /bin/x -v")
+    s.policy = false
+    assert std.text.join(scoped(s, "a.slice", "u.scope", "stop", false, ["/bin/x"]), " ").ends_with("--property=Delegate=yes -- /bin/x")
+    assert SCOPED.contains(": \"$${XDG_RUNTIME_DIR:=$$1}\"\n")
+}
+
+test "when a process started, whatever its name" {
+    let rest = "S 1 77 77 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 5512 8 9"
+    assert ticks_of("77 (sh) $rest") == "5512" && ticks_of("77 (a) S 1 (b) $rest") == "5512"
+    assert ticks_of("77 (sh) Z 1 77 77 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 5512 8 9") == "" && ticks_of("") == ""
+}

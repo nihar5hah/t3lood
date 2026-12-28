@@ -1,0 +1,429 @@
+/// GitHub as a source control host, over HTTP: pull requests by branch or number, repositories, new ones, stars and
+/// pull request checkouts. The original's `GitHubSourceControlProvider` and `gitHubRepositoryResolution`.
+/// Reached through `t3.pulls` and `t3.repositories`, which pick the host by kind.
+namespace t3.github_host
+
+pub struct Repo { host: str, owner: str, name: str }
+
+priv const NO_PULL: str = "Pull request not found. Check the PR number or URL and try again."
+
+fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+fn stamp(at: i64) -> str { let s = t3.core.iso(at); "${s[0..t3.cut.at(s, 10)]} ${s[t3.cut.from(s, 11, 19)..t3.cut.at(s, 19)]}" }
+
+/// Why a request failed as people read it, and the wire's reason for it ("" for none).
+pub fn words(e: t3.forge.Failed, missing: str) -> (str, str) {
+    if e.kind == "missing-tool" { return ("No GitHub credential on the server. Set GH_TOKEN, or install the GitHub CLI and run `gh auth login`.", "missing-tool") }
+    if e.kind == "unauthenticated" { return (if e.status == 401 { "GitHub is not authenticated. Run `gh auth login` (or set GH_TOKEN) and retry." } else { e.detail.clone() }, "unauthenticated") }
+    if e.kind == "rate-limited" { return ("GitHub API rate limit exceeded. Requests resume ${if e.retry_at > 0 { "at ${stamp(e.retry_at)} UTC" } else { "when the limit resets" }}.", "rate-limited") }
+    if e.kind == "not-found" { return (if e.hint == "" { missing.clone() } else { "$missing ${e.hint}" }, "not-found") }
+    (e.message(), if e.status == 0 { "unreachable" } else if e.status == 403 { "forbidden" } else if e.status == 422 { "invalid" } else { "" })
+}
+
+pub fn failed(op: str, cwd: str, detail: str, reason: str = "") -> t3.git.Failed {
+    t3.git.Failed { tag: "SourceControlProviderError", provider: "github", op: op.clone(), cwd: cwd.clone(), detail: detail.clone(), reason: reason.clone() }
+}
+fn none(op: str, cwd: str, why: str) -> t3.git.Failed { let e = failed(op, cwd, NO_PULL); e.cause = "{\"name\":\"Error\",\"message\":${t3.q(why)}}"; e }
+fn shown(op: str, cwd: str, detail: str) -> t3.git.Failed { let e = failed(op, cwd, detail); e.command = t3.repositories.SHOWN; e }
+fn refused(op: str, cwd: str, e: t3.forge.Failed, missing: str) -> t3.git.Failed { let (detail, reason) = words(e, missing); let f = failed(op, cwd, detail, reason); f.cause = "{\"name\":\"${error(e)}\",\"message\":${t3.q(e.message())}}"; f }
+/// The original's name for a failure.
+pub fn error(e: t3.forge.Failed) -> str {
+    match e.kind { "missing-tool" => "GitHubCliMissingError", "unauthenticated" => if e.status == 401 { "GitHubApiAuthenticationError" } else { "GitHubNotSignedInError" }, "rate-limited" => "GitHubApiRateLimitError", "not-found" => "GitHubApiNotFoundError", _ => if e.status == 0 { "GitHubApiRequestError" } else { "GitHubApiResponseError" } }
+}
+
+/// For lookups that name no pull request: only the repository can be what GitHub would not show.
+fn unreadable(r: Repo) -> str { "GitHub could not find the repository ${r.owner}/${r.name} on ${r.host}, or the credential cannot see it." }
+fn full(r: Repo) -> str { "${r.owner}/${r.name}" }
+fn at(r: Repo) -> str { "/repos/${t3.media.component(r.owner)}/${t3.media.component(r.name)}" }
+
+// ---- Which repository a checkout's pull requests go to
+
+/// A name with a dash behind `github.com`, or one without dots that says github: how people tell two accounts apart in
+/// ~/.ssh/config. `Some("")` is a bare name that is not GitHub's; `None` a real host.
+fn alias(host: str) -> Option<str> {
+    if !host.contains(".") { return .Some(if host.contains("github") { "github.com" } else { "" }) }
+    if !host.starts_with("github.com-") || host.len == 11 { return .None }
+    for i in 11..host.len { let c = host.byte(i); if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return .None } }
+    .Some("github.com")
+}
+pub fn over_ssh(url: str) -> bool { let u = lower(url.trim().clone()); u.starts_with("ssh://") || (!u.contains("://") && u.contains(":") && !u.starts_with("/") && !u.starts_with(".")) }
+
+/// The host to ask about a remote; "" when it is not GitHub's.
+pub fn api_host(url: str) -> str {
+    let (host, _) = t3.pulls.split_url(url)
+    if over_ssh(url) { if alias(host) is .Some(h) { return h } }
+    if t3.pulls.host(url) is .Some(h) { if h.kind == "github" { return host } }
+    ""
+}
+
+struct Remote { name: str, url: str, host: str, path: str }
+fn remotes(cwd: str) -> Vec<Remote> needs { t3.World } {
+    let out: Vec<Remote> = []
+    for l in t3.git.ask(cwd, ["remote", "-v"]).split("\n") {
+        let end = l.find(" (fetch)") ?? continue
+        let tab = l.find("\t") ?? continue
+        let url = l[t3.cut.from(l, tab + 1, end)..t3.cut.at(l, end)].clone()
+        let k = t3.remotes.key(url)
+        let slash = k.find("/") ?? 0
+        out.push(Remote { name: l[0..t3.cut.at(l, tab)].clone(), url, host: k[0..t3.cut.at(k, slash)].clone(), path: k[t3.cut.at(k, if slash > 0 { slash + 1 } else { 0 })..k.len].clone() })
+    }
+    out
+}
+
+/// gh's order: the remote marked with `gh repo set-default`, then upstream, github, origin, then an only one.
+fn chosen(all: Vec<Remote>, marks: str, host: str) -> Option<Repo> {
+    for r in all {
+        let h = if r.host != "" && over_ssh(r.url) { let a = alias(r.host) ?? ""; if a != "" { a } else { r.host.clone() } } else { r.host.clone() }
+        if h != host || std.text.split(r.path, "/").len() != 2 { return .None }
+    }
+    let mark: Option<(str, str)> = .None
+    for l in marks.split("\n") {
+        let sp = l.find(".gh-resolved ") ?? continue
+        let name = l[t3.cut.from(l, 7, sp)..t3.cut.at(l, sp)].clone()
+        if !all.any({ r => r.name == name }) { continue }
+        if mark is .Some(_) { return .None }
+        mark = .Some((name, l[t3.cut.at(l, sp + 13)..l.len].trim().clone()))
+    }
+    if mark is .Some((name, to)) {
+        if to != "base" { return pair(host, lower(to)) }
+        for r in all { if r.name == name { return pair(host, r.path) } }
+    }
+    let best: Option<Remote> = .None
+    let top: i64 = -1
+    let tied = false
+    for r in all {
+        let s = rank(r.name)
+        if s > top { top = s; best = .Some(r.clone()); tied = false } else if s == top { tied = true }
+    }
+    if tied { return .None }
+    if best is .Some(r) { pair(host, r.path) } else { .None }
+}
+fn rank(name: str) -> i64 { match lower(name) { "upstream" => 3, "github" => 2, "origin" => 1, _ => 0 } }
+fn pair(host: str, path: str) -> Option<Repo> {
+    let i = path.find("/") ?? return .None
+    if i == 0 || i + 1 == path.len || path[t3.cut.at(path, i + 1)..path.len].contains("/") { return .None }
+    .Some(Repo { host: host.clone(), owner: path[0..t3.cut.at(path, i)].clone(), name: path[t3.cut.at(path, i + 1)..path.len].clone() })
+}
+
+/// `owner/name`, `host/owner/name` or a repository's address.
+pub fn selector(text: str, default_host: str) -> Option<Repo> {
+    let s = text.trim().clone()
+    let low = lower(s)
+    let web = low.starts_with("https://") || low.starts_with("http://")
+    let host = default_host.clone()
+    if web {
+        let (_, at, path) = t3.reviews_target.web(s) ?? return .None
+        host = at
+        s = path
+    }
+    while s.ends_with("/") { s = s[0..t3.cut.at(s, t3.cut.less(s.len, 1))].clone() }
+    if lower(s).ends_with(".git") { s = s[0..t3.cut.at(s, t3.cut.less(s.len, 4))].clone() }
+    let parts: Vec<str> = []
+    for p in s.split("/") { if p != "" { parts.push(p.clone()) } }
+    if parts.len() == 2 { return .Some(Repo { host, owner: parts[0].clone(), name: parts[1].clone() }) }
+    if web || parts.len() != 3 { return .None }
+    host = lower(parts[0])
+    // Any name: a GitHub Enterprise Server can have one of its own.
+    if t3.forge.is_host(host) { .Some(Repo { host, owner: parts[1].clone(), name: parts[2].clone() }) } else { .None }
+}
+
+/// Where `cwd`'s pull requests go: `GH_REPO`, else gh's pick among its remotes on `hint`'s host ("" for any).
+pub fn locate(cwd: str, hint: str) -> Option<Repo> needs { t3.World } { host_and_repo(cwd, hint).1 }
+fn host_and_repo(cwd: str, hint: str) -> (str, Option<Repo>) needs { t3.World } {
+    let fallback = lower(if hint != "" { hint.clone() } else { default_host() })
+    let set = t3.git.env("GH_REPO").trim().clone()
+    if set != "" { if selector(set, fallback) is .Some(r) { return (r.host.clone(), .Some(r.clone())) } }
+    let all = remotes(cwd)
+    let host = ""
+    if hint != "" {
+        host = lower(hint)
+        if alias(host) is .Some(h) {
+            let same: Vec<Remote> = []
+            for r in all { if r.host == host { same.push(r.clone()) } }
+            // A hint carries no transport: only SSH remotes make a dotted name an alias.
+            if !host.contains(".") { if h != "" { host = h } } else if same.len() > 0 && same.all({ r => over_ssh(r.url) }) { host = h }
+        }
+    } else {
+        for r in all { if r.name == "origin" { host = api_host(r.url) } }
+        for r in all { if host == "" { host = api_host(r.url) } }
+        if host == "" { host = fallback }
+    }
+    let marks = t3.git.ask(cwd, ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"])
+    if chosen(all, marks, host) is .Some(r) { return (host.clone(), .Some(r)) }
+    let best: Option<Repo> = .None
+    let top: i64 = -1
+    for r in all {
+        let own = api_host(r.url)
+        if own != host && !(own == "" && r.host == host) { continue }
+        if rank(r.name) > top { if pair(host, r.path) is .Some(x) { best = .Some(x); top = rank(r.name) } }
+    }
+    (host, best)
+}
+fn default_host() -> str needs { t3.World } { let h = t3.git.env("GH_HOST").trim().clone(); if h == "" { "github.com" } else { lower(h) } }
+
+fn located(op: str, cwd: str, hint: str) -> Repo needs { t3.World } fails { t3.git.Failed } {
+    let (host, r) = host_and_repo(cwd, hint)
+    r ?? fail failed(op, cwd, "No GitHub repository on $host was found among this checkout's git remotes.")
+}
+
+/// A host whose name says nothing is GitHub's when there is a sign-in for it.
+pub fn claims(a: t3.source.At) -> Option<t3.pulls.Host> needs { t3.World } fails { t3.git.Failed } {
+    let host = a.host()
+    if !t3.forge.is_host(host) || !host.contains(".") { return .None }
+    let h = try t3.forge.credential_for(host, "")
+    match h {
+        .Ok(_) => .Some(t3.pulls.Host { kind: "github", name: if host == "github.com" { "GitHub" } else { "GitHub Self-Hosted" }, url: if a.base != "" { a.base.clone() } else { "https://$host" } })
+        .Err(e) => if e.kind == "missing-tool" || e.kind == "unauthenticated" { .None } else { fail failed("refineUnknownRemote", a.cwd, e.detail) }
+    }
+}
+
+/// Whether `create` opens pull requests in `repository`: `GH_REPO` or `gh repo set-default` may name another.
+pub fn creates_in(a: t3.source.At, repository: str) -> bool needs { t3.World } {
+    let r = locate(a.cwd, a.host()) ?? return true
+    let set = t3.git.env("GH_REPO").trim() != ""
+    if set && (repository == "" || r.host != a.host()) { return false }
+    if repository == "" || lower(full(r)) == lower(repository) { return true }
+    // A renamed repository answers to both names.
+    let other = selector(repository, r.host) ?? return false
+    let one = repository_id(r) ?? return false
+    if repository_id(other) is .Some(b) { one == b } else { false }
+}
+priv fn repository_id(r: Repo) -> Option<i64> needs { t3.World } {
+    let a: Option<t3.web.Answer> = try t3.forge.rest(t3.forge.Ask { host: r.host.clone(), repository: full(r), path: at(r), interactive: true })
+    let v = t3.js_bytes((a?).body.view_of())
+    if v.has("id") { .Some(v.int("id")) } else { .None }
+}
+
+/// `{"GH_TOKEN":...}` or null: only when Settings choose the login for that repository, never a saved token or T3 Code's own sign-in,
+/// and nothing for an agent that is given a token of its own.
+pub fn agent_environment(a: t3.source.At, taken: Vec<str>) -> t3.V needs { t3.World } {
+    let none = t3.js_null()
+    if taken.any({ n => n == "GH_TOKEN" || n == "GITHUB_TOKEN" }) { return none }
+    let r = locate(a.cwd, "") ?? return none
+    // gh sends GH_TOKEN to any host of these a command names; an enterprise server keeps gh's own login.
+    if !t3.forge.is_dot_com(r.host) { return none }
+    let logins = t3.forge.accounts(t3.V { raw: t3.settings.now() }.get("sourceControlHosts.github.hosts").get_key(r.host), full(r))
+    if logins.len() == 0 { return none }
+    let h = t3.forge.personal(r.host, full(r)) catch { _ => return none }
+    if h.source != "gh" || !logins.any({ l => l == h.account }) { return none }
+    let v = t3.js("{}")
+    v.sets("GH_TOKEN", h.token)
+    v
+}
+
+// ---- Pull requests
+
+/// One GraphQL pull request; `None` for one that cannot be shown, which spoils no list.
+fn pull(v: t3.V) -> Option<t3.pulls.Pull> {
+    let p = t3.pulls.Pull { number: v.int("number"), title: v.str("title").trim().clone(), url: v.str("url").trim().clone(), base: v.str("baseRefName").trim().clone(), head: v.str("headRefName").trim().clone(), sha: v.str("headRefOid").trim().clone(), state: lower(v.str("state")), draft: v.bool("isDraft"), updated: v.str("updatedAt"), cross: v.bool("isCrossRepository") }
+    if p.number < 1 || p.title == "" || p.url == "" || p.base == "" || p.head == "" || t3.core.parse_iso(p.updated) == 0 { return .None }
+    if v.has("mergedAt") { p.state = "merged" }
+    p.repo = v.str("headRepository.nameWithOwner").trim().clone()
+    p.owner = v.str("headRepositoryOwner.login").trim().clone()
+    if p.owner == "" && p.repo.contains("/") { p.owner = p.repo[0..t3.cut.at(p.repo, p.repo.find("/") ?? 0)].clone() }
+    if p.repo == "" && p.owner != "" && v.str("headRepository.name") != "" { p.repo = "${p.owner}/${v.str("headRepository.name")}" }
+    .Some(p)
+}
+
+/// The same from REST, which alone can filter by the head's owner.
+fn from_rest(v: t3.V) -> Option<t3.pulls.Pull> {
+    let head = v.str("head.repo.full_name")
+    let p = t3.pulls.Pull { number: v.int("number"), title: v.str("title").trim().clone(), url: v.str("html_url"), base: v.str("base.ref"), head: v.str("head.ref"), sha: v.str("head.sha"), state: if v.has("merged_at") { "merged" } else { v.str("state") }, draft: v.bool("draft"), updated: v.str("updated_at"), cross: head != v.str("base.repo.full_name"), repo: head, owner: v.str("head.repo.owner.login") }
+    if p.number < 1 || p.title == "" || p.url == "" || p.base == "" || p.head == "" || t3.core.parse_iso(p.updated) == 0 { .None } else { .Some(p) }
+}
+
+/// Pull requests whose head is `select`, `branch` or `owner:branch`, the newest first. `state` is one of `open`, `closed`,
+/// `merged` and `all`; `inside` names another repository than the checkout's.
+// Those asked at about the same moment share one request; `interactive` ones wait less for each other.
+pub fn list(cwd: str, hint: str, select: str, state: str, limit: i64, inside: str = "", interactive: bool = true) -> Vec<t3.pulls.Pull> needs { t3.World } fails { t3.git.Failed } {
+    let op = "listChangeRequests"
+    let r = located(op, cwd, hint)?
+    if inside != "" { r = selector(inside, r.host) ?? fail failed(op, cwd, "$inside is not a GitHub repository.") }
+    let max: i64 = if limit < 1 { 1 } else if limit > 100 { 100 } else { limit }
+    let out: Vec<t3.pulls.Pull> = []
+    let colon = select.find(":") ?? 0
+    if colon > 0 && !select[0..t3.cut.at(select, colon)].contains("/") {
+        let q = "head=${t3.media.component(select.trim())}&state=${if state == "all" || state == "open" { state.clone() } else { "closed" }}&sort=created&direction=desc&per_page=100"
+        let a = t3.forge.rest(t3.forge.Ask { host: r.host.clone(), repository: full(r), path: "${at(r)}/pulls?$q", interactive }) catch { e => fail refused(op, cwd, e, unreadable(r)) }
+        let all = t3.js_bytes(a.body.view_of())
+        for i in 0..all.len() { if from_rest(all.item(i)) is .Some(p) { if (state == "all" || p.state == state) && out.len().to_i64() < max { out.push(p) } } }
+        return out
+    }
+    let states = match state { "open" => "[\"OPEN\"]", "closed" => "[\"CLOSED\"]", "merged" => "[\"MERGED\"]", _ => "[\"OPEN\",\"CLOSED\",\"MERGED\"]" }
+    let vars = "\"owner\":${t3.q(r.owner)},\"name\":${t3.q(r.name)},\"head\":${t3.q(select.trim())},\"states\":$states,\"first\":$max"
+    let via = t3.forge.Via { host: r.host.clone(), repository: full(r), interactive }
+    let d = t3.github.joined(via, "PullRequestsByHead", t3.js("{$vars}"), if interactive { 50 } else { 500 }, if interactive { 50 } else { 25 }, 16_000_000) catch { e => fail refused(op, cwd, e, unreadable(r)) }
+    if d.get("repository").is_null() { fail failed(op, cwd, unreadable(r), "not-found") }
+    let all = d.get("repository.pullRequests.nodes")
+    for i in 0..all.len() { if pull(all.item(i)) is .Some(p) { out.push(p) } }
+    out
+}
+
+/// A pull request's repository and number in an address of its page.
+pub fn page(text: str) -> Option<(Repo, i64)> {
+    let low = lower(text)
+    if !low.starts_with("https://") && !low.starts_with("http://") { return .None }
+    let rest = text[t3.cut.at(text, (text.find("://") ?? 0) + 3)..text.len].clone()
+    for i in 0..rest.len { if rest.byte(i) == '?' || rest.byte(i) == '#' { rest = rest[0..t3.cut.at(rest, i)].clone(); break } }
+    let s = std.text.split(rest, "/")
+    if s.len() < 5 || s[3] != "pull" || s[1] == "" || s[2] == "" { return .None }
+    let n = std.text.parse_i64(s[4]) ?? return .None
+    if n < 1 { return .None }
+    .Some((Repo { host: lower(s[0]), owner: s[1].clone(), name: s[2].clone() }, n))
+}
+
+/// One pull request by number, address or branch.
+pub fn view(cwd: str, hint: str, reference: str, op: str = "getChangeRequest") -> t3.pulls.Pull needs { t3.World } fails { t3.git.Failed } {
+    let text = reference.trim().clone()
+    let digits = if text.starts_with("#") { text[t3.cut.at(text, 1)..text.len].clone() } else { text.clone() }
+    let n: i64 = std.text.parse_i64(digits) ?? 0
+    let r = Repo { host: "", owner: "", name: "" }
+    if n > 0 { r = located(op, cwd, hint)? } else if page(text) is .Some((at, k)) { r = at; n = k } else {
+        // Like `gh pr view BRANCH`: an open one, then the newest of any state.
+        for state in ["open", "all"] {
+            let found = list(cwd, hint, text, state, 1) catch { e => { e.op = op.clone(); fail e } }
+            if found.len() > 0 { return found[0].clone() }
+        }
+        fail none(op, cwd, "No pull request has this head branch.")
+    }
+    let said = t3.forge.strict(t3.forge.Via { host: r.host.clone(), repository: full(r), interactive: true }, t3.issues_queries.PULL_REQUEST_BY_NUMBER, "{\"owner\":${t3.q(r.owner)},\"name\":${t3.q(r.name)},\"number\":$n}", 8388608) catch { e => fail refused(op, cwd, e, NO_PULL) }
+    let v = said.data.get("repository.pullRequest")
+    if v.is_null() { fail none(op, cwd, "The pull request does not exist.") }
+    pull(v) ?? fail failed(op, cwd, "GitHub returned an invalid pull request.")
+}
+
+pub fn create(cwd: str, hint: str, base: str, head: str, title: str, text: str, draft: bool) needs { t3.World } fails { t3.git.Failed } {
+    let op = "createChangeRequest"
+    let r = located(op, cwd, hint)?
+    // Maintainers may edit, as with gh; the API's own default is not documented.
+    let body = "{\"base\":${t3.q(base)},\"head\":${t3.q(head)},\"title\":${t3.q(title)},\"body\":${t3.q(text)},\"maintainer_can_modify\":true${if draft { ",\"draft\":true" } else { "" }}}"
+    let _ = t3.forge.rest(t3.forge.Ask { host: r.host.clone(), repository: full(r), method: .Post, path: "${at(r)}/pulls", body, interactive: true }) catch { e => fail refused(op, cwd, e, unreadable(r)) }
+}
+
+/// Checks a pull request's branch out here, without losing commits made on it.
+pub fn checkout(cwd: str, hint: str, reference: str) needs { t3.World } fails { t3.git.Failed } {
+    let op = "checkoutChangeRequest"
+    let p = view(cwd, hint, reference, op)?
+    let r = if page(reference.trim()) is .Some((at, _)) { at } else { located(op, cwd, hint)? }
+    let cross = p.cross || (p.repo != "" && lower(p.repo) != lower(full(r)))
+    let local = p.head.clone()
+    if cross {
+        // A fork's `main` must not reset this repository's own.
+        let main = repository(op, cwd, r)?.str("default_branch")
+        if p.owner != "" && main != "" && p.head == main { local = "${p.owner}/${p.head}" }
+    }
+    let bad = failed(op, cwd, "The pull request could not be checked out with git.")
+    let had = t3.refs.has(cwd, "refs/heads/$local")
+    let own = remote_of(cwd, r)
+    if own == "" { own = t3.refs.primary(t3.refs.remotes(cwd)) }
+    let from = if !cross { own.clone() } else { fork(cwd, r, p) }
+    let far = ""
+    let target = ""
+    if from != "" && t3.git.holds(cwd, ["fetch", "--quiet", "--no-tags", "--", from.clone(), "+refs/heads/${p.head}:refs/remotes/$from/${p.head}"]) {
+        far = "refs/remotes/$from/${p.head}"
+        target = far.clone()
+    } else {
+        if !t3.git.holds(cwd, ["fetch", "--quiet", "--no-tags", "--", own.clone(), "refs/pull/${p.number}/head"]) { fail bad }
+        target = t3.git.ask(cwd, ["rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"])
+        if target == "" { fail bad }
+    }
+    if !had && !t3.git.holds(cwd, ["branch", "--no-track", "--", local.clone(), target.clone()]) { fail bad }
+    let _ = t3.checkout.switch_ref(cwd, local) catch { _ => fail bad }
+    if had && !t3.git.holds(cwd, ["merge", "--ff-only", "--quiet", target]) { fail bad }
+    // Only once it is in step, so a failed checkout keeps the branch's old upstream.
+    if far != "" { let _ = t3.checkout.track("GitVcsDriver.setBranchUpstream", cwd, local, far) catch { _ => fail bad } }
+}
+fn remote_of(cwd: str, r: Repo) -> str needs { t3.World } {
+    for x in remotes(cwd) { let h = api_host(x.url); if (if h != "" { h == r.host } else { x.host == r.host }) && x.path == lower(full(r)) { return x.name.clone() } }
+    ""
+}
+/// The remote of a fork's repository, added when it is new; "" when it cannot be.
+fn fork(cwd: str, base: Repo, p: t3.pulls.Pull) -> str needs { t3.World } {
+    let r = pair(base.host, p.repo) ?? return ""
+    let known = remote_of(cwd, r)
+    if known != "" { return known }
+    let v = repository("", cwd, r) catch { _ => return "" }
+    let own = t3.git.ask(cwd, ["config", "--get-all", "remote.origin.url"])
+    let first = own[0..t3.cut.at(own, own.find("\n") ?? own.len)].trim().clone()
+    t3.pull_threads.ensure_remote(cwd, if p.owner != "" { p.owner.clone() } else { "fork" }, v.str(if first != "" && over_ssh(first) { "ssh_url" } else { "html_url" })) catch { _ => "" }
+}
+
+// ---- Repositories
+
+fn repository(op: str, cwd: str, r: Repo) -> t3.V needs { t3.World } fails { t3.git.Failed } {
+    let a = t3.forge.rest(t3.forge.Ask { host: r.host.clone(), repository: full(r), path: at(r), interactive: true }) catch { e => fail refused(op, cwd, e, "Repository not found. Check the owner and name and try again.") }
+    let v = t3.js_bytes(a.body.view_of())
+    if v.str("full_name") == "" || v.str("html_url") == "" || v.str("ssh_url") == "" { fail failed(op, cwd, "GitHub returned an invalid repository.") }
+    v
+}
+
+/// "" when the repository names none.
+pub fn default_branch(cwd: str, hint: str) -> str needs { t3.World } fails { t3.git.Failed } {
+    let op = "getDefaultBranch"
+    repository(op, cwd, located(op, cwd, hint)?)?.str("default_branch").trim().clone()
+}
+
+fn urls(v: t3.V) -> t3.repositories.Urls { t3.repositories.Urls { name: v.str("full_name"), url: v.str("html_url"), ssh: v.str("ssh_url") } }
+fn viewer(host: str) -> str needs { t3.World } fails { t3.forge.Failed } {
+    t3.js_bytes(t3.forge.rest(t3.forge.Ask { host: host.clone(), path: "/user", interactive: true })?.body.view_of()).str("login")
+}
+
+/// The addresses of `owner/name`, `name` alone being the signed-in account's.
+pub fn clone_urls(cwd: str, wanted: str) -> t3.repositories.Urls needs { t3.World } fails { t3.git.Failed } {
+    let op = "getRepositoryCloneUrls"
+    let host = host_and_repo(cwd, "").0
+    let bare = wanted.trim().clone()
+    if lower(bare).ends_with(".git") { bare = bare[0..t3.cut.at(bare, t3.cut.less(bare.len, 4))].clone() }
+    let found = selector(wanted, host)
+    if found is .None && bare != "" && !bare.contains("/") && !bare.contains(" ") {
+        let own = viewer(host) catch { e => fail refused(op, cwd, e, NO_PULL) }
+        found = .Some(Repo { host, owner: own, name: bare })
+    }
+    let r = found ?? fail shown(op, cwd, "Repositories are named owner/name.")
+    let v = repository(op, cwd, r) catch { e => { if e.reason == "not-found" { fail shown(op, cwd, "Repository ${full(r)} was not found. Check the owner and name and try again.") }; fail e } }
+    urls(v)
+}
+
+pub fn create_repository(cwd: str, wanted: str, hidden: bool) -> t3.repositories.Urls needs { t3.World } fails { t3.git.Failed } {
+    let op = "createRepository"
+    let r = selector(wanted, default_host()) ?? Repo { host: default_host(), owner: "", name: wanted.trim().clone() }
+    let path = "/user/repos"
+    if r.owner != "" {
+        let own = viewer(r.host) catch { e => fail refused(op, cwd, e, NO_PULL) }
+        if lower(own) != lower(r.owner) { path = "/orgs/${t3.media.component(r.owner)}/repos" }
+    }
+    let a = t3.forge.rest(t3.forge.Ask { host: r.host.clone(), repository: r.owner.clone(), method: .Post, path, body: "{\"name\":${t3.q(r.name)},\"private\":$hidden}", interactive: true }) catch { e => fail refused(op, cwd, e, "No organization named ${if r.owner != "" { r.owner.clone() } else { "that" }} that this account can create repositories in.") }
+    let v = t3.js_bytes(a.body.view_of())
+    if v.str("full_name") == "" || v.str("html_url") == "" || v.str("ssh_url") == "" { fail failed(op, cwd, "GitHub returned an invalid repository.") }
+    urls(v)
+}
+
+/// Whether the account has starred `owner/name`; with `add`, whether it now has. `false` on any failure.
+pub fn star(host: str, name: str, add: bool) -> bool needs { t3.World } {
+    let s = std.text.split(name, "/")
+    // "." and ".." would lead the address out of user/starred.
+    if s.len() != 2 || s.any({ p => p == "" || p == "." || p == ".." }) { return false }
+    let r = t3.forge.rest(t3.forge.Ask { host: host.clone(), method: if add { .Put } else { .Get }, path: "/user/starred/${t3.media.component(s[0])}/${t3.media.component(s[1])}" }) catch { _ => return false }
+    r.status == 204
+}
+
+test "repositories, aliases and pull request addresses" {
+    assert(api_host("git@github.com-work:a/b.git") == "github.com")
+    assert(api_host("git@my-github:a/b.git") == "github.com")
+    // Only SSH has aliases; a dotted name over HTTPS is a host of its own.
+    assert(api_host("https://github.com-work/a/b") == "github.com-work")
+    assert(api_host("git@gitlab.com:a/b.git") == "")
+    let s = selector("https://GitHub.com/A/b.git?x=1", "x") ?? Repo { host: "", owner: "", name: "" }
+    assert(s.host == "github.com" && s.owner == "A" && s.name == "b")
+    assert((selector("a/b/c", "x") ?? s).host == "a")
+    assert(selector("a b/c/d", "x") is .None)
+    // Neither may name a host: requests, with a token, would go there.
+    assert(selector("../../user", "x") is .None && selector("-x/a/b", "x") is .None && selector("https://github.com/a/../user", "x") is .None)
+    assert((selector("https://github.com@evil.invalid/a/b", "x") ?? s).host == "evil.invalid")
+    let two: Vec<Remote> = [Remote { name: "origin", url: "git@github.com:me/x.git", host: "github.com", path: "me/x" }, Remote { name: "upstream", url: "git@github.com:up/x.git", host: "github.com", path: "up/x" }]
+    assert((chosen(two, "", "github.com") ?? s).owner == "up")
+    assert((chosen(two, "remote.origin.gh-resolved base", "github.com") ?? s).owner == "me")
+    assert((chosen(two, "remote.origin.gh-resolved Else/Y", "github.com") ?? s).name == "y")
+    let p = page("https://github.com/a/b/pull/12/files#x") ?? (s, 0)
+    assert(p.1 == 12 && p.0.name == "b")
+}

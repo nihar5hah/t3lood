@@ -1,0 +1,281 @@
+/// What Antigravity's own record of a session says about a turn: it reports a failure of its service as a proper end.
+namespace t3.acp
+
+priv const NETWORK: str = "There was a network issue connecting to the server, please try again\\.|\\b(?:stream reading error|request failed: (?:Post|Get) \"https?://[^\"\\n]{1,512}\"): [^\\n]{0,256}(?:unexpected EOF|(?<![A-Za-z0-9_])EOF|connection reset by peer|broken pipe|network is unreachable|no such host|TLS handshake timeout|i/o timeout|context deadline exceeded|connection refused|use of closed network connection)(?![A-Za-z_])"
+priv const SILENCE: i64 = 900_000
+priv const SPAN: str = "((?:\\d+(?:\\.\\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)"
+
+/// How a turn ended that its answer called complete; `why` is "" when it did.
+priv struct Outcome { why: str = "", broken: bool = false, again: bool = false }
+
+/// The record of a session, unless a link leads to it. "" when there is none, "?" when it cannot be trusted.
+priv fn google_log(s: Session, native: str) -> str needs { t3.World } {
+    if !matches("^[\\w-]+$$", native) { return "?" }
+    let root = (try real_path(s.g.profile)).ok() ?? return "?"
+    let at = root
+    for part in ["antigravity-acp", "conversations"] {
+        at = "$at/$part"
+        let st = (try std.sys.Fs.lstat(at)).ok() ?? return "?"
+        if st.kind != .Dir { return "?" }
+    }
+    let file = "$at/$native.db"
+    let st = (try std.sys.Fs.lstat(file)).ok() ?? return ""
+    if st.kind == .File { file } else { "?" }
+}
+
+/// The last step of the record: -1 for an empty one, `None` when it cannot be read.
+priv fn google_step(s: Session, native: str) -> Option<i64> needs { t3.World } {
+    let file = google_log(s, native)
+    if file == "?" { return .None }
+    if file.len == 0 { return .Some(-1) }
+    let r: Result<i64, t3.sqlite.SqlError> = try {
+        let db = t3.sqlite.Db.open(file, true)?
+        defer db.close()
+        if !has_steps(db)? { return .Some(-1) }
+        let st = db.prepare("SELECT coalesce(max(idx), -1) FROM steps")?
+        defer st.finish()
+        if st.step()? { st.i64(0) } else { -1 }
+    }
+    r.ok()
+}
+
+priv fn has_steps(db: t3.sqlite.Db) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let st = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'steps'")?
+    defer st.finish()
+    st.step()?
+}
+
+/// What the prompt that ended for `reason` really came to.
+priv fn google_outcome(s: Session, reason: str) -> Outcome needs { t3.World } {
+    let text = ""
+    let failed = false
+    let reached = false
+    if s.t.log_from >= -1 {
+        let file = google_log(s, s.t.session)
+        if file.len > 1 {
+            let _ = try {
+                let db = t3.sqlite.Db.open(file, true)?
+                defer db.close()
+                if has_steps(db)? {
+                    let st = db.prepare("SELECT step_type, substr(step_payload, 1, 16384), EXISTS (SELECT 1 FROM steps WHERE idx > ? AND step_type = 15) FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1")?
+                    defer st.finish()
+                    st.bind_all([.Int(s.t.log_turn), .Int(s.t.log_from)])?
+                    if st.step()? {
+                        failed = st.i64(0) == 17
+                        if failed { text = st.text(1) }
+                        reached = st.i64(2) == 1
+                    }
+                }
+            }
+        }
+    }
+    if !failed && reason != "refusal" { return Outcome {} }
+    google_failure(text, reason == "refusal", reached, t3.core.now_ms())
+}
+
+/// The failure an error step tells of; `reached` when the model had answered in this turn.
+priv fn google_failure(text: str, refused: bool, reached: bool, now: i64) -> Outcome {
+    // The harness words an error of the service in one of two ways.
+    let long = rx("(?s)Error (\\d{3}), Message: ((?:(?!, Status: |Error \\d{3}, Message: ).)+), Status: ([A-Z_]+|\\d{3}[^,\\n]*)", text)
+    let http = group(long, 1)
+    let message = group(long, 2)
+    let status = group(long, 3)
+    if long.len() == 0 {
+        let short = rx("(?<![A-Z_])([A-Z_]+) \\(code (\\d{3})\\): ([^\\x00-\\x1f\\x7f]+)", text)
+        http = group(short, 2)
+        message = group(short, 3)
+        status = group(short, 1)
+    }
+    if refused || matches("\\breason\"?\\s*:\\s*\"?QUOTA_EXHAUSTED\\b", text) {
+        return Outcome { why: t3.wire.failure("You have reached your Antigravity quota for this period.", .Some(if status.len > 0 { status } else { "QUOTA_EXHAUSTED" }), "usage_limit", "true", reset_at(text, now)) }
+    }
+    if matches("\\bmessages\\.\\d+\\.content\\.\\d+(?:\\.thinking\\.signature: Field required|: Invalid `signature` in `thinking` block)", text) {
+        return Outcome { why: t3.wire.failure("Antigravity's saved conversation can no longer be sent to the model. The next message starts a fresh Antigravity session with this thread's context.", .Some("INVALID_THINKING_SIGNATURE"), "provider_error", "true", ""), broken: true }
+    }
+    if matches("\\bmediaresolve: request inline media budget exceeded\\b", text) {
+        return Outcome { why: t3.wire.failure("Antigravity's saved conversation holds more images, audio or video than it can send to the model. The next message starts a fresh Antigravity session with this thread's context.", .Some("INLINE_MEDIA_BUDGET_EXCEEDED"), "provider_error", "true", ""), broken: true }
+    }
+    if verify_link(text) is .Some(link) {
+        let fits = link.len <= 4_096 && matches("^https://accounts\\.google\\.com/(?:v3/)?signin/continue\\?[^\\s\\x00-\\x1f\\x7f\\\\#]+$$", link)
+        return Outcome { why: t3.wire.with(t3.wire.failure("Verify your Google account, then retry this turn.", .Some("VALIDATION_REQUIRED"), "permission_error", "false", ""), [("verificationUrl", if fits { t3.wire.q(link) } else { "" })]) }
+    }
+    if http.len == 0 {
+        let idle = matches("\\brequest failed: stream idle timeout\\b", text)
+        if idle || matches(NETWORK, text) {
+            return Outcome { why: t3.wire.failure(if idle { "Antigravity timed out waiting for a response from the server. Retry this turn." } else { "There was a network issue connecting to Antigravity. Retry this turn." }, .Some(if idle { "STREAM_IDLE_TIMEOUT" } else { "NETWORK_ERROR" }), "transport_error", "true", ""), again: reached }
+        }
+        return Outcome { why: t3.wire.failure("Antigravity stopped this turn because of an error.", .None, "provider_error", "", "") }
+    }
+    let limited = http == "429" || status == "RESOURCE_EXHAUSTED"
+    // Before the model answered this is an unknown model; after, a passing fault.
+    let passing = http == "404" && reached
+    Outcome { why: t3.wire.failure(message.trim(), .Some(status), if limited { "usage_limit" } else { "provider_error" }, if limited || passing || http[0..t3.cut.at(http, 1)] == "5" { "true" } else { "false" }, reset_at(text, now)), again: passing }
+}
+
+/// When a used-up quota is there again; "" when the error does not say.
+priv fn reset_at(text: str, now: i64) -> str {
+    let at = group(rx("\\bquotaResetTimeStamp\"?\\s*:\\s*\"?([^\\s\\]\",}]+)", text), 1)
+    if at.len > 0 && t3.core.parse_iso(at) != 0 { return at }
+    let span = group(rx("\\bquotaResetDelay\"?\\s*:\\s*\"?$SPAN(?=[\\s\\]\",}])", text), 1)
+    if span.len == 0 { span = group(rx("\\bretryDelay\"?\\s*:\\s*\"?$SPAN(?=[\\s\\]\",}])", text), 1) }
+    if span.len == 0 { span = group(rx("\\bResets in $SPAN(?!\\w|\\.\\d)", text), 1) }
+    let ms = 0.0
+    while span.len > 0 {
+        let g = rx("^(\\d+(?:\\.\\d+)?)(ns|us|µs|μs|ms|h|m|s)", span)
+        if g.len() == 0 { break }
+        ms += ((try std.num.parse_f64(group(g, 1))).ok() ?? 0.0) * match group(g, 2) { "h" => 3_600_000.0, "m" => 60_000.0, "s" => 1_000.0, "ms" => 1.0, "ns" => 0.000001, _ => 0.001 }
+        span = span[t3.cut.at(span, group(g, 0).len)..span.len].clone()
+    }
+    if ms > 0.0 { t3.core.iso(now + t3.cut.safe(ms.to_i64())) } else { "" }
+}
+
+/// The page where Google wants the account verified: "" when the error names none, `None` when it is another error.
+priv fn verify_link(text: str) -> Option<str> {
+    let left = text.clone()
+    loop {
+        let start = group(rx("(?s)^(.*?)\\{\\s*\"error\"\\s*:", left), 1).len
+        if !matches("(?s)^.{0}\\{\\s*\"error\"\\s*:", left[t3.cut.at(left, start)..left.len]) { return .None }
+        let rest = left[t3.cut.at(left, start)..left.len].clone()
+        let (depth, quoted, escaped, end) = (0i64, false, false, 0u64)
+        for i in 0..rest.len {
+            let c = rest.byte(i)
+            if quoted { if escaped { escaped = false } else if c == 92 { escaped = true } else if c == 34 { quoted = false }; continue }
+            if c == 34 { quoted = true } else if c == 123 { depth += 1 } else if c == 125 { depth -= 1; if depth == 0 { end = i + 1; break } }
+        }
+        if end > 0 {
+            let e = peek_raw(rest[0..t3.cut.at(rest, end)].clone(), "error")
+            if peek_raw(e, "code") == "403" && peek(e, "status") == "PERMISSION_DENIED" {
+                for d in list_of(e, "details") {
+                    if peek(d, "@type") == "type.googleapis.com/google.rpc.ErrorInfo" && peek(d, "domain") == "cloudcode-pa.googleapis.com" && peek(d, "reason") == "VALIDATION_REQUIRED" { return .Some(peek(peek_raw(d, "metadata"), "validation_url")) }
+                }
+            }
+        }
+        left = rest[t3.cut.at(rest, 1)..rest.len].clone()
+    }
+}
+
+// ---- a prompt that never answers
+
+/// Whether the record says the reply is finished: its last step is the model's, done, and starts no tool.
+priv fn google_finished(s: Session) -> bool needs { t3.World } {
+    if s.t.log_from < -1 { return false }
+    let file = google_log(s, s.t.session)
+    if file.len < 2 { return false }
+    let r: Result<bool, t3.sqlite.SqlError> = try {
+        let db = t3.sqlite.Db.open(file, true)?
+        defer db.close()
+        if !has_steps(db)? { return false }
+        let kept = t3.store.int(db, "SELECT count(*) FROM pragma_table_info('steps') WHERE name = 'step_format'", [])? > 0
+        let st = db.prepare("SELECT idx, step_type, status, ${if kept { "step_format" } else { "0" }}, step_payload FROM steps WHERE idx > ? AND length(step_payload) <= 1048576 ORDER BY idx DESC LIMIT 1")?
+        defer st.finish()
+        st.bind_all([.Int(s.t.log_from)])?
+        if !st.step()? || st.i64(1) != 15 || st.i64(2) != 3 { return false }
+        // A message put into the turn is only answered once it was read.
+        if s.t.prompts.len() > 1 && t3.store.int(db, "SELECT count(*) FROM steps WHERE idx > ? AND idx < ? AND step_type = 14", [.Int(s.t.log_from), .Int(st.i64(0))])? == 0 { return false }
+        if !kept { return true }
+        let b = std.bytes.Bytes.new()
+        st.push_into(4, mut b)
+        st.i64(3) == 0 && plans_no_tool(b.view_of())
+    }
+    r.ok() ?? false
+}
+
+/// Whether a step of the model holds an answer (field 20) without a call of a tool (field 7 in it).
+priv fn plans_no_tool(b: [u8]) -> bool {
+    for (n, from, to) in proto_fields(b) ?? [] {
+        if n != 20 { continue }
+        let inner = proto_fields(b[from..to]) ?? return false
+        for (m, _, _) in inner { if m == 7 { return false } }
+        return true
+    }
+    false
+}
+
+/// The fields of a protobuf message that have a length: number, start and end of each. `None` when it is damaged.
+priv fn proto_fields(b: [u8]) -> Option<Vec<(u64, u64, u64)>> {
+    let out: Vec<(u64, u64, u64)> = []
+    let at: u64 = 0
+    while at < b.len {
+        let (key, next) = varint(b, at)?
+        at = next
+        match key % 8 {
+            0 => { let (_, after) = varint(b, at)?; at = after }
+            1 => at += 8
+            5 => at += 4
+            2 => {
+                let (n, after) = varint(b, at)?
+                if n > b.len - after { return .None }
+                out.push((key / 8, after, after + n))
+                at = after + n
+            }
+            _ => return .None
+        }
+    }
+    if at > b.len { .None } else { .Some(out) }
+}
+
+priv fn varint(b: [u8], from: u64) -> Option<(u64, u64)> {
+    let v: u64 = 0
+    for i in 0u64..9u64 {
+        if from + i >= b.len { return .None }
+        let x = b[from + i]
+        v = v | ((x & 127).to_u64() << (7 * i))
+        if x < 128 { return .Some((v, from + i + 1)) }
+    }
+    .None
+}
+
+/// Whether something still holds a silent prompt open: a question, or a tool or subagent at work.
+/// With `silent` a running command does not count.
+priv fn google_busy(s: Session, silent: bool = false) -> bool {
+    if s.asks.len() > 0 { return true }
+    for t in s.t.tools { if !(silent && runs_on(t)) && has(["pending", "running", "waiting"], shown_status(t.status)) { return true } }
+    for n in 0..s.subs.len() { if s.subs[n].turn == s.t.id && !sub_over(sub_status(s, n)) { return true } }
+    false
+}
+
+/// A reply ended but its prompt did not: looks at the record after 10 seconds without a word.
+priv fn google_watch(mut s: Session) needs { std.sys.Clock } {
+    if !s.on || s.t.settled || s.t.interrupted || s.t.b.open || s.t.b.waiting.len() > 0 || google_busy(s, s.takes) { return }
+    let id = s.t.id.clone()
+    after_ms(mut s, 10_000, "unanswered", id, s.t.moves)
+}
+
+/// The agent said nothing since `google_watch`. A turn its record calls finished ends, and so does the agent, unless a command still runs in it.
+priv fn google_unanswered(mut s: Session, seen: u64) needs { t3.World } {
+    if s.t.settled || s.t.interrupted || s.t.moves != seen { return }
+    crew_check(mut s, true)
+    if google_busy(s, s.takes) || !google_finished(s) || google_wakes(s, s.t.session) { return }
+    let left = false
+    for t in s.t.tools { if runs_on(t) { left = true; if get(s.t.loose, t.id) is .None { s.t.loose.push((t.id.clone(), "awaited")) } } }
+    if s.takes && (left || loose_runs(s, true)) { finalize(mut s, "completed", ""); return }
+    google_retire(mut s, "completed", "")
+}
+
+/// A prompt open for 15 minutes without a word, a question or work of its own is given up.
+priv fn google_silent(mut s: Session) needs { t3.World } {
+    if s.t.settled || s.t.interrupted { return }
+    let now = t3.core.now_ms()
+    let work: Option<(bool, Vec<str>)> = .None
+    if s.t.moved + SILENCE <= now {
+        work = crew_moves(s.g.profile, s.t.session, s.since)
+        let (holds, marks) = work.clone() ?? (false, [])
+        for m in marks { if !has(s.t.marks, m) { holds = true } }
+        s.t.marks = marks
+        if holds || google_busy(s) { s.t.moved = now }
+    }
+    if s.t.moved + SILENCE > now { let id = s.t.id.clone(); s.timers.push(Timer { at: s.t.moved + SILENCE, kind: "silent", key: id, n: 0 }); return }
+    end_tools(mut s, "failed", false)
+    let o = google_outcome(s, "end_turn")
+    if o.why.len == 0 && work is .None && google_finished(s) { google_retire(mut s, "completed", ""); return }
+    s.t.broken = o.broken
+    google_retire(mut s, "failed", if o.why.len > 0 { o.why } else { t3.wire.failure("Antigravity sent nothing for ${SILENCE / 60_000} minutes, so T3 Code stopped the turn and restarted the agent. Send a message to continue.", .None, "provider_error", "", "") })
+}
+
+priv fn google_retire(mut s: Session, status: str, why: str) needs { t3.World } {
+    s.restart = true
+    s.quiet = true
+    cancel_asks(mut s)
+    finalize(mut s, status, why)
+    stop_process(mut s)
+}

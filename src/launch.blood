@@ -1,0 +1,614 @@
+/// `orchestration.launchThread`: a thread and its first message, and the workspace they start in.
+namespace t3.launch
+
+/// Why a launch failed. `name` is the original's error class.
+pub struct Failed {
+    name: str,
+    message: str,
+    cause: str = "",
+    taken: bool = false,
+}
+
+priv fn failed(command: str, during: str, cause: str) -> Failed { Failed { name: "ThreadLaunchError", message: "Thread launch $command failed during $during.", cause: cause.clone() } }
+
+pub fn rpc(v0: t3.V) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let v: t3.V = match t3.command_types.launch(v0) { .Ok(d) => d.clone(), .Err(why) => return .Die(why.clone()) }
+    v.sets("createdBy", "user")
+    if !v.has("creationSource") { v.sets("creationSource", "web") }
+    let paths: Vec<str> = []
+    try {
+        if v.has("initialMessage") { claimed(mut v, mut paths)? }
+        let out = launch(v)?
+        t3.intake.unused(paths, if paths.len() > 0 { out.get("projection.messages").json() } else { "" })
+        .Ok(out.bytes())
+    } catch {
+        Failed { name, message, cause, taken } => {
+            t3.intake.release(paths)
+            let e = t3.js(r#"{"_tag":"OrchestrationV2ThreadLaunchError"}"#)
+            e.set("commandId", v.get("commandId"))
+            e.set("projectId", v.get("projectId"))
+            e.sets("message", if name == "ThreadLaunchError" { "Failed to launch thread" } else { message })
+            let c = t3.js("{}")
+            c.sets("name", name)
+            c.sets("message", message)
+            if cause.len > 0 { c.sets("cause", cause) }
+            e.set("cause", c)
+            if taken { e.setb("threadIdTaken", true) }
+            .Fail(e.bytes())
+        }
+        t3.sqlite.SqlError { code, message } => {
+            std.sys.Stdio.eprintln("a launch: $message")
+            let e = t3.js("{\"_tag\":\"OrchestrationV2ThreadLaunchError\",\"message\":\"Failed to launch thread\",\"cause\":{\"name\":\"SqlError\",\"message\":${t3.q(t3.sqlite.advice(code))}}}")
+            e.set("commandId", v.get("commandId"))
+            e.set("projectId", v.get("projectId"))
+            .Fail(e.bytes())
+        }
+    }
+}
+
+/// Makes the first message's uploads the new thread's own.
+priv fn claimed(mut v: t3.V, mut paths: Vec<str>) needs { t3.World } fails { Failed } {
+    let m = v.get("initialMessage")
+    let was = m.get("attachments")
+    let any = false
+    for i in 0..was.len() { if t3.intake.pending(was.item(i)) { any = true } }
+    try {
+        t3.intake.limits(was)?
+        if !any { return }
+        if !v.has("threadId") { fail t3.intake.Bad { message: "Uploaded attachments need a thread id at launch." } }
+        let c = t3.intake.claim(v.str("threadId"), was)?
+        for p in c.paths { paths.push(p.clone()) }
+        m.set("attachments", c.attachments)
+        if m.has("context") { m.set("context", t3.intake.context(m.get("context"), was, c.attachments)) }
+        v.set("initialMessage", m)
+    } catch { t3.intake.Bad { message } => fail Failed { name: "AttachmentClaimError", message } }
+}
+
+/// Runs git in a folder; `None` when it fails.
+priv fn git(cwd: str, args: [str]) -> Option<str> needs { t3.World } { t3.projects.git(cwd, args, 30) }
+priv fn branch_of(root: str) -> str needs { t3.World } {
+    // The usual clone says it in a file; anything else is Git's to answer.
+    let head = std.sys.Fs.read_text("$root/.git/HEAD") ?? ""
+    if head.starts_with("ref: refs/heads/") { return head[t3.cut.at(head, 16)..head.len].trim().clone() }
+    (git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? "").trim().clone()
+}
+priv fn commit(root: str, name: str) -> bool needs { t3.World } {
+    if name.starts_with(":") { return true }
+    git(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", "${if name == "-" { "@{-1}" } else { name }}^{commit}"]) is .Some(_)
+}
+/// Whether a worktree can start at `base`; a repository without a commit is Git's to refuse.
+priv fn starts(root: str, base: str) -> bool needs { t3.World } { commit(root, base) || commit(root, "refs/remotes/$base") || commit(root, "refs/remotes/origin/$base") || !commit(root, "HEAD") }
+/// `t3/` and eight hex digits: a name nobody chose.
+pub fn temporary(branch: str) -> bool {
+    let s = std.text.ascii_lower_str(branch.trim())
+    if s.len != 11 || !(s.starts_with("t3/") || s.starts_with("t3-")) { return false }
+    for i in 3..11 { let c = s.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+/// `resolveClientWorkspaceStrategy` and `checkWorktreeBase`: the workspace asked for, checked before anything is stored.
+priv fn strategy(v: t3.V) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let s = v.get("workspaceStrategy")
+    if s.str("type") != "worktree" { return s }
+    let id = v.str("projectId")
+    let p = t3.projects.row(id)?
+    let root = p.str("workspaceRoot")
+    // A repository Git cannot read is not "no repository": its answer must not turn into work in the project's own checkout.
+    let found: Result<bool, t3.git.Failed> = try t3.checkpoints.is_repository(root)
+    let repo = root.len == 0 || (found.clone().ok() ?? true)
+    let plain = s.str("plainProjectBaseRef")
+    s.del("plainProjectBaseRef")
+    let chosen: Vec<str> = []
+    let list = s.get("repositories")
+    for i in 0..list.len() { chosen.push(list.item(i).str("path")) }
+    if !repo {
+        // A plain folder has no branch to start from; its repositories get a worktree each, if it has any.
+        if chosen.len() == 0 {
+            let some: Option<Option<t3.task_layout.Plan>> = try t3.task_layout.plan(id, .None, false, false)
+            if some is .Some(o) { if o is .None { return t3.js(r#"{"type":"root"}"#) } }
+        }
+        if s.str("baseRef").len == 0 { s.sets("baseRef", if plain.len > 0 { plain } else { "HEAD" }) }
+    }
+    let accepted = accepted(if v.bool("reuseExistingThread") { "${v.str("commandId")}:initial-message" } else { v.str("commandId") })?
+    if s.str("baseRef").len == 0 {
+        if !accepted { fail Failed { name: "ThreadLaunchBaseRefRequiredError", message: "Select a base branch before sending in New worktree mode." } }
+        s.sets("baseRef", if plain.len > 0 { plain } else { "HEAD" })
+        return s
+    }
+    if accepted || p.is_null() || t3.projects.is_scratch(id)? { return s }
+    if found is .Err(_) { fail Failed { name: "ThreadLaunchRepositoryUnusableError", message: unusable(p) } }
+    let plan = t3.task_layout.plan(id, if s.has("repositories") { .Some(chosen) } else { .None }, false, false) catch { t3.task_folders.Refused { detail, .. } => fail Failed { name: "TaskFolderError", message: detail }, t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message } }
+    // Each repository of a plain project folder starts from its own default branch.
+    if plan is .Some(x) { if !x.is_repository { return s } }
+    let base = s.str("baseRef")
+    let title = p.str("title")
+    let known = starts(root, base)
+    // A chosen repository with the base starts there; the project folder falls back to its default branch.
+    if plan is .Some(x) { for r in x.repositories { if !known { known = starts(r.path, base) } } }
+    if !known {
+        fail Failed { name: "ThreadLaunchBaseRefError", message: "Base ref \"$base\" does not resolve to a commit in project \"$title\" ($root)." }
+    }
+    let branch = s.str("branch")
+    if branch.len == 0 { return s }
+    let names = std.text.split((git(root, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]) ?? "").trim(), "\n")
+    for n in names { if n == branch { fail Failed { name: "ThreadLaunchBranchExistsError", message: "Branch \"$branch\" already exists in project \"$title\"." } } }
+    if temporary(branch) { return s }
+    for n in names { if n.starts_with("$branch/") || branch.starts_with("$n/") { fail Failed { name: "ThreadLaunchBranchConflictError", message: "Branch \"$branch\" cannot be created in project \"$title\": branch \"$n\" exists." } } }
+    s
+}
+pub fn unusable(p: t3.V) -> str { "Git cannot use the repository of project \"${p.str("title")}\" (${p.str("workspaceRoot")}), so it cannot get a worktree. Check the repository's Git configuration, such as a core.worktree that points outside the project folder." }
+priv fn accepted(command: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.count("select count(*) from orchestration_command_receipts where command_id = ? and status = 'accepted'", [.Text(command.clone())])? > 0
+}
+
+/// Without `check` a base that does not exist ends the prepared run instead of the launch.
+pub fn launch(v0: t3.V, check: bool = true) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let v = v0.clone()
+    let command = v.str("commandId")
+    let project = v.str("projectId")
+    let reuse = v.bool("reuseExistingThread")
+    // Clients show the check as a first stage only when they let the server choose the base.
+    let checked = if v.str("workspaceStrategy.type") == "worktree" && !v.has("workspaceStrategy.baseRef") { t3.core.now_iso() } else { "" }
+    let s = if check { strategy(v)? } else { v.get("workspaceStrategy") }
+    let cloning = t3.clones.refusal(project)
+    if cloning.len > 0 { fail failed(command, "resolve-project", cloning) }
+    let root = t3.projects.root(project)?
+    if root.len == 0 { fail failed(command, "resolve-project", "Project not found.") }
+    if reuse && !v.has("threadId") { fail failed(command, "update-thread", "Reusing an existing thread requires a thread id.") }
+    let was = t3.orch.row("select json_object('thread', aggregate_id, 'type', command_type, 'status', status) from orchestration_command_receipts where command_id = ?", [.Text(command.clone())])?
+    if was.is_null() && t3.commands.disabled(project, v.str("modelSelection.instanceId")) is .Some(e) { fail Failed { name: e.name.clone(), message: e.message.clone() } }
+    let thread = if v.has("threadId") { v.str("threadId") } else if was.str("status") == "accepted" && was.str("type") == "thread.create" { was.str("thread") } else { "thread:project:${t3.ids.enc(project)}:${t3.core.uuid()}" }
+    if reuse && was.is_null() {
+        let t = t3.orch.thread(thread)?
+        if t.str("projectId") != project || t.has("archivedAt") || t.has("deletedAt") || t3.orch.count("select (select count(*) from orchestration_v2_projection_runs where thread_id = ?1) + (select count(*) from orchestration_v2_projection_messages where thread_id = ?1)", [.Text(thread.clone())])? > 0 {
+            fail failed(command, "update-thread", "Only an empty active thread in the target project can change workspace during launch.")
+        }
+    }
+    let msg = v.get("initialMessage")
+    if s.str("type") == "root" && was.is_null() || s.str("type") == "worktree" && t3.projects.is_scratch(project)? {
+        let folder = try { t3.projects.thread_folder(project, thread, if v.has("initialMessage") { msg.str("text") } else { v.str("title") })? } catch { t3.projects.Refused { message, .. } => fail failed(command, "provision-worktree", message), t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message } }
+        if folder.len > 0 { s = t3.js(r#"{"type":"existing_worktree"}"#); s.sets("worktreePath", folder) }
+    }
+    let branch = if s.has("branch") { s.str("branch") } else if s.str("type") == "root" { branch_of(root) } else { "" }
+    let say = t3.js_null()
+    if v.has("initialMessage") {
+        say = t3.js("{}")
+        say.sets("messageId", if msg.has("messageId") { msg.str("messageId") } else { "message:thread:$thread:ordinal:1:${t3.core.uuid()}" })
+        for k in ["text", "attachments"] { say.set(k, msg.get(k)) }
+        for k in ["context", "scheduledTaskId", "senderThreadId", "linkedSender", "outputSchema"] { if msg.has(k) { say.set(k, msg.get(k)) } }
+        if v.bool("generateTitle") { say.set("titleSeed", v.get("title")) }
+    }
+    let c = t3.js("{}")
+    c.sets("type", if reuse { "thread.metadata.update" } else { "thread.create" })
+    c.sets("commandId", command)
+    c.sets("threadId", thread)
+    if reuse { c.setb("expectedEmpty", true) } else {
+        for k in ["projectId", "title", "modelSelection", "runtimeMode", "interactionMode"] { c.set(k, v.get(k)) }
+        c.setq("branch", branch)
+        c.setq("worktreePath", s.str("worktreePath"))
+        for k in ["group", "linkOrigin", "delegatedFrom", "toolOverrides", "reviewPullRequest", "importedNativeThread", "workflowRun", "titleRenamed", "createdBy", "creationSource"] { if v.has(k) { c.set(k, v.get(k)) } }
+        if !say.is_null() { let m = say.clone(); m.set("workspaceStrategy", s); c.set("initialMessage", m) }
+    }
+    let done = take(command, if reuse { "update-thread" } else { "create-thread" }, t3.commands.dispatch(c)?)?
+    if t3.orch.thread(thread)?.str("projectId") != project { fail failed(command, "resolve-project", "Project identity changed.") }
+    let seen = done.replayed
+    let sequence = done.sequence
+    if !say.is_null() && (reuse || t3.orch.count("select count(*) from orchestration_events where command_id = ? and event_type = 'run.created'", [.Text(command.clone())])? == 0) {
+        let m = say.clone()
+        m.sets("type", "message.dispatch")
+        m.sets("commandId", "$command:initial-message")
+        m.sets("threadId", thread)
+        let mode = t3.js(r#"{"type":"defer_start"}"#)
+        mode.set("workspaceStrategy", s)
+        m.set("dispatchMode", mode)
+        for k in ["modelSelection", "createdBy", "creationSource"] { m.set(k, v.get(k)) }
+        let d = take(command, "dispatch-message", t3.commands.dispatch(m)?)?
+        seen = d.replayed
+        sequence = d.sequence
+    }
+    let run = t3.js_null()
+    if !say.is_null() { run = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? order by ordinal limit 1", [.Text(thread.clone())])? }
+    // An empty launch has no run to resume: its repeat makes the worktree again while the thread has none.
+    let again = run.is_null() && seen && s.str("type") == "worktree" && !t3.orch.thread(thread)?.has("worktreePath")
+    if run.str("status") == "preparing" || run.is_null() && (!seen || again) { schedule(if again { "$command:resume:${t3.core.uuid()}" } else { command }, thread, run.str("id"), if run.has("workspacePreparation") { run.get("workspacePreparation") } else { s }, checked) }
+    let out = t3.js("{}")
+    out.sets("threadId", thread)
+    out.set("projection", t3.runs.projection(thread)?)
+    out.setb("resumed", seen)
+    if !say.is_null() { out.seti("sequence", sequence) }
+    out
+}
+
+priv fn take(command: str, during: str, r: Result<t3.commands.Done, t3.orch.Refused>) -> t3.commands.Done fails { Failed } {
+    match r {
+        .Ok(d) => d.clone(),
+        .Err(e) => {
+            let f = failed(command, during, e.message)
+            f.taken = e.name == "OrchestratorThreadAlreadyExistsError"
+            fail f
+        }
+    }
+}
+
+/// Prepares a workspace in the background, once per command.
+priv fn schedule(command: str, thread: str, run: str, s: t3.V, checked: str = "") needs { t3.World } {
+    if !t3.memory.Memory.claim("launch:$thread", std.bytes.of_str(command).view_of()) { return }
+    let _ = t3.memory.Memory.remove("launch:failed:$thread")
+    let a = t3.js("{}")
+    a.sets("commandId", command)
+    a.sets("threadId", thread)
+    a.sets("runId", run)
+    a.set("strategy", s)
+    a.sets("checked", checked)
+    t3.jobs.Jobs.start("launch.prepare", a.json())
+}
+/// Waits for the worktree a launch without a message is making, and refuses when it could not be made (`ensureLaunchWorktree`).
+pub fn ready(p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    if preparing(p.thread)? {
+        // One that has its folder already is refused while the setup script runs.
+        if t3.orch.thread(p.thread)?.has("worktreePath") || t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ? and status in ('preparing','starting','running','waiting')", [.Text(p.thread.clone())])? > 0 { return }
+        while !t3.jobs.Jobs.stopped() && preparing(p.thread)? { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+    let why = t3.memory.Memory.get("launch:failed:${p.thread}") ?? return
+    if t3.orch.thread(p.thread)?.has("worktreePath") { return }
+    fail t3.orch.Refused { name: "OrchestratorCommandRejectedError", message: "Orchestration command ${p.kind} (${p.id}) was rejected before commit.", cause: "This thread's worktree could not be created, so it will not run in the project's own checkout. Launch a new thread to try again. ${std.text.from_utf8_lossy(why.view_of())}" }
+}
+
+/// Whether a thread's folder is still being made for it.
+pub fn preparing(thread: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { t3.memory.Memory.get("launch:$thread") is .Some(_) }
+
+/// Starts the preparation of a run that is waiting for its workspace.
+pub fn prepare_run(command: str, thread: str, run: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = t3.orch.one("runs", "run_id", run)?
+    if r.str("status") != "preparing" || !r.has("workspacePreparation") { return }
+    schedule(command, thread, run, r.get("workspacePreparation"))
+}
+
+/// `prepared-run.retry`: puts the run back and prepares again.
+pub fn retry(v: t3.V) -> Result<t3.commands.Done, t3.orch.Refused> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let thread = v.str("threadId")
+    // The folder of a cancelled try is removed before the next one starts.
+    let halt = "launch:retry-stop:$thread"
+    let _ = t3.memory.Memory.remove(halt)
+    for _ in 0..3000 {
+        if !preparing(thread)? { break }
+        // A Stop while it waits also stops the retry.
+        if t3.memory.Memory.remove(halt) { return .Err(t3.orch.Refused { name: "OrchestratorDispatchError", message: "Workspace preparation retry was stopped." }) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let r = t3.commands.dispatch(v)?
+    if r is .Ok(_) { prepare_run(v.str("commandId"), thread, v.str("runId"))? }
+    r
+}
+
+/// The background job `launch.prepare`.
+pub fn job(arg: str) needs { t3.World } {
+    let a = t3.js(arg)
+    let thread = a.str("threadId")
+    defer { let _ = t3.memory.Memory.remove("launch:$thread") }
+    let why = try { prepare(a)?; "" } catch {
+        Failed { message, cause, .. } => if cause.len > 0 { "Workspace preparation failed during ${message.replace("-", " ")}: $cause" } else { message },
+        t3.sqlite.SqlError { message, .. } => "Workspace preparation failed: $message",
+    }
+    // The end of the server is no failure of the workspace: `t3.recover` says what became of the run.
+    if why.len == 0 || t3.jobs.Jobs.stopped() { return }
+    if a.str("runId").len == 0 {
+        // No run carries this failure, so the next message must not start in the project's own checkout.
+        if a.str("strategy.type") == "worktree" && !t3.worktree_setup.cancelled(thread) { t3.memory.Memory.put("launch:failed:$thread", std.bytes.of_str(why).view_of()) }
+        return
+    }
+    let c = tell(a, "prepared-run.fail", "fail")
+    let f = t3.finish.failure("validation_error", why)
+    f.setb("retryable", false)
+    c.set("failure", f)
+    let _ = try t3.commands.dispatch(c)
+}
+
+/// A command about the prepared run, with its own id.
+priv fn tell(a: t3.V, kind: str, step: str) -> t3.V {
+    let c = t3.js("{}")
+    c.sets("type", kind)
+    c.sets("commandId", "${a.str("commandId")}:$step")
+    c.set("threadId", a.get("threadId"))
+    if kind.starts_with("prepared-run") { c.set("runId", a.get("runId")) }
+    c.sets("createdBy", "user")
+    c
+}
+/// Dispatches a step of the preparation; a refusal ends it.
+priv fn send(c: t3.V, during: str) needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    if t3.commands.dispatch(c)? is .Err(e) { fail Failed { name: "ThreadLaunchError", message: during.clone(), cause: t3.orch.Refused.text(e) } }
+}
+priv fn waiting(run: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { run.len == 0 || t3.orch.one("runs", "run_id", run)?.str("status") == "preparing" }
+
+/// Who asked for this preparation: an agent has the project's own commands run only from a thread with full
+/// access (`projectCommandsFor`).
+priv fn who(t: t3.V, m: t3.V) -> t3.task_layout.Who {
+    let agent = (if m.has("createdBy") { m.str("createdBy") } else { t.str("createdBy") }) == "agent"
+    t3.task_layout.Who { thread: t.str("id"), asker: if !agent { "" } else if m.has("senderThreadId") { m.str("senderThreadId") } else { t.str("id") } }
+}
+
+/// Another thread works in this folder or below it.
+pub fn shared(path: str, thread: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let top = t3.projects.real(path)
+    for x in move t3.orch.rows("select json_object('path', json_extract(payload_json,'$.worktreePath')) from orchestration_v2_projection_threads where deleted_at is null and thread_id <> ? and json_extract(payload_json,'$.worktreePath') is not null", [.Text(thread.clone())])? { if t3.projects.within(t3.projects.real(x.str("path")), top) { return true } }
+    false
+}
+
+/// `ThreadLaunchService.prepareInBackground`: the workspace, its branch's name, the setup script, then the run.
+priv fn prepare(a: t3.V) needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let thread = a.str("threadId")
+    let run = a.str("runId")
+    let s = a.get("strategy")
+    let t = t3.orch.thread(thread)?
+    let project = t.str("projectId")
+    let root = t3.projects.root(project)?
+    if root.len == 0 { fail Failed { name: "ThreadLaunchError", message: "resolve-project", cause: "Project no longer exists." } }
+    let m = if run.len > 0 { t3.orch.row("select m.payload_json from orchestration_v2_projection_messages m join orchestration_v2_projection_runs r on json_extract(r.payload_json,'$.userMessageId') = m.message_id where r.run_id = ?", [.Text(run.clone())])? } else { t3.js_null() }
+    let fresh = s.str("type") == "worktree"
+    // A retry keeps the worktree an earlier try made.
+    let kept = fresh && t.has("worktreePath") && t.has("branch")
+    let branch = if kept { t.str("branch") } else if s.str("type") == "root" && !s.has("branch") { branch_of(root) } else { s.str("branch") }
+    let path = if kept { t.str("worktreePath") } else { s.str("worktreePath") }
+    let named = !kept && !m.is_null() && (if fresh { branch.len == 0 || temporary(branch) } else { path.len > 0 && temporary(branch) })
+    let want = t3.worktree_setup.Want { thread: thread.clone(), cwd: root.clone(), base: s.str("baseRef"), branch: branch.clone(), from_origin: s.bool("startFromOrigin"), checked: a.str("checked"), who: who(t, m) }
+    let made = false
+    let recorded = kept
+    let layout: Option<t3.task_layout.Made> = .None
+    let during = ""
+    let box = "launch:name:$thread"
+    defer { let _ = t3.memory.Memory.remove("launch:at:$thread"); t3.jobs.Jobs.close(box) }
+    try {
+        if kept { t3.worktree_setup.reuse(want) }
+        if named {
+            // The agent waits for this name: it is thought up beside fetch, checkout and setup.
+            let _ = t3.jobs.Jobs.open(box)
+            let n = a.clone()
+            n.sets("project", project)
+            n.sets("cwd", if path.len > 0 { path } else { root })
+            n.set("message", m)
+            t3.jobs.Jobs.start("launch.name", n.json())
+        }
+        if fresh && !kept {
+            during = "provision-worktree"
+            let chosen: Vec<str> = []
+            let list = s.get("repositories")
+            for i in 0..list.len() { chosen.push(list.item(i).str("path")) }
+            // Nobody is there to choose repositories for a scheduled run.
+            want.plan = t3.task_layout.plan(project, if s.has("repositories") { .Some(chosen) } else { .None }, m.has("scheduledTaskId"), s.bool("discoveredOptional")) catch {
+                t3.task_folders.Refused { detail, .. } => { let e = t3.git.Failed { tag: "TaskFolderError", op: "plan", cwd: root.clone(), detail }; t3.worktree_setup.refuse(want, e); fail e }
+                t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+            }
+            during = "update-thread"
+            if run.len > 0 { let c = tell(a, "prepared-run.progress", "progress:worktree"); c.sets("phase", "worktree"); send(c, "update-thread")? }
+            during = "provision-worktree"
+            let w = t3.worktree_setup.prepare(want)?
+            path = w.path.clone()
+            branch = w.branch.clone()
+            layout = w.layout.clone()
+            made = true
+        }
+        during = "update-thread"
+        if !kept {
+            let c = tell(a, "thread.metadata.update", "workspace")
+            c.setq("branch", if branch.len == 0 && path.len > 0 { branch_of(path) } else { branch })
+            c.setq("worktreePath", path)
+            send(c, "update-thread")?
+            recorded = true
+        }
+        if named { let at = t3.js("{}"); at.sets("path", path); at.sets("branch", branch); t3.memory.Memory.put("launch:at:$thread", std.bytes.of_str(at.json()).view_of()) }
+        if path.len > 0 && run.len > 0 { let c = tell(a, "prepared-run.progress", "progress:setup"); c.sets("phase", "setup"); send(c, "update-thread")? }
+        during = "run-setup-script"
+        if path.len > 0 && t3.task_layout.refusal(want.who)?.len == 0 { t3.worktree_setup.run_script(thread, project, root, path, fresh)? }
+        else if fresh { t3.worktree_setup.status(thread, "setup-script", "skipped", .None) }
+        // The agent starts on the name the thread will show.
+        if named { let _ = t3.jobs.Jobs.take_for(box, 60000) }
+        during = "release-run"
+        if fresh && !t3.worktree_setup.started(thread) { fail Failed { name: "Cancelled", message: "" } }
+        if run.len > 0 { send(tell(a, "prepared-run.release", "release"), "release-run")? }
+    } catch {
+        t3.git.Failed { op, detail, tag, cwd, reason, argc, code, out_len, err_len, no_len, provider, kind, command } => {
+            let e = t3.git.Failed { op, detail, tag, cwd, reason, argc, code, out_len, err_len, no_len, provider, kind, command }
+            undo(a, thread, root, t3.worktrees.Tree { path: path.clone(), branch: branch.clone(), layout: layout.clone() }, made, recorded)?
+            // A task folder that failed halfway has taken itself back; the thread hears of it all the same.
+            if !made && e.tag == "TaskFolderError" && e.op == "create" { unbind(a, "")? }
+            if t3.worktree_setup.cancelled(thread) { fail Failed { name: "Cancelled", message: CANCELLED } }
+            let why = if e.op == "run-setup-script" { e.detail.clone() } else { t3.git.message(e) }
+            if e.reason == "ref_not_found" { why = "Base ref \"${want.base}\" does not resolve to a commit in project \"${t3.projects.row(project)?.str("title")}\" ($root)." }
+            fail Failed { name: "ThreadLaunchError", message: during, cause: why }
+        }
+        Failed { name, message, cause, taken } => {
+            let stopped = name == "Cancelled" || t3.jobs.Jobs.stopped() || t3.worktree_setup.cancelled(thread) || !waiting(run)?
+            if fresh { t3.worktree_setup.finish(thread, if stopped { "cancelled" } else { "failed" }, if stopped { "" } else { "Workspace preparation failed during ${message.replace("-", " ")}: $cause" }) }
+            undo(a, thread, root, t3.worktrees.Tree { path: path.clone(), branch: branch.clone(), layout: layout.clone() }, made && (stopped || !recorded), recorded)?
+            if stopped { fail Failed { name: "Cancelled", message: CANCELLED } }
+            fail Failed { name, message, cause, taken }
+        }
+        t3.sqlite.SqlError { code, message } => {
+            if fresh { t3.worktree_setup.finish(thread, "failed", "Workspace preparation failed: $message") }
+            fail t3.sqlite.SqlError { code, message }
+        }
+    }
+}
+const CANCELLED: str = "Workspace preparation failed: Worktree setup cancelled."
+
+/// Takes back a worktree that no run got; one that another thread uses stays.
+priv fn undo(a: t3.V, thread: str, root: str, w0: t3.worktrees.Tree, made: bool, recorded: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.memory.Memory.put("launch:at:$thread", std.bytes.of_str("{}").view_of())
+    if !made || recorded && !t3.jobs.Jobs.stopped() && !t3.worktree_setup.cancelled(thread) && waiting(a.str("runId"))? || shared(if w0.layout is .Some(m) { m.folder.root.clone() } else { w0.path.clone() }, thread)? { return }
+    let now = t3.orch.thread(thread)?
+    let w = w0.clone()
+    if recorded && now.has("branch") { w.branch = now.str("branch") }
+    t3.worktree_setup.abandon(root, w)
+    // Still there: the thread keeps it, so that a retry can find it.
+    if w.layout is .Some(m) { if t3.folders.there(m.folder.root) { return } }
+    unbind(a, if recorded { w.path } else { "" })?
+}
+priv fn unbind(a: t3.V, path: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let c = tell(a, "thread.metadata.update", "cancel-workspace")
+    c.setq("expectedWorktreePath", path)
+    c.setn("worktreePath")
+    c.setn("branch")
+    let _ = t3.commands.dispatch(c)?
+}
+
+/// The job `launch.name`: gives a temporary branch a name that says what the work is about, once the thread
+/// has its workspace. Keeping the old name is no failure of the launch.
+pub fn name(arg: str) needs { t3.World } {
+    let a = t3.js(arg)
+    let thread = a.str("threadId")
+    defer { let _ = t3.jobs.Jobs.post("launch:name:$thread", []) }
+    let why = ""
+    let to = t3.titles.branch(a.str("project"), a.str("cwd"), a.get("message"), 20000) catch { e => { why = t3.git.message(e); "" } }
+    let at = t3.js_null()
+    while !t3.jobs.Jobs.stopped() {
+        if t3.memory.Memory.get("launch:at:$thread") is .Some(b) { at = t3.js_bytes(b.view_of()); break }
+        if !(t3.memory.Memory.get("launch:$thread") is .Some(_)) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if !at.has("path") { return }
+    let path = at.str("path")
+    let old = at.str("branch")
+    // A task folder renames as a whole, when the thread owns all of it.
+    let all: Vec<str> = [path.clone()]
+    let folder = ""
+    let _ = try { if t3.task_folders.find(path)? is .Some(t) { if t.project_path == path { folder = t.root.clone(); for r in t.repositories { all.push(r.path.clone()) } } } }
+    if why.len == 0 && folder.len > 0 { to = t3.task_layout.rename(folder, old, to) catch { t3.task_folders.Refused { detail, .. } => { why = detail; "" }, t3.sqlite.SqlError { message, .. } => { why = message; "" } } }
+    else if why.len == 0 { to = t3.worktrees.rename(path, old, to) catch { t3.git.Failed { op, detail, tag, cwd, reason, argc, code, out_len, err_len, no_len, provider, kind, command } => { why = t3.git.message(t3.git.Failed { op, detail, tag, cwd, reason, argc, code, out_len, err_len, no_len, provider, kind, command }); "" } } }
+    let _ = try {
+        if why.len > 0 {
+            if a.str("runId").len == 0 { return }
+            let r = t3.orch.one("runs", "run_id", a.str("runId"))?
+            let held = t3.orch.hold([thread.clone()])
+            defer t3.orch.release(held)
+            let p = t3.orch.system(thread)
+            p.emit("turn-item.updated", t3.js("""
+                {"id":${t3.q(t3.ids.signal_item(r.str("id"), "branch-rename"))},"threadId":${t3.q(thread)},"runId":${t3.q(r.str("id"))},"nodeId":null,"providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":${t3.orch.next_item(thread)?},"status":"completed","title":"Branch not renamed","startedAt":${t3.q(p.now)},"completedAt":${t3.q(p.now)},"updatedAt":${t3.q(p.now)},"type":"system_notice","message":${t3.q("Could not rename the worktree branch, so it stays $old. $why")}}
+                """), r.str("id"))
+            p.settle()?
+            return
+        }
+        let paths = t3.js("[]")
+        for x in all { paths.push(t3.js(t3.q(x))) }
+        let all: Vec<(str, str)> = [(thread.clone(), path.clone())]
+        for x in move t3.orch.rows("select json_object('id', thread_id, 'path', json_extract(payload_json,'$.worktreePath')) from orchestration_v2_projection_threads where deleted_at is null and thread_id <> ? and json_extract(payload_json,'$.worktreePath') in (select value from json_each(?)) and json_extract(payload_json,'$.branch') = ? order by created_at", [.Text(thread.clone()), .Text(paths.json()), .Text(old.clone())])? { all.push((x.str("id"), x.str("path"))) }
+        for i in 0..all.len() {
+            let c = tell(a, "thread.metadata.update", if i == 0 { "branch-rename" } else { "branch-rename:${all[i].0}" })
+            c.sets("threadId", all[i].0)
+            c.sets("branch", to)
+            if i == 0 { c.sets("worktreePath", path) }
+            c.sets("expectedBranch", old)
+            c.sets("expectedWorktreePath", all[i].1)
+            let _ = t3.commands.dispatch(c)?
+        }
+    }
+}
+
+/// A Stop, or a deletion, of a thread whose workspace is still being made ends the making.
+pub fn stopped(thread: str, whole: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if !preparing(thread)? { return }
+    if whole { t3.memory.Memory.put("launch:retry-stop:$thread", []) }
+    if t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ? and status = 'preparing'", [.Text(thread.clone())])? == 0 { let _ = t3.worktree_setup.cancel(thread) }
+}
+
+/// The card that shows a run's workspace being prepared.
+priv fn card(run: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$.type') = 'command_execution' and turn_item_id like '%native-item:workspace-preparation\\%3A%' escape '\\' order by ordinal limit 1", [.Text(run.clone())])?
+}
+
+/// The `prepared-run.*` commands.
+pub fn prepared(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let id = p.cmd.str("runId")
+    let r = t3.orch.one("runs", "run_id", id)?
+    let n = t3.orch.one("nodes", "node_id", r.str("rootNodeId"))?
+    let a = t3.orch.one("run_attempts", "attempt_id", r.str("activeAttemptId"))?
+    let i = card(id)?
+    let node = n.str("id")
+    if p.kind == "prepared-run.retry" { again(mut p, r, n, a, i)?; return }
+    if r.str("threadId") != p.thread || r.str("status") != "preparing" || n.is_null() || a.is_null() || i.is_null() { fail p.no("Run $id is not awaiting workspace preparation.") }
+    i.sets("updatedAt", p.now)
+    if p.kind == "prepared-run.progress" {
+        i.sets("title", if p.cmd.str("phase") == "setup" { "Starting setup script" } else { "Preparing worktree" })
+        p.run_event("turn-item.updated", i, r, node)
+        return
+    }
+    if p.kind == "prepared-run.release" {
+        let t = t3.orch.known(p.thread)?
+        p.run_event("checkpoint-scope.created", t3.send.scope_entity(p.thread, id, node, r.str("providerThreadId"), t3.send.folder(p, t, r.str("providerInstanceId"))?, p.now), r, node)
+        n.sets("checkpointScopeId", t3.ids.scope(p.thread))
+        p.run_event("node.updated", n, r, node)
+        i.sets("status", "completed")
+        i.sets("title", "Workspace ready")
+        i.sets("output", "Workspace preparation completed.")
+        i.seti("exitCode", 0)
+        i.sets("completedAt", p.now)
+        p.run_event("turn-item.updated", i, r, node)
+        r.sets("status", "starting")
+        p.run_event("run.updated", r, r, node)
+        p.effect(t3.js("{\"type\":\"provider-turn.start\",\"runId\":${t3.q(id)}}"), id)
+        return
+    }
+    let f = p.cmd.get("failure")
+    a.sets("status", "failed")
+    a.sets("completedAt", p.now)
+    p.run_event("run-attempt.updated", a, r, node)
+    n.sets("status", "failed")
+    n.sets("completedAt", p.now)
+    p.run_event("node.updated", n, r, node)
+    i.sets("status", "failed")
+    i.sets("title", "Workspace preparation failed")
+    i.set("output", f.get("message"))
+    i.seti("exitCode", 1)
+    i.sets("completedAt", p.now)
+    p.run_event("turn-item.updated", i, r, node)
+    let driver = t3.orch.driver_of(r.str("providerInstanceId"))
+    f.sets("code", "workspace_preparation_failed")
+    p.run_event("turn-item.updated", t3.js("""
+        {"id":${t3.q("turn-item:provider:${t3.ids.enc(driver)}:native-item:${t3.ids.enc("workspace-preparation-failure:$id")}")},"threadId":${t3.q(p.thread)},"runId":${t3.q(id)},"nodeId":${t3.q(node)},"providerThreadId":${t3.qn(r.str("providerThreadId"))},"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"ordinal":${r.int("ordinal") * 100 + 2},"status":"failed","title":"Workspace preparation failed","startedAt":${t3.q(p.now)},"completedAt":${t3.q(p.now)},"updatedAt":${t3.q(p.now)},"type":"error","failure":${f.json()}}
+        """), r, node)
+    r.sets("status", "failed")
+    r.sets("completedAt", p.now)
+    p.run_event("run.updated", r, r, node)
+}
+
+/// `prepared-run.retry`: the run waits for a workspace again.
+priv fn again(mut p: t3.orch.Plan, r0: t3.V, n: t3.V, a: t3.V, i: t3.V) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let r = r0.clone()
+    let id = p.cmd.str("runId")
+    let t = p.known()?
+    let bad = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$.type') = 'error' and status = 'failed' and json_extract(payload_json,'$.failure.code') = 'workspace_preparation_failed' order by ordinal desc limit 1", [.Text(id.clone())])?
+    let stopped = r.str("status") == "interrupted" && r.str("workspacePreparation.type") == "worktree" && !r.has("startedAt")
+    if t.has("deletedAt") || t.has("archivedAt") || r.str("threadId") != p.thread || !r.has("workspacePreparation") || !(r.str("status") == "failed" && !bad.is_null() || stopped) || n.is_null() || a.is_null() || i.is_null() { fail p.no("Run $id has no workspace preparation to retry.") }
+    t3.send.moved(t)?
+    let runs = t3.orch.all("runs", p.thread)?
+    for x in runs { if t3.orch.active(x.str("status")) { fail p.no("Another run is active on this thread.") } }
+    let node = n.str("id")
+    let gone: Vec<t3.V> = []
+    if !bad.is_null() { gone.push(bad) }
+    if stopped { for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$.type') in ('run_interrupt_request','run_interrupt_result') and status <> 'cancelled' order by ordinal", [.Text(id.clone())])? { gone.push(x) } }
+    for x in move gone { x.sets("status", "cancelled"); x.sets("updatedAt", p.now); p.run_event("turn-item.updated", x, r, node) }
+    let c = i.clone()
+    c.sets("status", "running")
+    c.sets("title", "Preparing workspace")
+    c.del("output")
+    c.del("exitCode")
+    c.setn("completedAt")
+    c.sets("updatedAt", p.now)
+    p.run_event("turn-item.updated", c, r, node)
+    let b = a.clone()
+    b.sets("status", "pending")
+    b.setn("completedAt")
+    p.run_event("run-attempt.updated", b, r, node)
+    let m = n.clone()
+    m.sets("status", "pending")
+    m.setn("completedAt")
+    p.run_event("node.updated", m, r, node)
+    let latest = t3.queue.latest_executed(runs).str("id") == id
+    r.sets("status", "preparing")
+    r.setn("completedAt")
+    p.run_event("run.updated", r, r, node)
+    if latest { for x in runs { if x.str("status") == "queued" && x.bool("queueHeld") { let q = x.clone(); q.setb("queueHeld", false); p.run_event("run.updated", q, q) } } }
+}
+
+test "launch: only names nobody chose are temporary" {
+    assert temporary("t3/0a1b2c3d") && temporary("T3/0A1B2C3D") && !temporary("t3/feature1") && !temporary("main")
+}

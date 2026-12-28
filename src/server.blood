@@ -1,0 +1,1344 @@
+/// HTTP/1.1 and WebSocket front end. A request takes a task while it is answered. A socket takes none:
+/// the accept loop reads what arrives, RPC requests run on a shared pool, and a few writers send.
+namespace t3.server
+
+priv const MAX_BODY: u64 = 64 * 1024 * 1024
+/// A recording to write down: hours of it, where every other request stays small.
+priv const MAX_RECORDING: u64 = 1024 * 1024 * 1024
+/// Four files of 10 MiB together, and the form around them.
+pub const GUEST_BODY: u64 = 10_551_296
+/// Hooks are open to anyone as well.
+priv const HOOK_BODY: u64 = 1024 * 1024
+/// What the large bodies of all requests may take together while they are read and answered.
+priv const BODIES: u64 = 2 * 1024 * 1024 * 1024
+priv const MAX_FRAME: u64 = 64 * 1024 * 1024
+/// These answer whatever is quick. What waits for a program or another machine has workers of its own, as many as
+/// are needed up to `t3.jobs.REQUESTS`, so that it never holds up the rest.
+priv const RPC_WORKERS: u64 = 48
+/// Quick requests answered at a time; the others wait their turn. When those at work take long after all, more are let in
+/// after `PATIENCE_S`, up to `t3.jobs.CONNECTIONS`. Requests that are known to last (`lasting`) get three quarters of
+/// that at most, so there is always room for the quick ones. A request that finds none is refused after `HEAD_S`.
+priv const TASKS: u64 = 96
+priv const PATIENCE_S: i64 = 2
+/// Clients at a time that may go on sending what was refused already, and for how many seconds each.
+priv const LINGERS: u64 = 16
+priv const LINGER_S: i64 = 30
+/// What an answer beyond an eighth of the connections' share may stand still: only so many clients may take a minute.
+priv const HURRIED_MS: u64 = 1000
+/// What one socket may have asked without an answer, in requests and in 64 KiB of their text. More is left unread.
+priv const OWED: u64 = 2000
+/// How long a request that changes something waits for the one its socket sent before.
+priv const TURN_MS: i64 = 100
+priv const WRITERS: u64 = 4
+/// Tunnels keep an idle connection for 90 seconds, so this server must keep it longer.
+priv const IDLE_S: i64 = 95
+/// After this many quiet seconds a socket gets a heartbeat, looked at every 5; proxies give up after 60.
+priv const HEARTBEAT_S: i64 = 15
+priv const PONG: str = "{\"_tag\":\"Pong\"}"
+/// The largest text frame for a client that asked for parts, and what marks every part but the last.
+priv const PART: u64 = 48 * 1024
+priv const PART_MARK: u8 = 0x1e
+/// Seconds a request head, a quiet upload (and any body up to `MAX_BODY` as a whole) and a client that stopped reading may each take.
+priv const HEAD_S: u64 = 60
+priv const BODY_S: u64 = 300
+priv const SEND_S: u64 = 60
+priv const SEND_SLICE_US: u64 = 50_000
+priv const SO_SNDTIMEO: i32 = if std.os.linux() { 21 } else { 0x1005 }
+priv const SO_RCVTIMEO: i32 = if std.os.linux() { 20 } else { 0x1006 }
+
+/// `setsockopt` with a `struct timeval`, which `std.os.Libc` only offers for integers, and a `send` that stops at the socket's time limit.
+pub shareable extern service Sockets {
+    fn set(fd: i32, level: i32, name: i32, value: std.os.SockValue, len: u32) -> i32 = "setsockopt";
+    fn send(fd: i32, bytes: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn limits(which: i32, @ptr mut now: [u64]) -> i32 = "getrlimit";
+    fn set_limits(which: i32, @ptr to: [u64]) -> i32 = "setrlimit";
+}
+
+/// `RLIMIT_NOFILE`
+priv const FILES: i32 = if std.os.linux() { 7 } else { 8 }
+
+/// launchd lets a program open 256 files, which a few dozen clients and terminals use up; Node asks for more at its start too.
+priv fn more_files() needs { Sockets } {
+    let v: [u64; 2] = [0; 2]
+    if Sockets.limits(FILES, mut v[0..2]) != 0 { return }
+    let most = v[1]
+    for n in [1_048_576u64, 65_536, 10_240] {
+        if n <= v[0] || Sockets.set_limits(FILES, [std.num.min(n, most), most]) == 0 { return }
+    }
+}
+
+/// The original's router forgives a slash too many, capitals, escapes and what follows a `;`. These paths carry no names or
+/// files, so an MCP client set up with `/mcp/` gets through.
+priv fn tidy(path: str) -> str {
+    let p = std.text.ascii_lower_str(path[0..t3.cut.at(path, path.find(";") ?? path.len)].clone())
+    if p.contains("%") && !p.contains("%2f") {
+        let plain = ""
+        try { std.enc.push_percent_decode(mut plain, p)?; p = std.text.ascii_lower_str(plain) } catch { _ => {} }
+    }
+    let from: u64 = 0
+    let to = p.len
+    while p[t3.cut.from(p, from, to)..t3.cut.at(p, to)].starts_with("//") { from += 1 }
+    while p[t3.cut.from(p, from, to)..t3.cut.at(p, to)].len > 1 && p[t3.cut.from(p, from, to)..t3.cut.at(p, to)].ends_with("/") { to -= 1 }
+    p = p[t3.cut.from(p, from, to)..t3.cut.at(p, to)].clone()
+    if p == "/mcp" || p.starts_with("/oauth/") || p.starts_with("/.well-known/") || p.starts_with("/api/auth/") { p } else { path.clone() }
+}
+
+test "a slash too many or capitals still find the MCP server and its sign-in" {
+    assert tidy("/mcp/") == "/mcp" && tidy("//MCP//") == "/mcp" && tidy("/oauth/mcp/token/") == "/oauth/mcp/token"
+    assert tidy("//api/auth/%73ession;x") == "/api/auth/session" && tidy("/API/Auth/Session/") == "/api/auth/session" && tidy("/api/auth%2Fsession") == "/api/auth%2Fsession"
+    assert tidy("/%zz") == "/%zz" && tidy("/A%62;x") == "/A%62;x" && tidy("/api//auth/session") == "/api//auth/session"
+    assert tidy("/mcp/up/Docs/") == "/mcp/up/Docs/" && tidy("/") == "/" && tidy("//") == "//" && tidy("/assets/A.js") == "/assets/A.js"
+}
+
+pub struct Request {
+    method: http.Method,
+    path: str,
+    query: str,
+    head: http.RequestHead,
+    raw: std.bytes.Bytes,
+    body_at: u64,
+    /// The peer's address.
+    peer: str = "127.0.0.1",
+    /// The connection it came on, -1 when there is none. `t3.child.hung_up` tells whether the client left.
+    fd: i32 = -1,
+}
+
+pub struct Response {
+    status: u16 = 200,
+    content_type: str = "application/json",
+    /// Whole CRLF-terminated header lines.
+    headers: str = "",
+    body: std.bytes.Bytes,
+    /// A mailbox (`t3.jobs`) whose messages follow `body` as they arrive, until an empty one.
+    stream: str = "",
+    /// Names bytes that never change (`path|version`), so their compressed form may be kept.
+    version: str = "",
+    /// Each of those messages starts with a byte: 0 breaks the answer off, so that the client does not take it for whole.
+    marked: bool = false,
+    /// Accepts a WebSocket: `stream` then holds the messages for the client, each its opcode and payload. What the client
+    /// sends comes to the mailbox `STREAM:in` in the same form, a frame for each message in `STREAM:go`. An empty message ends any of them.
+    talk: bool = false,
+    /// Whether a page from anywhere may read it, as with all but what only agents ask.
+    cors: bool = true,
+    /// A file, or a part of one, sent instead of `body`.
+    file: Option<Part> = .None,
+}
+
+/// A stretch of a file on disk. `inode` and `dev` are those of the file that was checked: another
+/// one put in its place since is not sent.
+pub struct Part {
+    path: str,
+    at: u64,
+    len: u64,
+    inode: u64,
+    dev: u64,
+}
+
+/// One RPC request waiting for a worker. `message` is the client's whole JSON message, empty when the socket is gone.
+pub struct Job {
+    slot: u64,
+    message: std.bytes.Bytes,
+    /// Its number among the socket's requests that keep their order, 0 for any other.
+    turn: u64 = 0,
+    /// It may wait for a program or another machine.
+    slow: bool = false,
+    /// With an empty message: requests that still waited for their turn.
+    left: Vec<Job> = [],
+}
+
+/// What became of a message.
+pub enum Taken {
+    Done
+    /// It may take a while: `request` gets it, on the pool. With `true` it may wait for a program or another machine.
+    Later(bool)
+    /// The same, and it changes something: the next of these from this socket starts after it.
+    InTurn(bool)
+}
+
+/// The requests of one socket that are on their way.
+priv struct Lane {
+    slot: u64 = 0,
+    owed: u64 = 0,
+    /// Nothing is read from the socket until some are answered.
+    halted: bool = false,
+    running: bool = false,
+    turn: u64 = 0,
+    since: i64 = 0,
+    waiting: Vec<Job>,
+}
+
+/// A header's value. One that comes more than once is read as Node reads it: some by their first line, the rest by every line joined.
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    let rx = r.raw.view_of()
+    let span = http.header(rx, r.head, name) catch { std.NotFound { .. } => return .None }
+    let text = words(rx, span)
+    match name { "authorization" | "content-length" | "content-type" | "host" | "if-modified-since" | "user-agent" => return .Some(text), _ => {} }
+    let end = r.head.headers.off + r.head.headers.len
+    loop {
+        let from = span.off + span.len
+        span = http.header_in(rx, std.bytes.Span { off: from, len: end - from }, name) catch { std.NotFound { .. } => return .Some(text) }
+        text = "$text${if name == "cookie" { "; " } else { ", " }}${words(rx, span)}"
+    }
+}
+
+priv fn words(rx: [u8], at: std.bytes.Span) -> str { std.text.from_utf8_lossy(rx[at.off.to_u64()..at.off.to_u64() + at.len.to_u64()]) }
+
+/// Whether the client hung up while its answer was being made.
+pub fn Request.abandoned(r: Request) -> bool needs { std.os.Libc } { gone(r.fd) }
+
+/// `Request.abandoned` for who only kept the connection's number.
+pub fn gone(fd: i32) -> bool needs { std.os.Libc } { fd >= 0 && t3.child.hung_up(fd) }
+
+pub fn Request.body(r: Request) -> [u8] from { r } { r.raw.view_of()[r.body_at..r.raw.len()] }
+
+pub struct Admit {
+    /// How many unacknowledged chunks each stream may have.
+    window: u32,
+    /// Whether the client joins large messages from parts.
+    parts: bool = false,
+    session: t3.rpc.Session,
+    span: t3.spans.Span,
+}
+
+/// What the server needs from the program behind it.
+pub shareable service App {
+    fn http(req: Request) -> Response;
+    /// Who the socket belongs to, or the response that refuses the upgrade.
+    fn upgrade(req: Request) -> Result<Admit, Response>;
+    fn opened(slot: u64, who: Admit);
+    /// Every message, in the order they arrived.
+    fn control(slot: u64, message: [u8]) -> Taken;
+    /// One RPC request, on a pool worker.
+    fn request(slot: u64, message: [u8]);
+    fn closed(slot: u64);
+    /// Sockets and new connections had to wait this many milliseconds.
+    fn late(ms: i64);
+    /// Whether `carry` answers this request instead of `http`.
+    fn takes(req: Request) -> bool;
+    /// Whether `carry` reads the body itself, because it may be too large to hold. `req` comes without it.
+    fn streams(req: Request) -> bool;
+    /// Answers with the connection in hand, for streams and sockets of a module's own. `None` when it was
+    /// used to its end. `rest` is what the client sent after the request.
+    fn carry(req: Request, fd: std.os.Fd, rest: [u8]) -> Option<Response>;
+}
+
+/// What goes out on one socket. `press` has an entry when messages are compressed.
+priv struct Wire {
+    fd: i32 = -1,
+    slot: u64 = 0,
+    parts: bool = false,
+    press: Vec<t3.deflate_socket.Press> = [],
+    /// Frames on their way, sent up to `at`.
+    tx: std.bytes.Bytes,
+    at: u64 = 0,
+    /// When something last went out, and since when the client takes nothing, 0 while it does.
+    wrote: i64 = 0,
+    stuck: i64 = 0,
+    over: bool = false,
+}
+
+/// An open socket as the accept loop knows it.
+priv linear struct Peer {
+    priv token: u64,
+    priv slot: u64,
+    priv fd: std.os.Fd,
+    priv rx: std.bytes.Bytes,
+    /// The parts of a message so far, and whether it is compressed.
+    priv whole: std.bytes.Bytes,
+    priv pressed: bool,
+    /// The start of a frame has been looked at.
+    priv begun: bool,
+}
+
+/// A connection back from its task: a socket when it has a slot.
+priv linear struct Parked {
+    priv fd: std.os.Fd,
+    priv slot: Option<u64>,
+    priv rest: std.bytes.Bytes,
+    /// On its way to its task: whether it counts as one that lasts. (`Lines.held`)
+    priv lasts: bool = false,
+}
+
+priv const LISTENER: u64 = 0
+priv const WAKE: u64 = 1
+
+/// A connection until the head of its next request is there. It waits on the poller and holds no thread, so idle
+/// browsers, and clients that send a letter a minute, never use up the task pool.
+priv linear struct Idle {
+    priv token: u64,
+    priv since: i64,
+    priv fd: std.os.Fd,
+    priv rx: std.bytes.Bytes,
+    /// How far `rx` was searched for the head's end.
+    priv scan: u64,
+    /// Once queued: its answer is one of those that last. Before: only its body is missing, and `since` allows for that.
+    priv lasts: bool,
+}
+
+/// The channels every connection task shares with the accept loop.
+priv struct Lines {
+    priv ready: std.sync.Channel<Parked>,
+    priv parked: std.sync.Channel<Parked>,
+    priv jobs: std.sync.Channel<Vec<Job>>,
+    /// Requests that last, and how many of their workers have nothing to do.
+    priv slow: std.sync.Channel<Job>,
+    priv spare: Atomic<u64>,
+    priv done: std.sync.Channel<u64>,
+    /// Sockets that are full, to be told when there is room again.
+    priv full: std.sync.Channel<u64>,
+    /// Halted sockets that may be read again, and those with a request that waits for its turn.
+    priv resume: std.sync.Channel<u64>,
+    priv behind: std.sync.Channel<u64>,
+    priv lanes: Vec<Mutex<Lane>>,
+    priv talks: Atomic<u64>,
+    priv bodies: Atomic<u64>,
+    /// Connections at work whose answer lasts.
+    priv held: Atomic<u64>,
+    priv uploads: Atomic<u64>,
+    priv answers: Atomic<u64>,
+    priv lingers: Atomic<u64>,
+    priv waker: std.sys.Waker,
+    priv wires: Vec<Mutex<Wire>>,
+}
+
+/// Serves on `at` until the process ends. With `lan`, only connections whose both ends are private addresses.
+pub fn run(listener: std.os.Fd, lan: bool) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, Sockets, t3.hub.Hub, t3.jobs.Jobs, App } fails { std.sys.IoError } {
+    more_files()
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let lines = Lines {
+        ready: std.sync.Channel.unbounded<Parked>(),
+        parked: std.sync.Channel.unbounded<Parked>(),
+        jobs: std.sync.Channel.unbounded<Vec<Job>>(),
+        slow: std.sync.Channel.unbounded<Job>(),
+        spare: Atomic.new(0),
+        done: std.sync.Channel.unbounded<u64>(),
+        full: std.sync.Channel.unbounded<u64>(),
+        resume: std.sync.Channel.unbounded<u64>(),
+        behind: std.sync.Channel.unbounded<u64>(),
+        lanes: new_lanes(),
+        talks: Atomic.new(0),
+        bodies: Atomic.new(0),
+        held: Atomic.new(0),
+        uploads: Atomic.new(0),
+        answers: Atomic.new(0),
+        lingers: Atomic.new(0),
+        waker: poller.waker(std.sys.Token { raw: WAKE })?,
+        wires: new_wires(),
+    }
+    defer close_lines(move lines)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..RPC_WORKERS { workers.push_linear(fork { work(lines, false) }) }
+        workers.push_linear(fork { hurry(lines) })
+        for _ in 0..WRITERS { workers.push_linear(fork { write(lines) }) }
+        let slowly = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let (most, helpers) = (t3.jobs.share(t3.jobs.CONNECTIONS), t3.jobs.share(t3.jobs.REQUESTS))
+        let open = Vec.new_linear<Open>()
+        let idle = Vec.new_linear<Idle>()
+        let queued = Vec.new_linear<Idle>()
+        let peers = Vec.new_linear<Peer>()
+        let events: Vec<std.sys.PollEvent> = []
+        let next: u64 = 2
+        let warned: i64 = -60
+        let swept: i64 = 0
+        // Requests go to the pool together: waking a worker costs more than reading a request.
+        let jobs: Vec<Job> = []
+        let woke = std.sys.Clock.now()
+        loop {
+            if jobs.len() > 0 { let _ = lines.jobs.send(std.mem.replace(mut jobs, [])) }
+            events.clear()
+            let busy = (std.sys.Clock.now() - woke) / 1_000_000
+            if busy >= 10 { App.late(busy.to_i64()) }
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if queued.len_linear() > 0 { 1_000_000_000 } else { 5_000_000_000 })) catch { std.sys.IoError { .. } => break }
+            woke = std.sys.Clock.now()
+            let now = seconds()
+            if now - swept >= 5 {
+                swept = now
+                sweep(mut poller, mut idle, now)
+                look_after(mut poller, mut peers, lines, mut jobs, now)
+            }
+            for k in 0..events.len() {
+                let token = events[k].token.raw
+                if token == LISTENER {
+                    loop {
+                        let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => break }
+                        if lan && !(near(local(fd)) && near(peer(fd))) {
+                            // Closing says nothing to the client, so the log does, at most once a minute.
+                            if now - warned >= 60 { warned = now; std.sys.Stdio.eprintln("closed a connection from ${peer(fd)}, outside the private network") }
+                            std.sys.Net.close_quiet(move fd)
+                            continue
+                        }
+                        limit(fd, SO_RCVTIMEO, HEAD_S)
+                        limit(fd, SO_SNDTIMEO, 0, SEND_SLICE_US)
+                        park(mut poller, mut idle, next, now, move fd, std.bytes.Bytes.new())
+                        next += 1
+                    }
+                } else if token == WAKE {
+                    loop {
+                        match move lines.parked.try_recv() {
+                            .Ok(p) => { back(mut poller, mut idle, mut peers, lines, mut jobs, next, now, move p); next += 1 }
+                            .Err(_) => break
+                        }
+                    }
+                    while lines.full.try_recv() is .Ok(slot) { await_room(mut poller, peers, slot, true) }
+                    while lines.resume.try_recv() is .Ok(slot) {
+                        for i in 0..peers.len_linear() {
+                            if peers.view_linear()[i].slot != slot { continue }
+                            let p = peers.swap_remove(i) catch { std.NotFound { .. } => break }
+                            let going = (try std.sys.Poll.register_fd(mut poller, p.fd.borrow(), std.sys.Token { raw: p.token }, std.sys.Interest.of(.Readable))) is .Ok(_) && digest(mut p, lines, mut jobs)
+                            if going && halt(lines.lanes[t3.hub.place(slot)]) { let _ = try std.sys.Poll.deregister_fd(mut poller, p.fd.borrow()) }
+                            peers.push_linear(move p)
+                            if !going { let_go(mut poller, mut peers, peers.len_linear() - 1, lines, mut jobs) }
+                            break
+                        }
+                    }
+                    reap(mut open, lines.done)
+                } else if peer_at(peers, token) is .Some(i) {
+                    if events[k].writable {
+                        let slot = peers.view_linear()[i].slot
+                        await_room(mut poller, peers, slot, false)
+                        t3.hub.Hub.nudge(slot)
+                        if !events[k].readable && !events[k].hangup && !events[k].error { continue }
+                    }
+                    let p = peers.swap_remove(i) catch { std.NotFound { .. } => break }
+                    let going = receive(mut p, lines, mut jobs)
+                    if going && halt(lines.lanes[t3.hub.place(p.slot)]) { let _ = try std.sys.Poll.deregister_fd(mut poller, p.fd.borrow()) }
+                    peers.push_linear(move p)
+                    if !going { let_go(mut poller, mut peers, peers.len_linear() - 1, lines, mut jobs) }
+                } else { wake(mut poller, mut idle, mut queued, token, now) }
+            }
+            while queued.len_linear() > 0 && now - queued.view_linear()[0].since > HEAD_S.to_i64() {
+                let it = queued.remove(0) catch { std.NotFound { .. } => break }
+                let Idle { token: _, since: _, fd, rx: _, scan: _, lasts: _ } = move it
+                let _ = try refuse(fd, 503, 0)
+                std.sys.Net.close_quiet(move fd)
+            }
+            // Workers for the requests of sockets that last: they stay, as the next of these comes soon.
+            let short = std.num.min(t3.cut.less(lines.slow.len(), lines.spare.load(.Acquire)), helpers - slowly.len_linear())
+            let at: u64 = 0
+            loop {
+                let id = LISTENER
+                if short == 0 {
+                    while at < queued.len_linear() && !room(queued.view_linear()[at].lasts, now - queued.view_linear()[at].since >= PATIENCE_S, lines.held.load(.Acquire), open.len_linear(), most) { at += 1 }
+                    let it = queued.remove(at) catch { std.NotFound { .. } => break }
+                    let Idle { token, since: _, fd, rx, scan: _, lasts } = move it
+                    if lasts { let _ = lines.held.fetch_add(1, .AcqRel) }
+                    pass(lines.ready, Parked { fd: move fd, slot: .None, rest: rx, lasts })
+                    id = token
+                }
+                let task = fork { begin(id, lines) }
+                if short > 0 { short -= 1; slowly.push_linear(move task) } else { open.push_linear(Open { id, task: move task }) }
+            }
+        }
+        lines.jobs.close()
+        lines.slow.close()
+        lines.behind.close()
+        t3.hub.Hub.over()
+        while peers.len_linear() > 0 { let_go(mut poller, mut peers, 0, lines, mut jobs) }
+        std.Vec.drain_with(move peers) { move p => std.sys.Net.close_quiet(peer_fd(move p)) }
+        std.Vec.drain_with(move idle) { move i => close_idle(move i) }
+        std.Vec.drain_with(move queued) { move i => close_idle(move i) }
+        std.Vec.drain_with(move open) { move o => finish(move o) }
+        std.Vec.drain_with(move slowly) { move t => std.tasks.Task.join_ok(move t) }
+        std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn close_lines(move l: Lines) needs { std.sys.Net } {
+    let Lines { ready, parked, jobs, slow, spare: _, done, full, resume, behind, lanes, talks: _, bodies: _, held: _, uploads: _, answers: _, lingers: _, waker, wires } = move l
+    std.sync.Channel.close_drain(move ready) { move p => { let Parked { fd, slot: _, rest: _, lasts: _ } = move p; std.sys.Net.close_quiet(move fd) } }
+    std.sync.Channel.close_drain(move parked) { move p => { let Parked { fd, slot: _, rest: _, lasts: _ } = move p; std.sys.Net.close_quiet(move fd) } }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move full)
+    std.sync.Channel.release(move resume)
+    std.sync.Channel.release(move behind)
+    std.Vec.drain_with(move lanes) { move w => { let _ = Mutex.into_inner(move w) } }
+    std.Vec.drain_with(move wires) { move w => { let _ = Mutex.into_inner(move w) } }
+    std.sys.Waker.release(move waker)
+}
+
+priv fn new_wires() -> Vec<Mutex<Wire>> {
+    let v = Vec.new_linear<Mutex<Wire>>()
+    for _ in 0..t3.hub.SLOTS { v.push_linear(Mutex.new(Wire { tx: std.bytes.Bytes.new() })) }
+    v
+}
+
+priv fn new_lanes() -> Vec<Mutex<Lane>> {
+    let v = Vec.new_linear<Mutex<Lane>>()
+    for _ in 0..t3.hub.SLOTS { v.push_linear(Mutex.new(Lane { waiting: [] })) }
+    v
+}
+
+priv fn weight(job: Job) -> u64 { 1 + job.message.len() / 65536 }
+
+/// Notes a request, and keeps it back while the one before it is at work: only what comes out may start.
+priv fn enter(m: Mutex<Lane>, move job: Job, ordered: bool, behind: std.sync.Channel<u64>, now: i64) -> Option<Job> {
+    m.with { mut l =>
+        l.owed += weight(job)
+        if !ordered { return .Some(job) }
+        if l.running {
+            l.waiting.push(job)
+            if l.waiting.len() == 1 { let _ = behind.send(l.slot) }
+            return .None
+        }
+        l.running = true
+        .Some(next_turn(mut l, job, now))
+    }
+}
+
+priv fn next_turn(mut l: Lane, move job: Job, now: i64) -> Job {
+    l.turn += 1
+    l.since = now
+    job.turn = l.turn
+    job
+}
+
+/// A request is answered: the one that waited for it, if any, and whether the socket may be read again.
+priv fn leave(m: Mutex<Lane>, job: Job, now: i64) -> (Option<Job>, bool) {
+    m.with { mut l =>
+        if l.slot != job.slot { return (.None, false) }
+        let w = weight(job)
+        l.owed = if l.owed > w { l.owed - w } else { 0 }
+        let again = l.halted && l.owed < OWED / 2
+        if again { l.halted = false }
+        if job.turn == 0 || job.turn != l.turn { return (.None, again) }
+        if l.waiting.len() == 0 { l.running = false; return (.None, again) }
+        let next = l.waiting.remove(0) ?? return (.None, again)
+        (.Some(next_turn(mut l, next, now)), again)
+    }
+}
+
+/// Whether the socket has asked so much that nothing more is read for now.
+priv fn halt(m: Mutex<Lane>) -> bool { m.with { mut l => { if l.owed > OWED { l.halted = true }; l.halted } } }
+priv fn full(m: Mutex<Lane>) -> bool { m.with { mut l => l.owed > OWED } }
+
+/// Starts what waited `TURN_MS` for a request that takes long, so that a slow one never holds up a socket.
+priv fn hurry(lines: Lines) needs { std.sys.Clock } {
+    let late: Vec<u64> = []
+    loop {
+        if late.len() == 0 { late.push(lines.behind.recv() catch { std.sync.ChannelClosed { .. } => return }) } else { std.sys.Clock.sleep(std.time.millis(20)) }
+        while lines.behind.try_recv() is .Ok(slot) { late.push(slot) }
+        let now = millis()
+        late.retain { slot => {
+            let (job, more): (Option<Job>, bool) = lines.lanes[t3.hub.place(slot)].with { mut l =>
+                if l.slot != slot || l.waiting.len() == 0 { return (Option<Job>.None, false) }
+                if now - l.since < TURN_MS { return (.None, true) }
+                let next = l.waiting.remove(0) ?? return (.None, false)
+                (Option.Some(next_turn(mut l, next, now)), l.waiting.len() > 0)
+            }
+            if job is .Some(j) { let _ = lines.jobs.send([j]) }
+            more
+        } }
+    }
+}
+
+priv fn millis() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+/// A task is done with a connection: it waits for its next request, or is a socket from now on.
+priv fn back(mut poller: std.sys.Poller, mut idle: Vec<Idle>, mut peers: Vec<Peer>, lines: Lines, mut jobs: Vec<Job>, token: u64, now: i64, move p: Parked) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, App, t3.hub.Hub } {
+    let Parked { fd, slot, rest, lasts: _ } = move p
+    if slot is .Some(s) {
+        let known = (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))) is .Ok(_)
+        let p = Peer { token, slot: s, fd: move fd, rx: rest, whole: std.bytes.Bytes.new(), pressed: false, begun: false }
+        lines.lanes[t3.hub.place(s)].with { mut l => { l = Lane { slot: s, waiting: [] } } }
+        // The client may have sent its first requests with the upgrade.
+        let going = known && digest(mut p, lines, mut jobs)
+        peers.push_linear(move p)
+        if !going { let_go(mut poller, mut peers, peers.len_linear() - 1, lines, mut jobs) }
+        return
+    }
+    park(mut poller, mut idle, token, now, move fd, rest)
+}
+
+// ponytail: linear scan of the sockets; key them by token if there are ever thousands.
+priv fn peer_at(peers: Vec<Peer>, token: u64) -> Option<u64> {
+    for i in 0..peers.len_linear() { if peers.view_linear()[i].token == token { return .Some(i) } }
+    .None
+}
+
+priv fn peer_fd(move p: Peer) -> std.os.Fd {
+    let Peer { token: _, slot: _, fd, rx: _, whole: _, pressed: _, begun: _ } = move p
+    fd
+}
+
+/// Has the poller say when a full socket has room again.
+priv fn await_room(mut poller: std.sys.Poller, peers: Vec<Peer>, slot: u64, on: bool) needs { std.sys.Poll } {
+    for i in 0..peers.len_linear() {
+        let p = peers.view_linear()[i]
+        if p.slot != slot { continue }
+        let what = std.sys.Interest.of(.Readable)
+        if on { what = what.with(.Writable) }
+        let _ = try std.sys.Poll.modify_fd(mut poller, p.fd.borrow(), std.sys.Token { raw: p.token }, what)
+        return
+    }
+}
+
+/// Ends a socket. Its worker-side clean-up may touch the database, so it runs on the pool.
+priv fn let_go(mut poller: std.sys.Poller, mut peers: Vec<Peer>, i: u64, lines: Lines, mut jobs: Vec<Job>) needs { std.sys.Net, std.sys.Poll } {
+    let p = peers.swap_remove(i) catch { std.NotFound { .. } => return }
+    let slot = p.slot
+    let fd = peer_fd(move p)
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    // Waits for a writer that is in the middle of a send, so that nobody writes to a number that is someone else's by then.
+    become(lines.wires[t3.hub.place(slot)], Wire { tx: std.bytes.Bytes.new() })
+    std.sys.Net.close_quiet(move fd)
+    let left = lines.lanes[t3.hub.place(slot)].with { mut l => std.mem.replace(mut l, Lane { waiting: [] }).waiting }
+    jobs.push(Job { slot, message: std.bytes.Bytes.new(), left })
+}
+
+priv fn become(m: Mutex<Wire>, wire: Wire) { m.with { mut w => { w = wire.clone() } } }
+
+priv fn flush_in(m: Mutex<Wire>, slot: u64) -> bool needs { std.sys.Clock, std.os.Libc, t3.hub.Hub, Sockets } { m.with { mut w => flush(mut w, slot) } }
+
+priv enum Health { Fine, Quiet, Dead }
+
+/// One that is being written to is fine.
+priv fn health(m: Mutex<Wire>, ending: bool, now: i64) -> Health {
+    m.try_with { mut w =>
+        if w.stuck > 0 && (ending || now - w.stuck >= SEND_S.to_i64()) { Health.Dead } else if w.stuck == 0 && now - w.wrote >= HEARTBEAT_S { w.wrote = now; Health.Quiet } else { Health.Fine }
+    } ?? Health.Fine
+}
+
+/// Heartbeats for quiet sockets, and the end of those that take nothing for a minute, at once when their session is over.
+priv fn look_after(mut poller: std.sys.Poller, mut peers: Vec<Peer>, lines: Lines, mut jobs: Vec<Job>, now: i64) needs { std.sys.Net, std.sys.Poll, t3.hub.Hub } {
+    let i: u64 = 0
+    while i < peers.len_linear() {
+        let slot = peers.view_linear()[i].slot
+        let ending = t3.hub.Hub.ending(slot)
+        let state = health(lines.wires[t3.hub.place(slot)], ending, now)
+        if state is .Dead { let_go(mut poller, mut peers, i, lines, mut jobs); continue }
+        if state is .Quiet { t3.hub.Hub.send(slot, t3.json.bytes(PONG)) }
+        i += 1
+    }
+}
+
+priv fn close_idle(move i: Idle) needs { std.sys.Net } {
+    let Idle { token: _, since: _, fd, rx: _, scan: _, lasts: _ } = move i
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn seconds() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000_000).to_i64() }
+
+priv fn limit(fd: std.os.Fd, which: i32, s: u64, us: u64 = 0) needs { Sockets } {
+    let v = std.os.SockValue { bytes: [0; 128] }
+    std.os.SockValue.put_u64_le(mut v, 0, s)
+    std.os.SockValue.put_u64_le(mut v, 8, us)
+    let _ = Sockets.set(fd.borrow().raw_fd(), std.os.SOL_SOCKET, which, v, 16)
+}
+
+/// Sends as much of `bytes[at..]` as fits, waiting up to `ms` for room. 0 when none came. One send
+/// blocks for `SEND_SLICE_US` at most; the longer wait is the poller's, which holds up no other task.
+priv fn attempt(fd: std.os.Fd, bytes: [u8], at: u64, ms: u64) -> u64 needs { Sockets, std.sys.Poll } fails { std.sys.IoError } {
+    let raw = fd.borrow().raw_fd()
+    let rest = bytes[at..bytes.len]
+    for last in [false, true] {
+        try { return Sockets.send(raw, rest, std.os.MSG_NOSIGNAL)?.to_u64() } catch {
+            std.os.Errno { code } => { if code != std.os.EAGAIN && code != std.os.EINTR { fail std.sys.io_of(code, "") } }
+        }
+        if last { break }
+        let _ = roomy(fd, ms)?
+    }
+    0
+}
+
+/// Waits up to `ms` until `fd` takes more.
+priv fn roomy(fd: std.os.Fd, ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let room = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut room) }
+    std.sys.Poll.register_fd(mut room, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Writable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut room, mut events, .Some(ms * 1_000_000))?
+    events.len() > 0
+}
+
+/// Sends everything, unless the other end takes nothing for a minute. The standard library's own
+/// send would wait for ever.
+priv fn send(fd: std.os.Fd, bytes: [u8], ms: u64 = 60_000) needs { Sockets, std.sys.Poll } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let sent = attempt(fd, bytes, at, ms)?
+        if sent == 0 { fail std.sys.io(.TimedOut, "") }
+        at += sent
+    }
+}
+
+/// How many seconds a receive on `fd` waits.
+pub fn patience(fd: std.os.Fd, s: u64) needs { Sockets } { limit(fd, SO_RCVTIMEO, s) }
+
+/// The address of the other end, "" when it is already gone.
+priv fn peer(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let a = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 128 }
+    try { let _ = std.os.Libc.getpeername(fd.borrow().raw_fd(), mut a, mut len)?; std.os.sockaddr_decode(a, len.len)?.ip().text() } catch { std.os.Errno { .. } => "" }
+}
+
+priv fn local(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let a = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 128 }
+    try { let _ = std.os.Libc.getsockname(fd.borrow().raw_fd(), mut a, mut len)?; std.os.sockaddr_decode(a, len.len)?.ip().text() } catch { std.os.Errno { .. } => "" }
+}
+
+/// Loopback, a LAN or a tailnet, by IPv4.
+priv fn near(address: str) -> bool {
+    let ip = if address.starts_with("::ffff:") { address[t3.cut.at(address, 7)..address.len].clone() } else { address.clone() }
+    ip.contains(".") && t3.hosts.is_ip(ip) && !ip.starts_with("169.254.") && t3.hosts.is_private(ip)
+}
+
+/// Closes connections that asked nothing for too long.
+priv fn sweep(mut poller: std.sys.Poller, mut idle: Vec<Idle>, now: i64) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < idle.len_linear() {
+        if now - idle.view_linear()[i].since < IDLE_S { i += 1; continue }
+        let it = idle.swap_remove(i) catch { std.NotFound { .. } => return }
+        let Idle { token: _, since: _, fd, rx: _, scan: _, lasts: _ } = move it
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Has a connection wait for a request; `rx` is what came of it already.
+priv fn park(mut poller: std.sys.Poller, mut idle: Vec<Idle>, token: u64, now: i64, move fd: std.os.Fd, rx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    idle.push_linear(Idle { token, since: if rx.len() > 0 { begun(now) } else { now }, fd: move fd, rx: rx.clone(), scan: 0, lasts: false })
+}
+
+/// Since when a request that begins now counts as idle: it gets `HEAD_S` to be whole.
+priv fn begun(now: i64) -> i64 { now - IDLE_S + HEAD_S.to_i64() }
+
+priv const HEAD: http.ConnLimits = http.ConnLimits { max_head: 64 * 1024, max_headers: 100 }
+
+/// Whether a request's head is there, or enough of it to refuse it.
+priv fn whole(rx: [u8]) -> bool {
+    let scan: u64 = 0
+    !(http.next_head(rx, mut scan, HEAD) is .More)
+}
+
+/// What of a request is still to come: its head, a small body, or nothing that is waited for. Then `true` says that its answer
+/// lasts: a large body is on its way, or it is an agent's call or a stream.
+priv enum Coming { Head, Body, Whole(bool) }
+
+priv fn coming(rx: [u8], mut scan: u64) -> Coming {
+    match http.next_head(rx, mut scan, HEAD) {
+        .More => .Head
+        .Refused { .. } => .Whole(false)
+        .Whole { head, end } => {
+            let path = tidy(http.path(rx, head))
+            for p in ["/mcp", "/api/guest/", "/api/voice/", "/api/links/", "/api/preview", "/api/devices"] { if path.starts_with(p) { return .Whole(true) } }
+            if head.chunked || head.content_length > 64 * 1024 || (head.expect_continue && head.content_length > 0) { return .Whole(true) }
+            if rx.len >= end + head.content_length { return .Whole(false) }
+            // The next look begins with the head again.
+            scan = 0
+            .Body
+        }
+    }
+}
+
+/// Whether a request may begin with `open` others at work, `held` of them lasting, where `most` have a thread.
+priv fn room(lasts: bool, late: bool, held: u64, open: u64, most: u64) -> bool {
+    if open >= most { return false }
+    if lasts { held < most * 3 / 4 } else { late || open - held < TASKS }
+}
+
+priv fn look(t: str) -> str { let scan: u64 = 0; match coming(std.bytes.of_str(t), mut scan) { .Head => "head", .Body => "body", .Whole(true) => "lasts", .Whole(false) => "quick" } }
+
+test "requests that last leave room for the quick ones, and small bodies take no thread" {
+    assert room(true, false, 74, 74, 100) && !room(true, true, 75, 75, 100) && room(false, false, 75, 99, 100) && !room(false, true, 75, 100, 100)
+    assert !room(false, false, 0, TASKS, 200) && room(false, true, 0, TASKS, 200)
+    assert look("GET / HTTP/1.1\r\nHost: x\r\n") == "head" && look("GET / HTTP/1.1\r\nHost: x\r\n\r\n") == "quick"
+    assert look("POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{") == "body" && look("POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}") == "quick"
+    assert look("POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 70000\r\n\r\n{") == "lasts" && look("POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n") == "lasts"
+}
+
+/// Reads what a waiting connection has. With the head of its request it goes to `queued`.
+priv fn wake(mut poller: std.sys.Poller, mut idle: Vec<Idle>, mut queued: Vec<Idle>, token: u64, now: i64) needs { std.sys.Net, std.sys.Poll } {
+    // ponytail: linear scan of idle connections; key them by token if there are ever thousands.
+    for i in 0..idle.len_linear() {
+        if idle.view_linear()[i].token != token { continue }
+        let it = idle.swap_remove(i) catch { std.NotFound { .. } => return }
+        let Idle { token: _, since, fd, rx, scan, lasts: body } = move it
+        if rx.len() == 0 { since = begun(now) }
+        let here = std.sys.Net.recv_upto(fd, mut rx, 64 * 1024) catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { 1 } else { 0 } }
+        let come = coming(rx.view_of(), mut scan)
+        // A small body is waited for here as well. All of it may take as long as Node gives it.
+        if come is .Body && !body { since = now - IDLE_S + BODY_S.to_i64() }
+        if here > 0 && (come is .Head || come is .Body) { idle.push_linear(Idle { token, since, fd: move fd, rx, scan, lasts: come is .Body }); return }
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        if here == 0 { std.sys.Net.close_quiet(move fd); return }
+        let _ = try std.sys.Net.set_nonblocking(fd, false)
+        queued.push_linear(Idle { token, since: now, fd: move fd, rx, scan, lasts: come is .Whole(true) })
+        return
+    }
+}
+
+priv linear struct Open {
+    priv id: u64,
+    priv task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+priv fn finish(move o: Open) needs { std.tasks.Tasks } {
+    let Open { id: _, task } = move o
+    std.tasks.Task.join_ok(move task)
+}
+
+/// Joins connections that said they are done, so the list stays as long as the open ones.
+priv fn reap(mut open: Vec<Open>, done: std.sync.Channel<u64>) needs { std.tasks.Tasks } {
+    while done.try_recv() is .Ok(id) {
+        for i in 0..open.len_linear() {
+            if open.view_linear()[i].id == id {
+                let o = open.swap_remove(i) catch { std.NotFound { .. } => return }
+                finish(move o)
+                break
+            }
+        }
+    }
+}
+
+/// Hands a request that lasts to the workers for those; the accept loop starts one when none is free.
+priv fn set_aside(lines: Lines, job: Job) needs { std.sys.Poll } { let _ = lines.slow.send(job.clone()); lines.waker.wake() }
+
+/// Takes requests from the pool's queue: one for itself, the others go back in halves for whoever is free. With `slow` only those that last.
+priv fn work(lines: Lines, slow: bool) needs { std.sys.Clock, std.sys.Poll, App, t3.hub.Hub } {
+    loop {
+        let mine: Vec<Job> = []
+        if slow {
+            let _ = lines.spare.fetch_add(1, .AcqRel)
+            let job = lines.slow.recv() catch { std.sync.ChannelClosed { .. } => return }
+            let _ = lines.spare.fetch_sub(1, .AcqRel)
+            // The accept loop may have counted on this one for the next as well.
+            if lines.slow.len() > 0 { lines.waker.wake() }
+            mine.push(job)
+        } else { mine = lines.jobs.recv() catch { std.sync.ChannelClosed { .. } => return } }
+        while mine.len() > 1 {
+            let half = mine.len() - mine.len() / 2
+            let _ = lines.jobs.send(mine[half..mine.len()].to_vec())
+            mine.truncate(half)
+        }
+        for job in mine {
+            if job.message.len() == 0 {
+                for l in job.left { App.request(l.slot, l.message.view_of()) }
+                App.closed(job.slot)
+                t3.hub.Hub.close(job.slot)
+                continue
+            }
+            let now = job.clone()
+            loop {
+                if now.slow && !slow { set_aside(lines, now); break }
+                App.request(now.slot, now.message.view_of())
+                let (next, again) = leave(lines.lanes[t3.hub.place(now.slot)], now, millis())
+                if again { let _ = lines.resume.send(now.slot); lines.waker.wake() }
+                now = next ?? break
+            }
+        }
+    }
+}
+
+/// A connection's task, or with no connection one more worker for what lasts.
+priv fn begin(id: u64, lines: Lines) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Sockets, t3.hub.Hub, t3.jobs.Jobs, App, std.sys.Poll } {
+    if id == LISTENER { work(lines, true) } else { connection(id, lines) }
+}
+
+priv fn connection(id: u64, lines: Lines) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Sockets, t3.hub.Hub, t3.jobs.Jobs, App, std.sys.Poll } {
+    defer { let _ = lines.done.send(id); lines.waker.wake() }
+    let p = lines.ready.recv() catch { std.sync.ChannelClosed { .. } => return }
+    let Parked { fd, slot: _, rest, lasts } = move p
+    defer { if lasts { let _ = lines.held.fetch_sub(1, .AcqRel) } }
+    let after = serve(fd, rest, lines) catch { std.sys.IoError { .. } => After.Close }
+    match move after {
+        .Close => std.sys.Net.close_quiet(move fd)
+        .Wait(rest) => pass(lines.parked, Parked { fd: move fd, slot: .None, rest })
+        .Socket(slot, rest) => pass(lines.parked, Parked { fd: move fd, slot: .Some(slot), rest })
+    }
+}
+
+priv fn pass(to: std.sync.Channel<Parked>, move p: Parked) needs { std.sys.Net } {
+    match move to.send(move p) {
+        .Ok(_) => {}
+        .Err(e) => match move e {
+            .Full { item } => { let Parked { fd, slot: _, rest: _, lasts: _ } = move item; std.sys.Net.close_quiet(move fd) }
+            .Closed { item } => { let Parked { fd, slot: _, rest: _, lasts: _ } = move item; std.sys.Net.close_quiet(move fd) }
+        }
+    }
+}
+
+/// What becomes of a connection once what has arrived is answered.
+priv enum After {
+    Close
+    /// It may be parked for its next request, of which this has come already.
+    Wait(std.bytes.Bytes)
+    /// It is a socket now; the bytes came with the upgrade.
+    Socket(u64, std.bytes.Bytes)
+}
+
+priv fn serve(fd: std.os.Fd, move rx: std.bytes.Bytes, lines: Lines) -> After needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, Sockets, t3.hub.Hub, t3.jobs.Jobs, App, std.sys.Poll } fails { std.sys.IoError } {
+    let dates = http.DateCache.new()
+    let from = peer(fd)
+    loop {
+        let scan: u64 = 0
+        let (head, end) = match http.next_head(rx.view_of(), mut scan, HEAD) {
+            .Whole { head, end } => (head, end)
+            .More => return .Close
+            .Refused { status, .. } => { refuse(fd, if status == 431 { status } else { 400 })?; return .Close }
+        }
+        let early = Request { method: head.method, path: tidy(http.path(rx.view_of(), head)), query: "", head, raw: std.bytes.Bytes.new(), body_at: end, peer: from.clone(), fd: fd.borrow().raw_fd() }
+        if App.streams(early) {
+            if head.expect_continue { send(fd, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? }
+            early.raw.push_bytes(rx.view_of()[0..end])
+            rx.consume(end)
+            limit(fd, SO_RCVTIMEO, BODY_S)
+            let res = App.carry(early, fd, rx.view_of()) ?? return .Close
+            send_response(fd, res, false, false, dates.header(std.sys.Clock.wall()))?
+            if res.status != 204 { linger(fd, lines) }
+            return .Close
+        }
+        let hook = early.path.starts_with("/api/hooks/")
+        if head.content_length > (if hook { HOOK_BODY } else { MAX_BODY }) {
+            // A page's file picker takes 100 MiB, and the form around it a little more.
+            let most: u64 = if early.path.starts_with("/api/voice/") && early.path.ends_with("transcribe") { MAX_RECORDING } else if early.path == "/api/preview-stream/upload" { 101 * 1024 * 1024 } else { 0 }
+            if !hook && head.content_length > most { refuse(fd, 413)?; linger(fd, lines); return .Close }
+            // Nothing this big is taken in before the client may send it: without its body the request gets every refusal but the last, for no content.
+            early.raw.push_bytes(rx.view_of()[0..end])
+            early.query = http.query_text(rx.view_of(), head)
+            let res = App.http(early)
+            if res.status != 400 { send_response(fd, res, false, false, dates.header(std.sys.Clock.wall()))?; linger(fd, lines); return .Close }
+        }
+        if head.expect_continue { send(fd, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? }
+        // Guests need no account, so what they send is not held in memory beyond what a message may carry.
+        let guest = early.path.starts_with("/api/guest/")
+        let skip = guest && head.content_length > GUEST_BODY
+        let total = if skip { end } else { end + head.content_length }
+        let waits = head.chunked || rx.len() < total
+        let many = waits && lines.uploads.fetch_add(1, .AcqRel) >= t3.jobs.share(t3.jobs.CONNECTIONS) / 4
+        defer { if waits { let _ = lines.uploads.fetch_sub(1, .AcqRel) } }
+        if many { refuse(fd, 503)?; return .Close }
+        if waits { limit(fd, SO_RCVTIMEO, BODY_S) }
+        // A chunked body does not say its length, so it counts as the most it may be.
+        let most = if guest { GUEST_BODY } else if hook { HOOK_BODY } else { MAX_BODY }
+        let heavy = if head.chunked { most } else if total > 1024 * 1024 { total } else { 0 }
+        defer { let _ = lines.bodies.fetch_sub(heavy, .AcqRel) }
+        if lines.bodies.fetch_add(heavy, .AcqRel) + heavy > BODIES { refuse(fd, 503)?; return .Close }
+        let raw = std.bytes.Bytes.with_capacity(total)
+        // The quiet limit alone would let a byte now and then hold a place for ever.
+        let by = if head.content_length > MAX_BODY { std.i64.MAX } else { seconds() + BODY_S.to_i64() }
+        if head.chunked {
+            raw.push_bytes(rx.view_of()[0..end])
+            rx.consume(end)
+            let status = chunks(fd, mut rx, mut raw, most, by)?
+            // A hook says itself that this is too much: it gets one byte more than it takes.
+            if status == 413 && hook { skip = true; while raw.len() <= end + HOOK_BODY { raw.push_byte(0) } } else if status != 0 { refuse(fd, status)?; return .Close }
+        } else {
+            while rx.len() < total { if seconds() >= by { refuse(fd, 408)?; return .Close }; if std.sys.Net.recv(fd, mut rx)? == 0 { return .Close } }
+            raw.push_bytes(rx.view_of()[0..total])
+            rx.consume(total)
+        }
+        if waits { limit(fd, SO_RCVTIMEO, HEAD_S) }
+        let req = Request {
+            method: head.method,
+            path: tidy(http.path(raw.view_of(), head)),
+            query: http.query_text(raw.view_of(), head),
+            head,
+            raw,
+            body_at: end,
+            peer: from.clone(),
+            fd: fd.borrow().raw_fd(),
+        }
+        let date = dates.header(std.sys.Clock.wall())
+        if head.minor > 0 && req.header("host") is .None { refuse(fd, 400)?; return .Close }
+        if head.is_upgrade() && req.path == "/ws" {
+            match App.upgrade(req) {
+                .Ok(who) => {
+                    // A client on this machine gains nothing from compressed messages.
+                    let terms: Option<t3.deflate_socket.Terms> = if who.session.direct && t3.hosts.loopback(from) is .Some(_) { .None } else { t3.deflate_socket.agree(req.header("sec-websocket-extensions") ?? "") }
+                    let key = req.header("sec-websocket-key") ?? ""
+                    let tx = std.bytes.Bytes.new()
+                    if !http.write_websocket_upgrade(mut tx, key, "", date) { refuse(fd, 400)?; return .Close }
+                    if terms is .Some(t) { tx.truncate(tx.len() - 2); tx.push_str("Sec-WebSocket-Extensions: ${t.answer}\r\n\r\n") }
+                    let slot = t3.hub.Hub.open(who.window) ?? { refuse(fd, 503)?; return .Close }
+                    send(fd, tx.view_of()) catch { std.sys.IoError { .. } => { t3.hub.Hub.close(slot); return .Close } }
+                    let _ = try std.sys.Net.set_nonblocking(fd, true)
+                    let press: Vec<t3.deflate_socket.Press> = []
+                    if terms is .Some(t) { press.push(t3.deflate_socket.Press.new(t)) }
+                    become(lines.wires[t3.hub.place(slot)], Wire { fd: fd.borrow().raw_fd(), slot, parts: who.parts, press, tx: std.bytes.Bytes.new(), wrote: seconds() })
+                    t3.hub.Hub.wire(slot)
+                    App.opened(slot, who)
+                    return .Socket(slot, rx)
+                }
+                .Err(res) => { send_response(fd, res, false, false, date)?; return .Close }
+            }
+        }
+        let res = if App.takes(req) { App.carry(req, fd, rx.view_of()) ?? return .Close } else { App.http(req) }
+        if res.talk {
+            let tx = std.bytes.Bytes.new()
+            let many = lines.talks.fetch_add(1, .AcqRel) >= t3.jobs.share(t3.jobs.CONNECTIONS) / 10
+            defer { let _ = lines.talks.fetch_sub(1, .AcqRel) }
+            // A client that is gone already ends it too.
+            defer { let _ = t3.jobs.Jobs.post("${res.stream}:in", []); t3.jobs.Jobs.close(res.stream); t3.jobs.Jobs.close("${res.stream}:go") }
+            if many { refuse(fd, 503)? } else if http.write_websocket_upgrade(mut tx, req.header("sec-websocket-key") ?? "", "", date) { send(fd, tx.view_of())?; limit(fd, SO_RCVTIMEO, 0); talk(fd, mut rx, res.stream) } else { refuse(fd, 400)? }
+            return .Close
+        }
+        if res.stream.len > 0 { send_stream(fd, res, date)?; return .Close }
+        let keep = head.keep_alive && res.status != 413 && !skip
+        let ms = if lines.answers.fetch_add(1, .AcqRel) >= t3.jobs.share(t3.jobs.CONNECTIONS) / 8 { HURRIED_MS } else { 60_000 }
+        defer { let _ = lines.answers.fetch_sub(1, .AcqRel) }
+        if res.file is .Some(part) {
+            send_file(fd, res, part, keep, head.method is .Head, date, ms)?
+            if !keep { return .Close }
+            if !whole(rx.view_of()) { return .Wait(rx) }
+            continue
+        }
+        send_response(fd, res, keep, head.method is .Head, date, ms)?
+        if skip { linger(fd, lines) }
+        if !keep { return .Close }
+        if !whole(rx.view_of()) { return .Wait(rx) }
+    }
+}
+
+/// Reads on for a while after an early answer: closing with data unread would take the answer from a client that still sends.
+priv fn linger(fd: std.os.Fd, lines: Lines) needs { std.sys.Net, std.sys.Clock, std.os.Libc, Sockets } {
+    let _ = try std.os.Libc.shutdown(fd.borrow().raw_fd(), 1)
+    let many = lines.lingers.fetch_add(1, .AcqRel) >= LINGERS
+    defer { let _ = lines.lingers.fetch_sub(1, .AcqRel) }
+    if many { return }
+    let by = seconds() + LINGER_S
+    limit(fd, SO_RCVTIMEO, 2)
+    let rx = std.bytes.Bytes.new()
+    let left: u64 = 1 << 28
+    while left > 0 && seconds() < by {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 1 << 18) catch { std.sys.IoError { .. } => return }
+        if n == 0 { return }
+        rx.clear()
+        left = if n < left { left - n } else { 0 }
+    }
+}
+
+/// Appends a chunked body to `raw`: 0, or the status that refuses it.
+priv fn chunks(fd: std.os.Fd, mut rx: std.bytes.Bytes, mut raw: std.bytes.Bytes, limit: u64, by: i64) -> u16 needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let d = http.ChunkedDecoder.new()
+    let most = raw.len() + limit
+    loop {
+        let used = d.feed_bounded(rx.view_of(), mut raw, most) catch {
+            http.BadReply { .. } => return 400
+            http.BodyTooLarge { .. } => return 413
+        }
+        rx.consume(used)
+        if d.is_done() { return 0 }
+        if seconds() >= by { return 408 }
+        if std.sys.Net.recv(fd, mut rx)? == 0 { return 400 }
+    }
+}
+
+priv fn refuse(fd: std.os.Fd, status: u16, ms: u64 = 60_000) needs { std.sys.Net, Sockets, std.sys.Poll } fails { std.sys.IoError } {
+    send(fd, std.bytes.of_str("HTTP/1.1 $status ${http.reason(status)}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), ms)?
+}
+
+priv fn send_response(fd: std.os.Fd, res: Response, keep: bool, head_only: bool, date: [u8], ms: u64 = 60_000) needs { std.sys.Net, Sockets, std.sys.Poll } fails { std.sys.IoError } {
+    let tx = std.bytes.Bytes.with_capacity(512)
+    tx.push_str("HTTP/1.1 ${res.status} ${if res.status == 426 { "Upgrade Required" } else { http.reason(res.status) }}\r\n")
+    if res.content_type.len > 0 { tx.push_str("content-type: ${res.content_type}\r\n") }
+    // A compressed answer to HEAD comes without its body, and so without a length.
+    if res.status != 204 && res.status != 304 && !(head_only && res.body.len() == 0) { tx.push_str("content-length: ${res.body.len()}\r\n") }
+    tx.push_str(res.headers)
+    if res.cors { tx.push_str("access-control-allow-origin: *\r\naccess-control-expose-headers: etag,content-range\r\n") }
+    tx.push_bytes(date)
+    tx.push_str(if keep { "Connection: keep-alive\r\nKeep-Alive: timeout=95\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    if head_only || res.body.len() == 0 { send(fd, tx.view_of(), ms)?; return }
+    if res.body.len() < 65536 {
+        tx.push_bytes(res.body.view_of())
+        send(fd, tx.view_of(), ms)?
+    } else {
+        send(fd, tx.view_of(), ms)?
+        send(fd, res.body.view_of(), ms)?
+    }
+}
+
+/// Sends a file straight from disk. An error half way closes the connection, which is how the
+/// client learns the length was not met.
+priv fn send_file(fd: std.os.Fd, res: Response, part: Part, keep: bool, head_only: bool, date: [u8], ms: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, Sockets } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(part.path, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => { refuse(fd, 404)?; fail std.sys.io(.NotFound, part.path) } }
+    defer std.sys.Fs.close_quiet(move file)
+    let st = std.sys.Fs.stat_fd(file)?
+    if st.inode != part.inode || st.dev != part.dev { refuse(fd, 404)?; fail std.sys.io(.NotFound, part.path) }
+    let tx = std.bytes.Bytes.with_capacity(512)
+    tx.push_str("HTTP/1.1 ${res.status} ${http.reason(res.status)}\r\ncontent-type: ${res.content_type}\r\ncontent-length: ${part.len}\r\n")
+    tx.push_str(res.headers)
+    if res.cors { tx.push_str("access-control-allow-origin: *\r\naccess-control-expose-headers: etag,content-range\r\n") }
+    tx.push_bytes(date)
+    tx.push_str(if keep { "Connection: keep-alive\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    send(fd, tx.view_of(), ms)?
+    if head_only { return }
+    let sent: u64 = 0
+    while sent < part.len {
+        if !roomy(fd, ms)? { fail std.sys.io(.TimedOut, part.path) }
+        let n = std.sys.Net.sendfile(fd, file, part.at + sent, part.len - sent)?
+        if n == 0 { fail std.sys.io(.Invalid, part.path) }
+        sent += n
+    }
+}
+
+/// The mailbox's next message. Empty when it closed or the client hung up, which a quiet stream would not notice otherwise.
+priv fn next_part(fd: std.os.Fd, name: str) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock, std.os.Libc, t3.jobs.Jobs, std.sys.Poll } {
+    loop {
+        if t3.jobs.Jobs.take_for(name, 1000) is .Some(b) { return b }
+        if !t3.jobs.Jobs.names(name).contains(name) { return std.bytes.Bytes.new() }
+        if t3.child.hung_up(fd.borrow().raw_fd()) { return std.bytes.Bytes.new() }
+    }
+}
+
+/// Sends the head and `body`, then each message as a chunk. Closes the connection at the end.
+priv fn send_stream(fd: std.os.Fd, res: Response, date: [u8]) needs { std.sys.Net, std.sys.Clock, std.os.Libc, t3.jobs.Jobs, Sockets, std.sys.Poll } fails { std.sys.IoError } {
+    defer t3.jobs.Jobs.close(res.stream)
+    let tx = std.bytes.Bytes.with_capacity(4096)
+    tx.push_str("HTTP/1.1 ${res.status} ${http.reason(res.status)}\r\ncontent-type: ${res.content_type}\r\ntransfer-encoding: chunked\r\n")
+    tx.push_str(res.headers)
+    if res.cors { tx.push_str("access-control-allow-origin: *\r\naccess-control-expose-headers: etag,content-range\r\n") }
+    tx.push_bytes(date)
+    tx.push_str("Connection: close\r\n\r\n")
+    let part = std.bytes.Bytes.new()
+    part.push_bytes(res.body.view_of())
+    if part.len() == 0 { send(fd, tx.view_of())?; tx.clear(); part = next_part(fd, res.stream) }
+    while part.len() > 0 {
+        if res.marked { if part.view_of()[0] == 0 { return } else { part.consume(1) } }
+        tx.push_hex(part.len(), 8, .Lower)
+        tx.push_str("\r\n")
+        tx.push_bytes(part.view_of())
+        tx.push_str("\r\n")
+        send(fd, tx.view_of())?
+        tx.clear()
+        part = next_part(fd, res.stream)
+    }
+    // The empty message of a server that stops is no end either.
+    if res.marked && t3.jobs.Jobs.stopped() { return }
+    send(fd, std.bytes.of_str("0\r\n\r\n"))?
+}
+
+/// Connects a WebSocket to the mailboxes of a `talk`.
+priv fn talk(fd: std.os.Fd, mut rx: std.bytes.Bytes, box: str) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.os.Libc, Sockets, t3.jobs.Jobs } {
+    scope {
+        let writer = fork {
+            let closing = false
+            loop {
+                let m = t3.jobs.Jobs.take(box)
+                // A server that stops says "going away" (1001) first.
+                if m.len() == 0 { if !t3.jobs.Jobs.stopped() || closing { break }; m = std.bytes.Bytes.from_vec([8u8, 0x03, 0xe9]) }
+                let tx = std.bytes.Bytes.new()
+                http.ws_encode_frame_into(mut tx, true, m.view_of()[0], m.view_of()[1..m.len()], .None)
+                if (try send(fd, tx.view_of())) is .Err(_) { break }
+                closing = m.view_of()[0] == http.WS_OPCODE_CLOSE
+            }
+            // After a close the client has a moment to answer it.
+            if closing { limit(fd, SO_RCVTIMEO, 2) }
+            let _ = try std.os.Libc.shutdown(fd.borrow().raw_fd(), if closing { 1 } else { 2 })
+        }
+        let _ = try hear(fd, mut rx, box)
+        let _ = t3.jobs.Jobs.post("$box:in", [])
+        std.tasks.Task.join_ok(move writer)
+    }
+}
+
+priv fn hear(fd: std.os.Fd, mut rx: std.bytes.Bytes, box: str) needs { std.sys.Net, t3.jobs.Jobs } fails { std.sys.IoError } {
+    let whole = std.bytes.Bytes.new()
+    loop {
+        match http.ws_decode_frame(rx.view_of(), MAX_FRAME) {
+            .Incomplete => { if std.sys.Net.recv(fd, mut rx)? == 0 { return } }
+            .TooLarge { .. } | .Malformed => return
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                if !frame.masked { return }
+                if frame.opcode == http.WS_OPCODE_PONG { continue }
+                // A ping and a close are answered with their own payload.
+                if frame.opcode == http.WS_OPCODE_PING || frame.opcode == http.WS_OPCODE_CLOSE {
+                    let back = std.bytes.Bytes.new()
+                    back.push_byte(if frame.opcode == http.WS_OPCODE_PING { http.WS_OPCODE_PONG } else { http.WS_OPCODE_CLOSE })
+                    back.push_bytes(frame.payload.view_of())
+                    let _ = t3.jobs.Jobs.post(box, back.view_of())
+                    if frame.opcode == http.WS_OPCODE_CLOSE { return }
+                    continue
+                }
+                // Later parts of a message have no opcode of their own.
+                if whole.len() == 0 { whole.push_byte(frame.opcode) }
+                if whole.len() + frame.payload.len() > MAX_FRAME { return }
+                whole.push_bytes(frame.payload.view_of())
+                if !frame.fin { continue }
+                // One message at a time: a client that sends faster than it is answered waits.
+                if t3.jobs.Jobs.take("$box:go").len() == 0 || !t3.jobs.Jobs.post("$box:in", whole.view_of()) { whole.clear(); return }
+                whole.clear()
+            }
+        }
+    }
+}
+
+priv fn write(lines: Lines) needs { std.sys.Clock, std.os.Libc, t3.hub.Hub, Sockets } {
+    while t3.hub.Hub.due() is .Some(slot) {
+        if flush_in(lines.wires[t3.hub.place(slot)], slot) { let _ = lines.full.send(slot); lines.waker.wake() }
+    }
+}
+
+/// Sends what is queued for `slot`, up to the empty message that ends the socket. `true` when the client's side
+/// is full and something is left.
+priv fn flush(mut w: Wire, slot: u64) -> bool needs { std.sys.Clock, std.os.Libc, t3.hub.Hub, Sockets } {
+    if w.fd < 0 || w.slot != slot { return false }
+    loop {
+        if w.at == w.tx.len() {
+            // A large message does not keep its room.
+            if w.tx.len() > 1 << 20 { w.tx = std.bytes.Bytes.new() } else { w.tx.clear() }
+            w.at = 0
+            // The reader sees the end of the connection and cleans up.
+            if w.over { let _ = try std.os.Libc.shutdown(w.fd, 2); return false }
+            // Whatever is already queued goes out in one write.
+            while w.tx.len() < 256 * 1024 {
+                let message = t3.hub.Hub.try_next(slot) ?? break
+                if message.len() == 0 { http.ws_encode_frame_into(mut w.tx, true, http.WS_OPCODE_CLOSE, b"\x03\xe8", .None); w.over = true; break }
+                let bytes = message.view_of()
+                if bytes[0] == 0x80 | http.WS_OPCODE_CLOSE { http.ws_encode_frame_into(mut w.tx, true, http.WS_OPCODE_CLOSE, bytes[1..bytes.len], .None); w.over = true; break }
+                // A message that starts with a pong's opcode is the answer to a protocol ping.
+                if bytes[0] == 0x80 | http.WS_OPCODE_PONG { http.ws_encode_frame_into(mut w.tx, true, http.WS_OPCODE_PONG, bytes[1..bytes.len], .None) } else { frame(mut w.tx, bytes, w.parts, mut w.press) }
+            }
+            if w.tx.len() == 0 { return false }
+        }
+        let sent = Sockets.send(w.fd, w.tx.view_of()[w.at..w.tx.len()], std.os.MSG_NOSIGNAL) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { if w.stuck == 0 { w.stuck = seconds() }; return true }
+                let _ = try std.os.Libc.shutdown(w.fd, 2)
+                w = Wire { tx: std.bytes.Bytes.new() }
+                return false
+            }
+        }
+        w.at += sent.to_u64()
+        w.wrote = seconds()
+        w.stuck = 0
+    }
+}
+
+/// One text message, cut between characters into marked frames when the client joins them.
+priv fn frame(mut tx: std.bytes.Bytes, message: [u8], parts: bool, mut press: Vec<t3.deflate_socket.Press>) {
+    let at: u64 = 0
+    while parts && message.len - at > PART - 1 {
+        let end = at + PART - 1
+        while (message[end] & 0xc0) == 0x80 { end -= 1 }
+        let part = std.bytes.Bytes.with_capacity(PART)
+        part.push_byte(PART_MARK)
+        part.push_bytes(message[at..end])
+        one(mut tx, part.view_of(), mut press)
+        at = end
+    }
+    one(mut tx, message[at..message.len], mut press)
+}
+
+priv fn one(mut tx: std.bytes.Bytes, text: [u8], mut press: Vec<t3.deflate_socket.Press>) {
+    if press.len() == 0 { http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_TEXT, text, .None); return }
+    let small = std.bytes.Bytes.new()
+    press[0].message(text, mut small)
+    let first = tx.len()
+    http.ws_encode_frame_into(mut tx, true, http.WS_OPCODE_TEXT, small.view_of(), .None)
+    // RSV1: the payload is compressed.
+    tx.set(first, tx.view_of()[first] | 0x40)
+}
+
+/// Reads what a socket has. `false` when it is at its end.
+priv fn receive(mut p: Peer, lines: Lines, mut jobs: Vec<Job>) -> bool needs { std.sys.Net, std.sys.Clock, t3.hub.Hub, App } {
+    let n = std.sys.Net.recv_upto(p.fd, mut p.rx, 256 * 1024) catch {
+        std.sys.IoError { kind, .. } => return kind is .WouldBlock
+    }
+    n > 0 && digest(mut p, lines, mut jobs)
+}
+
+/// Takes the whole messages out of what arrived. `false` when the client ended the socket or broke its rules.
+priv fn digest(mut p: Peer, lines: Lines, mut jobs: Vec<Job>) -> bool needs { std.sys.Clock, t3.hub.Hub, App } {
+    let at = t3.hub.place(p.slot)
+    loop {
+        // The rest is looked at once some of it is answered.
+        if full(lines.lanes[at]) { return true }
+        if !p.begun && p.rx.len() > 0 {
+            p.begun = true
+            let first = p.rx.view_of()[0]
+            // Compressed: shown to the decoder as binary, as it would refuse text that is not text yet.
+            if first & 0x4f == 0x41 { p.pressed = true; p.rx.set(0, first & 0x80 | http.WS_OPCODE_BINARY) }
+        }
+        match http.ws_decode_frame(p.rx.view_of(), MAX_FRAME) {
+            .Incomplete => return true
+            .TooLarge { .. } | .Malformed => return false
+            .Frame { frame, consumed } => {
+                p.rx.consume(consumed)
+                p.begun = false
+                if !frame.masked { return false }
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    // Answered with its own code, after what is queued; the connection ends with it.
+                    let bye = std.bytes.Bytes.new()
+                    bye.push_byte(0x80 | http.WS_OPCODE_CLOSE)
+                    bye.push_bytes(frame.payload.view_of())
+                    t3.hub.Hub.send(p.slot, move bye)
+                    p.rx.clear()
+                    return true
+                }
+                if frame.opcode == http.WS_OPCODE_PONG { continue }
+                if frame.opcode == http.WS_OPCODE_PING {
+                    let pong = std.bytes.Bytes.new()
+                    pong.push_byte(0x80 | http.WS_OPCODE_PONG)
+                    pong.push_bytes(frame.payload.view_of())
+                    t3.hub.Hub.send(p.slot, move pong)
+                    continue
+                }
+                if p.whole.len() + frame.payload.len() > MAX_FRAME { return false }
+                p.whole.push_bytes(frame.payload.view_of())
+                if !frame.fin { continue }
+                let message = std.mem.replace(mut p.whole, std.bytes.Bytes.new())
+                if p.pressed {
+                    p.pressed = false
+                    message = std.bytes.Bytes.from_vec(t3.deflate_socket.expand(message.view_of(), MAX_FRAME) ?? return false)
+                }
+                let taken = App.control(p.slot, message.view_of())
+                if taken is .Done { continue }
+                if enter(lines.lanes[at], Job { slot: p.slot, message: move message, slow: taken is .InTurn(true) || taken is .Later(true) }, taken is .InTurn(_), lines.behind, millis()) is .Some(job) { jobs.push(job) }
+            }
+        }
+    }
+}
+
+test "a header that comes twice" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET / HTTP/1.1\r\nX-Forwarded-For: 10.0.0.1 \r\nCookie: a=1\r\nUser-Agent: one\r\nx-forwarded-for:8.8.8.8\r\nUser-Agent: two\r\nCookie: b=2\r\nHost: x\r\n\r\n")
+    let scan: u64 = 0
+    let .Whole { head, end } = http.next_head(raw.view_of(), mut scan, http.ConnLimits { max_head: 4096, max_headers: 100 }) else { assert false; return }
+    let r = Request { method: head.method, path: "/", query: "", head, raw, body_at: end, peer: "127.0.0.1" }
+    assert(r.header("x-forwarded-for") == .Some("10.0.0.1, 8.8.8.8") && t3.auth.address(r) == "8.8.8.8" && !t3.auth.direct(r))
+    assert(r.header("cookie") == .Some("a=1; b=2") && r.header("user-agent") == .Some("one") && r.header("y") is .None)
+}
+
+test "a large message is cut between characters and joins back" {
+    let text = std.bytes.Bytes.new()
+    text.push_str("x")
+    for _ in 0..40_000 { text.push_str("\u{20ac}") }
+    let tx = std.bytes.Bytes.new()
+    let none: Vec<t3.deflate_socket.Press> = []
+    frame(mut tx, text.view_of(), true, mut none)
+    let joined = std.bytes.Bytes.new()
+    let marks: u64 = 0
+    while tx.len() > 0 {
+        match http.ws_decode_frame(tx.view_of(), MAX_FRAME) {
+            .Frame { frame, consumed } => {
+                tx.consume(consumed)
+                let p = frame.payload.view_of()
+                assert p.len <= PART
+                assert std.text.from_utf8_lossy(p).contains("\u{fffd}") == false
+                if p[0] == PART_MARK { marks += 1; joined.push_bytes(p[1..p.len]) } else { joined.push_bytes(p) }
+            }
+            _ => assert false
+        }
+    }
+    assert marks == 2
+    assert joined.view_of() == text.view_of()
+}
+
+test "only private IPv4 ends count as near" {
+    assert near("127.0.0.1") && near("::ffff:192.168.1.4") && near("100.101.102.103")
+    assert !near("8.8.8.8") && !near("169.254.3.4") && !near("fe80::1") && !near("")
+}

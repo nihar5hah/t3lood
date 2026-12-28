@@ -1,0 +1,457 @@
+/// Work items of Azure DevOps as issues: the original's `AzureDevOpsIssueTracker` and `azureDevOpsIssueJson`.
+/// They belong to a project, so the scope is `organization/project`, and every call names the organization itself.
+namespace t3.host_azure
+
+pub const ISSUES: str = r#"{"create":true,"edit":true,"comment":true,"labels":true,"assignees":true,"reactions":true,"templates":false,"linkedPullRequests":true,"events":true,"search":true}"#
+
+fn refusal(at: t3.trackers.At, op: str, detail: str, kind: str = "failed") -> t3.trackers.Failed { t3.trackers.Failed { tracker: KIND, op: op.clone(), kind: kind.clone(), detail: detail.clone(), host: at.host.clone() } }
+fn garbled(at: t3.trackers.At, op: str) -> t3.trackers.Failed { refusal(at, op, "Azure DevOps returned an unreadable $op response.") }
+fn nowhere(at: t3.trackers.At, op: str) -> t3.trackers.Failed { refusal(at, op, "Azure DevOps could not find the requested work item.", "not-found") }
+
+/// The organization's address and the project of a scope. A value that starts with `@` would be a file to `az`.
+struct Project { organization: str, name: str }
+fn project(at: t3.trackers.At, op: str) -> Project fails { t3.trackers.Failed } {
+    let wrong = refusal(at, op, "An Azure DevOps scope is named `organization/project`.")
+    let parts: Vec<str> = []
+    for p in std.text.split(at.scope, "/") { if p.trim() != "" { parts.push(p.trim().clone()) } }
+    if parts.len() == 0 || parts.any({ p => p.starts_with("@") }) { fail wrong }
+    // Such an organization is its host's name.
+    if std.text.lower(at.host).ends_with(".visualstudio.com") {
+        if parts.len() > 2 { fail wrong }
+        return Project { organization: "https://${at.host}", name: parts[parts.len() - 1].clone() }
+    }
+    if parts.len() != 2 { fail wrong }
+    Project { organization: "https://${at.host}/${t3.media.component(parts[0])}", name: parts[1].clone() }
+}
+fn numeral(key: str) -> bool { t3.acp.matches("^[1-9]\\d{0,9}$", key) }
+fn target(at: t3.trackers.At, op: str, key: str) -> Project fails { t3.trackers.Failed } { let p = project(at, op)?; if !numeral(key) { fail nowhere(at, op) }; p }
+
+/// `az` for a work item; what it printed.
+fn said(at: t3.trackers.At, op: str, args: Vec<str>, stdin: str = "") -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let r = try az(at.cwd, "", json_args(args), stdin)
+    match r { .Ok(s) => s.out.clone(), .Err(e) => fail told(at, op, e) }
+}
+fn told(at: t3.trackers.At, op: str, e: t3.forge.Failed) -> t3.trackers.Failed { let f = refusal(at, op, e.detail, e.kind); f.cause = "{\"name\":${t3.q(e.tag)},\"message\":${t3.q(e.message())}}"; f }
+/// A `wit` route of Azure's own interface.
+fn wit(p: Project, resource: str, route: Vec<str>, query: Vec<str> = [], method: str = "", version: str = "7.1") -> Vec<str> {
+    let args = joined(["devops", "invoke", "--detect", "false", "--organization", p.organization.clone(), "--area", "wit", "--resource", resource.clone(), "--api-version", version.clone(), "--route-parameters", "project=${p.name}"], route)
+    if query.len() > 0 { args = joined(joined(args, ["--query-parameters"]), query) }
+    if method != "" { args = joined(args, ["--http-method", method.clone()]) }
+    args
+}
+/// With a body, which is taken from a file only.
+fn posted(at: t3.trackers.At, op: str, args: Vec<str>, body: str) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let unwritable = bad("PlatformError", "Could not write the Azure DevOps request body.")
+    let r = try {
+        let dir = folder("t3-azure-issue-", unwritable)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.write("$dir/body.json", std.bytes.of_str(body)) catch { _ => fail unwritable.clone() }
+        az(at.cwd, "", json_args(joined(args, ["--in-file", "$dir/body.json", "--media-type", "application/json"])))?.out.clone()
+    }
+    match r { .Ok(s) => s.clone(), .Err(e) => fail told(at, op, e) }
+}
+
+// What a project calls its states.
+
+/// `[{name, isDisabled, states: [{name, category}]}]`. Form layouts could be more than is read, so only this is asked for.
+fn types(at: t3.trackers.At, p: Project, op: str) -> Vec<t3.V> needs { t3.World } fails { t3.trackers.Failed } {
+    let v = t3.js(said(at, op, joined(wit(p, "workitemtypes", []), ["--query", "{value: value[].{name: name, isDisabled: isDisabled || `false`, states: (states || `[]`)[].{name: name, category: category}}}"]))?).get("value")
+    let all = t3.github.items_of(v)
+    if !v.raw.is_array() || !all.all({ t => t.get("name").raw.as_str() is .Some(_) }) { fail garbled(at, op) }
+    all
+}
+fn finished(category: str) -> bool { category == "Resolved" || category == "Completed" || category == "Removed" }
+/// The lower case of the states in which work is over, by category: a project names its own.
+fn over(types: Vec<t3.V>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in types { for s in t3.github.items_of(t.get("states")) { let n = std.text.lower(s.str("name")); if finished(s.str("category")) && !out.contains(n) { out.push(n) } } }
+    if out.len() == 0 { ["closed", "done", "removed", "resolved", "completed"] } else { out }
+}
+/// Kept for ten minutes. Lists that load together wait for one read, and so do two that both want a fresh one.
+fn over_here(at: t3.trackers.At, p: Project, fresh: bool) -> Vec<str> needs { t3.World } fails { t3.trackers.Failed } {
+    let key = "azure:states\t${at.cwd}\t${p.organization}\t${p.name}"
+    let since = if fresh { t3.core.now_ms() } else { 0 }
+    t3.github.hold(key)
+    defer t3.github.let_go(key)
+    if t3.github.recall(key) is .Some(v) { if v.int("at") >= since { return texts_of(v.get("names")) } }
+    let names = over(types(at, p, "listIssues")?)
+    let l: Vec<t3.V> = []
+    for n in names { l.push(t3.js_str(n)) }
+    let v = t3.js("{}")
+    v.seti("at", t3.core.now_ms())
+    v.set("names", t3.github.list_of(l))
+    t3.github.note(key, 600_000, v, 256)
+    names
+}
+fn state(name: str, closed: Vec<str>) -> (str, str) { let n = if name.trim() == "" { "New" } else { name.trim().clone() }; (if closed.contains(std.text.lower(n)) { "closed" } else { "open" }, n) }
+fn state_json(s: (str, str)) -> str { "{\"category\":\"${s.0}\",\"name\":${t3.q(s.1)}}" }
+
+// One work item.
+
+/// `head` holds the members a list shares, without braces.
+struct Work { key: str, title: str, url: str, state: (str, str), head: str, created: str, updated: str, body: str, field: str, project: str, kind: str, relations: t3.V }
+
+/// Names of fields have dots.
+fn field(raw: t3.V, name: str) -> str { raw.get("fields").get_key(name).text().trim().clone() }
+/// A rule of the project can leave a plain text for an identity.
+fn person(v: t3.V) -> t3.V { let t = v.text().trim().clone(); if t != "" { t3.js("{\"login\":${t3.q(t)},\"name\":null,\"avatarUrl\":null}") } else { actor(v) } }
+fn tags(said: str) -> Vec<str> { let out: Vec<str> = []; for t in std.text.split(said, ";") { if t.trim() != "" && !out.contains(t.trim()) { out.push(t.trim().clone()) } }; out }
+
+/// `None` for one that cannot be placed: no title, no date, or no project for its page.
+fn work(raw: t3.V, closed: Vec<str>) -> Option<Work> {
+    let id = raw.int("id")
+    let title = field(raw, "System.Title")
+    let created = field(raw, "System.CreatedDate")
+    let updated = if field(raw, "System.ChangedDate") != "" { field(raw, "System.ChangedDate") } else { created.clone() }
+    let project = field(raw, "System.TeamProject")
+    let url = board_page(raw.str("url"), id, project)
+    if id <= 0 || title == "" || created == "" || url == "" { return .None }
+    let kind = std.text.lower(field(raw, "System.WorkItemType"))
+    // A bug has steps to reproduce where others have a description, and in some processes no description.
+    let own = if field(raw, "System.Description") == "" && (kind == "bug" || field(raw, "Microsoft.VSTS.TCM.ReproSteps") != "") { "Microsoft.VSTS.TCM.ReproSteps" } else { "System.Description" }
+    let who = person(raw.get("fields").get_key("System.AssignedTo"))
+    let labels: Vec<str> = []
+    for t in tags(field(raw, "System.Tags")) { labels.push("{\"name\":${t3.q(t)},\"color\":null}") }
+    let now = state(field(raw, "System.State"), closed)
+    let count = std.num.max(0i64, raw.get("fields").get_key("System.CommentCount").raw.as_i64() ?? 0)
+    let head = "\"key\":\"$id\",\"displayKey\":\"#$id\",\"title\":${t3.q(title)},\"url\":${t3.q(url)},\"author\":${person(raw.get("fields").get_key("System.CreatedBy")).json()},\"state\":${state_json(now)},\"createdAt\":${t3.q(created)},\"updatedAt\":${t3.q(updated)},\"closedAt\":${t3.qn(field(raw, "Microsoft.VSTS.Common.ClosedDate"))},\"assignees\":[${if who.is_null() { "" } else { who.json() }}],\"labels\":[${std.text.join(labels, ",")}],\"commentCount\":$count"
+    .Some(Work { key: "$id", title, url, state: now, head, created, updated, body: raw.get("fields").get_key(own).text(), field: own, project, kind, relations: raw.get("relations") })
+}
+/// The page of a work item, by the address of its data.
+fn board_page(data: str, id: i64, project: str) -> str {
+    let g = t3.acp.rx("(?i)^(https?://([^/]+))(?:/([^/]+))?(?:/[^/]+)?/_apis/wit/workItems/", data)
+    if g.len() == 0 || project == "" { return "" }
+    let legacy = std.text.lower(t3.acp.group(g, 2)).ends_with(".visualstudio.com")
+    if !legacy && t3.acp.group(g, 3) == "" { return "" }
+    "${t3.acp.group(g, 1)}${if legacy { "" } else { "/${t3.acp.group(g, 3)}" }}/${t3.media.component(project)}/_workitems/edit/$id"
+}
+fn show_args(p: Project, key: str) -> Vec<str> { ["boards", "work-item", "show", "--detect", "false", "--organization", p.organization.clone(), "--id", key.clone(), "--expand", "relations"] }
+/// `az` finds a work item by its number alone; one of another project is not this scope's.
+fn owned(at: t3.trackers.At, p: Project, op: str, out: str, closed: Vec<str>) -> Work fails { t3.trackers.Failed } {
+    let raw = t3.js(out)
+    if !raw.get("id").raw.is_number() { fail garbled(at, op) }
+    let w = work(raw, closed) ?? fail nowhere(at, op)
+    if std.text.lower(w.project) != std.text.lower(p.name) { fail nowhere(at, op) }
+    w
+}
+/// The states of its own type, and always the one it is in.
+fn states_of(types: Vec<t3.V>, w: Work) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for t in types { if std.text.lower(t.str("name")) == w.kind { for s in t3.github.items_of(t.get("states")) { if s.str("name").trim() != "" { out.push((if finished(s.str("category")) { "closed" } else { "open" }, s.str("name").trim().clone())) } }; break } }
+    if out.len() == 0 { for n in ["New", "To Do", "Active", "Doing"] { out.push(("open", n.clone())) }; for n in ["Resolved", "Done", "Closed", "Removed"] { out.push(("closed", n.clone())) } }
+    if !out.any({ s => s.1 == w.state.1 }) { out.push(w.state.clone()) }
+    out
+}
+
+// Reading.
+
+/// Lists ask with `@Me`, so nobody has to be named.
+pub fn issue_viewer(at: t3.trackers.At) -> str fails { t3.trackers.Failed } { "@Me" }
+
+fn wiql(s: str) -> str { "'${s.replace("'", "''")}'" }
+/// The question of a list, in Azure's own language. It cannot ask who was mentioned.
+fn question(project: str, f: t3.trackers.Filter, closed: Vec<str>, cursor: Vec<str>) -> str {
+    let date = if f.sort == "created" { "[System.CreatedDate]" } else { "[System.ChangedDate]" }
+    let q = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = ${wiql(project)}"
+    if f.state != "all" { let names: Vec<str> = []; for n in closed { names.push(wiql(n)) }; q.push(" AND [System.State] ${if f.state == "open" { "NOT IN" } else { "IN" }} (${std.text.join(names, ", ")})") }
+    if f.involvement == "assigned" { q.push(" AND [System.AssignedTo] = @Me") }
+    if f.involvement == "authored" { q.push(" AND [System.CreatedBy] = @Me") }
+    if f.query.trim() != "" { q.push(" AND [System.Title] CONTAINS ${wiql(f.query.trim())}") }
+    for l in f.labels { q.push(" AND [System.Tags] CONTAINS ${wiql(l)}") }
+    if f.assignee is .Some(a) { q.push(" AND [System.AssignedTo] = ${wiql(a)}") }
+    if cursor.len() == 2 { q.push(" AND ($date < ${wiql(cursor[0])} OR ($date = ${wiql(cursor[0])} AND [System.Id] < ${cursor[1]}))") }
+    "$q ORDER BY $date DESC, [System.Id] DESC"
+}
+/// A cursor is the date and the number of the last row; there is no way to skip rows.
+pub fn issues(at: t3.trackers.At, f: t3.trackers.Filter) -> t3.trackers.Page needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "listIssues"
+    let cursor: Vec<str> = []
+    if f.cursor != "" {
+        let g = t3.acp.rx("^(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z)\\|([1-9]\\d{0,9})$", f.cursor)
+        if g.len() == 0 { fail refusal(at, op, "The cursor was not one Azure DevOps handed out.") }
+        cursor = [t3.acp.group(g, 1), t3.acp.group(g, 2)]
+    }
+    let limit = std.num.min(std.num.max(f.limit, 1i64), 100i64)
+    let p = project(at, op)?
+    let closed = over_here(at, p, f.cursor == "" && f.refresh)?
+    let found = t3.js(posted(at, op, wit(p, "wiql", [], ["timePrecision=true", "$$top=${limit + 1}"], "POST"), "{\"query\":${t3.q(question(p.name, f, closed, cursor))}}")?)
+    if !found.raw.is_object() { fail garbled(at, op) }
+    let ids: Vec<str> = []
+    for r in t3.github.items_of(found.get("workItems")) { ids.push("${r.int("id")}") }
+    if ids.len() == 0 { return t3.trackers.Page {} }
+    let more = ids.len().to_i64() > limit
+    if more { let _ = try ids.pop() }
+    // `az` takes the plain `workitems` for the route that creates one.
+    let v = t3.js(posted(at, op, wit(p, "workitemsbatch", [], [], "POST"), "{\"ids\":[${std.text.join(ids, ",")}],\"fields\":[\"System.Id\",\"System.Title\",\"System.State\",\"System.CreatedDate\",\"System.ChangedDate\",\"System.CreatedBy\",\"System.AssignedTo\",\"System.CommentCount\",\"System.Tags\",\"System.TeamProject\",\"Microsoft.VSTS.Common.ClosedDate\"]}")?)
+    if !v.raw.is_object() { fail garbled(at, op) }
+    // In the order of the question, whose last row the next page starts after.
+    let rows: Vec<(u64, Work)> = []
+    for x in t3.github.items_of(v.get("value")) { if work(x, closed) is .Some(w) { rows.push((ids.find_index({ i => i == w.key }) ?? 0, w)) } }
+    rows.sort_by({ a, b => a.0.cmp(b.0) })
+    let out = t3.trackers.Page {}
+    for (_, w) in rows {
+        out.items.push(t3.trackers.Item { json: w.head.clone(), created: w.created.clone(), updated: w.updated.clone() })
+        if more { out.next = "${if f.sort == "created" { w.created } else { w.updated }}|${w.key}" }
+    }
+    out
+}
+
+const REACTIONS: [(str, str); 6] = [("like", "thumbs-up"), ("dislike", "thumbs-down"), ("heart", "heart"), ("hooray", "hooray"), ("smile", "laugh"), ("confused", "confused")]
+
+/// Newest first, so that a cursor leads to older ones.
+fn comment_args(p: Project, key: str, cursor: str) -> Vec<str> { wit(p, "comments", ["workItemId=$key"], joined(["$$top=100", "order=desc", "$$expand=reactions", "api-version=7.1-preview.4"], if cursor == "" { [] } else { ["continuationToken=$cursor"] }), "", "7.1-preview") }
+/// The comments of an answer, oldest first, and where older ones are.
+fn talk(at: t3.trackers.At, op: str, out: str) -> (str, str) fails { t3.trackers.Failed } {
+    let v = t3.js(out)
+    if !v.raw.is_object() { fail garbled(at, op) }
+    let all: Vec<str> = []
+    for c in t3.github.items_of(v.get("comments")) {
+        if !c.get("id").raw.is_number() || c.get("createdDate").raw.as_str() is .None || c.bool("isDeleted") { continue }
+        let given: Vec<str> = []
+        for r in t3.github.items_of(c.get("reactions")) { for (theirs, ours) in REACTIONS { if theirs == std.text.lower(r.str("type")) && r.int("count") > 0 { given.push("{\"content\":\"$ours\",\"count\":${r.int("count")},\"actors\":[],\"viewerHasReacted\":${r.bool("isCurrentUserEngaged")}}") } } }
+        all.push("{\"id\":\"${c.int("id")}\",\"author\":${actor(c.get("createdBy")).json()},\"body\":${t3.q(c.str("text"))},\"createdAt\":${t3.q(c.str("createdDate"))},\"url\":null,\"reactions\":[${std.text.join(given, ",")}]}")
+    }
+    all.reverse()
+    ("[${std.text.join(all, ",")}]", v.str("continuationToken").trim().clone())
+}
+pub fn issue_comments(at: t3.trackers.At, key: str, cursor: str) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "getComments"
+    let p = target(at, op, key)?
+    if cursor.starts_with("@") { fail refusal(at, op, "The cursor was not one Azure DevOps handed out.") }
+    let (all, next) = talk(at, op, said(at, op, comment_args(p, key, cursor))?)?
+    "{\"comments\":$all,\"nextCursor\":${t3.qn(next)}}"
+}
+
+/// What happened to a work item: the changes of each revision, five pages of them at most.
+fn revised(at: t3.trackers.At, p: Project, key: str) -> Vec<t3.V> needs { t3.World } fails { t3.trackers.Failed } {
+    let out: Vec<t3.V> = []
+    for page in 0..5 {
+        let v = t3.js(said(at, "getIssue", wit(p, "updates", ["id=$key"], joined(["$$top=100"], if page == 0 { [] } else { ["$$skip=${page * 100}"] })))?)
+        if !v.raw.is_object() { fail garbled(at, "getIssue") }
+        for u in t3.github.items_of(v.get("value")) { out.push(u.clone()) }
+        if v.get("value").len() < 100 { break }
+    }
+    out
+}
+fn events(updates: Vec<t3.V>, closed: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for u in updates {
+        if !u.get("id").raw.is_number() || u.int("id") == 1 || u.get("revisedDate").raw.as_str() is .None { continue }
+        let changed = u.get("fields")
+        let is = t3.js("{}")
+        let was = t3.js("{}")
+        for k in ["ChangedDate", "State", "Title", "Tags", "AssignedTo"] { let c = changed.get_key("System.$k"); is.set(k, c.get("newValue")); was.set(k, c.get("oldValue")) }
+        // The newest revision has a date far away.
+        let when = if is.get("ChangedDate").raw.as_str() is .Some(_) { is.get("ChangedDate").text() } else { u.str("revisedDate") }
+        let seen: Vec<(str, str)> = []
+        if is.get("State").raw.as_str() is .Some(_) && was.get("State").raw.as_str() is .Some(_) {
+            let a = state(was.get("State").text(), closed)
+            let b = state(is.get("State").text(), closed)
+            seen.push((if a.0 == b.0 { "state-changed" } else if b.0 == "closed" { "closed" } else { "reopened" }, b.1))
+        }
+        if is.get("Title").raw.as_str() is .Some(_) && was.get("Title").raw.as_str() is .Some(_) { seen.push(("renamed", is.get("Title").text().trim().clone())) }
+        let before = tags(was.get("Tags").text())
+        let after = tags(is.get("Tags").text())
+        for t in before { if !after.contains(t) { seen.push(("unlabeled", t.clone())) } }
+        for t in after { if !before.contains(t) { seen.push(("labeled", t.clone())) } }
+        let from = person(was.get("AssignedTo")).str("login")
+        let to = person(is.get("AssignedTo")).str("login")
+        if from != to { if from != "" { seen.push(("unassigned", from)) }; if to != "" { seen.push(("assigned", to)) } }
+        for k in 0..seen.len() { out.push("{\"id\":\"update-${u.int("id")}-$k\",\"kind\":\"${seen[k].0}\",\"actor\":${actor(u.get("revisedBy")).json()},\"createdAt\":${t3.q(when)},\"detail\":${t3.qn(seen[k].1)}}") }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The number of a linked pull request, "" for any other link.
+fn linked(relation: t3.V) -> str {
+    let g = t3.acp.rx("^vstfs:///Git/PullRequestId/(.+)$", relation.str("url"))
+    if relation.str("rel") != "ArtifactLink" || g.len() == 0 { return "" }
+    let path = t3.forge.unescaped(t3.acp.group(g, 1))
+    let n = path[t3.cut.at(path, if (try path.rfind("/")) is .Ok(i) { i + 1 } else { 0 })..path.len].clone()
+    if numeral(n) { n } else { "" }
+}
+/// "" for one that cannot be seen or placed.
+fn linked_pull(at: t3.trackers.At, p: Project, number: str) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let r = try said(at, "getIssue", ["repos", "pr", "show", "--detect", "false", "--organization", p.organization.clone(), "--id", number.clone()])
+    let raw = match r { .Ok(s) => t3.js(s), .Err(e) => { if e.kind == "not-found" { return "" }; fail e.clone() } }
+    if !complete(raw) { fail garbled(at, "getIssue") }
+    let project = trimmed(raw, "repository.project.name")
+    let name = trimmed(raw, "repository.name")
+    if !placed(raw) || project == "" || name == "" { return "" }
+    // Azure does not say whether it closes the work item.
+    "{\"repository\":${t3.q("$project/$name")},\"number\":$number,\"title\":${t3.q(raw.str("title"))},\"url\":${t3.q(page_of(raw))},\"state\":\"${state_of(raw.str("status"))}\",\"isDraft\":${raw.bool("isDraft")},\"closesIssue\":false}"
+}
+
+pub fn issue(at: t3.trackers.At, key: str) -> t3.trackers.Detail needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "getIssue"
+    let p = target(at, op, key)?
+    // Every `az` takes seconds to start, so nothing waits for another here.
+    let (all, item, conversation, updates) = scope {
+        let one = fork { try types(at, p, op) }
+        let two = fork { try said(at, op, show_args(p, key)) }
+        let three = fork { try said(at, op, comment_args(p, key, "")) }
+        let four = try revised(at, p, key)
+        (std.tasks.Task.join_ok(move one), std.tasks.Task.join_ok(move two), std.tasks.Task.join_ok(move three), four)
+    }
+    let all = (move all)?
+    let closed = over(all)
+    let w = owned(at, p, op, (move item)?, closed)?
+    let (comments, next) = talk(at, op, (move conversation)?)?
+    let updates = (move updates)?
+    let numbers: Vec<str> = []
+    for r in t3.github.items_of(w.relations) { let n = linked(r); if n != "" && !numbers.contains(n) && numbers.len() < 10 { numbers.push(n) } }
+    let links: Vec<str> = []
+    let worst: Option<t3.trackers.Failed> = .None
+    scope {
+        let tasks = Vec.new_linear()
+        for k in 0..numbers.len() { tasks.push_linear(fork { try linked_pull(at, p, numbers[k]) }) }
+        std.Vec.drain_with(move tasks) { move t => { let r = std.tasks.Task.join_ok(move t); match r { .Ok(s) => { if s != "" { links.push(s.clone()) } }, .Err(e) => { if worst is .None { worst = .Some(e.clone()) } } } } }
+    }
+    if worst is .Some(e) { fail e.clone() }
+    let states: Vec<str> = []
+    let head = w.head.clone()
+    // The type's own word for the state it is in.
+    for s in states_of(all, w) { if s.1 == w.state.1 && s.0 != w.state.0 { head = head.replace("\"state\":${state_json(w.state)}", "\"state\":${state_json(s)}") }; states.push(state_json(s)) }
+    // Azure tells nobody what an account may do; it refuses what is not allowed.
+    let tail = "\"viewerPermissions\":{\"setState\":true,\"comment\":true,\"edit\":true,\"labels\":true,\"assignees\":true},\"states\":[${std.text.join(states, ",")}],\"viewer\":null,\"body\":${t3.q(w.body)},\"comments\":$comments,\"commentsCursor\":${t3.qn(next)},\"events\":${events(updates, closed)},\"linkedPullRequests\":[${std.text.join(links, ",")}]"
+    t3.trackers.Detail { head, tail, link: t3.trackers.Link { display: "#${w.key}", title: w.title.clone(), url: w.url.clone() } }
+}
+
+/// Labels of the project and people of its teams: a sample, so somebody who is missing may still be assigned.
+pub fn issue_candidates(at: t3.trackers.At, query: str) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "listCandidates"
+    let p = project(at, op)?
+    let (names, people) = scope {
+        let one = fork { try said(at, op, wit(p, "tags", [])) }
+        let two = try members(at, p)
+        (std.tasks.Task.join_ok(move one), two)
+    }
+    let v = t3.js((move names)?).get("value")
+    if !v.raw.is_array() || !t3.github.items_of(v).all({ t => t.get("name").raw.as_str() is .Some(_) }) { fail garbled(at, op) }
+    let labels: Vec<str> = []
+    for t in t3.github.items_of(v) { labels.push("{\"name\":${t3.q(t.str("name"))},\"color\":null,\"description\":null}") }
+    "{\"labels\":[${std.text.join(labels, ",")}],\"assignees\":[${std.text.join((move people)?, ",")}],\"truncated\":true}"
+}
+fn members(at: t3.trackers.At, p: Project) -> Vec<str> needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "listCandidates"
+    let where: Vec<str> = ["--detect", "false", "--organization", p.organization.clone(), "--project", p.name.clone()]
+    let teams = t3.js(said(at, op, joined(joined(["devops", "team", "list"], where), ["--top", "10"]))?)
+    if !teams.raw.is_array() { fail garbled(at, op) }
+    let lists: Vec<Result<str, t3.trackers.Failed>> = []
+    let asks: Vec<Vec<str>> = []
+    for t in t3.github.items_of(teams) { asks.push(joined(joined(["devops", "team", "list-member"], where), ["--team", t.str("id"), "--top", "100"])) }
+    scope {
+        let tasks = Vec.new_linear()
+        for k in 0..asks.len() { tasks.push_linear(fork { try said(at, op, asks[k]) }) }
+        std.Vec.drain_with(move tasks) { move t => lists.push(std.tasks.Task.join_ok(move t)) }
+    }
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for r in lists {
+        let v = match r { .Ok(s) => t3.js(s), .Err(e) => fail e.clone() }
+        if !v.raw.is_array() { fail garbled(at, op) }
+        for m in t3.github.items_of(v) {
+            let who = m.get("identity")
+            let login = who.str("uniqueName").trim().clone()
+            if login == "" || who.bool("isContainer") || seen.contains(std.text.lower(login)) { continue }
+            seen.push(std.text.lower(login))
+            out.push("{\"id\":${t3.q(login)},\"login\":${t3.q(login)},\"name\":${t3.qn(who.str("displayName").trim())},\"avatarUrl\":${t3.qn(who.str("imageUrl").trim())}}")
+        }
+    }
+    out
+}
+
+// Writing.
+
+fn update_args(p: Project, key: str, more: Vec<str>) -> Vec<str> { joined(["boards", "work-item", "update", "--detect", "false", "--organization", p.organization.clone(), "--id", key.clone()], more) }
+
+/// `field=value` of labels, one field for all, and of the assignee, of whom there is one at most. Null leaves either alone.
+fn field_args(at: t3.trackers.At, op: str, labels: t3.V, assignees: t3.V) -> Vec<str> fails { t3.trackers.Failed } {
+    if assignees.len() > 1 { fail refusal(at, op, "An Azure DevOps work item has one assignee at most.") }
+    let out: Vec<str> = []
+    if labels.raw.is_array() { out.push("System.Tags=${std.text.join(texts_of(labels), "; ")}") }
+    if assignees.raw.is_array() { out.push("System.AssignedTo=${assignees.item(0).text()}") }
+    // `az` would read a file, and there is no stdin for a field.
+    if out.any({ a => a.starts_with("System.Tags=@") || a.starts_with("System.AssignedTo=@") }) { fail refusal(at, op, "Azure DevOps takes no label or assignee that starts with `@`.") }
+    out
+}
+
+pub fn issue_create(at: t3.trackers.At, title: str, body: str, labels: t3.V, assignees: t3.V) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "create"
+    let p = project(at, op)?
+    let (name, stdin) = text("--title", title)
+    let (words, second) = text("--description", body)
+    let all = types(at, p, op)?
+    let offered: Vec<str> = []
+    for t in all { if !t.bool("isDisabled") { offered.push(t.str("name")) } }
+    if offered.len() == 0 { fail refusal(at, op, "The project offers no work item type to file.") }
+    let kind = offered[0].clone()
+    for k in ["Issue", "Bug", "Task", "User Story", "Product Backlog Item"] { if offered.contains(k) { kind = k.clone(); break } }
+    let fields = field_args(at, op, if labels.len() == 0 { t3.js_null() } else { labels.clone() }, if assignees.len() == 0 { t3.js_null() } else { assignees.clone() })?
+    // One stdin for each call.
+    let later = stdin != "" && second != ""
+    let args: Vec<str> = ["boards", "work-item", "create", "--detect", "false", "--organization", p.organization.clone(), "--project", p.name.clone(), "--type", kind, name]
+    if body != "" && !later { args.push(words.clone()) }
+    if fields.len() > 0 { args = joined(joined(args, ["--fields"]), fields) }
+    let w = work(t3.js(said(at, op, args, if stdin != "" { stdin } else { second })?), over(all)) ?? fail garbled(at, op)
+    if later { let _ = said(at, op, update_args(p, w.key, [words]), second)? }
+    "{\"key\":\"${w.key}\",\"displayKey\":\"#${w.key}\",\"url\":${t3.q(w.url)}}"
+}
+
+pub fn issue_comment(at: t3.trackers.At, key: str, body: str) needs { t3.World } fails { t3.trackers.Failed } {
+    let p = target(at, "comment", key)?
+    let _ = posted(at, "comment", wit(p, "comments", ["workItemId=$key"], ["format=markdown", "api-version=7.1-preview.4"], "POST", "7.1-preview"), "{\"text\":${t3.q(body)}}")?
+}
+
+pub fn issue_update(at: t3.trackers.At, key: str, change: t3.V) needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "update"
+    let p = target(at, op, key)?
+    let fields = field_args(at, op, change.get("labels"), change.get("assignees"))?
+    // Shows that it is this project's, and where it keeps its text.
+    let w = owned(at, p, op, said(at, op, show_args(p, key))?, [])?
+    // An option, its stdin, and whether it is one of the fields.
+    let texts: Vec<(str, str, bool)> = []
+    if change.has("title") { let t = text("--title", change.str("title")); texts.push((t.0, t.1, false)) }
+    if change.has("body") { let own = w.field != "System.Description"; let t = text(if own { w.field.clone() } else { "--description" }, change.str("body")); texts.push((t.0, t.1, own)) }
+    // One stdin for each call, and of two `--fields` only the last counts.
+    let apart = texts.len() == 2 && texts.all({ t => t.1 != "" })
+    let calls: Vec<Vec<(str, str, bool)>> = if apart { [[texts[0].clone()], [texts[1].clone()]] } else { [texts] }
+    for i in 0..calls.len() {
+        let args: Vec<str> = []
+        let pairs = if i == 0 { fields.clone() } else { [] }
+        let stdin = ""
+        for (arg, given, own) in calls[i] { if own { pairs.push(arg.clone()) } else { args.push(arg.clone()) }; if given != "" { stdin = given.clone() } }
+        if pairs.len() > 0 { args = joined(joined(args, ["--fields"]), pairs) }
+        let _ = said(at, op, update_args(p, key, args), stdin)?
+    }
+}
+
+pub fn issue_state(at: t3.trackers.At, key: str, to: str) needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "setState"
+    let p = target(at, op, key)?
+    let w = owned(at, p, op, said(at, op, show_args(p, key))?, [])?
+    if !states_of(types(at, p, op)?, w).any({ s => s.1 == to }) { fail refusal(at, op, "This work item has no \"$to\" state.") }
+    let _ = said(at, op, update_args(p, key, ["--state", to.clone()]))?
+}
+
+/// Reactions go on comments only.
+pub fn issue_react(at: t3.trackers.At, key: str, subject: str, content: str, on: bool) needs { t3.World } fails { t3.trackers.Failed } {
+    let op = "setReaction"
+    let p = target(at, op, key)?
+    if subject == "" { fail refusal(at, op, "Azure DevOps reactions go on comments only.") }
+    if !numeral(subject) { fail refusal(at, op, "The comment id names no Azure DevOps comment.") }
+    let kind = ""
+    for (theirs, ours) in REACTIONS { if ours == content { kind = theirs.clone() } }
+    if kind == "" { fail refusal(at, op, "Azure DevOps has no such reaction.") }
+    let _ = said(at, op, wit(p, "commentsReactions", ["workItemId=$key", "commentId=$subject", "reactionType=$kind"], ["api-version=7.1-preview.1"], if on { "PUT" } else { "DELETE" }, "7.1-preview"))?
+}
+
+test "azure: a list's question, a page's address and what happened to a work item" {
+    let q = question("It's", t3.trackers.Filter { state: "closed", query: "a'b", limit: 10, sort: "updated" }, ["done"], ["2026-01-01T00:00:00Z", "7"])
+    assert q == "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = 'It''s' AND [System.State] IN ('done') AND [System.Title] CONTAINS 'a''b' AND ([System.ChangedDate] < '2026-01-01T00:00:00Z' OR ([System.ChangedDate] = '2026-01-01T00:00:00Z' AND [System.Id] < 7)) ORDER BY [System.ChangedDate] DESC, [System.Id] DESC"
+    assert board_page("https://dev.azure.com/acme/p1/_apis/wit/workItems/3", 3, "My Project") == "https://dev.azure.com/acme/My%20Project/_workitems/edit/3"
+    assert board_page("https://acme.visualstudio.com/_apis/wit/workItems/3", 3, "P") == "https://acme.visualstudio.com/P/_workitems/edit/3"
+    assert numeral("12") && !numeral("012") && !numeral("1x")
+    let l = t3.js(events([t3.js(r#"{"id":1,"revisedDate":"x","fields":{"System.State":{"newValue":"To Do"}}}"#), t3.js(r#"{"id":2,"revisedDate":"9999-01-01T00:00:00Z","fields":{"System.ChangedDate":{"newValue":"2026-01-02T00:00:00Z"},"System.State":{"oldValue":"To Do","newValue":"Done"},"System.Tags":{"oldValue":"a; b","newValue":"b; c"}}}"#)], ["done"]))
+    assert l.len() == 3 && l.item(0).str("kind") == "closed" && l.item(0).str("createdAt") == "2026-01-02T00:00:00Z" && l.item(1).str("detail") == "a" && l.item(2).str("kind") == "labeled"
+}

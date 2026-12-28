@@ -1,0 +1,68 @@
+/// Runs a project's settle script in the worktree its last thread leaves (`PendingSettleScripts.ts`).
+/// The table `pending_settle_scripts` is the queue: a row is written with the settlement and goes
+/// when its script is typed or has nothing to do, so a restart carries on.
+namespace t3.settle_scripts
+
+/// A script that runs longer than this no longer holds back the next.
+const SLOT: i64 = 300000
+
+/// Looks through the queue on a job of its own.
+pub fn soon() needs { t3.memory.Memory, t3.jobs.Jobs } {
+    if t3.memory.Memory.claim("settle:scripts", []) { t3.jobs.Jobs.start("runs.settle-scripts", "") }
+}
+
+/// The job behind `soon`: one script at a time, as one may clean up across the repository.
+pub fn job() needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.git.lock("settle:scripts")
+    let _ = t3.memory.Memory.remove("settle:scripts")
+    let r: Result<(), t3.sqlite.SqlError> = try {
+        for q in move t3.orch.rows("select json_object('thread', thread_id, 'at', settled_at) from pending_settle_scripts order by settled_at", [])? {
+            if t3.jobs.Jobs.stopped() { break }
+            one(q.str("thread"), q.str("at"))?
+        }
+    }
+    t3.git.unlock("settle:scripts")
+    r?
+}
+
+priv fn drop(thread: str, at: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let args: Vec<t3.sqlite.Val> = [.Text(thread.clone()), .Text(at.clone())]
+    let _ = t3.store.tx { db => db.exec("delete from pending_settle_scripts where thread_id = ? and settled_at = ?", args)? }?
+}
+
+/// Whether the script of this very settlement still waits: a move or a later settlement takes it back.
+pub fn queued(thread: str, at: str) -> bool needs { t3.World } {
+    (try t3.orch.count("select count(*) from pending_settle_scripts where thread_id = ? and settled_at = ?", [.Text(thread.clone()), .Text(at.clone())])) is .Ok(1)
+}
+
+/// The script was typed into its terminal: it covers every thread settled in this worktree.
+pub fn started(thread: str, at: str, tree: str) needs { t3.World } {
+    let args: Vec<t3.sqlite.Val> = [.Text(thread.clone()), .Text(at.clone()), .Text(tree.clone())]
+    let _ = try t3.store.tx { db => db.exec("delete from pending_settle_scripts where (thread_id = ?1 and settled_at = ?2) or thread_id in (select thread_id from orchestration_v2_projection_threads where deleted_at is null and json_extract(payload_json,'$.worktreePath') = ?3)", args)? }
+}
+
+/// Runs one settlement's script, drops it when there is nothing to run, or leaves it queued while
+/// another open thread still works in the worktree.
+priv fn one(thread: str, at: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    // A script that ran just now may have covered this one.
+    if !queued(thread, at) { return }
+    let t = t3.orch.thread(thread)?
+    let tree = t.str("worktreePath")
+    if t.is_null() || t.has("deletedAt") || t.str("settledOverride") != "settled" || t.str("settledAt") != at || tree.len == 0 { return drop(thread, at)? }
+    if !(std.sys.Fs.exists(tree) ?? false) {
+        std.sys.Stdio.eprintln("settle script skipped: the thread's worktree no longer exists")
+        return drop(thread, at)?
+    }
+    // A worktree shared with its parent is the parent's to clean up.
+    if t.has("lineage.parentThreadId") && t3.orch.thread(t.str("lineage.parentThreadId"))?.str("worktreePath") == tree { return drop(thread, at)? }
+    if used(thread, tree)? { return }
+    let run = t3.worktree_setup.settle_script(thread, t.str("projectId"), tree, at)
+    if run.len == 0 { return drop(thread, at)? }
+    let until = t3.core.now_ms() + SLOT
+    while t3.memory.Memory.get(run) is .Some(_) && t3.core.now_ms() < until && !t3.jobs.Jobs.stopped() { std.sys.Clock.sleep(std.time.millis(50)) }
+}
+
+/// Whether another thread, not settled, still works in the worktree; one whose parent is there too does not count.
+priv fn used(thread: str, tree: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.count("with w as (select thread_id, archived_at, json_extract(payload_json,'$.settledOverride') state, json_extract(payload_json,'$.lineage.parentThreadId') parent from orchestration_v2_projection_threads where deleted_at is null and json_extract(payload_json,'$.worktreePath') = ?2) select count(*) from w where thread_id <> ?1 and archived_at is null and state is not 'settled' and (parent is null or parent not in (select thread_id from w))", [.Text(thread.clone()), .Text(tree.clone())])? > 0
+}

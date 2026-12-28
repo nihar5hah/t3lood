@@ -1,0 +1,378 @@
+/// `t3b acp-mcp-bridge` relays an ACP agent's stdio MCP messages to T3 Code's HTTP endpoint;
+/// `t3b acp-mcp-call` calls one of its tools from a terminal. Both take the endpoint and its key from the environment.
+namespace t3.bridge
+
+/// The tool result cap is the server's; this only stops a broken server from filling memory.
+priv const BODY_MAX: u64 = 256 * 1024 * 1024
+
+priv struct Link { endpoint: str, key: str, exposure: str, session: str, version: str }
+/// One request to the endpoint. `id` is the JSON of its JSON-RPC id, empty for a notification.
+priv struct Post { n: u64, line: str, id: str, handshake: bool, sessionless: bool, link: Link }
+/// What a task tells the loop: a line of input, a line of output, a session id, a protocol version, or that request `n` ended.
+priv enum Note { In { line: str }, Eof, Out { line: str }, Session { id: str }, Version { v: str }, Done { n: u64 } }
+priv struct Failed { why: str, code: i64, message: str }
+
+priv linear struct Going { priv n: u64, priv id: str, priv handshake: bool, priv sessionless: bool, priv stop: std.tasks.CancelSource, priv task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// A request on its way to its task, with the handle that ends it.
+priv linear struct Handed { priv post: Post, priv stop: std.tasks.CancelSource }
+
+/// Runs a subcommand of this file. `None` when `args` names none.
+pub fn command(args: Vec<str>) -> Option<u8> needs { std.sys.Host, t3.child.Os, std.tasks.Tasks } {
+    if args.len() == 0 || (args[0] != "acp-mcp-bridge" && args[0] != "acp-mcp-call") { return .None }
+    let name = args[0].clone()
+    let link = Link { endpoint: std.sys.Env.var("T3_ACP_MCP_ENDPOINT") ?? "", key: std.sys.Env.var("T3_ACP_MCP_AUTHORIZATION") ?? "", exposure: "", session: "", version: "" }
+    if link.endpoint.len == 0 || link.key.len == 0 { return .Some(refuse("$name requires T3_ACP_MCP_ENDPOINT and T3_ACP_MCP_AUTHORIZATION.", 2)) }
+    provide { http.TlsNone, http.LiteralLookup } {
+        if name == "acp-mcp-call" { return .Some(call_tool(link, args)) }
+        let e = (std.sys.Env.var("T3_ACP_MCP_TOOL_EXPOSURE") ?? "").trim().clone()
+        if e == "deferred" || e == "deferred-proxy" { link.exposure = e }
+        bridge(link)
+        .Some(0)
+    }
+}
+
+priv fn refuse(why: str, code: u8) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(why); code }
+
+priv fn bridge(first: Link) needs { std.sys.Host, t3.child.Os, std.tasks.Tasks, http.Tls, http.HostLookup } {
+    let link = first.clone()
+    let notes = std.sync.Channel.unbounded<Note>()
+    defer std.sync.Channel.release(move notes)
+    // A task finds its request here by number: it may not borrow what the loop still changes.
+    let posts: Mutex<Vec<Handed>> = Mutex.new(Vec.new_linear<Handed>())
+    defer std.Vec.drain_with(move (Mutex.into_inner(move posts))) { move h => drop_handed(move h) }
+    scope {
+        let reader = fork { read_lines(notes) }
+        let going = Vec.new_linear<Going>()
+        // Requests that wait for the session to be established. Answers to the server never wait.
+        let held: Vec<Post> = []
+        let next: u64 = 0
+        let open = true
+        while open || going.len_linear() > 0 {
+            let ready: Vec<Post> = []
+            match notes.recv() catch { _ => break } {
+                .Eof => open = false
+                .Out { line } => say(line)
+                .Session { id } => link.session = id.clone()
+                .Version { v } => link.version = v.clone()
+                .Done { n } => {
+                    let _ = finish(mut going, n, false)
+                    while held.len() > 0 && !shaking(going) && (ready.len() == 0 || !ready[ready.len() - 1].handshake) {
+                        if (try held.remove(0)) is .Ok(p) { ready.push(p) }
+                    }
+                }
+                .In { line } => {
+                    if line.trim().len == 0 { continue }
+                    if !valid(line) { say(rpc_error("null", -32700, "Parse error")); continue }
+                    let p = post(line, next) ?? continue
+                    next += 1
+                    if peek(line, "method") == "notifications/cancelled" {
+                        // Such a server ends a request when its stream closes, and ignores this notification.
+                        let id = peek_raw(peek_raw(line, "params"), "requestId")
+                        let found = false
+                        for i in 0..held.len() { if held[i].sessionless && held[i].id == id { let _ = try held.remove(i); found = true; break } }
+                        if !found { for i in 0..going.len_linear() { if going.view_linear()[i].sessionless && going.view_linear()[i].id == id { found = finish(mut going, going.view_linear()[i].n, true); break } } }
+                        if found { continue }
+                    }
+                    if shaking(going) && !(peek_raw(line, "result").len > 0 || peek_raw(line, "error").len > 0) { held.push(p) } else { ready.push(p) }
+                }
+            }
+            for r in ready {
+                let p = r.clone()
+                p.link = link.clone()
+                let n = p.n
+                let stop = std.tasks.CancelSource.new()
+                let theirs = stop.share()
+                posts.with { mut v => v.push_linear(Handed { post: p.clone(), stop: move theirs }) }
+                going.push_linear(Going { n, id: p.id.clone(), handshake: p.handshake, sessionless: p.sessionless, stop: move stop, task: fork { forward(n, posts, notes) } })
+            }
+        }
+        std.Vec.drain_with(move going) { move g => settle(move g, false) }
+        std.tasks.Task.join_ok(move reader)
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) }
+priv fn rpc_error(id: str, code: i64, message: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${t3.wire.q(message)}}}" }
+
+/// `None` for JSON that is not a message.
+priv fn post(line: str, n: u64) -> Option<Post> {
+    let b = t3.wire.own(line)
+    if !t3.wire.is_kind(over(b), .Object) && !t3.wire.is_kind(over(b), .Array) { return .None }
+    let m = peek(line, "method")
+    .Some(Post { n, line: line.clone(), id: peek_raw(line, "id"), handshake: m == "initialize" || m == "notifications/initialized", sessionless: claim(line).len > 0, link: Link {endpoint: "", key: "", exposure: "", session: "", version: "" } })
+}
+
+priv fn valid(json: str) -> bool {
+    let b = t3.wire.own(json)
+    let c = over(b)
+    try { c.skip_value()?; c.at_end() } catch { std.json.Bad { .. } => false }
+}
+
+/// The protocol version a request names itself instead of negotiating it.
+priv fn claim(line: str) -> str { peek(peek_raw(peek_raw(line, "params"), "_meta"), "io.modelcontextprotocol/protocolVersion") }
+
+priv fn shaking(going: Vec<Going>) -> bool {
+    for g in going.view_linear() { if g.handshake { return true } }
+    false
+}
+
+priv fn finish(mut going: Vec<Going>, n: u64, cancel: bool) -> bool needs { std.tasks.Tasks } {
+    for i in 0..going.len_linear() {
+        if going.view_linear()[i].n != n { continue }
+        if move (try going.swap_remove(i)) is .Ok(g) { settle(move g, cancel) }
+        return true
+    }
+    false
+}
+
+priv fn settle(move g: Going, cancel: bool) needs { std.tasks.Tasks } {
+    let Going { stop, task, .. } = move g
+    if cancel { stop.cancel() }
+    std.tasks.Task.join_ok(move task)
+    stop.close()
+}
+
+priv fn read_lines(notes: std.sync.Channel<Note>) needs { t3.child.Os, t3.child.Waits } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let from = b.len()
+        if t3.child.read(0, mut b) == 0 { break }
+        if std.bytes.find_byte2(b.view_of(), from, b.len(), 10, 10) == b.len() { continue }
+        let v = b.view_of()
+        let start: u64 = 0
+        for i in from..v.len {
+            if v[i] == 10 { let _ = notes.send(Note.In { line: std.text.from_utf8_lossy(v[start..i]) }); start = i + 1 }
+        }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(v[start..v.len])
+        b = rest
+    }
+    if b.len() > 0 { let _ = notes.send(Note.In { line: std.text.from_utf8_lossy(b.view_of()) }) }
+    let _ = notes.send(Note.Eof)
+}
+
+priv fn forward(n: u64, posts: Mutex<Vec<Handed>>, notes: std.sync.Channel<Note>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let h = posts.with { mut v => take(mut v, n) } ?? return
+    let Handed { post: p, stop } = move h
+    defer stop.close()
+    let extra = routing(p.line)
+    if p.link.exposure.len > 0 { extra.push(("t3-tool-exposure", p.link.exposure.clone())) }
+    let v = claim(p.line)
+    let link = p.link.clone()
+    if v.len > 0 { link.version = v }
+    try {
+        exchange(link, "POST", p.line, extra, stop) { n => let _ = notes.send(n.clone()) }?
+    } catch {
+        Failed { why, .. } => if p.id.len > 0 && !stop.is_cancelled() { let _ = notes.send(Note.Out { line: rpc_error(p.id, -32603, if why.starts_with("T3 Code MCP") { why } else { "T3 Code MCP bridge request failed: $why" }) }) }
+    }
+    let _ = notes.send(Note.Done { n: p.n })
+}
+
+priv fn take(mut v: Vec<Handed>, n: u64) -> Option<Handed> {
+    for i in 0..v.len_linear() { if v.view_linear()[i].post.n == n { return try v.swap_remove(i) } }
+    .None
+}
+
+priv fn drop_handed(move h: Handed) {
+    let Handed { stop, .. } = move h
+    stop.close()
+}
+
+/// `Mcp-Method`, and `Mcp-Name` for a named target.
+priv fn routing(line: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let m = peek(line, "method")
+    if m.len == 0 { return out }
+    out.push(("mcp-method", m.clone()))
+    if m != "tools/call" && m != "prompts/get" && m != "resources/read" { return out }
+    let raw = peek_raw(peek_raw(line, "params"), if m == "resources/read" { "uri" } else { "name" })
+    if !raw.starts_with("\"") { return out }
+    let name = t3.wire.plain(raw) ?? return out
+    let plain = name.trim() == name && !(name.starts_with("=?base64?") && name.ends_with("?="))
+    for b in std.bytes.of_str(name) { if b < 32 || b > 126 { plain = false } }
+    out.push(("mcp-name", if plain { name } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(name), .Standard)}?=" }))
+    out
+}
+
+/// One request; every message of the answer goes to `on` as it arrives, after the session id.
+priv fn exchange(link: Link, method: str, body: str, extra: Vec<(str, str)>, stop: std.tasks.CancelSource, on: |Note| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, std.tasks.Tasks } fails { Failed } {
+    let r = request(link, method, body, extra) catch { _ => fail Failed { why: "Invalid header value.", code: 0, message: "" } }
+    let s = http.HttpStream.open_with_cancel(r, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(BODY_MAX) }, stop.token()) catch { e => fail lost(e) }
+    defer http.HttpStream.close(move s)
+    if s.header("mcp-session-id") is .Some(id) { on(Note.Session { id }) }
+    if !s.is_ok() { fail Failed { why: "T3 Code MCP endpoint responded with HTTP ${s.status()}.", code: 0, message: "" } }
+    if s.status() == 202 || s.status() == 204 { return }
+    let sse = std.text.ascii_lower_str(s.header("content-type") ?? "").trim().starts_with("text/event-stream")
+    let line = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    loop {
+        let chunk = s.next_chunk_with_cancel(stop.token()) catch { e => fail lost(e) } ?? break
+        if !sse { data.push_bytes(chunk); continue }
+        for b in chunk {
+            if b != 10 { line.push_byte(b); continue }
+            let v = line.view_of()
+            let end = if v.len > 0 && v[v.len - 1] == 13 { v.len - 1 } else { v.len }
+            if end == 0 {
+                deliver(data, on)?
+                data = std.bytes.Bytes.new()
+            } else if std.bytes.starts_with(v, std.bytes.of_str("data:")) {
+                if data.len() > 0 { data.push_byte(10) }
+                data.push_bytes(v[(if end > 5 && v[5] == 32 { 6u64 } else { 5u64 })..end])
+            }
+            line = std.bytes.Bytes.new()
+        }
+    }
+    if !sse { deliver(data, on)? }
+}
+
+priv fn lost(e: http.ClientError) -> Failed { Failed { why: http.ClientError.describe(e), code: 0, message: "" } }
+
+priv fn request(link: Link, method: str, body: str, extra: Vec<(str, str)>) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = if method == "DELETE" { http.ClientRequest.delete(link.endpoint) } else { http.ClientRequest.post(link.endpoint).with_json_body(body) }
+    let r = r.with_header("accept", "application/json, text/event-stream")?.with_header("authorization", link.key)?
+    if link.session.len > 0 { r = r.with_header("mcp-session-id", link.session)? }
+    if link.version.len > 0 { r = r.with_header("mcp-protocol-version", link.version)? }
+    for (k, v) in extra { r = r.with_header(k, v)? }
+    // A tool may take as long as it likes.
+    r.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 0, total_ms: 0, idle_ms: 0 })
+}
+
+priv fn deliver(data: std.bytes.Bytes, on: |Note| -> ()) fails { Failed } {
+    let text = std.text.from_utf8_lossy(data.view_of())
+    if text.trim().len == 0 { return }
+    if !valid(text) { fail Failed { why: "The response is not valid JSON.", code: 0, message: "" } }
+    let raw = t3.wire.own(text)
+    let c = over(raw)
+    let all: Vec<str> = if t3.wire.is_kind(c, .Array) { t3.wire.elements(c) } else { [t3.wire.source(c)] }
+    for m in all {
+        let v = peek(peek_raw(m, "result"), "protocolVersion")
+        if v.len > 0 { on(Note.Version { v }) }
+        // Pretty-printed JSON would break the line framing.
+        on(Note.Out { line: if m.contains("\n") { m.replace("\n", " ").replace("\r", " ") } else { m.clone() } })
+    }
+}
+
+/// One tool call for a terminal: the result as one line of JSON, or one line of error.
+priv fn call_tool(first: Link, args: Vec<str>) -> u8 needs { std.sys.Host, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    if args.len() < 3 { return refuse("acp-mcp-call requires <tool> and <arguments-json>, or - to read it from stdin.", 2) }
+    let tool = args[1].clone()
+    let given = args[2].clone()
+    if given == "-" {
+        let b = std.sys.Stdio.read_all_bytes(64 * 1024 * 1024) catch { std.sys.IoError { .. } => return refuse("acp-mcp-call arguments must be valid JSON.", 2) }
+        given = std.text.from_utf8_lossy(b.view_of())
+    }
+    if !valid(given) { return refuse("acp-mcp-call arguments must be valid JSON.", 2) }
+    let raw = t3.wire.own(given)
+    if !t3.wire.is_kind(over(raw), .Object) { return refuse("acp-mcp-call arguments must be a JSON object.", 2) }
+    let link = first.clone()
+    let code: u8 = 0
+    try {
+        let _ = ask(mut link, 0, "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t3-code-acp-cli\",\"version\":\"0.0.0\"}}")?
+        let _ = tell(mut link, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+        say(slim(ask(mut link, 1, "tools/call", "{\"name\":${t3.wire.q(tool)},\"arguments\":${given.trim()}}")?))
+    } catch {
+        Failed { why, code: rpc, message } => code = refuse(if rpc == -32602 && message == "Tool '$tool' not found" {
+            "acp-mcp-call: $message. This command reaches only T3 Code's own tools; tools of other MCP servers are not served here."
+        } else { "acp-mcp-call $tool failed: ${one_line(why)}" }, 1)
+    }
+    if link.session.len > 0 { let _ = try trade(link, "DELETE", "") { _ => {} } }
+    code
+}
+
+/// Sends a message and answers the ones that came back, replying to the server's own requests.
+priv fn tell(mut link: Link, body: str) -> Vec<str> needs { std.sys.Host, http.Tls, http.HostLookup, std.tasks.Tasks } fails { Failed } {
+    let got: Vec<str> = []
+    let l = link.clone()
+    trade(l, "POST", body) { n =>
+        match n {
+            .Session { id } => link.session = id.clone()
+            .Version { v } => link.version = v.clone()
+            .Out { line } => got.push(line.clone())
+            _ => {}
+        }
+    }?
+    let out: Vec<str> = []
+    // ponytail: the server's requests are answered once its answer has ended, not while it is open.
+    for m in got {
+        let id = peek_raw(m, "id")
+        let method = peek(m, "method")
+        if id.len == 0 || method.len == 0 { out.push(m.clone()); continue }
+        let _ = tell(mut link, if method == "ping" { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" } else { rpc_error(id, -32601, "Method not found") })?
+    }
+    out
+}
+
+/// An exchange nothing cancels.
+priv fn trade(link: Link, method: str, body: str, on: |Note| -> ()) needs { std.sys.Host, http.Tls, http.HostLookup, std.tasks.Tasks } fails { Failed } {
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    exchange(link, method, body, [], stop, on)?
+}
+
+/// The `result` of a request.
+priv fn ask(mut link: Link, n: i64, method: str, params: str) -> str needs { std.sys.Host, http.Tls, http.HostLookup, std.tasks.Tasks } fails { Failed } {
+    let id = "\"t3-cli-$n\""
+    for m in tell(mut link, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${t3.wire.q(method)},\"params\":$params}")? {
+        if peek_raw(m, "id") != id { continue }
+        let e = peek_raw(m, "error")
+        if e.len > 0 { fail Failed { why: "T3 Code MCP $method failed: $e", code: int_of(e, "code") ?? 0, message: peek(e, "message") } }
+        return peek_raw(m, "result")
+    }
+    fail Failed { why: "T3 Code MCP $method failed.", code: 0, message: "" }
+}
+
+/// Without the text parts that only repeat `structuredContent`.
+priv fn slim(result: str) -> str {
+    let s = peek_raw(result, "structuredContent")
+    let b = t3.wire.own(result)
+    let c = t3.wire.at(over(b), "content") ?? return result.clone()
+    if s.len == 0 || !t3.wire.is_kind(c, .Array) { return result.clone() }
+    let kept: Vec<str> = []
+    for p in t3.wire.elements(c) { if peek(p, "type") != "text" || peek(p, "text") != s { kept.push(p.clone()) } }
+    t3.wire.with(result, [("content", t3.wire.list(kept))])
+}
+
+priv fn one_line(s: str) -> str {
+    let out: Vec<str> = []
+    for l in s.split("\n") { let t = l.trim(); if t.len > 0 { out.push(t.clone()) } }
+    std.text.join(out, " ")
+}
+
+priv fn over(b: Vec<u8>) -> std.json.Cursor { std.json.Cursor.new(b.view_of()) }
+priv fn peek(json: str, key: str) -> str {
+    let b = t3.wire.own(json)
+    t3.wire.str(over(b), key)
+}
+priv fn peek_raw(json: str, key: str) -> str {
+    let b = t3.wire.own(json)
+    t3.wire.raw(over(b), key)
+}
+priv fn int_of(json: str, key: str) -> Option<i64> {
+    let b = t3.wire.own(json)
+    t3.wire.int(over(b), key)
+}
+
+/// One exchange of an agent's own MCP connection: the session and version it leaves, the messages that came back, and why it failed ("" when it did not).
+pub fn once(endpoint: str, key: str, exposure: str, session: str, version: str, method: str, body: str) -> (str, str, Vec<str>, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let left = Link { endpoint: endpoint.clone(), key: key.clone(), exposure: "", session: session.clone(), version: version.clone() }
+    let link = left.clone()
+    let got: Vec<str> = []
+    let why = ""
+    provide { http.TlsNone, http.LiteralLookup } {
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let extra: Vec<(str, str)> = if exposure.len > 0 { [("t3-tool-exposure", exposure.clone())] } else { [] }
+        try {
+            exchange(link, method, body, extra, stop) { n =>
+                match n {
+                    .Session { id } => left.session = id.clone()
+                    .Version { v } => left.version = v.clone()
+                    .Out { line } => got.push(line.clone())
+                    _ => {}
+                }
+            }?
+        } catch { Failed { why: w, .. } => why = w.clone() }
+    }
+    (left.session, left.version, got, why)
+}

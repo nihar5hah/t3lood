@@ -1,0 +1,404 @@
+/// One thread: its live stream, snapshots and history pages.
+namespace t3.threads
+
+const FAILED: str = "OrchestrationV2GetThreadProjectionError"
+/// Past either limit a returning client gets a snapshot instead of what it missed.
+const REPLAY_EVENTS: i64 = 128
+const REPLAY_BYTES: i64 = 1048576
+const TRANSCRIPT_BYTES: u64 = 52428800
+const SCRIPT_BYTES: u64 = 262144
+const SUGGESTIONS: u64 = 256
+const FIELDS: str = "runs attempts nodes subagents providerSessions providerThreads providerTurns runtimeRequests messages plans turnItems checkpointScopes checkpoints contextHandoffs contextTransfers"
+
+/// Answers this module's RPC methods; `.Unknown` for any other.
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    match c.tag {
+        "orchestration.subscribeThread" => subscribe(c, p)?
+        "orchestration.getThreadProjection" => projection(p)?
+        "orchestration.getTurnItem" => turn_item(p)?
+        "orchestration.getWorkflowScript" => script(p.field("scriptPath")?.as_str()?.trim())
+        "orchestration.getNativeChildWork" => {
+            let id = p.field("threadId")?.as_str()?
+            let record = t3.read.view { db => t3.timeline.record(db, id)? }? ?? ""
+            if record == "" || t3.doc.raw(record, "deletedAt") != "null" { .Fail(t3.json.bytes("{\"_tag\":\"OrchestrationV2GetNativeChildWorkError\",\"threadId\":${std.json.encode(id)},\"cause\":${gone(id)}}")) } else { .Ok(t3.json.bytes(t3.acp.child_work(t3.js(record))?)) }
+        }
+        "orchestration.subscribeCommandOutput" => t3.output.subscribe(c, p)?
+        "orchestration.subscribePromptSuggestion" => {
+            let id = p.field("threadId")?.as_str()?
+            t3.hub.Hub.hold(c.slot, c.rid, "suggestion:$id")
+            t3.hub.Hub.release(c.slot, c.rid, std.bytes.of_str(suggestion(id)?), 0)
+            .Stream
+        }
+        _ => .Unknown
+    }
+}
+
+/// Answers this module's HTTP paths; `None` for any other.
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    let base = "/api/orchestration/threads/"
+    if req.method != .Get || !req.path.starts_with(base) { return .None }
+    let rest = req.path[t3.cut.at(req.path, base.len)..req.path.len]
+    let slash = rest.find("/") ?? rest.len
+    let id = t3.core.query("id=${rest[0..t3.cut.at(rest, slash)]}", "id") ?? ""
+    let part = rest[t3.cut.at(rest, slash)..rest.len].clone()
+    if id.trim() == "" || (part != "" && part != "/transcript" && part != "/bounded" && part != "/history") { return .None }
+    if t3.auth.require(req, "orchestration:read") is .Err(r) { return .Some(r) }
+    if (req.header("x-t3-orchestration-protocol") ?? "") != "2" { return .Some(empty(400)) }
+    if part == "/history" {
+        if (t3.core.query(req.query, "cursor") ?? "").trim() == "" { return .Some(empty(400)) }
+        let _ = t3.timeline.read_cursor(t3.core.query(req.query, "cursor") ?? "") catch { _ => return .Some(refused(400, "EnvironmentRequestInvalidError", "invalid_request", "invalid_history_cursor")) }
+    }
+    .Some(match part {
+        "" => whole(id)?
+        "/transcript" => transcript(id)?
+        "/bounded" => bounded(id, req)?
+        _ => history(id, req.query)?
+    } catch {
+        t3.timeline.Problem.Missing => refused(404, "EnvironmentResourceNotFoundError", "not_found", "thread_not_found")
+        _ => refused(500, "EnvironmentInternalError", "internal_error", if part == "" || part == "/transcript" { "orchestration_thread_snapshot_failed" } else { "orchestration_thread_history_failed" })
+    })
+}
+
+/// Runs this module's background job; `false` when `kind` is not its own.
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    let _ = arg
+    match kind {
+        "threads.live" => t3.live.run()
+        "output.live" => t3.output.run()
+        _ => return false
+    }
+    true
+}
+
+/// Runs once before the server accepts connections.
+pub fn start() needs { t3.World } {
+    t3.jobs.Jobs.start("threads.live", "")
+    t3.jobs.Jobs.start("output.live", "")
+}
+
+/// Runs once a second, on one shared task: start a job for anything slow.
+pub fn tick(now: i64) needs { t3.World } { let _ = now }
+
+/// Shows one stored event to everyone who has its thread open. Called under the writer's lock, in order.
+pub fn publish(s: t3.events.Stored) needs { t3.events.Writing } {
+    t3.live.publish(s)
+    t3.output.stored(s)
+    t3.settle.stored(s)
+    t3.branch_pulls.stored(s)
+    t3.limits.stored(s)
+}
+
+/// An HTTP refusal in the original's shape.
+pub fn refused(status: u16, tag: str, code: str, reason: str) -> t3.server.Response needs { std.sys.Random } {
+    t3.server.Response { status, body: t3.json.bytes("{\"_tag\":\"$tag\",\"code\":\"$code\",\"reason\":\"$reason\",\"traceId\":\"${t3.auth.trace_id()}\"}") }
+}
+
+fn empty(status: u16) -> t3.server.Response { t3.server.Response { status, body: std.bytes.Bytes.new() } }
+
+// ---- Over HTTP
+
+fn text(v: Vec<t3.doc.Field>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    t3.doc.put(mut b, v)
+    b
+}
+
+fn numbered(seq: i64, rest: Vec<t3.doc.Field>) -> Vec<t3.doc.Field> {
+    let v: Vec<t3.doc.Field> = [t3.doc.Field { key: "snapshotSequence", raw: "$seq" }]
+    for f in rest { v.push(f.clone()) }
+    v
+}
+
+fn on(query: str, name: str) -> bool { (t3.core.query(query, name) ?? "") == "1" }
+
+fn whole(id: str) -> t3.server.Response needs { t3.World } fails { t3.sqlite.SqlError, t3.timeline.Problem } {
+    let v = t3.read.view { db => numbered(t3.timeline.sequence(db, id)?, t3.snapshot.whole(db, id, [], t3.snapshot.Shape {})?.fields) }?
+    t3.server.Response { body: text(v) }
+}
+
+/// The thread as an export reads it: every row with its full output.
+fn transcript(id: str) -> t3.server.Response needs { t3.World } fails { t3.sqlite.SqlError, t3.timeline.Problem } {
+    let v = t3.read.view { db =>
+        let record = t3.timeline.record(db, id)? ?? fail t3.timeline.Problem.Missing
+        if t3.doc.raw(record, "deletedAt") != "null" { fail t3.timeline.Problem.Missing }
+        if t3.store.int(db, "select total(length(payload_json)) from orchestration_v2_projection_turn_items where thread_id = ?1", [.Text(id.clone())])? > TRANSCRIPT_BYTES.to_i64() * 2 { return "" }
+        let rows: Vec<str> = []
+        for r in t3.timeline.all(db, id)? { rows.push(t3.timeline.encode(r, r.position.to_u64(), t3.output.overlay(r.item))) }
+        "{\"threadId\":${t3.doc.raw(record, "id")},\"title\":${t3.doc.raw(record, "title")},\"updatedAt\":${t3.doc.raw(record, "updatedAt")},\"items\":${t3.item.list(rows)}}"
+    }?
+    if v == "" || v.len > TRANSCRIPT_BYTES { return refused(400, "EnvironmentRequestInvalidError", "invalid_request", "thread_transcript_too_large") }
+    t3.server.Response { body: t3.json.bytes(v) }
+}
+
+fn bounded(id: str, req: t3.server.Request) -> t3.server.Response needs { t3.World } fails { t3.sqlite.SqlError, t3.timeline.Problem } {
+    let q = req.query.clone()
+    let prune = on(q, "pruneOffWindowMessages")
+    let fold = if !on(q, "deferWork") { "" } else if on(q, "deferTurns") { "turn" } else { "work" }
+    let want = t3.timeline.Wanted { fold, prompt: on(q, "historyGap"), prune }
+    let w = t3.read.view { db => t3.timeline.window(db, id, want)? }?
+    let m = t3.snapshot.bounded(w, t3.snapshot.Shape { once: on(q, "compactTurnItems"), dedupe: on(q, "dedupeBodies"), ids: on(q, "compactIds"), short: on(q, "compactItemBodies"), prune })
+    let body = text(numbered(w.seq, m.fields))
+    let hash = std.bytes.Bytes.new()
+    for x in std.crypto.sha256(body.view_of()) { hash.push_hex(x.to_u64(), 2, .Lower) }
+    let etag = "\"tbs-${std.bytes.Bytes.into_str_lossy(move hash)[0..32]}\""
+    let headers = "etag: W/$etag\r\ncache-control: private, no-cache\r\n"
+    let known = (req.header("if-none-match") ?? "").trim()
+    if known == "*" || known.contains(etag) { return t3.server.Response { status: 304, headers: "${headers}vary: Accept-Encoding\r\n", body: std.bytes.Bytes.new() } }
+    t3.server.Response { headers, body: move body }
+}
+
+fn history(id: str, q: str) -> t3.server.Response needs { t3.World } fails { t3.sqlite.SqlError, t3.timeline.Problem } {
+    let view = t3.core.query(q, "view") ?? ""
+    let talk = view == "conversation"
+    let turns = !talk && on(q, "deferWork") && on(q, "deferTurns")
+    let detach = view != "work" && on(q, "detach")
+    let mode = if view == "work" { "work" } else if turns { "deferred-turns" } else if on(q, "deferWork") || detach { "deferred" } else { "" }
+    let asked = t3.timeline.Asked { cursor: t3.core.query(q, "cursor") ?? "", through: (t3.core.query(q, "throughEntryId") ?? "").trim(), talk, mode, detach, start: on(q, "throughStart") }
+    let page = t3.read.view { db => t3.timeline.page(db, id, asked)? }?
+    t3.server.Response { body: text(t3.snapshot.page(page, t3.snapshot.Shape { dedupe: on(q, "dedupeBodies"), ids: on(q, "compactIds"), short: on(q, "compactItemBodies") })) }
+}
+
+// ---- The live stream
+
+fn failed(id: str, message: str, missing: bool) -> t3.rpc.Reply {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "_tag", FAILED)
+    t3.json.kstr(mut b, "threadId", id)
+    t3.json.kstr(mut b, "message", message)
+    if missing { t3.json.kraw(mut b, "cause", std.bytes.of_str(gone(id))) }
+    t3.json.end_obj(mut b)
+    .Fail(move b)
+}
+
+/// Why a thread that does not exist cannot be read.
+pub fn gone(id: str) -> str {
+    "{\"name\":\"OrchestratorProjectionError\",\"message\":${std.json.encode("Failed to load orchestration projection for thread $id.")},\"cause\":{\"name\":\"ProjectionStoreThreadNotFoundError\",\"message\":${std.json.encode("No orchestration projection exists for thread $id.")}}}"
+}
+
+fn subscribe(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad } {
+    let id = p.field("threadId")?.as_str()?
+    let after: Option<i64> = p.opt_i64("afterSequence")?
+    if (after ?? 0) < 0 { return .Die("afterSequence is not valid.") }
+    let window = p.bool_or("acceptBoundedSnapshot", false)?
+    let shape = t3.snapshot.Shape {
+        once: p.bool_or("acceptCompactTurnItems", false)?, dedupe: p.bool_or("acceptDedupedBodies", false)?, ids: p.bool_or("acceptCompactIds", false)?,
+        short: p.bool_or("acceptCompactItemBodies", false)?, prune: window && p.bool_or("acceptPrunedOffWindowMessages", false)?,
+    }
+    let fold = if !p.bool_or("acceptDeferredWork", false)? { "" } else if p.bool_or("acceptDeferredTurns", false)? { "turn" } else { "work" }
+    let want = t3.timeline.Wanted { fold, prompt: p.bool_or("acceptHistoryGap", false)?, prune: shape.prune }
+    let w = t3.live.Viewer { slot: c.slot, rid: c.rid.clone(), thread: id.clone(), deltas: p.bool_or("acceptTextDeltas", false)?, short: shape.short, dedupe: shape.dedupe, known: t3.item.known() }
+    let b = std.bytes.Bytes.new()
+    // Join before reading, so that nothing stored meanwhile is lost.
+    t3.hub.Hub.hold(c.slot, c.rid, "thread:$id")
+    let bad: Option<t3.rpc.Reply> = .None
+    if !t3.live.expect(w) { bad = .Some(failed(id, "Failed while streaming orchestration V2 thread $id", false)) } else {
+        t3.read.view { db =>
+            if after is .Some(from) { if replay(db, mut w, from, mut b)? { return } }
+            open(db, mut w, window, want, shape, mut b)?
+        } catch {
+            t3.timeline.Problem.Missing => { bad = .Some(failed(id, "Failed to load orchestration V2 thread $id", true)) }
+            _ => { bad = .Some(failed(id, "Failed to load orchestration V2 thread $id", false)) }
+        }
+    }
+    if move bad is .Some(r) {
+        let _ = t3.hub.Hub.unsubscribe(c.slot, c.rid)
+        return r
+    }
+    if p.bool_or("requestCompletionMarker", false)? { t3.json.raw(mut b, std.bytes.of_str("{\"kind\":\"synchronized\"}")) }
+    t3.hub.Hub.release(c.slot, c.rid, b.view_of(), 0)
+    t3.live.follow(w)
+    .Stream
+}
+
+/// Appends the thread as it is now.
+fn open(db: t3.sqlite.Db, mut w: t3.live.Viewer, window: bool, want: t3.timeline.Wanted, s: t3.snapshot.Shape, mut b: std.bytes.Bytes) needs { t3.World } fails { t3.sqlite.SqlError, t3.timeline.Problem } {
+    let seq: i64 = 0
+    let m = if window {
+        let v = t3.timeline.window(db, w.thread, want)?
+        seq = v.seq
+        t3.snapshot.bounded(v, s)
+    } else {
+        seq = t3.timeline.sequence(db, w.thread)?
+        t3.snapshot.whole(db, w.thread, [], t3.snapshot.Shape { dedupe: s.dedupe, short: s.short })?
+    }
+    let v: Vec<t3.doc.Field> = [t3.doc.Field { key: "kind", raw: "\"snapshot\"" }]
+    for f in numbered(seq, m.fields) { v.push(f.clone()) }
+    t3.doc.put(mut b, v)
+    w.after = seq
+    t3.live.seed(mut w, m)
+}
+
+const EVENTS: str = "from orchestration_events e where e.stream_id = ?1 and e.application_event_version = 2 and e.aggregate_kind = 'thread' and e.sequence > ?2 order by e.sequence"
+
+/// Appends what a client that has everything through `after` missed; `false` when it needs the thread anew.
+fn replay(db: t3.sqlite.Db, mut w: t3.live.Viewer, after: i64, mut b: std.bytes.Bytes) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let head = t3.timeline.sequence(db, w.thread)?
+    w.after = after
+    if after == head { return true }
+    if after > head || after < t3.store.int(db, "select max(last_sequence) from orchestration_v2_projection_metadata where projection_name = 'event-log-pruned-through'", [])? { return false }
+    let range = [t3.sqlite.Val.Text(w.thread.clone()), t3.sqlite.Val.Int(after)]
+    let size = t3.shell_rows.table(db, "select count(*), coalesce(sum(size), 0), max(kind = 'thread.created') from (select length(cast(${t3.events.PAYLOAD} as blob)) as size, e.event_type as kind $EVENTS limit ${REPLAY_EVENTS + 1})", range, 3)?
+    let bytes = std.text.parse_i64(size[0][1]) ?? 0
+    if (std.text.parse_i64(size[0][0]) ?? 0) > REPLAY_EVENTS || bytes > REPLAY_BYTES { return false }
+    if size[0][2] == "1" && t3.timeline.record(db, w.thread)? is .Some(r) { if t3.doc.raw(r, "deletedAt") == "null" { return false } }
+    // ponytail: sends event types newer than this server's too, as after a downgrade; the original drops them.
+    let all: Vec<t3.live.Event> = []
+    for r in t3.shell_rows.table(db, "select e.sequence, e.event_type, e.occurred_at, e.event_id, json_extract(e.metadata_json, '$.runId'), json_extract(e.metadata_json, '$.nodeId'), json_extract(e.metadata_json, '$.driver'), json_extract(e.metadata_json, '$.providerInstanceId'), json_extract(e.metadata_json, '$.rawEventId'), ${t3.events.PAYLOAD} $EVENTS", range, 10)? {
+        // A deleted thread reads as gone: what came before does not matter.
+        if r[1] == "thread.deleted" { all.clear() }
+        all.push(t3.live.event(std.text.parse_i64(r[0]) ?? 0, r[1], w.thread, r[2], t3.live.head(r[3], w.thread, r[4], r[5], r[6], r[7], r[8], r[2], r[1]), r[9]))
+    }
+    let kept = t3.live.coalesce(all)
+    let total: u64 = 0
+    for e in kept { total += e.head.len + e.payload.len + 60 }
+    if total.to_i64() > REPLAY_BYTES { return false }
+    t3.live.deliver(mut w, kept, mut b)
+    w.after = head
+    true
+}
+
+// ---- One-off reads
+
+/// The thread's records, all of its newest window or only the lists asked for.
+fn projection(p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad } {
+    let id = p.field("threadId")?.as_str()?
+    let agent = p.opt_str("subagentId")? ?? ""
+    let prune = p.bool_or("acceptPrunedOffWindowMessages", false)?
+    let shape = t3.snapshot.Shape { prune, bare: p.bool_or("omitCheckpointFiles", false)? }
+    let asked = p.get_field("fields")?
+    let wanted: Vec<str> = []
+    if asked is .Some(v) {
+        while v.next_elem()? is .Some(e) { wanted.push(e.as_str()?) }
+        for f in wanted { if !t3.shell_rows.holds(FIELDS.split(" ").map(|x| x.clone()), f) { return .Die("There is no record list named that.") } }
+    }
+    let records = asked is .Some(_) && !t3.shell_rows.holds(wanted, "turnItems") && !t3.shell_rows.holds(wanted, "messages")
+    let lost: Option<bool> = .None
+    let raw = t3.read.view { db =>
+        let m = if records { t3.snapshot.whole(db, id, if wanted.len() == 0 { ["thread"] } else { wanted.clone() }, shape)? } else {
+            t3.snapshot.bounded(t3.timeline.window(db, id, t3.timeline.Wanted { fold: "", user_turns: 0, prune })?, shape)
+        }
+        m.fields[0].raw.clone()
+    } catch {
+        t3.timeline.Problem.Missing => { lost = .Some(true); "" }
+        _ => { lost = .Some(false); "" }
+    }
+    if lost is .Some(missing) { return failed(id, "Failed to load orchestration V2 thread $id", missing) }
+    if asked is .None { return .Ok(t3.json.bytes(raw)) }
+    let v = t3.doc.fields(raw)
+    for i in 0..v.len() {
+        let k = v[i].key.clone()
+        if k == "thread" || k == "updatedAt" { continue }
+        if !t3.shell_rows.holds(wanted, k) { v[i].raw = "[]"; continue }
+        if k == "subagents" && agent != "" {
+            let kept: Vec<str> = []
+            for a in t3.doc.items(v[i].raw) { if t3.doc.text(a, "id") == agent { kept.push(a.clone()) } }
+            v[i].raw = t3.item.list(kept)
+        }
+    }
+    .Ok(text(v))
+}
+
+/// The cut-off command in a notice such as `Command "make te…" finished (exit 0)`.
+fn cut_command(item: str) -> str {
+    let s = t3.doc.text(item, "summary")
+    if !t3.item.of_command(t3.doc.raw(item, "source")) || !s.starts_with("Command \"") { return "" }
+    let end = s.rfind("…\" ") ?? return ""
+    if end <= 9 { return "" }
+    let command = s[t3.cut.from(s, 9, end)..t3.cut.at(s, end)].clone()
+    let rest: view str = s[t3.cut.at(s, end + 5)..s.len]
+    let word = rest[0..t3.cut.at(rest, rest.find(" (exit ") ?? rest.len)].clone()
+    if (word != "finished" && word != "failed" && word != "was stopped" && word != "updated") || command.contains(" and command \"") || command.contains("\", command\"") || command.contains("\n") { return "" }
+    command
+}
+
+fn turn_item(p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad } {
+    let thread = p.field("threadId")?.as_str()?
+    let id = p.field("itemId")?.as_str()?
+    let made: Option<str> = try {
+        let db = t3.store.Store.reader()
+        let item = t3.store.text(db, "select payload_json from orchestration_v2_projection_turn_items where turn_item_id = ?1 and thread_id = ?2", [.Text(id), .Text(thread.clone())])? ?? ""
+        let cut = if t3.doc.text(item, "type") == "notification" && t3.tool.blank(t3.doc.text(item, "detail")) && t3.doc.text(item, "runId") != "" { cut_command(item) } else { "" }
+        if cut != "" {
+            // The notice carries no command id: one command of its run that starts the same is enough.
+            let found: Vec<str> = []
+            for c in t3.shell_rows.column(db, "select json_extract(payload_json, '$.input') from orchestration_v2_projection_turn_items where thread_id = ?1 and run_id = ?2 and ordinal < ?3 and type = 'command_execution' and provider_thread_id is ?4", [.Text(thread.clone()), .Text(t3.doc.text(item, "runId")), .Int(t3.doc.int(item, "ordinal")), t3.shell.text_or_null(if t3.doc.text(item, "providerThreadId") == "" { .None } else { .Some(t3.doc.text(item, "providerThreadId")) })])? {
+                let s = c.trim()
+                if s.starts_with(cut) && !t3.shell_rows.holds(found, s) { found.push(s.clone()) }
+            }
+            if found.len() == 1 {
+                let v = t3.doc.fields(item)
+                t3.doc.set(mut v, "detail", std.json.encode(found[0]))
+                item = t3.doc.encode(v)
+            }
+        }
+        if item == "" { "null" } else { t3.item.detail(t3.output.overlay(item)) }
+    }
+    if made is .Some(s) { .Ok(t3.json.bytes("{\"item\":$s}")) } else { failed(thread, "Failed to load turn item", false) }
+}
+
+// ---- Files and suggestions
+
+fn no_script(reason: str, path: str) -> t3.rpc.Reply {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "_tag", "OrchestrationGetWorkflowScriptError")
+    t3.json.kstr(mut b, "reason", reason)
+    t3.json.kstr(mut b, "scriptPath", path)
+    t3.json.end_obj(mut b)
+    .Fail(move b)
+}
+
+/// A workflow's script, which only ever lies in Claude's own projects folder.
+fn script(path: str) -> t3.rpc.Reply needs { t3.World } {
+    if !path.starts_with("/") || !path.ends_with(".js") || path.ends_with("/.js") { return no_script("invalid-path", path) }
+    let root: Option<str> = try real("${t3.core.Cfg.get().home}/.claude/projects")
+    let at: Option<str> = try real(path)
+    let .Some(r) = root else { return no_script("root-unavailable", path) }
+    let .Some(a) = at else { return no_script("not-found", path) }
+    if !a.starts_with("$r/") { return no_script("outside-root", a) }
+    if !a.ends_with(".js") { return no_script("not-js", a) }
+    let kind: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a))
+    let .Some(k) = kind else { return no_script("read-failed", a) }
+    if !(k.kind is .File) { return no_script("not-regular-file", a) }
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(a)
+    let .Some(all) = read else { return no_script("read-failed", a) }
+    let cut = all.len() > SCRIPT_BYTES
+    let end = if cut { SCRIPT_BYTES } else { all.len() }
+    // A character the limit splits is left out.
+    while cut && end > 0 && (all[end] & 192) == 128 { end -= 1 }
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "scriptPath", a)
+    t3.json.kstr(mut b, "contents", std.text.from_utf8_lossy(all.view_of()[0..end]))
+    t3.json.kbool(mut b, "truncated", cut)
+    t3.json.end_obj(mut b)
+    .Ok(move b)
+}
+
+/// The path with every link followed; missing files are an error.
+fn real(p: str) -> str needs { t3.World } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?
+    std.sys.Fs.resolve(p)?
+}
+
+fn suggestion(id: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let .Some(s) = t3.memory.Memory.get("suggestion:$id") else { return "null" }
+    if t3.store.int(t3.store.Store.reader(), "select count(*) from orchestration_v2_projection_threads where thread_id = ?1 and deleted_at is null", [.Text(id.clone())])? == 0 { return "null" }
+    std.text.from_utf8_lossy(s.view_of())
+}
+
+/// Shows the prompt an agent expects next in `thread`; an empty `text` takes it back.
+pub fn suggest(thread: str, run: str, text: str) needs { t3.World } {
+    let key = "suggestion:$thread"
+    let now = if text == "" { "null" } else { "{\"runId\":${std.json.encode(run)},\"text\":${std.json.encode(text)}}" }
+    let before = if t3.memory.Memory.get(key) is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "null" }
+    if now == before { return }
+    if text == "" { let _ = t3.memory.Memory.remove(key) } else {
+        // ponytail: past the limit any one goes, where the original drops the oldest; matters only with that many idle threads.
+        let all = t3.memory.Memory.keys("suggestion:")
+        if all.len() >= SUGGESTIONS { let _ = t3.memory.Memory.remove(all[0]) }
+        t3.memory.Memory.put(key, std.bytes.of_str(now))
+    }
+    t3.hub.Hub.publish(key, 0, std.bytes.of_str(now))
+}

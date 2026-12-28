@@ -1,0 +1,613 @@
+/// What OpenCode's events do to a session, and how its turns are carried out.
+namespace t3.agents
+
+/// The session an event is work of, "" for any other event.
+priv fn oc_about(e: str) -> str {
+    match peek(e, "type") {
+        "message.part.updated" => dig(e, "properties.part.sessionID")
+        "message.updated" | "message.part.delta" | "todo.updated" | "session.compacted" | "session.status" | "session.idle" | "session.error" | "permission.asked" | "question.asked" => dig(e, "properties.sessionID")
+        _ => ""
+    }
+}
+
+priv fn oc_works(status: str) -> bool { status == "busy" || status == "retry" }
+
+/// Keeps the events of work that OpenCode started by itself until a turn takes them; hands on every other.
+priv fn oc_accept(mut s: Oc, e: str) needs { t3.World } fails { No } {
+    let from = oc_about(e)
+    let i = oc_owner(s, from) ?? { oc_route(mut s, e, "")?; return }
+    let kind = peek(e, "type")
+    let root = from == s.threads[i].native
+    let status = if root && kind == "session.status" { dig(e, "properties.status.type") } else { "" }
+    let user = kind == "message.updated" && dig(e, "properties.info.role") == "user"
+    let id = if user { dig(e, "properties.info.id") } else { "" }
+    if s.threads[i].wake is .Some(held) {
+        let w = held.clone()
+        let fresh = root && user
+        if fresh { for v in w.events { if peek(v, "type") == "message.updated" && dig(v, "properties.info.id") == id { fresh = false } } }
+        if (oc_works(status) || fresh) && w.settled { w.settled = false }
+        if w.cancelling {
+            if !root { oc_route(mut s, e, "")?; return }
+            w.events.push(e.clone())
+            if oc_works(status) { w.offered = true; w.admitted = "yes" }
+            else if status == "idle" || kind == "session.idle" || (kind == "session.error" && dig(e, "properties.error.name") != "ContextOverflowError") { if w.admitted.len == 0 { w.admitted = "no" }; w.settled = true }
+            s.threads[i].wake = .Some(w)
+            return
+        }
+        let idle = root && (status == "idle" || kind == "session.idle")
+        if idle { w.settled = true }
+        if !w.offered && root && (idle || kind == "session.error") {
+            // The work ended without ever running: nothing to show.
+            s.threads[i].wake = .None
+        } else if w.offered || root {
+            w.events.push(e.clone())
+            let offer = !w.offered && oc_works(status)
+            if offer { w.offered = true; w.admitted = "yes" }
+            s.threads[i].wake = .Some(w)
+            let app = raw(s.threads[i].provider, "appThreadId")
+            if offer && t3.acp.is_string(app) { tell(s.w, "continuation.requested", [("threadId", app), ("providerThreadId", raw(s.threads[i].provider, "id")), ("detail", "null"), ("delivery", "\"adapter_buffered\"")]) }
+            return
+        } else { s.threads[i].wake = .Some(w) }
+    }
+    if user && root && s.threads[i].sub < 0 && s.threads[i].turn < 0 && t3.acp.is_string(raw(s.threads[i].provider, "appThreadId")) && !has(s.threads[i].users, id) && s.broken.len == 0 {
+        s.threads[i].users.push(id)
+        s.threads[i].wake = .Some(OcWake { events: [e.clone()] })
+        return
+    }
+    oc_route(mut s, e, "")?
+}
+
+/// `past` is the root session whose own states no longer count: its work ended before this turn.
+priv fn oc_route(mut s: Oc, e: str, past: str) needs { t3.World } fails { No } {
+    let kind = peek(e, "type")
+    let p = raw(e, "properties")
+    let old = past.len > 0 && oc_about(e) == past
+    if old && (kind == "session.status" || kind == "session.idle" || kind == "session.error") { return }
+    let from = peek(p, "sessionID")
+    let i = oc_find(s, from)
+    let t: Option<u64> = if i is .Some(n) { oc_live(s, n) } else { .None }
+    match kind {
+        "server.connected" => {
+            if s.connected { for n in 0..s.threads.len() { if oc_live(s, n) is .Some(o) { s.turns[o].usage.complete = false } } }
+            s.connected = true
+        }
+        "message.updated" => { oc_message(mut s, p)?; oc_message_done(mut s, raw(p, "info"), !old) }
+        "session.compacted" => if t is .Some(o) { s.turns[o].overflow = ""; oc_put_compaction(mut s, i ?? 0, o) }
+        "message.part.updated" => oc_part(mut s, raw(p, "part"))?
+        "message.part.delta" => if t is .Some(o) {
+            let id = peek(p, "partID")
+            let now = get(s.turns[o].parts, id)
+            let was = peek(now, "type")
+            if peek(p, "field") == "text" && (was == "text" || was == "reasoning") {
+                let next = with(now, [("text", q("${peek(now, "text")}${peek(p, "delta")}"))])
+                set(mut s.turns[o].parts, id, next)
+                oc_put_text(mut s, o, next, false)
+            }
+        }
+        "todo.updated" => if t is .Some(o) { oc_put_todos(mut s, i ?? 0, o, rows(p, "todos")) }
+        "permission.asked" => oc_route_ask(mut s, p, false)
+        "question.asked" => oc_route_ask(mut s, p, true)
+        "permission.replied" | "question.replied" | "question.rejected" => {
+            let id = peek(p, "requestID")
+            if s.settled.len() >= 2048 { s.settled = [] }
+            s.settled.push(id.clone())
+            oc_answered(mut s, id, kind != "question.rejected")
+        }
+        "session.created" | "session.updated" => {
+            let id = dig(p, "info.id")
+            let parent = dig(p, "info.parentID")
+            if parent.len == 0 { return }
+            if kind == "session.created" && !has(s.unstarted, id) { s.unstarted.push(id.clone()) }
+            if oc_find(s, id) is .None { if oc_owner(s, parent) is .Some(n) { oc_relate(mut s, id, n) } }
+        }
+        "session.deleted" => {
+            let id = dig(p, "info.id")
+            s.related.retain { r => r.0 != id }
+            drop_name(mut s.busy, id)
+            drop_name(mut s.unstarted, id)
+            oc_settle_subs(mut s, id, "interrupted")?
+        }
+        "session.status" => {
+            let status = dig(p, "status.type")
+            drop_name(mut s.unstarted, from)
+            if oc_works(status) { if oc_owner(s, from) is .Some(_) { if !has(s.busy, from) { s.busy.push(from.clone()) } } } else if status == "idle" { drop_name(mut s.busy, from) }
+            let n = i ?? return
+            if t is .Some(o) { if s.turns[o].pending { s.turns[o].sequence += 1 } }
+            if status == "busy" { oc_put_thread(mut s, n, [("status", "\"active\"")]); return }
+            if status != "idle" { return }
+            if t is .Some(o) { if !oc_idle(mut s, n, o) { return } }
+            oc_settle_subs(mut s, from, "")?
+        }
+        "session.idle" => {
+            drop_name(mut s.busy, from)
+            drop_name(mut s.unstarted, from)
+            if t is .Some(o) { if s.turns[o].pending { s.turns[o].sequence += 1 }; if !oc_idle(mut s, i ?? 0, o) { return } }
+            oc_settle_subs(mut s, from, "")?
+        }
+        "session.error" => oc_error_event(mut s, p, from, i, t)
+        _ => {}
+    }
+}
+
+/// Ends the turn of an idle session; `false` when the turn waits for something else.
+priv fn oc_idle(mut s: Oc, i: u64, t: u64) -> bool needs { t3.World } {
+    if s.turns[t].after_wake {
+        if s.turns[t].overflow.len > 0 { oc_finalize(mut s, i, t, "completed", "", false) } else { s.turns[t].after_wake = false }
+        return false
+    }
+    if s.turns[t].pending { let _ = oc_admit(mut s, t, "idle"); return false }
+    oc_finalize(mut s, i, t, if s.turns[t].interrupted { "interrupted" } else { "completed" }, "", false)
+    true
+}
+
+priv fn oc_error_event(mut s: Oc, p: str, from: str, i: Option<u64>, t: Option<u64>) needs { t3.World } {
+    let error = raw(p, "error")
+    let name = peek(error, "name")
+    let data = raw(error, "data")
+    let status = num(data, "statusCode")
+    let said = peek(data, "message").trim().clone()
+    let title = std.text.join(std.text.split_whitespace(group(rx("(?i)<title[^>]*>([^<]*)</title>", text_of(data, ["responseBody"])), 1)), " ")
+    let message = if error.len == 0 { "OpenCode session failed without an error payload." }
+        else if said.len > 0 && t3.wire.lower(said) != "<none>" { said }
+        else if title.len > 0 { if status is .Some(n) { "$title (HTTP $n)." } else { title } }
+        else if status is .Some(n) { "The model provider failed the request (HTTP $n)." }
+        else if said.len > 0 { "The model provider failed the request and did not include an error message." } else { name.clone() }
+    let code: Option<str> = if name.len > 0 { .Some(name.clone()) } else { .None }
+    if name == "ContextOverflowError" { if t is .Some(o) { s.turns[o].overflow = t3.wire.failure(message, code, "provider_error", "", ""); return } }
+    let aborted = name == "MessageAbortedError"
+    if from.len > 0 { set(mut s.outcomes, from, if aborted { "interrupted" } else { "failed" }) }
+    let failure = t3.wire.failure(message, code, if name == "APIError" && status == .Some(429) { "usage_limit" } else { "provider_error" }, "", "")
+    let main = from.len == 0
+    if i is .Some(n) { if s.threads[n].sub < 0 { main = true } }
+    if !aborted && main { oc_put_session(mut s, "error", peek(failure, "message")) }
+    for n in 0..s.threads.len() {
+        if from.len > 0 && s.threads[n].native != from { continue }
+        if oc_live(s, n) is .Some(o) { oc_finalize(mut s, n, o, if s.turns[o].interrupted || aborted { "interrupted" } else { "failed" }, failure, from.len == 0) }
+    }
+}
+
+// ---- messages
+
+priv fn oc_count(mut u: OcUsage, id: str, tokens: str) {
+    if has(u.parts, id) { return }
+    u.parts.push(id.clone())
+    let read = num(raw(tokens, "cache"), "read") ?? 0
+    let write = num(raw(tokens, "cache"), "write") ?? 0
+    let thought = num(tokens, "reasoning") ?? 0
+    u.input += (num(tokens, "input") ?? 0) + read + write
+    u.cached += read
+    u.written += write
+    u.output += (num(tokens, "output") ?? 0) + thought
+    u.reasoning += thought
+    u.last = tokens.clone()
+}
+
+/// Background compaction starts from what a running turn has used.
+priv fn oc_put_usage(mut s: Oc, i: u64, t: u64) needs { t3.World } {
+    if s.turns[t].root && !s.turns[t].over && s.turns[t].usage.last.len > 0 && t3.compaction.on() { s.turns[t].spoke = ""; oc_put_turn(mut s, i, t, "running", "", false, true) }
+}
+
+priv fn oc_unwait(mut u: OcUsage, part: str) { u.waiting.retain { w => w.1 != part } }
+
+priv fn oc_message(mut s: Oc, p: str) needs { t3.World } fails { No } {
+    let i = oc_find(s, peek(p, "sessionID")) ?? return
+    let m = raw(p, "info")
+    let id = peek(m, "id")
+    let role = peek(m, "role")
+    set(mut s.threads[i].roles, id, role)
+    let live = oc_live(s, i)
+    if role == "assistant" {
+        let t = live ?? return
+        let was = get(s.turns[t].usage.owners, id)
+        let parent = peek(m, "parentID")
+        let owns = if was == "owned" || was == "other" { was } else if parent.len == 0 { "unknown" } else if has(s.turns[t].usage.prompts, parent) { "owned" } else { "other" }
+        set(mut s.turns[t].usage.owners, id, owns)
+        if owns != "unknown" {
+            let left: Vec<(str, str, str)> = []
+            for w in s.turns[t].usage.waiting.clone() { if w.0 != id { left.push(w.clone()) } else if owns == "owned" { oc_count(mut s.turns[t].usage, w.1, w.2) } }
+            let counted = owns == "owned" && left.len() < s.turns[t].usage.waiting.len()
+            s.turns[t].usage.waiting = left
+            if counted { oc_put_usage(mut s, i, t) }
+        }
+        return
+    }
+    for t in 0..s.turns.len() { if s.turns[t].stage == "command" && s.turns[t].admission == id { oc_sent(mut s, t, .Ok("")) } }
+    let fresh = !has(s.threads[i].users, id)
+    if fresh { s.threads[i].users.push(id.clone()) }
+    if live is .None && s.threads[i].sub >= 0 && fresh { oc_child_turn(mut s, i, m)?; live = oc_live(s, i) }
+    let t = live ?? return
+    if s.turns[t].admission.len > 0 && s.turns[t].admission != id { return }
+    if !has(s.turns[t].usage.prompts, id) { s.turns[t].usage.prompts.push(id.clone()) }
+    if s.turns[t].message.len == 0 { s.turns[t].message = id; oc_put_turn(mut s, i, t, "running", "", false) }
+    if s.turns[t].pending { if oc_admit(mut s, t, "user-message") == "reconcile" { oc_check_later(mut s, t) } }
+}
+
+/// The words and thoughts of a finished message.
+priv fn oc_message_done(mut s: Oc, m: str, admits: bool) needs { t3.World } {
+    if peek(m, "role") != "assistant" || !present(raw(m, "time"), "completed") { return }
+    let i = oc_find(s, peek(m, "sessionID")) ?? return
+    let t = oc_live(s, i) ?? return
+    if admits && !has(s.turns[t].before, peek(m, "parentID")) { let _ = oc_admit(mut s, t, "assistant-completed") }
+    let id = peek(m, "id")
+    let parts = s.turns[t].parts.clone()
+    for (k, v) in parts { let _ = k; let kind = peek(v, "type"); if peek(v, "messageID") == id && (kind == "text" || kind == "reasoning") && !(present(raw(v, "time"), "end") && s.turns[t].spoke == peek(v, "id")) { oc_put_text(mut s, t, v, true) } }
+}
+
+priv fn oc_part(mut s: Oc, part: str) needs { t3.World } fails { No } {
+    let i = oc_find(s, peek(part, "sessionID")) ?? return
+    let t = oc_live(s, i) ?? return
+    if s.turns[t].over { return }
+    let kind = peek(part, "type")
+    let id = peek(part, "id")
+    let message = peek(part, "messageID")
+    let role = get(s.threads[i].roles, message)
+    if kind == "text" && role == "user" { if !s.turns[t].root { oc_child_words(mut s, t, message, peek(part, "text")) }; return }
+    if kind == "step-finish" {
+        let owns = get(s.turns[t].usage.owners, message)
+        if owns == "owned" { let fresh = !has(s.turns[t].usage.parts, id); oc_count(mut s.turns[t].usage, id, raw(part, "tokens")); if fresh { oc_put_usage(mut s, i, t) } }
+        else if owns == "unknown" || (owns.len == 0 && role.len == 0) { oc_unwait(mut s.turns[t].usage, id); s.turns[t].usage.waiting.push((message, id, raw(part, "tokens"))) }
+        return
+    }
+    if kind == "tool" { set(mut s.turns[t].tools, peek(part, "callID"), peek(part, "tool")); oc_put_tool(mut s, i, t, part)?; return }
+    set(mut s.turns[t].parts, id, part)
+    if kind == "text" || kind == "reasoning" { oc_put_text(mut s, t, part, false) }
+}
+
+// ---- turns of subagents
+
+priv fn oc_child_turn(mut s: Oc, i: u64, m: str) needs { t3.World } fails { No } {
+    let id = peek(m, "id")
+    let native = s.threads[i].native.clone()
+    let n = s.threads[i].next_child
+    if n == 0 {
+        let list = oc_send(s.server, s.cwd, "session.messages", "GET", "/session/${t3.wire.part(native)}/message", "", 60)?
+        for e in t3.acp.array_of(list) { if dig(e, "info.role") == "user" { n += 1; if dig(e, "info.id") == id { n -= 1; break } } }
+        n += 1
+    }
+    s.threads[i].next_child = n + 1
+    let sub = s.subs[s.threads[i].sub.to_u64()].clone()
+    let started = oc_time(num(raw(m, "time"), "created"), t3.core.now_iso())
+    let node = t3.wire.node_of(s.w.driver, "$native:root:$id")
+    let turn = t3.wire.turn_id(s.w.driver, id)
+    let app = s.threads[i].app.clone()
+    let provider = peek(s.threads[i].provider, "id")
+    let place = t3.wire.Place { thread: peek(app, "id"), run: "null", node: q(node), provider_thread: provider.clone(), provider_turn: turn.clone() }
+    let json = ob([("id", q(turn)), ("providerThreadId", q(provider)), ("nodeId", q(node)), ("runAttemptId", "null"), ("nativeTurnRef", oc_ref(s, id, "weak")), ("ordinal", "$n"), ("status", "\"running\""), ("startedAt", q(started)), ("completedAt", "null")])
+    let next = OcTurn { root: false, place: place.clone(), run_ordinal: s.turns[sub.turn].run_ordinal, base: 1, started: started.clone(), json, selection: raw(app, "modelSelection"), app, policy: s.turns[sub.turn].policy.clone(), feedback: s.turns[sub.turn].feedback.clone(), message: id.clone() }
+    s.turns.push(next)
+    let t = s.turns.len() - 1
+    s.threads[i].turn = t.to_i64()
+    put_node(s.w, place, node, "root_turn", "running", oc_ref(s, id, "weak"), started, "", [("parentNodeId", "null")])
+    oc_put_turn(mut s, i, t, "running", "", false)
+}
+
+priv fn oc_child_words(mut s: Oc, t: u64, message: str, text: str) needs { t3.World } {
+    let now = t3.core.now_iso()
+    let id = t3.wire.message_of(s.w.driver, message)
+    let n = oc_ordinal(mut s, t, message)
+    let (m, item) = t3.wire.conversation(s.turns[t].place, id, t3.wire.item_of(s.w.driver, message), oc_ref(s, message, "strong"), true, "", text, n, now)
+    let started = q(s.turns[t].started)
+    tell(s.w, "message.updated", [("message", with(m, [("createdAt", started.clone())]))])
+    tell(s.w, "turn_item.updated", [("turnItem", with(item, [("startedAt", started)]))])
+}
+
+// ---- admission: whether an idle session has taken the prompt yet
+
+/// `advanceOpenCodePromptAdmission`: "hold", "reconcile" or "release".
+priv fn oc_admit(mut s: Oc, t: u64, signal: str) -> str {
+    if !s.turns[t].pending { return "release" }
+    match signal {
+        "assistant-completed" => { s.turns[t].accepted = true; s.turns[t].observed = true; s.turns[t].pending = false; return "release" }
+        "idle" => { s.turns[t].idle = true; return "hold" }
+        "accepted" => s.turns[t].accepted = true
+        _ => s.turns[t].observed = true
+    }
+    if !s.turns[t].accepted || !s.turns[t].observed { return "hold" }
+    if s.turns[t].idle { return "reconcile" }
+    s.turns[t].pending = false
+    "release"
+}
+
+priv fn oc_admits(s: Oc, t: u64, generation: i64) -> bool { !s.turns[t].over && !s.turns[t].interrupted && s.turns[t].pending && s.turns[t].generation == generation }
+
+/// Asks the server whether the session is idle once what has arrived is handled.
+priv fn oc_check_later(mut s: Oc, t: u64) {
+    if s.turns[t].checking || !oc_admits(s, t, s.turns[t].generation) { return }
+    s.turns[t].checking = true
+    s.timers.push((0, "admission", "$t", s.turns[t].generation))
+}
+
+priv fn oc_check(mut s: Oc, t: u64, generation: i64) needs { t3.World } fails { No } {
+    if !oc_admits(s, t, generation) { s.turns[t].checking = false; return }
+    let i: u64 = 0
+    for n in 0..s.threads.len() { if s.threads[n].turn == t.to_i64() { i = n } }
+    let seen = s.turns[t].sequence
+    let r: Result<str, No> = try oc_send(s.server, s.cwd, "session.status", "GET", "/session/status", "", 10)
+    while t3.jobs.Jobs.try_take(s.box) is .Some(m) { oc_take(mut s, m.view_of())? }
+    if !oc_admits(s, t, generation) { s.turns[t].checking = false; return }
+    let again: i64 = -1
+    if r is .Ok(v) {
+        let status = dig(raw(v, s.threads[i].native), "type")
+        if s.turns[t].sequence != seen { again = 0 }
+        else { s.turns[t].checking = false; s.turns[t].pending = false; if status.len == 0 || status == "idle" { oc_finalize(mut s, i, t, "completed", "", false) }; return }
+    } else { again = t3.core.now_ms() + 250 }
+    s.timers.push((again, "admission", "$t", generation))
+}
+
+// ---- prompts
+
+priv fn oc_message_id(mut s: Oc) -> str needs { t3.World } {
+    let now = t3.core.now_ms()
+    s.count = if s.stamp == now { s.count + 1 } else { 1 }
+    s.stamp = now
+    let n = (now.to_u64() * 4096 + s.count.to_u64()) & 0xffff_ffff_ffff
+    let digits = "0123456789abcdef"
+    let letters = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    let b = std.bytes.of_str("msg_")
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b.view_of())
+    for k in 0..12 { out.push_byte(digits.byte((n >> (44 - 4 * k)) & 15)) }
+    for r in (try std.sys.Random.bytes(28)).ok() ?? [] { out.push_byte(letters.byte(r.to_u64() % 62)) }
+    json_of(out)
+}
+
+/// The parts of a message: its text, then the files OpenCode reads by itself.
+priv fn oc_parts(message: str) -> Vec<str> needs { t3.World } {
+    let files = rows(message, "attachments")
+    let text = trimmed_text(t3.wire.with_attachments(peek(message, "text"), files))
+    let out: Vec<str> = []
+    if text.len > 0 { out.push(ob([("type", "\"text\""), ("text", q(text))])) }
+    for f in files {
+        let mime = t3.wire.lower(peek(f, "mimeType").trim().clone())
+        if (peek(f, "type") == "file" && dig(f, "source._tag") == "pasted-text") || (num(f, "sizeBytes") ?? 0) > 20_971_520 { continue }
+        let picture = mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp"
+        if !picture && mime != "text/plain" && mime != "application/pdf" { continue }
+        let b = t3.wire.own(f)
+        let path = t3.wire.attachment_path(std.json.Cursor.new(b.view_of())) ?? continue
+        let kind = if picture { oc_picture(path) } else { "" }
+        out.push(ob([("type", "\"file\""), ("mime", q(if kind.len > 0 { kind } else { peek(f, "mimeType") })), ("filename", raw(f, "name")), ("url", q("file://${std.text.replace(t3.wire.part(path), "%2F", "/")}"))]))
+    }
+    out
+}
+
+priv fn oc_picture(path: str) -> str needs { t3.World } {
+    let b = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut b) catch { std.sys.IoError { .. } => return "" }
+    t3.codex.image_type(b.view_of())
+}
+
+/// Sends the prompt that `t.text` and `t.files` hold. `oc_sent` gets what became of it.
+priv fn oc_submit(mut s: Oc, i: u64, t: u64) needs { t3.World } {
+    let turn = s.turns[t].clone()
+    let slug = peek(turn.selection, "model")
+    let (maker, model) = oc_model(slug) ?? return
+    let agent = oc_choice(turn.selection, "agent")
+    if agent.len == 0 && peek(turn.policy, "interactionMode") == "plan" { agent = "plan" }
+    let variant = oc_choice(turn.selection, "variant")
+    if variant == "t3:default" { variant = "" }
+    if variant.len > 0 {
+        let entry = oc_catalog(mut s, slug)
+        if entry.len > 0 && entry != "{}" { let known = false; for v in rows(entry, "variants") { if t3.wire.plain(v) == .Some(variant.clone()) { known = true } }; if !known { variant = "" } }
+    }
+    let rules = house_rules(if s.tools { s.mcp } else { "" })
+    let about = runtime_rules("OpenCode", slug, variant, if s.tools { turn.feedback } else { "off" }, turn.policy)
+    let system = if rules.len > 0 { "$rules\n\n$about" } else { about }
+    let path = "/session/${t3.wire.part(s.threads[i].native)}"
+    s.turns[t].unsent = ""
+    let m = rx("^/(\\S+)(?:\\s+([\\s\\S]*))?$$", turn.text.trim())
+    if m.len() > 0 {
+        let r: Result<str, No> = try oc_send(s.server, s.cwd, "command.list", "GET", "/command", "", 10)
+        let known = false
+        if r is .Ok(v) { for c in t3.acp.array_of(v) { if peek(c, "name") == group(m, 1) { known = true } } }
+        if known {
+            let files: Vec<str> = []
+            for f in turn.files { if peek(f, "type") == "file" { files.push(f.clone()) } }
+            s.turns[t].stage = "command"
+            s.turns[t].due = t3.core.now_ms() + 10_000
+            oc_call(s, "command:${turn.admission}", "session.command", "$path/command", ob([
+                ("messageID", q(turn.admission)), ("command", q(group(m, 1))), ("arguments", q(group(m, 2))), ("model", q("$maker/$model")), ("agent", opt(agent)), ("variant", opt(variant)), ("parts", t3.wire.list(files)),
+            ]))
+            return
+        }
+    }
+    let r: Result<str, No> = try oc_send(s.server, s.cwd, "session.promptAsync", "POST", "$path/prompt_async", ob([
+        ("messageID", q(turn.admission)), ("model", ob([("providerID", q(maker)), ("modelID", q(model))])), ("agent", opt(agent)), ("system", q(system)), ("variant", opt(variant)), ("parts", t3.wire.list(turn.files)),
+    ]), 60)
+    oc_sent(mut s, t, r)
+}
+
+priv fn oc_call(s: Oc, key: str, operation: str, path: str, body: str) needs { t3.World } {
+    t3.jobs.Jobs.start("opencode.call", ob([("box", q(s.box)), ("key", q(key)), ("url", q(s.server.url)), ("password", q(s.server.password)), ("log", s.server.log.clone()), ("cwd", q(s.cwd)), ("operation", q(operation)), ("path", q(path)), ("body", body.clone())]))
+}
+
+/// The server took the prompt or refused it: answers whoever sent it.
+priv fn oc_sent(mut s: Oc, t: u64, r: Result<str, No>) needs { t3.World } {
+    let asked = s.turns[t].asked.clone()
+    let i: u64 = 0
+    for n in 0..s.threads.len() { if s.threads[n].turn == t.to_i64() { i = n } }
+    s.turns[t].stage = ""
+    s.turns[t].asked = ""
+    let op = peek(asked, "op")
+    let steers = op == "steer" || op == "steerTurn"
+    let live = !s.turns[t].over && !s.turns[t].interrupted
+    if r is .Err(e) {
+        if !steers {
+            if s.turns[t].interrupted { answer(s.w, asked, .Ok("null")); return }
+            // The run ends as one that never started, so its turn needs no terminal of its own.
+            answer(s.w, asked, .Err(No { cause: e.cause.clone() }))
+            s.turns[t].refused = true
+            oc_finalize(mut s, i, t, "failed", oc_failure(e.cause), false)
+            return
+        } else if oc_admits(s, t, s.turns[t].generation) {
+            if (num(e.cause, "status") ?? 0) > 0 && !s.turns[t].uncertain { oc_check_later(mut s, t) }
+            else { s.turns[t].uncertain = true; if oc_admit(mut s, t, "accepted") == "reconcile" { oc_check_later(mut s, t) } }
+        }
+        answer(s.w, asked, .Err(No { cause: e.cause.clone() }))
+        return
+    }
+    if live { if oc_admit(mut s, t, "accepted") == "reconcile" { oc_check_later(mut s, t) } }
+    answer(s.w, asked, .Ok("null"))
+}
+
+/// `/compact` ended.
+priv fn oc_summarized(mut s: Oc, t: u64, r: Result<str, No>) needs { t3.World } {
+    if s.turns[t].stage != "summarize" { return }
+    let asked = s.turns[t].asked.clone()
+    let i: u64 = 0
+    for n in 0..s.threads.len() { if s.threads[n].turn == t.to_i64() { i = n } }
+    s.turns[t].stage = ""
+    let stopped = s.turns[t].interrupted
+    if r is .Err(e) { oc_finalize(mut s, i, t, if stopped { "interrupted" } else { "failed" }, oc_failure(e.cause), false) }
+    else {
+        if !stopped && !s.turns[t].over && s.turns[t].overflow.len == 0 && s.broken.len == 0 { oc_put_compaction(mut s, i, t) }
+        oc_finalize(mut s, i, t, if stopped { "interrupted" } else { "completed" }, "", false)
+    }
+    answer(s.w, asked, match r { .Ok(_) => .Ok("null"), .Err(e) => .Err(No { cause: e.cause.clone() }) })
+}
+
+priv fn oc_begin(mut s: Oc, i: u64, t: u64) needs { t3.World } {
+    s.turns[t].stage = ""
+    if s.turns[t].over || s.turns[t].interrupted { answer(s.w, s.turns[t].asked, .Ok("null")); return }
+    if !s.turns[t].pending {
+        let (maker, model) = oc_model(peek(s.turns[t].selection, "model")) ?? return
+        s.turns[t].stage = "summarize"
+        oc_call(s, "summarize:$t", "session.summarize", "/session/${t3.wire.part(s.threads[i].native)}/summarize", ob([("providerID", q(maker)), ("modelID", q(model)), ("auto", "false")]))
+        return
+    }
+    oc_submit(mut s, i, t)
+}
+
+/// Starts a turn. The message is answered once the server has the prompt.
+priv fn oc_start_turn(mut s: Oc, message: str, input: str, compact: bool) needs { t3.World } fails { No } {
+    let ended = "OpenCode event stream has ended; reconnect the provider session before starting another turn."
+    if s.broken.len > 0 { fail oc_no(s, ended) }
+    let provider = raw(input, "providerThread")
+    let native = oc_native(s, provider)?
+    let i = oc_find(s, native) ?? fail oc_no(s, "OpenCode session $native is not registered")
+    if s.threads[i].turn >= 0 { fail No { cause: with(refusal(s.w.driver, "OpenCode provider thread ${peek(provider, "id")} already has an active turn"), [("reason", "\"previous_turn_active\"")]) } }
+    let m = raw(input, "message")
+    let wakes = peek(m, "createdBy") == "agent" && peek(m, "creationSource") == "provider"
+    let resumes = flag(input, "resume")
+    let selection = raw(input, "modelSelection")
+    let slug = peek(selection, "model")
+    if oc_model(slug) is .None { fail oc_no(s, "OpenCode model '$slug' must use provider/model format") }
+    let policy = or_null(raw(input, "runtimePolicy"))
+    let r: Result<(), No> = try oc_apply_rules(mut s, i, policy)
+    if r is .Err(e) { if wakes { oc_drop_wake(mut s, i) }; fail No { cause: e.cause.clone() } }
+    if t3.compaction.on() { let _ = oc_watch_limit(mut s, slug) }
+    let text = if compact { "/compact" } else { peek(m, "text") }
+    let packs = !wakes && text.trim() == "/compact" && rows(m, "attachments").len() == 0
+    let parts: Vec<str> = if packs || wakes || resumes { [] } else { oc_parts(m) }
+    if !packs && !wakes && !resumes && parts.len() == 0 { fail oc_no(s, "OpenCode turns require text or at least one valid attachment") }
+    let started = t3.core.now_iso()
+    let made = "$native:attempt:${peek(input, "attemptId")}"
+    let place = t3.wire.Place { thread: peek(input, "threadId"), run: or_null(raw(input, "runId")), node: or_null(raw(input, "rootNodeId")), provider_thread: peek(provider, "id"), provider_turn: t3.wire.turn_id(s.w.driver, made) }
+    let at = num(input, "providerTurnOrdinal") ?? 1
+    let json = ob([
+        ("id", q(place.provider_turn)), ("providerThreadId", q(place.provider_thread)), ("nodeId", place.node.clone()), ("runAttemptId", or_null(raw(input, "attemptId"))), ("nativeTurnRef", oc_ref(s, made, "weak")),
+        ("ordinal", "$at"), ("status", "\"running\""), ("startedAt", q(started)), ("completedAt", "null"),
+    ])
+    let run_ordinal = num(input, "runOrdinal") ?? 1
+    let id = if wakes { "" } else { oc_message_id(mut s) }
+    let turn = OcTurn {
+        root: true, place, run_ordinal, base: at * 100 + 1, started, json, app: raw(input, "appThread"), selection, policy, feedback: peek(input, "agentFeedback"),
+        unsent: if packs { "" } else { id.clone() }, admission: id.clone(), pending: !packs && !wakes, accepted: packs || wakes, observed: false, generation: s.threads[i].generation, asked: message.clone(), text, files: parts,
+    }
+    if id.len > 0 { turn.usage.prompts.push(id) }
+    s.threads[i].generation += 1
+    if !wakes { if s.threads[i].wake is .Some(w) { if !w.offered && !oc_settle_wake(mut s, i, 10_000)? { s.threads[i].wake = .None } } }
+    if s.broken.len > 0 { fail oc_no(s, ended) }
+    let wake = s.threads[i].wake.clone()
+    s.threads[i].wake = .None
+    s.threads[i].app = turn.app.clone()
+    s.threads[i].provider = t3.acp.settled(s.threads[i].provider)
+    if !wakes { if wake is .Some(w) { turn.after_wake = !w.settled; turn.stage = "wake" } }
+    s.turns.push(turn)
+    let t = s.turns.len() - 1
+    s.threads[i].turn = t.to_i64()
+    oc_put_turn(mut s, i, t, "running", "", false)
+    oc_put_thread(mut s, i, [("status", "\"active\""), ("firstRunOrdinal", if t3.acp.int_of(s.threads[i].provider, "firstRunOrdinal") is .Some(_) { "" } else { "$run_ordinal" }), ("lastRunOrdinal", "$run_ordinal")])
+    oc_put_session(mut s, "running", "")
+    let events: Vec<str> = if wake is .Some(w) { w.events.clone() } else { [] }
+    if !wakes { for e in events { if peek(e, "type") == "message.updated" && oc_about(e) == native && dig(e, "properties.info.role") == "user" { s.turns[t].before.push(dig(e, "properties.info.id")) } } }
+    for e in events {
+        let r: Result<(), No> = if s.threads[i].turn == t.to_i64() { try oc_route(mut s, e, if wakes { "" } else { native }) } else { try oc_accept(mut s, e) }
+        if r is .Err(e) {
+            if s.threads[i].turn != t.to_i64() { fail No { cause: e.cause.clone() } }
+            s.broken = t3.wire.failure("OpenCode buffered replay failed; reconnect the provider session.", .None, "transport_error", "", "")
+            oc_put_session(mut s, "error", peek(s.broken, "message"))
+            let _ = try oc_clean(mut s, native, true)
+            oc_finalize(mut s, i, t, "failed", s.broken.clone(), true)
+            fail No { cause: e.cause.clone() }
+        }
+    }
+    if wakes {
+        if wake is .None { oc_finalize(mut s, i, t, "completed", "", false) }
+        answer(s.w, message, .Ok("null"))
+        return
+    }
+    if s.turns[t].stage != "wake" || !s.turns[t].after_wake { oc_begin(mut s, i, t) }
+}
+
+priv fn oc_native(s: Oc, provider: str) -> str fails { No } {
+    let native = dig(provider, "nativeThreadRef.nativeId")
+    if native.len == 0 { fail oc_no(s, "Provider thread ${peek(provider, "id")} has no OpenCode session id") }
+    native
+}
+
+/// Waits until a wake's session runs or rests; `false` when neither came in time.
+priv fn oc_settle_wake(mut s: Oc, i: u64, ms: i64) -> bool needs { t3.World } fails { No } {
+    let until = t3.core.now_ms() + ms
+    while s.threads[i].wake is .Some(w) {
+        if w.admitted.len > 0 { return true }
+        let left = until - t3.core.now_ms()
+        if left <= 0 || s.over || s.broken.len > 0 { return false }
+        let m = t3.jobs.Jobs.take_for(s.box, left.to_u64()) ?? return false
+        oc_take(mut s, m.view_of())?
+    }
+    true
+}
+
+/// Stops what the session and everything below it does. `root` also aborts the session itself.
+priv fn oc_clean(mut s: Oc, native: str, root: bool) needs { t3.World } fails { No } {
+    let first: Option<str> = .None
+    if root { let r: Result<str, No> = try oc_send(s.server, s.cwd, "session.abort", "POST", "/session/${t3.wire.part(native)}/abort", "", 10); if r is .Err(e) { first = .Some(e.cause.clone()) } }
+    let below: Option<str> = .None
+    let seen: Vec<str> = [native.clone()]
+    let at: u64 = 0
+    while at < seen.len() {
+        let id = seen[at].clone()
+        if at > 0 { let r: Result<str, No> = try oc_send(s.server, s.cwd, "session.abort", "POST", "/session/${t3.wire.part(id)}/abort", "", 15); if r is .Err(e) { if below is .None && num(e.cause, "status") != .Some(404) { below = .Some(e.cause.clone()) } } }
+        let r: Result<str, No> = try oc_send(s.server, s.cwd, "session.children", "GET", "/session/${t3.wire.part(id)}/children", "", 15)
+        match r {
+            .Ok(v) => { for c in t3.acp.array_of(v) { let n = peek(c, "id"); if n.len > 0 && !has(seen, n) { seen.push(n) } } }
+            .Err(e) => { if below is .None && num(e.cause, "status") != .Some(404) { below = .Some(e.cause.clone()) } }
+        }
+        at += 1
+    }
+    oc_stop_subs(mut s, native)?
+    if first is .Some(c) { fail No { cause: c.clone() } }
+    if below is .Some(c) { fail No { cause: c.clone() } }
+}
+
+priv fn oc_cancel_wake(mut s: Oc, i: u64) needs { t3.World } fails { No } {
+    if s.broken.len > 0 || s.threads[i].wake is .None { return }
+    let w = s.threads[i].wake.clone() ?? return
+    w.cancelling = true
+    let runs = w.offered
+    s.threads[i].wake = .Some(w)
+    if !runs { runs = !oc_settle_wake(mut s, i, 10_000)?; if s.threads[i].wake is .Some(n) { if n.admitted == "yes" { runs = true } } }
+    let native = s.threads[i].native.clone()
+    let r: Result<(), No> = try oc_clean(mut s, native, runs)
+    let settled = if s.threads[i].wake is .Some(n) { n.settled } else { true }
+    s.threads[i].wake = .None
+    if r is .Err(e) {
+        if !settled {
+            s.broken = t3.wire.failure("OpenCode cancellation failed before native idle; reconnect the provider session.", .None, "transport_error", "", "")
+            oc_put_session(mut s, "error", peek(s.broken, "message"))
+        }
+        fail No { cause: e.cause.clone() }
+    }
+}
+
+priv fn oc_drop_wake(mut s: Oc, i: u64) needs { t3.World } { let _ = try oc_cancel_wake(mut s, i) }

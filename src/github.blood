@@ -1,0 +1,217 @@
+/// Pull requests as read from their hosts: lists, details, diffs, checks, and keeping them fresh.
+/// The work is in `forge_*.blood` for every host and in `github_*.blood` for GitHub.
+namespace t3.github
+
+const REF: str = "projectId:n,host?:n,expectedAccountId?:n,allowStale?:bool,repository:n,number:#1.."
+const FILTERS: str = "(draft?:'only|'hide,review?:'approved|'changes-requested|'review-required|'none,checks?:'passing|'failing,labels?:[[n<200]<10]<10,excludedLabels?:[n<200]<10,author?:n<200)"
+
+/// What each method takes; "" for a method of somebody else.
+priv fn takes(tag: str) -> str {
+    match tag {
+        "pullRequests.list" => "(state:'open|'closed|'merged|'all,involvement?:'all|'authored|'reviewing|'involved,filters?:$FILTERS,projectId?:n,projectIds?:[n]<100,host?:n,limit?:#1..500,cursors?:{n:n<4096},query?:n<200)"
+        "pullRequests.listStats" => "(refs:[($REF)]<500)"
+        "pullRequests.filterOptions" => "(kind:'labels|'authors|'references,projectId?:n,projectIds?:[n]<100,host?:n,query?:n<100,sigil?:'#|'!)"
+        "pullRequests.routingIdentity" => "(host:n,repository?:n)"
+        "pullRequests.artifacts" => "($REF,page:#1..,headSha?:n,html?:(number:#1..,updatedAt:s))"
+        "pullRequests.threadComments" => "($REF,threadId:n,cursor:n)"
+        "pullRequests.diffFileContents" => "($REF,commit?:n,changeType:'change|'rename-pure|'rename-changed|'new|'deleted,oldPath:s,newPath:s)"
+        "pullRequests.reviewerCandidates" => "($REF,query?:n<100)"
+        "pullRequests.reportState" => "(reference:($REF),state:'open|'closed|'merged,isDraft?:bool)"
+        "pullRequests.invalidate" => "(reference?:($REF),filesViewedOnly?:bool)"
+        "pullRequests.subscribeRefreshes" => "(scoped?:bool)"
+        "pullRequests.subscribeLinkedThreadRefreshes" => "()"
+        "pullRequests.routing" | "pullRequests.summary" | "pullRequests.stack" | "pullRequests.detail" | "pullRequests.preview" | "pullRequests.checks" | "pullRequests.activity" | "pullRequests.linkedThreads" | "pullRequests.filesViewed" | "pullRequests.changeBreakdown" | "pullRequests.labelCandidates" => "($REF)"
+        _ => ""
+    }
+}
+
+/// The original takes null for a field that may be missing.
+priv fn told_only(v: t3.V) -> t3.V {
+    if v.len() > 0 { let out: Vec<t3.V> = []; for x in items_of(v) { out.push(told_only(x)) }; return list_of(out) }
+    let o = v.clone()
+    for k in v.keys() { let x = v.get_key(k); if x.is_null() { o.del(k) } else { o.set(k, told_only(x)) } }
+    o
+}
+priv fn checked_input(ty: str, v: t3.V) -> t3.V fails { std.json.Bad } { t3.V { raw: t3.shape.decode(ty, told_only(v).raw) catch { t3.shape.Mismatch { at } => fail t3.shape.bad(at) } } }
+
+/// Answers this module's RPC methods; `.Unknown` for any other.
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let ty = takes(c.tag)
+    if ty.len == 0 { return .Unknown }
+    let i = checked_input(ty, t3.js_bytes(p.raw()?))?
+    if c.tag == "pullRequests.diffFileContents" && (i.str("oldPath").len == 0 || i.str("newPath").len == 0) { fail t3.shape.bad("oldPath") }
+    match c.tag {
+        "pullRequests.subscribeRefreshes" => return t3.forge.watch(c, i.bool("scoped"))
+        "pullRequests.subscribeLinkedThreadRefreshes" => return t3.forge.watch_linked(c)
+        "pullRequests.reportState" => { let r = try t3.forge.report_state(i.get("reference"), i.str("state"), i.get("isDraft")); return if r is .Err(e) { .Fail(e.wire.bytes()) } else { .Done } }
+        "pullRequests.invalidate" => { t3.forge.refresh(i.get("reference"), i.bool("filesViewedOnly"), true); if i.has("reference") && !i.bool("filesViewedOnly") { t3.forge.request_sync_of(i.get("reference")) }; return .Done }
+        _ => {}
+    }
+    // Parts of the server that ask from inside it have no client to answer later.
+    if c.session.id.len == 0 { let r = try answer(c.tag, i); return match r { .Ok(v) => .Ok(v.bytes()), .Err(e) => .Fail(e.wire.bytes()) } }
+    // Every method of the server shares 32 workers. While GitHub is slow no more than these may wait for it; the rest wait in tasks of their own.
+    if t3.memory.Memory.add("pulls:calls", 1) <= WAITING { return counted(c.tag, i) }
+    let w = t3.js("{}")
+    w.seti("slot", c.slot.to_i64())
+    w.sets("rid", c.rid)
+    w.sets("tag", c.tag)
+    w.sets("topic", "pulls.wait:${t3.core.uuid()}")
+    w.set("input", i)
+    t3.hub.Hub.hold(c.slot, c.rid, w.str("topic"))
+    t3.jobs.Jobs.start("pulls.call", w.json())
+    .Stream
+}
+
+const WAITING: i64 = 12
+
+priv fn counted(tag: str, i: t3.V) -> t3.rpc.Reply needs { t3.World } {
+    let r = try answer(tag, i)
+    let _ = t3.memory.Memory.add("pulls:calls", -1)
+    match r { .Ok(v) => .Ok(v.bytes()), .Err(e) => .Fail(e.wire.bytes()) }
+}
+
+/// Answers a call that `rpc` handed over, unless its client gave up or left.
+priv fn call_later(arg: str) needs { t3.World } {
+    let w = t3.js(arg)
+    let r = counted(w.str("tag"), w.get("input"))
+    let slot = w.int("slot").to_u64()
+    if t3.hub.Hub.subs(w.str("topic")).len() > 0 && t3.hub.Hub.unsubscribe(slot, w.str("rid")) { t3.rpc.answer(slot, w.str("rid"), move r) }
+}
+
+/// One of the reads for a part of the server, its input checked like a client's.
+pub fn read(tag: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Refusal } {
+    let ty = takes(tag)
+    let op = tag[t3.cut.at(tag, "pullRequests.".len)..tag.len].clone()
+    if ty.len == 0 { fail t3.forge.no(op, "This read is not available here.") }
+    answer(tag, checked_input(ty, i) catch { std.json.Bad { .. } => fail t3.forge.no(op, "The request could not be read.") })?
+}
+
+priv fn answer(tag: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Refusal } {
+    match tag {
+        "pullRequests.list" => return t3.forge.list(i)?
+        "pullRequests.listStats" => return t3.forge.list_stats(items_of(i.get("refs")))?
+        "pullRequests.filterOptions" => return t3.forge.filter_options(i)?
+        "pullRequests.routingIdentity" => return t3.forge.routing_identity(i.str("host"), i.str("repository"))?
+        "pullRequests.routing" => return t3.forge.routing(i)?
+        "pullRequests.linkedThreads" => return t3.forge.linked_threads(i)?
+        _ => {}
+    }
+    let c = t3.forge.open(if " detail preview checks activity artifacts filesViewed changeBreakdown ".contains(" ${tag[t3.cut.at(tag, "pullRequests.".len)..tag.len]} ") { lowered(i) } else { i })?
+    let stale = !i.has("allowStale") || i.bool("allowStale")
+    match tag {
+        "pullRequests.summary" => t3.forge.summary(c, stale)?
+        "pullRequests.stack" => t3.forge.stack(c, true)?
+        "pullRequests.detail" => t3.forge.detail(c.opened(), stale)?
+        "pullRequests.preview" => t3.forge.preview(c)?
+        "pullRequests.checks" => t3.forge.checks(c)?
+        "pullRequests.activity" => t3.forge.activity(c.opened())?
+        "pullRequests.artifacts" => shown_artifacts(t3.forge.artifacts(c, i.int("page"), i.str("headSha"))?, i.get("html"))
+        "pullRequests.threadComments" => t3.forge.thread_comments(c, i.str("threadId"), i.str("cursor"), false)?
+        "pullRequests.diffFileContents" => t3.forge.file_contents(c, i)?
+        "pullRequests.filesViewed" => t3.forge.files_viewed(c)?
+        "pullRequests.changeBreakdown" => t3.forge.change_breakdown(c)?
+        "pullRequests.reviewerCandidates" => t3.forge.reviewers(c, i.str("query"))?
+        _ => t3.forge.labels(c)?
+    }
+}
+
+/// The page of artifacts without their reports, or the one report `wanted`.
+priv fn shown_artifacts(page: t3.V, wanted: t3.V) -> t3.V {
+    let o = t3.js("{\"items\":[],\"hasNextPage\":${page.bool("hasNextPage")}}")
+    let out: Vec<t3.V> = []
+    for x in items_of(page.get("items")) {
+        if !wanted.is_null() {
+            if x.int("number") == wanted.int("number") && x.str("updatedAt") == wanted.str("updatedAt") && x.has("html") && !o.has("html") { o.set("html", x.get("html")) }
+            continue
+        }
+        let y = t3.js("{}")
+        for k in ["number", "name", "author", "commitSha", "markdown"] { y.set(k, x.get_key(k)) }
+        y.set("htmlUpdatedAt", if x.has("html") { x.get("updatedAt") } else { t3.js_null() })
+        out.push(y)
+    }
+    if !wanted.is_null() && !o.has("html") { o.set("html", t3.js_null()) }
+    o.set("items", list_of(out))
+    o
+}
+
+/// Answers this module's HTTP paths; `None` for any other.
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    if (req.path != "/api/pull-requests/diff" && req.path != "/api/pull-requests/diff/") || !(req.method is .Post) { return .None }
+    if t3.auth.require(req, "orchestration:read") is .Err(r) { return .Some(r) }
+    if t3.auth.wrong_type(req, "application/json") is .Some(r) { return .Some(r) }
+    let i = checked_input("($REF,cursor?:n,commit?:n,path?:n)", t3.js_bytes(req.body())) catch { std.json.Bad { .. } => return .Some(t3.auth.empty(400)) }
+    let r = try diff_answer(i)
+    .Some(match r { .Ok(v) => t3.server.Response { body: v.bytes() }, .Err(e) => t3.server.Response { status: 503, body: e.wire.bytes() } })
+}
+/// The original does not check `expectedAccountId` on this path.
+priv fn diff_answer(i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Refusal } { let o = lowered(i); o.del("expectedAccountId"); t3.forge.diff(t3.forge.open(o)?, o)? }
+
+/// `ref` with its repository in lower case, as the original keeps what it caches: a repository without a project is asked for and answered so.
+priv fn lowered(ref: t3.V) -> t3.V { let o = ref.clone(); o.sets("repository", std.text.lower(ref.str("repository"))); o }
+
+/// Runs this module's background job; `false` when `kind` is not its own.
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    match kind {
+        "pulls.call" => call_later(arg)
+        "pulls.later" => t3.forge.read_later(arg)
+        "pulls.links" => t3.forge.watch_links()
+        "pulls.sync" => t3.forge.sync_links()
+        "pulls.events" => follow_now(arg)
+        "pulls.source-events" => t3.host_tanstack.follow_now(arg)
+        "pulls.projects" => t3.forge.show_identities(arg == "first")
+        "pulls.accounts" => { t3.source.forget_claims(); t3.forge.forget_identities(); t3.forge.stale_all(true) }
+        _ => return false
+    }
+    true
+}
+
+/// Runs once before the server accepts connections.
+pub fn start() needs { t3.World } {
+    let _ = t3.forge.accounts_changed()
+    t3.jobs.Jobs.start("pulls.links", "")
+    t3.jobs.Jobs.start("pulls.sync", "")
+    if t3.memory.Memory.claim("pulls:showing", []) { t3.jobs.Jobs.start("pulls.projects", "first") }
+}
+
+/// Runs once a second, on one shared task: start a job for anything slow.
+pub fn tick(now: i64) needs { t3.World } {
+    if t3.settings.changed("pulls") && t3.forge.accounts_changed() { t3.jobs.Jobs.start("pulls.accounts", "") }
+    if now / 1000 % 2 == 0 && t3.memory.Memory.claim("pulls:showing", []) { t3.jobs.Jobs.start("pulls.projects", "") }
+}
+
+/// The summary of a pull request, for parts that only need to know how it stands: `state`, `isDraft`, `headSha`, `checksState`, `mergeability` and more.
+/// `repository` is `owner/name` on github.com or `host/owner/name`; `fresh` does not take one older than a minute.
+pub fn state(repository: str, number: i64, fresh: bool = false) -> t3.V needs { t3.World } fails { t3.forge.Refusal } { t3.forge.summary(t3.forge.anywhere(repository, number)?, !fresh)? }
+
+/// One query asking for the same thing `n` times: every variable and root field gets the prefix `_i_`.
+pub fn aliased(doc: str, n: u64) -> str {
+    let open = doc.find("(") ?? 0
+    let close = doc.find("){") ?? 0
+    let cost = "rateLimit{cost} "
+    let query = doc.starts_with("query")
+    let from = close + 2 + if query { cost.len } else { 0 }
+    let tail = doc.find("}fragment ") ?? doc.len - 1
+    let vars = ""
+    let fields = ""
+    for i in 0..n {
+        vars.push(doc[t3.cut.from(doc, open + 1, close)..t3.cut.at(doc, close)].clone().replace("$$", "$$_${i}_"))
+        let f = doc[t3.cut.from(doc, from, tail)..t3.cut.at(doc, tail)].clone().replace("$$", "$$_${i}_")
+        if query { fields.push("_${i}_${f[0..t3.cut.at(f, f.find("(") ?? 0)]}:"); fields.push(f) } else { fields.push(f.replace("unmarkFileAsViewed(", "_${i}_unmarkFileAsViewed:unmark(").replace("markFileAsViewed(", "_${i}_markFileAsViewed:markFileAsViewed(").replace(":unmark(", ":unmarkFileAsViewed(")) }
+    }
+    "${doc[0..t3.cut.at(doc, open)]}($vars){${if query { cost } else { "" }}$fields${doc[t3.cut.at(doc, tail)..doc.len]}"
+}
+
+/// The variables for `aliased`: each of `each` is one entry's `"name":value,..`.
+pub fn aliased_vars(each: [str]) -> str {
+    let out = ""
+    for i in 0..each.len() {
+        let v = t3.js("{${each[i]}}")
+        for k in v.keys() { if out.len > 0 { out.push(",") }; out.push("${t3.q("_${i}_$k")}:${v.get_key(k).json()}") }
+    }
+    "{$out}"
+}
+
+test "one query for several pull requests" {
+    assert aliased(r#"query A($n:Int!){rateLimit{cost} repository(number:$n){id ...F}}fragment F on X{y}"#, 2) == r#"query A($_0_n:Int!$_1_n:Int!){rateLimit{cost} _0_repository:repository(number:$_0_n){id ...F}_1_repository:repository(number:$_1_n){id ...F}}fragment F on X{y}"#
+    assert aliased_vars(["\"n\":1", "\"n\":2"]) == "{\"_0_n\":1,\"_1_n\":2}"
+}

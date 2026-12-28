@@ -1,0 +1,441 @@
+/// Finding a text in one thread, in what its messages, plans and answered questions show.
+// ponytail: reads and renders the whole thread for every search; keep the rendered texts for a minute, as
+// the original does, if typing in a very long thread lags.
+namespace t3.find
+
+/// The entries around the selected one that a client gets.
+const NEARBY: u64 = 17
+const NONE: str = "None selected"
+
+struct Entry {
+    id: str,
+    run: str,
+    texts: Vec<str>,
+    count: u64 = 0,
+}
+
+struct Start {
+    entry: str,
+    occurrence: u64,
+    before: str,
+    after: str,
+    near: bool,
+}
+
+struct Hit {
+    from: u64,
+    to: u64,
+}
+
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor, stream: bool) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let thread = p.field("threadId")?.as_str()?.trim()
+    let query = p.field("query")?.as_str()?.trim()
+    if thread == "" || query == "" || t3.screen.units(query) > 200 { return .Die("The search is not valid.") }
+    let index: Option<i64> = if p.get_field("index")? is .Some(v) { .Some(v.as_i64()?) } else { .None }
+    let offset = if p.get_field("offset")? is .Some(v) { v.as_i64()? } else { 0 }
+    if index is .Some(i) && i < 0 { return .Die("The search is not valid.") }
+    let start: Option<Start> = .None
+    if p.get_field("start")? is .Some(s) {
+        let at = s.field("occurrence")?.as_i64()?
+        let entry = s.field("entryId")?.as_str()?.trim()
+        if at < 0 || entry == "" { return .Die("The search is not valid.") }
+        let from = Start { entry, occurrence: at.to_u64(), before: "", after: "", near: false }
+        if s.get_field("near")? is .Some(n) {
+            from.before = n.field("before")?.as_str()?
+            from.after = n.field("after")?.as_str()?
+            from.near = true
+            if t3.screen.units(from.before) > 256 || t3.screen.units(from.after) > 256 { return .Die("The search is not valid.") }
+        }
+        start = .Some(from)
+    }
+    let label = p.opt_str("noneSelectedLabel")? ?? NONE
+    if t3.screen.units(label) > 200 { return .Die("The search is not valid.") }
+    let skills: Vec<t3.markup.Skill> = []
+    // ponytail: without `skills`, as only older clients send it, names stay as typed; look them up in the provider's list.
+    if p.get_field("skills")? is .Some(v) {
+        for s in t3.doc.items(std.text.from_utf8_lossy(v.raw()?)) {
+            let name = t3.doc.text(s, "name")
+            let shown = t3.doc.text(s, "displayName").trim()
+            skills.push(t3.markup.Skill { name: name.clone(), label: if shown == "" { name } else { shown } })
+        }
+        if skills.len() > 1000 { return .Die("The search is not valid.") }
+    }
+    let read = try { t3.read.view { db => entries(db, thread, label, skills)? }? }
+    let found = match move read {
+        .Ok(f) => f
+        .Err(_) => return failed("ProjectionStoreReadError", "Failed to read projection for thread $thread.", thread)
+    }
+    let (all, seq, known) = found
+    if !known { return failed("ProjectionStoreThreadNotFoundError", "No orchestration projection exists for thread $thread.", thread) }
+    for i in 0..all.len() {
+        let n: u64 = 0
+        for t in all[i].texts { n += hits(t, query).len() }
+        all[i].count = n
+    }
+    let first: Option<str> = .None
+    if start is .Some(s) && s.near { for e in all { if e.id == s.entry { start = .Some(Start { entry: s.entry.clone(), occurrence: closest(e.texts, query, s), before: "", after: "", near: false }); break } } }
+    if index is .None && offset == 0 { first = early(all, start, seq) }
+    let last = result(all, index, offset, start, seq)
+    if !stream { return .Ok(bytes(last)) }
+    let reply = t3.rpc.stream(c, "find:${c.slot}:${c.rid}", std.bytes.of_str(if first is .Some(f) { "$f,$last" } else { last }))
+    t3.rpc.end(c)
+    reply
+}
+
+fn bytes(s: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(s); b }
+
+fn failed(name: str, message: str, thread: str) -> t3.rpc.Reply {
+    let cause = "{\"name\":${std.json.encode(name)},\"message\":${std.json.encode(message)}}"
+    .Fail(bytes("{\"_tag\":\"OrchestrationV2SearchThreadError\",\"cause\":{\"name\":\"OrchestratorProjectionError\",\"message\":${std.json.encode("Failed to load orchestration projection for thread $thread.")},\"cause\":$cause}}"))
+}
+
+fn quoted(s: str) -> str { if s == "" { "null" } else { std.json.encode(s) } }
+
+// ---- What is searched
+
+const PLACE: str = "SELECT COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root, '') FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id = t.project_id WHERE t.thread_id = ?1 AND t.deleted_at IS NULL AND p.deleted_at IS NULL"
+
+const REVISION: str = r#"WITH RECURSIVE source_threads(thread_id) AS (
+  SELECT value FROM json_each(?1)
+  UNION
+  SELECT json_extract(t.payload_json, '$.forkedFrom.threadId') FROM orchestration_v2_projection_threads t
+  JOIN source_threads s ON s.thread_id = t.thread_id WHERE json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+)
+SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events INDEXED BY idx_orch_events_stream_sequence
+WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id IN (SELECT thread_id FROM source_threads)"#
+
+/// What the thread shows that holds text, the sequence it is of, and whether the thread exists.
+fn entries(db: t3.sqlite.Db, id: str, none: str, skills: Vec<t3.markup.Skill>) -> (Vec<Entry>, i64, bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<Entry> = []
+    let cwd = t3.store.text(db, PLACE, [.Text(id.clone())])? ?? return (out, 0, false)
+    let all = t3.timeline.index(db, id)?
+    let threads: Vec<str> = [id.clone()]
+    let rows: Vec<t3.fold.Row> = []
+    let compacted: std.Set<str> = std.Set.new()
+    for r in all {
+        if !t3.shell_rows.holds(threads, r.thread) { threads.push(r.thread.clone()) }
+        if r.kind == "compaction" && r.run != "" { let _ = compacted.insert(r.run.clone()) }
+        if r.kind == "user_message" || r.kind == "assistant_message" || r.kind == "proposed_plan" || r.kind == "user_input_request" { rows.push(r.clone()) }
+    }
+    let seq = t3.store.int(db, REVISION, [.Text(t3.shell_rows.list_of(threads))])?
+    t3.timeline.bodies(db, mut rows)?
+    let empty: std.Set<str> = std.Set.new()
+    let answered: std.Set<str> = std.Set.new()
+    for r in rows {
+        if r.kind == "assistant_message" && r.run != "" && t3.tool.blank(t3.doc.text(r.item, "text")) { let _ = empty.insert(r.run.clone()) }
+        // The card shows an answer sent during the run, so its own message does not count again.
+        if r.kind == "user_input_request" { let a = t3.doc.raw(r.item, "questionAnswer"); if a.starts_with("{") { let _ = answered.insert("async-answer:${t3.doc.text(a, "requestId")} ${r.run}") } }
+    }
+    let tools: Vec<t3.fold.Row> = []
+    for r in all { if r.kind == "dynamic_tool" && empty.contains(r.run) { tools.push(r.clone()) } }
+    t3.timeline.bodies(db, mut tools)?
+    let shown: std.Set<str> = std.Set.new()
+    for r in tools { if t3.tool.embeds(r.item) { let _ = shown.insert(r.run.clone()) } }
+    let ask = t3.markup.Ask { user: false, cwd, home: t3.core.Cfg.get().home, skills: skills.clone() }
+    for r in rows {
+        let e = Entry { id: r.id.clone(), run: r.run.clone(), texts: [] }
+        if r.kind == "user_input_request" {
+            let a = t3.doc.raw(r.item, "questionAnswer")
+            // A run's compaction takes the place of the question that asked for it.
+            if !a.starts_with("{") || (compacted.contains(r.run) && resumed(a)) { continue }
+            e.texts = card(a, t3.doc.raw(r.item, "questions"), none)
+        } else if r.kind == "proposed_plan" {
+            let markdown = t3.doc.text(r.item, "markdown")
+            let plan = t3.markup.plan(markdown)
+            e.texts = [plan.0]
+            e.texts.append_move(t3.markup.read(plan.1, t3.markup.Ask { user: false, cwd: ask.cwd.clone(), home: ask.home.clone(), skills: [] }))
+        } else {
+            let text = t3.doc.text(r.item, "text")
+            e.id = t3.doc.text(r.item, "messageId")
+            if r.kind == "user_message" {
+                if answered.contains("${e.id} ${r.run}") { continue }
+                if !hidden(text) { e.texts = t3.markup.read(text, t3.markup.Ask { user: true, cwd: ask.cwd.clone(), home: ask.home.clone(), skills: ask.skills.clone() }) }
+            } else if t3.tool.blank(text) {
+                if t3.doc.raw(r.item, "streaming") != "true" && !shown.contains(r.run) { e.texts = ["(empty response)"] }
+            } else { e.texts = t3.markup.read(text, ask) }
+        }
+        out.push(e)
+    }
+    (out, seq, true)
+}
+
+/// The prompt that stands for files sent without a word, which is not shown.
+fn hidden(text: str) -> bool {
+    let s = if std.text.ascii_lower_str(text).starts_with("ultrathink:") { text[t3.cut.at(text, 11)..text.len].trim() } else { text.clone() }
+    s == "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]"
+}
+
+/// Whether the answer was to compact an old session before going on.
+fn resumed(answer: str) -> bool {
+    let names = t3.doc.fields(t3.doc.raw(answer, "questionTextById"))
+    for f in t3.doc.fields(t3.doc.raw(answer, "answers")) {
+        let asked = f.key.clone()
+        for n in names { if n.key == f.key { asked = t3.doc.unquote(n.raw) } }
+        if !old_session(asked) { continue }
+        let given: Vec<str> = if f.raw.starts_with("[") { t3.doc.items(f.raw) } else { [f.raw.clone()] }
+        for v in given { if v == "\"Compact and continue\"" { return true } }
+    }
+    false
+}
+
+/// Whether this is the question about an old session: "This session is 3h 5m old and uses 120,000 tokens. …".
+fn old_session(s: str) -> bool {
+    let head = "This session is "
+    let tail = " tokens. Compact it before continuing?"
+    if !s.starts_with(head) || !s.ends_with(tail) || s.len < head.len + tail.len { return false }
+    let v = s[t3.cut.from(s, head.len, t3.cut.less(s.len, tail.len))..t3.cut.at(s, t3.cut.less(s.len, tail.len))].clone().split(" ")
+    let n = v.len()
+    if n < 5 || n > 6 || v[n - 4] != "old" || v[n - 3] != "and" || v[n - 2] != "uses" { return false }
+    if !counted(v[n - 5], "m") || (n == 6 && !counted(v[0], "h")) { return false }
+    let groups = v[n - 1].split(",")
+    if groups[0].len > 3 { return false }
+    for i in 0..groups.len() { if !counted(groups[i], "") || (i > 0 && groups[i].len != 3) { return false } }
+    true
+}
+
+fn counted(s: str, unit: str) -> bool {
+    if !s.ends_with(unit) || s.len == unit.len { return false }
+    for i in 0..s.len - unit.len { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+/// The questions and answers that an answered card shows.
+fn card(answer: str, questions: str, none: str) -> Vec<str> {
+    let names = t3.doc.raw(answer, "questionTextById")
+    let given = t3.doc.raw(answer, "answers")
+    let files = t3.doc.raw(answer, "attachmentsByQuestionId")
+    let ids: Vec<str> = []
+    for all in [names.clone(), given.clone(), files.clone()] { for f in t3.doc.fields(all) { if !t3.shell_rows.holds(ids, f.key) { ids.push(f.key.clone()) } } }
+    let out: Vec<str> = []
+    for id in ids {
+        let q: str = ""
+        for one in t3.doc.items(questions) { if t3.doc.text(one, "id") == id { q = one.clone(); break } }
+        let asked = t3.doc.text(names, id)
+        if asked != "" { out.push(asked) }
+        let v = without_files(t3.doc.raw(given, id), t3.doc.items(t3.doc.raw(files, id)))
+        let text = if v == "[]" && t3.doc.raw(q, "multiSelect") == "true" && t3.doc.raw(q, "required") != "true" { none.clone() } else { said(v, t3.doc.items(t3.doc.raw(q, "options"))) }
+        if text != "" { out.push(text) }
+    }
+    out
+}
+
+fn said(v: str, options: Vec<str>) -> str {
+    if v.starts_with("\"") {
+        for o in options { if t3.doc.raw(o, "value") == v { return t3.doc.text(o, "label") } }
+        return t3.doc.unquote(v)
+    }
+    if v.starts_with("[") {
+        let out: str = ""
+        for x in t3.doc.items(v) { let s = said(x, options); if s != "" { if out != "" { out.push(", ") }; out.push(s) } }
+        return out
+    }
+    if v.starts_with("{") { said(t3.doc.raw(v, "answers"), options) } else { "" }
+}
+
+/// An answer without the lines that name its files.
+fn without_files(v: str, files: Vec<str>) -> str {
+    if files.len() == 0 { return v.clone() }
+    if v.starts_with("[") {
+        let all = t3.doc.items(v)
+        if all.len() == 0 || !names_files(t3.doc.unquote(all[all.len() - 1]), files) { return v.clone() }
+        let _ = all.try_pop()
+        return if all.len() == 0 { "\"\"" } else { t3.item.list(all) }
+    }
+    if !v.starts_with("\"") { return v.clone() }
+    let text = t3.doc.unquote(v)
+    if names_files(text, files) { return "\"\"" }
+    let cut = text.len
+    for _ in 0..files.len() { while cut > 0 && text.byte(cut - 1) != 10 { cut -= 1 }; if cut > 0 { cut -= 1 } }
+    if cut > 1 && text.byte(cut) == 10 && text.byte(cut - 1) == 10 && names_files(text[t3.cut.at(text, cut + 1)..text.len].clone(), files) { std.json.encode(text[0..t3.cut.at(text, t3.cut.less(cut, 1))]) } else { v.clone() }
+}
+
+fn names_files(text: str, files: Vec<str>) -> bool {
+    let i: u64 = 0
+    for line in text.split("\n") {
+        if i >= files.len() { return false }
+        let head = "Attached ${t3.doc.text(files[i], "type")} ${t3.doc.raw(files[i], "name")}: \""
+        if !line.starts_with(head) || !line.ends_with("\"") && !line.ends_with("\")") || !line.contains("/${t3.doc.text(files[i], "id")}") { return false }
+        i += 1
+    }
+    i == files.len()
+}
+
+// ---- Where the text is
+
+struct Folded {
+    text: Vec<u32>,
+    /// Where each letter or mark starts in the text as given.
+    at: Vec<u64>,
+    /// The letter as given that each came from.
+    from: Vec<u32>,
+}
+
+/// Text without case, curly quotes and joined accents.
+fn fold(s: str) -> Folded {
+    let f = Folded { text: [], at: [], from: [] }
+    let n: u64 = 0
+    for c in s.chars() {
+        let x: u32 = c
+        let y = if x < 0x10000 { t3.hits.lower_unit(x.to_u16()).to_u32() } else { let l: u32 = std.text.lower_char(c); l }
+        if x == 0x130 { y = 'i' } else if y == 0x3c2 { y = 0x3c3 } else if y == 0x2018 || y == 0x2019 { y = 39 } else if y == 0x201c || y == 0x201d { y = 34 }
+        for p in t3.letters.parts(y) { f.text.push(p); f.at.push(n); f.from.push(y) }
+        n += if x > 0xffff { 2 } else { 1 }
+    }
+    f.at.push(n)
+    f
+}
+
+fn white(c: u32) -> bool { c < 0x10000 && t3.rank.space(c.to_u16()) }
+fn joins(c: u32) -> bool { t3.letters.is(c, t3.letters.MARK) || (c >= 0x1160 && c <= 0x11ff) || (c >= 0xd7b0 && c <= 0xd7ff) }
+
+/// Every place `text` holds `query`, one after the other. Space matches any space, and no match ends inside a letter.
+fn hits(text: str, query: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    if std.text.is_ascii(text) && std.text.is_ascii(query) && !query.contains(" ") && !query.contains("\t") && !query.contains("\n") {
+        let low = std.text.lower(text)
+        let q = std.text.lower(query)
+        let from: u64 = 0
+        while t3.filelink.find(low, q, from) is .Some(i) { from = i + q.len; out.push(Hit { from: i, to: from }) }
+        return out
+    }
+    let t = fold(text)
+    let q = fold(query)
+    let whole = fold(t3.letters.joined(query)).from
+    let last = whole[whole.len() - 1]
+    let i: u64 = 0
+    while i < t.text.len() {
+        if i > 0 && t.at[i] == t.at[i - 1] { i += 1; continue }
+        let k = i
+        let j: u64 = 0
+        while j < q.text.len() && k < t.text.len() {
+            if white(q.text[j]) {
+                if !white(t.text[k]) { break }
+                while j < q.text.len() && white(q.text[j]) { j += 1 }
+                while k < t.text.len() && white(t.text[k]) { k += 1 }
+                continue
+            }
+            if q.text[j] != t.text[k] { break }
+            j += 1
+            k += 1
+        }
+        // A letter that the text spells with a loose accent must not go on with another one.
+        let fits = j == q.text.len() && k > i && (k >= t.text.len() || (t.at[k] != t.at[k - 1] && t3.letters.compose(t.from[k - 1], t.from[k]) is .None && (t.from[k - 1] == last || !joins(t.text[k]))))
+        if fits { out.push(Hit { from: t.at[i], to: t.at[k] }); i = k } else { i += 1 }
+    }
+    out
+}
+
+fn wordy(c: u16) -> bool { t3.rank.word(c) }
+
+/// How many letters two texts share from `i` and `k` on, passing over the rest.
+fn shared(a: [u16], i: i64, b: [u16], k: i64, step: i64) -> u64 {
+    let n: u64 = 0
+    let x = i
+    let y = k
+    loop {
+        while x >= 0 && x < a.len.to_i64() && !wordy(a[x.to_u64()]) { x += step }
+        if x < 0 || x >= a.len.to_i64() { return n }
+        while y >= 0 && y < b.len.to_i64() && !wordy(b[y.to_u64()]) { y += step }
+        if y < 0 || y >= b.len.to_i64() || a[x.to_u64()] != b[y.to_u64()] { return n }
+        n += 1
+        x += step
+        y += step
+    }
+}
+
+/// The hit whose surroundings read most like those of the search result it was opened from.
+fn closest(texts: Vec<str>, query: str, s: Start) -> u64 {
+    let whole = t3.rank.units(joined(texts))
+    let before = t3.rank.units(s.before)
+    let after = t3.rank.units(s.after)
+    let symbols = true
+    for c in t3.rank.units(query) { if wordy(c) { symbols = false } }
+    let best: u64 = 0
+    let most: u64 = 0
+    let n: u64 = 0
+    let base: u64 = 0
+    let end: u64 = 0
+    for t in texts {
+        for h in hits(t, query) {
+            let from = base + h.from
+            let to = base + h.to
+            let this = n
+            n += 1
+            if symbols {
+                // Marks in a row have the same words around them, so the first one stands for all.
+                let same = this > 0
+                for i in end..from { if wordy(whole[i]) { same = false } }
+                end = to
+                if same { continue }
+            }
+            let score = shared(before[0..before.len()], before.len().to_i64() - 1, whole[0..whole.len()], from.to_i64() - 1, -1) + shared(after[0..after.len()], 0, whole[0..whole.len()], to.to_i64(), 1)
+            if score > most { most = score; best = this }
+        }
+        base += t3.screen.units(t) + 1
+    }
+    best
+}
+
+fn joined(texts: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..texts.len() { if i > 0 { out.push("\n") }; out.push(texts[i]) }
+    out
+}
+
+// ---- What the client gets
+
+/// The first hit from where the search starts, before the rest is counted.
+fn early(all: Vec<Entry>, start: Option<Start>, seq: i64) -> Option<str> {
+    let from: u64 = 0
+    let least: u64 = 0
+    if start is .Some(s) { for i in 0..all.len() { if all[i].id == s.entry { from = i; least = if s.occurrence < all[i].count { s.occurrence } else { all[i].count }; break } } }
+    for step in 0..all.len() + 1 {
+        if all.len() == 0 { return .None }
+        let e = all[(from + step) % all.len()]
+        let n = if step == 0 { least } else { 0u64 }
+        if n < e.count { return .Some("{\"complete\":false,\"snapshotSequence\":$seq,\"totalMatches\":1,\"activeIndex\":0,\"match\":{\"entryId\":${std.json.encode(e.id)},\"runId\":${quoted(e.run)},\"occurrence\":$n}}") }
+    }
+    .None
+}
+
+fn result(all: Vec<Entry>, index: Option<i64>, offset: i64, start: Option<Start>, seq: i64) -> str {
+    let total: i64 = 0
+    for e in all { total += e.count.to_i64() }
+    let at = index ?? 0
+    if index is .None && start is .Some(s) {
+        let sum: i64 = 0
+        for e in all {
+            if e.id == s.entry {
+                at = sum + (if s.occurrence < e.count { s.occurrence } else { e.count }).to_i64()
+                if at >= total { at = 0 }
+                break
+            }
+            sum += e.count.to_i64()
+        }
+    }
+    if index is .None && total > 0 { at = ((at + offset % total) % total + total) % total } else if at > total - 1 { at = if total > 0 { total - 1 } else { 0 } }
+    let left = at
+    let chosen = "null"
+    let picked: u64 = 0
+    let sum: i64 = 0
+    let nav: Vec<str> = []
+    let found = false
+    for e in all {
+        let n = e.count.to_i64()
+        if n == 0 { continue }
+        if !found && left < n {
+            found = true
+            picked = nav.len()
+            chosen = "{\"entryId\":${std.json.encode(e.id)},\"runId\":${quoted(e.run)},\"occurrence\":$left}"
+        }
+        left -= n
+        nav.push("{\"entryId\":${std.json.encode(e.id)},\"runId\":${quoted(e.run)},\"count\":$n,\"startIndex\":$sum}")
+        sum += n
+    }
+    if nav.len() > NEARBY {
+        let near: Vec<str> = []
+        for i in 0..NEARBY { near.push(nav[(picked + i + nav.len() - 8) % nav.len()].clone()) }
+        nav = near
+    }
+    "{\"snapshotSequence\":$seq,\"totalMatches\":$total,\"activeIndex\":$at,\"navigation\":${t3.item.list(nav)},\"match\":$chosen}"
+}

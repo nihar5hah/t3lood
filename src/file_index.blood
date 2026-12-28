@@ -1,0 +1,768 @@
+/// The file and folder names below a workspace, kept in memory, and the fuzzy search over them.
+/// Ranking copies the search library the original embeds: a local alignment of the query and the
+/// path, with bonuses for names, exact paths and files git sees as changed.
+namespace t3.file_index
+
+pub const LIST_MAX: u64 = 25_000
+priv const WALK_MAX_MS: i64 = 15_000
+priv const IDLE_MS: i64 = 900_000
+priv const HEAD: u64 = 56
+priv const RECORD: u64 = 40
+/// Stands for a text's number in [[t3.text_index]]: always open the file, or never.
+pub const OPEN: u32 = 0xFFFF_FFFF
+pub const SKIP: u32 = 0xFFFF_FFFE
+
+/// One name an answer lists; `folder` tells which of the two kinds it is.
+pub struct Name {
+    path: str,
+    folder: bool,
+}
+
+pub struct Found {
+    names: Vec<Name>,
+    truncated: bool,
+}
+
+// Header, u64 each: built at, build took, incomplete, files, folders, links, the text index it knows.
+// Then a record per name, in the order names with the same score are listed; then the paths, each
+// with a slash behind it. Record: path offset u32, length u16, flags u8 (1 folder, 2 changed in
+// git, 4 link), recent commits u8, letters mask u64, mtime ns u64, size u64, text number u32, 0 u32.
+
+struct Entry { path: str, flags: u8, commits: u8, mtime: i64, size: u64, binary: bool = false }
+
+/// The record at place `i`.
+priv struct Item { from: u64, len: u64, flags: u8, commits: u8 }
+
+@inline
+priv fn item(v: [u8], i: u64) -> Item {
+    let w = std.bytes.load_u64_le(v, HEAD + i * RECORD)
+    Item { from: w & 0xFFFF_FFFF, len: (w >> 32) & 0xFFFF, flags: ((w >> 48) & 0xFF).to_u8(), commits: (w >> 56).to_u8() }
+}
+
+priv fn head(v: [u8], i: u64) -> u64 { std.bytes.load_u64_le(v, i * 8) }
+
+priv fn path_of(v: [u8], i: u64) -> str { let e = item(v, i); std.text.from_utf8_lossy(v[e.from..e.from + e.len]) }
+
+priv fn letter(c: u8) -> u64 {
+    let n = if c >= 97 && c <= 122 { (c - 97).to_u64() } else if c >= 48 && c <= 57 { (c - 48).to_u64() + 26 } else { (c % 28).to_u64() + 36 }
+    1u64 << n
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+priv fn mask(s: [u8]) -> u64 {
+    let m: u64 = 0
+    for c in s { m = m | letter(lower(c)) }
+    m
+}
+
+/// Whether a repository's `.git` is here or above, and where.
+pub fn repository(root: str) -> Option<str> needs { t3.World } {
+    let at = root.clone()
+    loop {
+        let kind: Option<std.sys.Stat> = try std.sys.Fs.stat("$at/.git")
+        if kind is .Some(s) {
+            if s.kind is .File || t3.paths.is_file("$at/.git/HEAD") { return .Some(at) }
+        }
+        if at == "/" { return .None }
+        at = t3.paths.dir(at)
+    }
+}
+
+/// Paths git reports as changed or new, relative to `root`.
+priv fn changed(root: str) -> Set<str> needs { t3.World } {
+    let out: Set<str> = Set.new()
+    let edits = t3.paths.git(root, ["diff", "--name-only", "--relative", "--no-renames", "-z", "HEAD"], 8_000_000, 10_000)
+    if edits.code != 0 { edits = t3.paths.git(root, ["ls-files", "-z"], 8_000_000, 10_000) }
+    for p in t3.paths.fields(edits.out) { out.insert(p.clone()) }
+    let fresh = t3.paths.git(root, ["ls-files", "--others", "--exclude-standard", "-z"], 8_000_000, 10_000)
+    for p in t3.paths.fields(fresh.out) { out.insert(p.clone()) }
+    out
+}
+
+/// In how many of the last ten commits each file changed. Merges and commits of more than 50 files
+/// do not count, and only the last 64 are looked at.
+priv fn commits(root: str, repo: str) -> Map<str, u8> needs { t3.World } {
+    let out: Map<str, u8> = Map.new()
+    let below = t3.paths.inside(repo, root) ?? ""
+    let prefix = if below == "" || below == "." { "" } else { "$below/" }
+    let counted: u64 = 0
+    let names: Vec<str> = []
+    let open = false
+    let fields = t3.paths.fields(t3.paths.git(root, ["-c", "log.showSignature=false", "log", "-n", "64", "--name-only", "--no-renames", "-z", "--format=%x01%P"], 8_000_000, 10_000).out)
+    fields.push("\u{1}")
+    for f in fields {
+        if !f.starts_with("\u{1}") { names.push(f.trim_start().clone()); continue }
+        if open && names.len() <= 50 {
+            counted += 1
+            for n in names { if n.starts_with(prefix) { let k = n[t3.cut.at(n, prefix.len)..n.len].clone(); let had = out.get_cloned(k) ?? 0; out.insert(k, had + 1) } }
+            if counted == 10 { break }
+        }
+        names = []
+        open = !f.contains(" ")
+    }
+    out
+}
+
+/// What the library knows not to be text (found by trying; it differs from [[t3.review.binary]]).
+priv const BINARY: str = " pdf zip jar tar gz dmg sqlite sqlite3 docx xlsx pptx doc xls ppt ttf otf woff woff2 eot avif bmp heic heif gif ico jpeg jpg png tif tiff webp mp4 mov webm mkv avi mp3 wav ogg flac aac m4a opus wasm bin exe dll so dylib a o lib class pyc pyo db bz2 xz zst lz4 lzma 7z rar iso deb rpm apk msi cab war whl egg nib ai psd ktx dds tga hdr exr cr2 nef dng icns cur wmv flv mpg mpeg wma blend glb npy npz h5 hdf5 parquet arrow onnx pt safetensors gguf ggml tflite pb suo pak dex ldb mdb crx nupkg appimage jxl jp2 j2k "
+
+priv fn binary(name: str) -> bool {
+    let dot = name.rfind(".") ?? return false
+    let ext = std.text.ascii_lower_str(name[t3.cut.at(name, dot + 1)..name.len].clone())
+    dot > 0 && ext.len > 0 && !ext.contains(" ") && BINARY.contains(" $ext ")
+}
+
+/// Files, then folders, then links; files newest first, those of the same second with the binary ones last, folder by folder.
+priv fn before(x: Entry, y: Entry) -> Ordering {
+    let kind = (x.flags & 5).cmp(y.flags & 5)
+    if !(kind is .Equal) { return kind }
+    if x.flags & 1 == 0 {
+        let when = (y.mtime / 1_000_000_000).cmp(x.mtime / 1_000_000_000)
+        if !(when is .Equal) { return when }
+        if x.binary != y.binary { return if y.binary { std.Ordering.Less } else { std.Ordering.Greater } }
+        let p = (x.path.rfind("/") ?? 0)
+        let q = (y.path.rfind("/") ?? 0)
+        let by = x.path[0..t3.cut.at(x.path, p)].cmp(y.path[0..t3.cut.at(y.path, q)])
+        if !(by is .Equal) { return by }
+        return x.path.cmp(y.path)
+    }
+    "${x.path}/".cmp("${y.path}/")
+}
+
+/// Walks the workspace and stores its index.
+pub fn build(root: str) needs { t3.World } {
+    let began = t3.core.now_ms()
+    let repo = repository(root)
+    let o = walk.Options.new([root.clone()])
+    o.gitignore = .Always
+    o.hidden = repo is .Some(_)
+    o.global_ignore = walk.resolve_global_ignore(t3.core.Cfg.get().home, "")
+    if repo is .None { for name in ["node_modules", "__pycache__", "venv"] { o.excludes.push(walk.Glob.parse(name)) } }
+    let dirty = if repo is .Some(_) { changed(root) } else { Set.new<str>() }
+    let recent = if repo is .Some(top) { commits(root, top) } else { Map.new<str, u8>() }
+    let all: Vec<Entry> = []
+    let w = walk.Walk.new(o)
+    let real_root = t3.paths.real(root) catch { std.sys.IoError { .. } => root.clone() }
+    let incomplete = false
+    let seen: u64 = 0
+    while w.next() is .Some(e) {
+        seen += 1
+        if seen % 512 == 0 && t3.core.now_ms() - began > WALK_MAX_MS { incomplete = true; break }
+        if e.rel.len == 0 || e.rel == "." || e.name == ".git" || e.rel.len > 65_535 { continue }
+        match e.kind {
+            .Dir => all.push(Entry { path: e.rel.clone(), flags: 1, commits: 0, mtime: 0, size: 0 })
+            .File => {
+                let st: Option<std.sys.Stat> = try std.sys.Fs.stat(e.path)
+                let mtime: i64 = 0
+                let size: u64 = 0
+                if st is .Some(s) { mtime = s.modified.ns; size = s.len }
+                all.push(Entry { path: e.rel.clone(), flags: if dirty.contains(e.rel) { 2 } else { 0 }, commits: recent.get_cloned(e.rel) ?? 0, mtime, size, binary: binary(e.name) })
+            }
+            .Symlink => if link_kind(real_root, e.path) is .Some(folder) { all.push(Entry { path: e.rel.clone(), flags: if folder { 5 } else { 4 }, commits: 0, mtime: 0, size: 0 }) }
+            _ => {}
+        }
+    }
+    let now = t3.core.now_ms()
+    t3.memory.Memory.put("files:index:$root", pack(move all, t3.text_index.known(root), now, now - began, incomplete).view_of())
+}
+
+/// Lays the entries out as the header comment tells.
+priv fn pack(move all: Vec<Entry>, texts: t3.text_index.Known, now: i64, took: i64, incomplete: bool) -> std.bytes.Bytes {
+    all.sort_by { x, y => before(x, y) }
+    let paths = std.bytes.Bytes.with_capacity(all.len() * 64)
+    let b = std.bytes.Bytes.with_capacity(HEAD + all.len() * (RECORD + 64))
+    let kinds: [u64; 3] = [0, 0, 0]
+    for e in all { let k: u64 = if e.flags & 4 != 0 { 2 } else { (e.flags & 1).to_u64() }; kinds[k] += 1 }
+    for n in [now.to_u64(), took.to_u64(), if incomplete { 1 } else { 0 }, kinds[0], kinds[1], kinds[2], texts.built] { b.push_u64_le(n) }
+    let base = HEAD + all.len() * RECORD
+    for e in all {
+        b.push_u32_le((base + paths.len()).to_u32())
+        b.push_u16_le(e.path.len.to_u16())
+        b.push_byte(e.flags)
+        b.push_byte(e.commits)
+        b.push_u64_le(mask(e.path) | (if e.flags & 1 == 1 { letter(47) } else { 0 }))
+        b.push_u64_le(e.mtime.to_u64())
+        b.push_u64_le(e.size)
+        b.push_u32_le(if e.flags == 0 || e.flags == 2 { texts.number(e.path, e.mtime, e.size) } else { SKIP })
+        b.push_u32_le(0)
+        paths.push_str(e.path)
+        paths.push_byte(47)
+    }
+    b.push_bytes(paths.view_of())
+    b
+}
+
+/// A link's target kind: `true` for a folder. `None` hides links that are broken, leave the
+/// workspace or lead into a `.git` folder. `real_root` is the workspace with its own links followed.
+pub fn link_kind(real_root: str, path: str) -> Option<bool> needs { t3.World } {
+    let to: Option<str> = try t3.paths.real(path)
+    let target = to ?? return .None
+    for part in (t3.paths.inside(real_root, target) ?? return .None).split("/") { if part == ".git" { return .None } }
+    if t3.paths.is_dir(target) { return .Some(true) }
+    if t3.paths.is_file(target) { .Some(false) } else { .None }
+}
+
+/// The current index. While `t3.files_watch` watches the folder it is always the newest; without that,
+/// one older than two seconds answers now and is built again behind the request.
+pub fn index(root: str) -> std.bytes.Bytes needs { t3.World } {
+    let now = t3.core.now_ms()
+    t3.memory.Memory.put("files:used:$root", "$now")
+    let have = t3.memory.Memory.get("files:index:$root")
+    if move have is .Some(b) {
+        let age = now - head(b.view_of(), 0).to_i64()
+        let fresh: i64 = if t3.memory.Memory.get("files:watched:$root") is .Some(_) { 60_000 } else { 2_000 }
+        if age > fresh && t3.memory.Memory.claim("files:building:$root", "1") { t3.jobs.Jobs.start("files:index", root) }
+        return b
+    }
+    // Watching starts first, so nothing that changes during the walk is missed.
+    if t3.memory.Memory.claim("files:watched:$root", "1") { t3.jobs.Jobs.start("files:watch", root) }
+    build(root)
+    t3.memory.Memory.get("files:index:$root") ?? std.bytes.Bytes.zeroed(HEAD)
+}
+
+/// The background half of [[index]].
+pub fn rebuild(root: str) needs { t3.World } {
+    build(root)
+    let _ = t3.memory.Memory.remove("files:building:$root")
+}
+
+/// Makes the next search see a file that was just created or removed.
+pub fn stale(root: str) needs { t3.World } { let _ = t3.memory.Memory.remove("files:index:$root") }
+
+/// Drops indexes nobody searched for fifteen minutes.
+pub fn forget(now: i64) needs { t3.World } {
+    for key in t3.memory.Memory.keys("files:used:") {
+        let at = t3.memory.Memory.get(key) ?? continue
+        let used = std.text.parse_i64(std.text.from_utf8_lossy(at)) ?? 0
+        if now - used > IDLE_MS {
+            let root = key[t3.cut.at(key, "files:used:".len)..key.len].clone()
+            t3.memory.Memory.remove("files:index:$root")
+            t3.text_index.forget(root)
+            t3.memory.Memory.remove(key)
+        }
+    }
+}
+
+/// Every name in the index, to tell a change that matters from one in an ignored folder.
+pub fn names(root: str) -> Set<str> needs { t3.World } {
+    let out: Set<str> = Set.new()
+    let b = t3.memory.Memory.get("files:index:$root") ?? return out
+    let v = b.view_of()
+    for i in 0..head(v, 3) + head(v, 4) + head(v, 5) { out.insert(path_of(v, i)) }
+    out
+}
+
+priv fn accented(s: str) -> bool {
+    for i in 0..s.len { if s.byte(i) >= 128 { return true } }
+    false
+}
+
+/// Every name, folders included, in the order the web client shows them.
+pub fn list(root: str) -> Found needs { t3.World } {
+    let b = index(root)
+    let v = b.view_of()
+    let out: Vec<Name> = []
+    for i in 0..head(v, 3) + head(v, 4) + head(v, 5) { out.push(Name { path: path_of(v, i), folder: item(v, i).flags & 1 == 1 }) }
+    out.sort_by { x, y => if accented(x.path) || accented(y.path) { t3.git.locale_cmp(x.path, y.path) } else { t3.paths.collate(x.path, y.path, false) } }
+    let truncated = head(v, 2) != 0 || out.len() > LIST_MAX
+    if out.len() > LIST_MAX { out.truncate(LIST_MAX) }
+    Found { names: out, truncated }
+}
+
+/// A plain file as [[t3.grep]] and [[t3.text_index]] want it.
+pub struct Doc { path: str, mtime: i64, size: u64, text: u32 }
+
+/// How many plain files an index holds; links are left out, as git's search does.
+pub fn count(b: std.bytes.Bytes) -> u64 { head(b.view_of(), 3) }
+
+/// The text index these numbers belong to.
+pub fn texts(b: std.bytes.Bytes) -> u64 { head(b.view_of(), 6) }
+
+@inline
+pub fn text_of(v: [u8], i: u64) -> u32 { (std.bytes.load_u64_le(v, HEAD + i * RECORD + 32) & 0xFFFF_FFFF).to_u32() }
+
+pub fn doc(v: [u8], i: u64) -> Doc {
+    let at = HEAD + i * RECORD
+    Doc { path: path_of(v, i), mtime: std.bytes.load_u64_le(v, at + 16).to_i64(), size: std.bytes.load_u64_le(v, at + 24), text: text_of(v, i) }
+}
+
+/// A word that keeps or drops paths instead of ranking them.
+struct Rule {
+    /// `glob`, `folder` (whole path segments) or `text`.
+    kind: str,
+    text: str,
+    drop: bool,
+}
+
+struct Query {
+    words: Vec<str>,
+    /// Any of these endings will do.
+    endings: Vec<str>,
+    rules: Vec<Rule>,
+    /// The trimmed query, for the exact-path bonus.
+    whole: str,
+    /// The first word, single letters included, for the bonus of names.
+    head: str,
+    /// The letters of each word.
+    masks: Vec<u64>,
+    is_path: bool,
+}
+
+priv fn is_glob(w: str) -> bool {
+    if w.contains("*") || w.contains("?") { return true }
+    let open = w.find("{") ?? return false
+    let rest = w[t3.cut.at(w, open)..w.len]
+    (rest.find(",") ?? rest.len) < (rest.find("}") ?? rest.len)
+}
+
+/// `filtering` when these are only filter words, so `src/` keeps a folder instead of ranking by it.
+priv fn parse(text: str, filtering: bool) -> Query {
+    let q = Query { words: [], endings: [], rules: [], whole: std.text.ascii_lower_str(text.trim()), head: "", masks: [], is_path: text.contains("/") }
+    let parts: Vec<str> = []
+    // Globs are the one thing here that minds case.
+    for w in std.text.split_whitespace(text) { parts.push(if is_glob(w) { w.clone() } else { std.text.ascii_lower_str(w) }) }
+    for w in parts {
+        let drop = w.starts_with("!") && w.len > 3
+        let word = if drop { w[t3.cut.at(w, 1)..w.len].clone() } else { w.clone() }
+        if is_glob(word) {
+            let plain = word.starts_with("*.") && !is_glob(word[t3.cut.at(word, 2)..word.len]) && !word.contains("/")
+            if plain && !drop { q.endings.push(std.text.ascii_lower_str(word[t3.cut.at(word, 1)..word.len].clone())) } else { q.rules.push(Rule { kind: "glob", text: word, drop }) }
+        } else if (filtering || drop) && word.len > 1 && (word.starts_with("/") || word.ends_with("/")) {
+            q.rules.push(Rule { kind: "folder", text: "/${std.text.trim_bytes(word) { c => c == 47 }}/", drop })
+        } else if drop {
+            q.rules.push(Rule { kind: "text", text: word, drop })
+        } else { q.words.push(word) }
+    }
+    if q.words.len() > 0 { q.head = q.words[0].clone() }
+    q
+}
+
+/// Whether the filter words let a path through.
+pub fn passes(q: Query, raw: str) -> bool {
+    let path = std.text.ascii_lower_str(raw)
+    if q.endings.len() > 0 {
+        let any = false
+        for e in q.endings { if path.ends_with(e) { any = true } }
+        if !any { return false }
+    }
+    for r in q.rules {
+        let hit = match r.kind {
+            "glob" => glob(r.text, raw)
+            "folder" => "/$path".contains(r.text)
+            _ => path.contains(r.text)
+        }
+        if hit == r.drop { return false }
+    }
+    true
+}
+
+/// `*` and `?` cross folders, `**/` is any number of them, `{a,b}` is either.
+priv fn glob(pattern: str, path: str) -> bool {
+    let options = walk.GlobOptions { cross_separator: true }
+    let g = walk.Glob.parse(pattern)
+    let all: Vec<str> = if g.brace_variants.len() > 0 { g.brace_variants.clone() } else { [pattern.clone()] }
+    for v in all {
+        if walk.glob_at_bytes_with(v, path, options) { return true }
+        // ponytail: `**/` matches no folder at all in either every place or none.
+        if v.contains("**/") && walk.glob_at_bytes_with(v.replace("**/", ""), path, options) { return true }
+    }
+    false
+}
+
+/// The filter words of a contents query.
+pub fn filters(words: str) -> Query { parse(words, true) }
+
+struct Aligned {
+    score: i32,
+    end: u64,
+}
+
+/// Anything ASCII that is neither letter nor digit starts a new word behind it.
+priv fn delimiter(c: u8) -> bool { !(c >= 128 || c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57) }
+
+/// The best alignment that ends on the query's last letter. A gap costs 5 to open and 1 to go on;
+/// a wrong letter 6; a right one earns 12, more at the start of the path or of a word.
+///
+/// The original works on 16 letters of the path at once and lets a gap run on in steps of 1, 2, 4
+/// and 8, looking only at whether the letter it leaves was a right one. That shows in the scores, so
+/// this does the same. `rows` holds each query letter's scores and gap prices for the 16 before.
+priv fn align(needle: [u8], hay: [u8], mut rows: Vec<simd<u8, 16>>) -> Aligned {
+    // Above this a score may not fit a byte; the original then takes 8 letters at once.
+    if needle.len > 15 { return align_long(needle, hay) }
+    let zero = std.simd.u8x16.splat(0)
+    let one = std.simd.u8x16.splat(1)
+    let five = std.simd.u8x16.splat(5)
+    let six = std.simd.u8x16.splat(6)
+    while rows.len() < needle.len * 2 { rows.push(zero) }
+    for i in 0..needle.len { rows[i * 2] = zero; rows[i * 2 + 1] = one }
+    let best = Aligned { score: 0, end: 0 }
+    let marks = std.simd.u8x16.splat(255)
+    let at: u64 = 0
+    while at < hay.len {
+        let raw = std.simd.u8x16.load_tail(hay, at, 0)
+        let low = std.simd.u8x16.to_ascii_lower(raw)
+        let plain = std.simd.u8x16.in_range(low, 97, 122) | std.simd.u8x16.in_range(raw, 48, 57) | (raw >= std.simd.u8x16.splat(128))
+        let mark = std.simd.u8x16.select(plain, zero, std.simd.u8x16.splat(255))
+        // What a right letter earns here: 12, and 4 behind a mark unless it is one itself.
+        let gain = std.simd.u8x16.splat(12) + (std.simd.u8x16.alignr(marks, mark, 15) & (mark ^ std.simd.u8x16.splat(255)) & std.simd.u8x16.splat(4))
+        if at == 0 { gain = std.simd.u8x16.alignr(std.simd.u8x16.splat(24), std.simd.u8x16.alignr(gain, zero, 1), 15) }
+        marks = mark
+        let up = zero
+        let up_price = one
+        let corner = zero
+        for i in 0..needle.len {
+            let same = low == std.simd.u8x16.splat(needle[i])
+            let diagonal = std.simd.u8x16.alignr(corner, up, 15)
+            let cell = std.simd.u8x16.max(std.simd.u8x16.select(same, std.simd.u8x16.sat_add(diagonal, gain), std.simd.u8x16.sat_sub(diagonal, six)), std.simd.u8x16.sat_sub(up, up_price))
+            let price = std.simd.u8x16.select(same, five, one)
+            let left = rows[i * 2]
+            let left_price = rows[i * 2 + 1]
+            cell = std.simd.u8x16.max(cell, std.simd.u8x16.sat_sub(std.simd.u8x16.alignr(left, cell, 15), std.simd.u8x16.alignr(left_price, price, 15)))
+            cell = std.simd.u8x16.max(cell, std.simd.u8x16.sat_sub(std.simd.u8x16.alignr(left, cell, 14), std.simd.u8x16.alignr(left_price, price, 14) + one))
+            cell = std.simd.u8x16.max(cell, std.simd.u8x16.sat_sub(std.simd.u8x16.alignr(left, cell, 12), std.simd.u8x16.alignr(left_price, price, 12) + std.simd.u8x16.splat(3)))
+            cell = std.simd.u8x16.max(cell, std.simd.u8x16.sat_sub(std.simd.u8x16.alignr(left, cell, 8), std.simd.u8x16.alignr(left_price, price, 8) + std.simd.u8x16.splat(7)))
+            rows[i * 2] = cell
+            rows[i * 2 + 1] = price
+            corner = left
+            up = cell
+            up_price = price
+        }
+        let last = std.simd.u8x16.to_array(up)
+        for j in 0..16u64 { if last[j].to_i32() > best.score { best = Aligned { score: last[j].to_i32(), end: at + j } } }
+        at += 16
+    }
+    best
+}
+
+/// [[align]] for long words, whose scores take 16 bits; the original then takes 8 letters at once.
+/// The rows have room for 8 letters before the path and 16 behind it.
+priv fn align_long(needle: [u8], hay: [u8]) -> Aligned {
+    let m = hay.len
+    let letters: Vec<u16> = []
+    let gains: Vec<u16> = []
+    let above: Vec<u16> = []
+    let above_price: Vec<u16> = []
+    let row: Vec<u16> = []
+    let price: Vec<u16> = []
+    let mark = false
+    for j in 0..m + 24 {
+        let c: u8 = if j >= 8 && j < m + 8 { hay[j - 8] } else { 0 }
+        let now = delimiter(c)
+        letters.push(lower(c).to_u16())
+        gains.push(if j == 8 { 24 } else if mark && !now { 16 } else { 12 })
+        mark = now
+        above.push(0); above_price.push(1); row.push(0); price.push(1)
+    }
+    let one = std.simd.u16x16.splat(1)
+    let five = std.simd.u16x16.splat(5)
+    let six = std.simd.u16x16.splat(6)
+    let half = std.simd.u16x16.from_array([0xFFFFu16, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0, 0, 0, 0, 0, 0, 0])
+    for c in needle {
+        let want = std.simd.u16x16.splat(c.to_u16())
+        let j: u64 = 8
+        while j < m + 8 {
+            let same = std.simd.u16x16.load_slice(letters, j) == want
+            let corner = std.simd.u16x16.load_slice(above, j - 1)
+            let s = std.simd.u16x16.select(same, corner + std.simd.u16x16.load_slice(gains, j), std.simd.u16x16.sat_sub(corner, six))
+            let u = std.simd.u16x16.sat_sub(std.simd.u16x16.load_slice(above, j), std.simd.u16x16.load_slice(above_price, j))
+            std.simd.u16x16.store_slice(std.simd.u16x16.select(s > u, s, u), mut row, j)
+            std.simd.u16x16.store_slice(std.simd.u16x16.select(same, five, one), mut price, j)
+            j += 16
+        }
+        j = 8
+        while j < m + 8 {
+            let cell = std.simd.u16x16.load_slice(row, j)
+            for step in [1u64, 2, 4] {
+                let g = std.simd.u16x16.sat_sub(std.simd.u16x16.load_slice(row, j - step), std.simd.u16x16.load_slice(price, j - step) + std.simd.u16x16.splat((step - 1).to_u16())) & half
+                cell = std.simd.u16x16.select(g > cell, g, cell)
+                std.simd.u16x16.store_slice(cell, mut row, j)
+            }
+            j += 8
+        }
+        let t = above
+        above = row
+        row = t
+        let p = above_price
+        above_price = price
+        price = p
+    }
+    let best = Aligned { score: 0, end: 0 }
+    for j in 0..m { if above[j + 8].to_i32() > best.score { best = Aligned { score: above[j + 8].to_i32(), end: j } } }
+    best
+}
+
+priv fn allowed(len: u64) -> i32 { let n = (len / 4).to_i32(); if n < 2 { 2 } else if n > 6 { 6 } else { n } }
+
+/// For each byte, the places it has in the word: bit `i` for its letter `i`.
+priv fn table(w: str) -> Vec<u64> {
+    let t: Vec<u64> = []
+    for _ in 0..256 { t.push(0) }
+    for i in 0..(if w.len < 64 { w.len } else { 64u64 }) {
+        let c = w.byte(i)
+        t[c.to_u64()] = t[c.to_u64()] | (1u64 << i)
+        if c >= 97 && c <= 122 { t[(c - 32).to_u64()] = t[(c - 32).to_u64()] | (1u64 << i) }
+    }
+    t
+}
+
+/// How many letters of the word appear in the path in order (the longest common subsequence,
+/// 64 columns at a time).
+@overflow(wrap)
+priv fn common(t: [u64], len: u64, path: [u8]) -> u64 {
+    let v: u64 = std.u64.MAX
+    for c in path {
+        let u = v & t[c.to_u64()]
+        v = (v + u) | (v - u)
+    }
+    let used = if len >= 64 { std.u64.MAX } else { (1u64 << len) - 1 }
+    ((v ^ std.u64.MAX) & used).popcount()
+}
+
+/// The most [[rank]] could give this path; `None` when it does not match every word.
+priv fn ceiling(q: Query, tables: Vec<Vec<u64>>, path: [u8], letters: u64, dirty: bool) -> Option<i32> {
+    let sum: i32 = 0
+    let n = q.words.len()
+    for i in 0..n {
+        let len = q.words[i].len
+        if (q.masks[i] & (letters ^ std.u64.MAX)).popcount().to_i32() > allowed(len) { return .None }
+        let t = tables.view_of()[i].view_of()
+        let same = common(t, len, path).to_i32()
+        if same + allowed(len) < (if len < 64 { len.to_i32() } else { 64 }) { return .None }
+        // A letter counts for more where a word of the path starts.
+        let starts: u64 = 0
+        let after = false
+        for c in path { if after { starts = starts | t[c.to_u64()] }; after = delimiter(c) }
+        sum += same * 12 + 20 + starts.popcount().to_i32() * 4 + (if len > 64 { (len - 64).to_i32() * 16 } else { 0 })
+    }
+    let base = sum
+    let end = path[path.len - 1]
+    let last = q.head.byte(q.head.len - 1)
+    // Only a name can be typed out in full, and then its last letter is right.
+    let whole = lower(end) == last && tail(path, q.head)
+    .Some(base + (if whole { base / 5 * 2 } else if base / 6 < 30 { base / 6 } else { 30 }) + (if dirty { base * 15 / 100 } else { 0 }) + base * typed(q, path) / 100)
+}
+
+/// How much of a query that is a path ends the path as well, in percent.
+priv fn typed(q: Query, path: [u8]) -> i32 {
+    if q.words.len() != 1 || !q.is_path { return 0 }
+    let same: u64 = 0
+    while same < path.len && same < q.whole.len && lower(path[path.len - 1 - same]) == q.whole.byte(q.whole.len - 1 - same) { same += 1 }
+    if same > 10 || same == path.len && same == q.whole.len { (same * 100 / q.whole.len).to_i32() } else { 0 }
+}
+
+/// The score of a path that matches. `few` when so little matches in all that names get a second look.
+priv fn rank(q: Query, path: [u8], folder: bool, dirty: bool, few: bool, mut row: Vec<simd<u8, 16>>) -> i32 {
+    let sum: i32 = 0
+    let end: u64 = 0
+    let first = true
+    for w in q.words {
+        let a = align(w, path, mut row)
+        sum += a.score
+        if same_text(w, path) { sum += 8 }
+        // The original divides by the number of words after every word but the first.
+        if first { end = a.end; first = false } else { sum = sum / q.words.len().to_i32() }
+    }
+    let name: u64 = 0
+    let stop = if folder { path.len - 1 } else { path.len }
+    for i in 0..stop { if path[i] == 47 { name = i + 1 } }
+    let file = path[name..path.len]
+    let n = q.head.len
+    let part = if sum / 6 < 30 { sum / 6 } else { 30 }
+    let total = sum
+    if name == 0 || end + 1 >= name + n {
+        total += if same_text(q.head, file) { sum / 5 * 2 } else { part }
+    } else if !folder {
+        // Here the case counts.
+        if few && std.bytes.eq(std.bytes.of_str(q.head), file) { total += sum / 5 * 2 } else if few && common(table(q.head), n, file).to_i32() >= n.to_i32() - allowed(n) {
+            total += part * align(q.head, file, mut row).score / (16 * n.to_i32())
+        } else if special(file) { total += sum * 5 / 100 }
+    }
+    if dirty { total += sum * 15 / 100 }
+    if !folder { total += sum * typed(q, path) / 100 }
+    total
+}
+
+priv fn same_text(a: str, b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a.byte(i) != lower(b[i]) { return false } }
+    true
+}
+
+/// The path is `q`, or ends in it after a slash.
+priv fn tail(path: [u8], q: str) -> bool {
+    if path.len < q.len { return false }
+    let from = path.len - q.len
+    same_text(q, path[from..path.len]) && (from == 0 || path[from - 1] == 47)
+}
+
+/// Names that stand for their folder.
+priv fn special(name: [u8]) -> bool {
+    if name.len > 11 { return false }
+    for s in ["index.js", "index.jsx", "index.ts", "index.tsx", "index.mjs", "index.cjs", "index.vue", "mod.rs", "lib.rs", "main.rs", "__init__.py", "main.go", "main.c", "main.py"] { if same_text(s, name) { return true } }
+    false
+}
+
+priv const IMAGES: [str; 9] = [".avif", ".gif", ".icns", ".ico", ".jpg", ".jpeg", ".png", ".svg", ".webp"]
+
+/// Names matching `text`, best first. `kind` is `file`, `directory` or "" for both.
+pub fn search(root: str, text: str, limit: u64, kind: str, images: bool) -> Found needs { t3.World } {
+    let b = index(root)
+    // `[` has no meaning here but would read as a glob; a `{` that finds nothing is plain text.
+    let query = text.replace("[", "")
+    let r = pick(b, query, limit, kind, images)
+    if r.names.len() == 0 && query.contains("{") { r = pick(b, query.replace("{", ""), limit, kind, images) }
+    r
+}
+
+/// Which part of a list a task takes.
+priv const SLICE: u64 = 2048
+
+priv fn slices(n: u64) -> Vec<u64> { let v: Vec<u64> = []; let i: u64 = 0; while i < n { v.push(i); i += SLICE }; v }
+
+/// What one task found: the ceiling of each match above its place, 32 bits each.
+priv fn matching(b: std.bytes.Bytes, q: Query, tables: Vec<Vec<u64>>, from: u64, to: u64, images: bool) -> Vec<u64> {
+    let v = b.view_of()
+    let out: Vec<u64> = []
+    let filtered = q.endings.len() + q.rules.len() > 0
+    for i in from..to {
+        let e = item(v, i)
+        if images || filtered {
+            let path = path_of(v, i)
+            if images { let low = std.text.ascii_lower_str(path); if !IMAGES.any({ x => low.ends_with(x) }) { continue } }
+            if filtered && !passes(q, path) { continue }
+        }
+        let score: i32 = 0
+        if q.words.len() > 0 { score = ceiling(q, tables, v[e.from..e.from + e.len + (e.flags & 1).to_u64()], std.bytes.load_u64_le(v, HEAD + i * RECORD + 8), e.flags & 2 != 0) ?? continue }
+        out.push(((score + e.commits.to_i32()).to_u64() << 32) | i)
+    }
+    out
+}
+
+@inline
+priv fn turned(m: u64) -> u64 { 4095 - std.num.min(m >> 32, 4095) }
+
+/// Highest ceiling first; which of two equal ones comes first does not matter.
+priv fn by_ceiling(all: [u64]) -> Vec<u64> {
+    let next: Vec<u64> = []
+    for _ in 0..4097 { next.push(0) }
+    for m in all { next[turned(m) + 1] += 1 }
+    for i in 1..4097u64 { next[i] += next[i - 1] }
+    let out: Vec<u64> = []
+    for _ in all { out.push(0) }
+    for m in all { let k = turned(m); out[next[k]] = m; next[k] += 1 }
+    out
+}
+
+/// The real scores of some matches; places are kept in their upside down order, so that a bigger
+/// number is always the better one.
+priv fn scored(b: std.bytes.Bytes, q: Query, some: [u64], few: bool) -> Vec<u64> {
+    let v = b.view_of()
+    let out: Vec<u64> = []
+    let row: Vec<simd<u8, 16>> = []
+    for m in some {
+        let i = m & 0xFFFF_FFFF
+        let e = item(v, i)
+        let folder = e.flags & 1 == 1
+        let score = rank(q, v[e.from..e.from + e.len + (e.flags & 1).to_u64()], folder, e.flags & 2 != 0, few, mut row) + e.commits.to_i32()
+        out.push((score.to_u64() << 32) | (0xFFFF_FFFF - i))
+    }
+    out
+}
+
+priv fn pick(b: std.bytes.Bytes, text: str, limit: u64, kind: str, images: bool) -> Found needs { std.tasks.Tasks } {
+    let v = b.view_of()
+    let incomplete = head(v, 2) != 0
+    let files = kind == "file" || images
+    // Next to other words, `src/` keeps a folder when only files are wanted.
+    let q = parse(text, files && text.trim().contains(" "))
+    // Single letters do not rank; only several of them find folders alone, and so does a closing slash.
+    let short = q.words.len() > 1 && !q.words.any({ w => w.len > 1 })
+    if short && files { return Found { names: [], truncated: incomplete } }
+    let folders = kind == "directory" || kind == "" && !images && (short || q.whole.len > 1 && q.whole.ends_with("/"))
+    q.words = q.words.filter({ w => w.len > 1 })
+    q.masks = q.words.map({ w => mask(w) })
+    let tables: Vec<Vec<u64>> = q.words.map({ w => table(w) })
+    let from = if folders { head(v, 3) } else { 0 }
+    let to = head(v, 3) + (if files { 0 } else { head(v, 4) })
+    let found: Vec<u64> = []
+    let parts = std.tasks.par_map_dynamic(slices(to - from), 1) { at => matching(b, q, tables, from + at, std.num.min(from + at + SLICE, to), images) }
+    for p in parts { for m in p { found.push(m) } }
+    let total = found.len()
+    let hits: Vec<u64> = []
+    if q.words.len() > 0 {
+        let few = found.count({ m => m & 0xFFFF_FFFF < head(v, 3) }) <= 15_000
+        // Aligning is the slow part, so the most promising go first and it stops once no other can
+        // reach the page.
+        found = by_ceiling(found)
+        let at: u64 = 0
+        let step: u64 = 2048
+        while at < total {
+            if hits.len() > limit && found[at] >> 32 < hits[limit] >> 32 { break }
+            let end = std.num.min(at + step, total)
+            let some = found[at..end].to_vec()
+            let starts: Vec<u64> = []
+            let k: u64 = 0
+            while k < some.len() { starts.push(k); k += 256 }
+            let done = std.tasks.par_map_dynamic(starts, 1) { k => scored(b, q, some[k..std.num.min(k + 256, some.len())], few) }
+            for p in done { for h in p { if hits.len() <= limit || h > hits[limit] { hits.push(h) } } }
+            hits.sort()
+            hits.reverse()
+            hits.truncate(limit + 1)
+            at = end
+            step *= 2
+        }
+    } else {
+        for m in found { hits.push(m ^ 0xFFFF_FFFF) }
+        hits.sort()
+        hits.reverse()
+    }
+    let plain = parse(text, false)
+    let links: Vec<(i64, Name)> = []
+    for i in head(v, 3) + head(v, 4)..head(v, 3) + head(v, 4) + head(v, 5) {
+        let folder = item(v, i).flags & 1 == 1
+        if folder && files || !folder && folders { continue }
+        let path = path_of(v, i)
+        if images { let low = std.text.ascii_lower_str(path); if !IMAGES.any({ x => low.ends_with(x) }) { continue } }
+        if passes(plain, path) { if distance(plain.words, path) is .Some(d) { links.push((d, Name { path, folder })) } }
+    }
+    links.sort_by { x, y => x.0.cmp(y.0) }
+    let out: Vec<Name> = []
+    let next: u64 = 0
+    for h in hits {
+        if out.len() > limit { break }
+        let i = 0xFFFF_FFFF - (h & 0xFFFF_FFFF)
+        let path = path_of(v, i)
+        if next < links.len() {
+            let here: Option<i64> = if passes(plain, path) { distance(plain.words, path) } else { .None }
+            while next < links.len() && links[next].0 < (here ?? std.i64.MAX) { out.push(links[next].1.clone()); next += 1 }
+        }
+        out.push(Name { path, folder: item(v, i).flags & 1 == 1 })
+    }
+    while next < links.len() && out.len() <= limit { out.push(links[next].1.clone()); next += 1 }
+    let more = out.len() > limit
+    out.truncate(limit)
+    Found { names: out, truncated: more || incomplete || total > limit && hits.len() >= limit }
+}
+
+/// How far a path is from the words, by the rule that places links among the ranked names: early,
+/// tight and short is near. `None` when it lacks a letter. Counted in bytes.
+fn distance(words: Vec<str>, path: str) -> Option<i64> {
+    let low = std.text.ascii_lower_str(path)
+    let sum: u64 = 0
+    for w in words {
+        let from: u64 = 0
+        let first: u64 = 0
+        let gaps: u64 = 0
+        for i in 0..w.len {
+            let j = from
+            while j < low.len && low.byte(j) != w.byte(i) { j += 1 }
+            if j >= low.len { return .None }
+            if i == 0 { first = j } else { gaps += j - from }
+            from = j + 1
+        }
+        let rest = low.len - w.len
+        sum += first * 2 + gaps * 4 + (if rest < 64 { rest } else { 64 })
+    }
+    .Some(sum.to_i64())
+}

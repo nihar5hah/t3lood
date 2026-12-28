@@ -1,0 +1,703 @@
+/// The workflow engine: starts, wakes, resumes and ends runs, gives out places, watches the clock,
+/// the trackers and the hooks. The runs' own code goes on in the worker (`t3.flows_worker`).
+namespace t3.flows_engine
+
+priv const END: str = "onEnd"
+priv const END_TRIES: i64 = 5
+/// How long a cancelled run's cleanup rests after each failed try.
+priv const END_AFTER: [i64; 4] = [300_000, 1_200_000, 4_800_000, 18_000_000]
+priv const LOOK_EVERY: i64 = 60_000
+priv const LOOK_AT_MOST: i64 = 100
+priv const WEEK: i64 = 604_800_000
+priv const DELIVERY_HEADERS: [str; 6] = ["x-github-delivery", "x-gitea-delivery", "x-gitlab-event-uuid", "linear-delivery", "webhook-id", "idempotency-key"]
+/// The relay's limit for one hook, kept here too: a hook's URL can be called without the relay.
+priv const HOOK_RUNS: i64 = 60
+
+/// Which wake may reach a wait: a pool only lets its own step in, an answer only its own asking.
+priv enum Source { Signal, Grant, Question { token: str } }
+
+priv fn ob(pairs: [(str, t3.V)]) -> t3.V { let o = t3.js("{}"); for (k, v) in pairs { o.set(k, v) }; o }
+priv fn s(x: str) -> t3.V { t3.js_str(x) }
+priv fn woke(value: t3.V) -> t3.V { ob([("expired", t3.js_bool(false)), ("value", value.clone())]) }
+priv fn there(key: str) -> bool needs { t3.World } { t3.memory.Memory.get(key) is .Some(_) }
+
+// Waking.
+
+priv fn send(wait: t3.V, value: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let raw = std.enc.base64_decode_vec(wait.str("token"), .UrlNoPad) catch { std.Malformed { .. } => return }
+    let p = t3.js_bytes(raw)
+    if p.len() != 3 { return }
+    t3.flows_journal.done(p.item(1).text(), p.item(0).text(), p.item(2).text(), ob([("_tag", s("Success")), ("value", value.clone())]))?
+}
+priv fn hold(run: str) needs { t3.World } { let _ = t3.memory.Memory.add("flows:resuming:$run", 1) }
+priv fn release(run: str) needs { t3.World } { let _ = t3.memory.Memory.add("flows:resuming:$run", -1) }
+priv fn resuming(run: str) -> bool needs { t3.World } { t3.memory.Memory.add("flows:resuming:$run", 0) > 0 }
+
+/// Wakes a claimed wait. A paused run keeps the claim, and its resume sends it: woken now, it
+/// would run its failed step again unasked.
+priv fn wake(wait: t3.V, value: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let run = wait.str("run_id")
+    if resuming(run) || t3.flows_store.run(run)?.str("status") == "paused" || t3.flows_store.places_returning(run)? { return }
+    send(wait, value)?
+}
+
+/// Has the worker see an agent's turn through. The step itself and the sweep can both ask.
+priv fn see_turn(wait: t3.V) needs { t3.World } {
+    let key = "flows:e:turn:${wait.str("run_id")}/${wait.str("name")}"
+    if t3.memory.Memory.claim(key, []) && !t3.flows_worker.send("watch", [("wait", wait.clone())]) { let _ = t3.memory.Memory.remove(key) }
+}
+/// The worker no longer watches that turn.
+pub fn turn_left(run: str, name: str) needs { t3.World } { let _ = t3.memory.Memory.remove("flows:e:turn:$run/$name") }
+
+// Starting.
+
+/// Gives a run to the engine unless it is being cancelled or has ended. A cancel waits for this.
+priv fn hand_over(row: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let run = row.str("run_id")
+    if there("flows:cancelling:$run") || !t3.memory.Memory.claim("flows:handing:$run", []) { return false }
+    defer { let _ = t3.memory.Memory.remove("flows:handing:$run") }
+    let now = t3.flows_store.run(run)?
+    if now.is_null() || now.has("ended_at") { return false }
+    let tag = row.str("engine_tag")
+    if t3.flows_read.by_tag(t3.flows_read.defs(), tag).is_null() || !row.has("input_json") { return true }
+    if t3.flows_journal.begin(run, tag, row.str("idempotency_key"), row.str("input_json"))? { t3.flows_journal.go(run, tag, false)? }
+    true
+}
+
+priv fn other(row: t3.V, name: str, parent: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let run = row.str("run_id")
+    if !parent.is_null() && !(row.str("parent_run_id") == parent.str("runId") && row.str("parent_wait") == parent.str("wait")) {
+        fail t3.flows_read.input("Run $run of $name was started by something else under this key, so it cannot be invoked. Give the invoke a key of its own.")
+    }
+    if !row.has("ended_at") { let _ = hand_over(row)? }
+    run
+}
+
+/// Starts a run, or finds the one its key already names. `payload` is `{input}`, or what the
+/// worker made of it: `{encoded}` or `{problem}`. Answers the run's id.
+pub fn start(name: str, payload: t3.V, options: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let all = t3.flows_read.defs()
+    let d = if options.has("version") { t3.flows_read.by_tag(all, "$name@${options.int("version")}") } else { t3.flows_read.latest(all, name) }
+    if d.is_null() {
+        let e = t3.flows_read.wrong("WorkflowNotRegisteredError", "workflow", name)
+        if options.has("version") { e.error.set("version", options.get("version")) }
+        fail e
+    }
+    let tag = d.str("tag")
+    let key = options.str("idempotencyKey")
+    let parent = options.get("parent")
+    let earlier = t3.flows_store.by_key(name, key)?
+    // An ended run's journal may be pruned, so starting it again would do the work over.
+    if !earlier.is_null() && (earlier.str("engine_tag") != tag || earlier.has("ended_at")) { return other(earlier, name, parent)? }
+    if earlier.is_null() && t3.flows_store.pruned(name, key)? {
+        fail t3.flows_read.input("The run of $name under this key was skipped and has since been deleted, so it is not started again. Give the start a key of its own.")
+    }
+    let made = if payload.defined("input") { t3.flows_worker.ask("encode", [("tag", s(tag)), ("input", payload.get("input"))]) } else { payload.clone() }
+    if made.is_null() { fail t3.flows_read.input("The workflow worker is not running, so $name was not started.") }
+    if made.has("problem") { fail t3.flows_read.input("The payload does not fit workflow $name: ${made.str("problem")}") }
+    let run = t3.flows_journal.run_id(tag, key)
+    t3.flows_store.started(run, name, d.int("version"), tag, key, made.get("encoded").json(), parent)?
+    // The key is unique, so the row holding it is the run, even one another version started.
+    let holder = t3.flows_store.by_key(name, key)?
+    if !holder.is_null() && holder.str("run_id") != run { return other(holder, name, parent)? }
+    if earlier.is_null() && options.has("subject") {
+        t3.flows_store.subject(run, options.get("subject"))?
+        t3.flows_store.noted(run, t3.js_null(), options.get("subject"))?
+    }
+    let _ = hand_over(holder)?
+    if !parent.is_null() { return other(holder, name, parent)? }
+    run
+}
+
+// Signals.
+
+priv fn not_for_queue(name: str) -> t3.flows_read.Wrong { t3.flows_read.input("$name waits for a place in a pool, and only the pool lets it in.") }
+
+/// What the wait would receive, as the worker checked it: `{value}` or `{problem}`.
+priv fn checked(wait: t3.V, value: t3.V, sender: t3.V, words: bool) -> t3.V needs { t3.World } fails { t3.flows_read.Wrong } {
+    let r = t3.flows_worker.ask("check", [("wait", wait.clone()), ("value", value.clone()), ("sender", sender.clone()), ("words", t3.js_bool(words))])
+    if r.is_null() { fail t3.flows_read.input("The workflow worker is not running, so nothing can be sent to ${wait.str("name")}.") }
+    r
+}
+
+/// `delivered`, `buffered` for a wait not open yet, or `already_delivered`. `options`: `id`, `ttl`
+/// in milliseconds (-1 none, -2 for good), `answeredBy`, `answeredBySession`.
+priv fn signal_wait(address: t3.V, value: t3.V, options: t3.V, source: Source) -> str needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let id = options.str("id")
+    if t3.flows_store.signal_seen(id)? { return "already_delivered" }
+    let arrived = t3.js("{}")
+    for k in ["answeredBy", "answeredBySession"] { if options.has(k) { arrived.set(k, options.get(k)) } }
+    arrived.sets("answeredAt", t3.core.now_iso())
+    let kept = t3.flows_store.mail_sender(id)?
+    let sender = if kept.is_null() { arrived } else { kept }
+    // One signal per wait: a wait another signal took first sends this one to the next.
+    loop {
+        let wait = t3.flows_store.wait_at(address)?
+        if source is .Question { token } && (wait.is_null() || wait.str("token") != token) { return "already_delivered" }
+        if wait.is_null() { break }
+        let run = wait.str("run_id")
+        let name = wait.str("name")
+        if !(source is .Grant) && t3.flows_store.queues(run, name)? { fail not_for_queue(name) }
+        let r = checked(wait, value, sender, true)?
+        if r.has("problem") { fail t3.flows_read.input(r.str("problem")) }
+        if t3.flows_store.signalled(run, name, woke(r.get("value")), id)? { wake(wait, woke(r.get("value")))?; return "delivered" }
+        if t3.flows_store.signal_seen(id)? { return "already_delivered" }
+    }
+    let ttl = if options.has("ttl") { options.int("ttl") } else { WEEK }
+    let until = if ttl == -2 { "9999-12-31T23:59:59.999Z" } else { t3.core.iso(t3.core.now_ms() + std.num.max(ttl, 0)) }
+    if t3.flows_store.signal_seen(id)? { return "already_delivered" }
+    t3.flows_store.mail_put(id, address, value.json(), until, sender)?
+    let first = t3.flows_store.mail_sender(id)?
+    if !first.is_null() { sender = first }
+    // The wait may have opened and looked for mail between the look above and this write.
+    loop {
+        let late = t3.flows_store.wait_at(address)?
+        if late.is_null() { return "buffered" }
+        let run = late.str("run_id")
+        let name = late.str("name")
+        if t3.flows_store.queues(run, name)? { t3.flows_store.mail_delete(id)?; fail not_for_queue(name) }
+        let r = checked(late, value, sender, false)?
+        if r.has("problem") { return "buffered" }
+        match t3.flows_store.mail_deliver(id, run, name, woke(r.get("value")))? {
+            "delivered" => { wake(late, woke(r.get("value")))?; return "delivered" }
+            "claimed" => {}
+            _ => {
+                if t3.flows_store.signal_seen(id)? { return "delivered" }
+                fail t3.flows_read.input("Buffered signal expired or was removed.")
+            }
+        }
+    }
+}
+pub fn signal(address: t3.V, value: t3.V, options: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    if address.has("wait") && t3.flows_store.queues(address.str("runId"), address.str("wait"))? { fail not_for_queue(address.str("wait")) }
+    signal_wait(address, value, options, .Signal)?
+}
+/// A person's answer. A question answered already, or never asked, takes none.
+pub fn answer(run: str, name: str, value: t3.V, label: str, session: str) needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let at = ob([("runId", s(run)), ("wait", s(name))])
+    let wait = t3.flows_store.wait_at(at)?
+    if wait.is_null() || !wait.has("request_json") { return }
+    let options = ob([("id", s("answer:${wait.str("token")}"))])
+    if label.len > 0 { options.sets("answeredBy", label) }
+    if session.len > 0 { options.sets("answeredBySession", session) }
+    let _ = signal_wait(at, value, options, .Question { token: wait.str("token") })?
+}
+/// Takes a question back: `withdrawn`, or `not_open` when nothing asks there.
+pub fn withdraw(run: str, name: str, by: str, reason: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let _ = t3.flows_read.found(run)?
+    let wait = t3.flows_store.wait_at(ob([("runId", s(run)), ("wait", s(name))]))?
+    if wait.is_null() || !wait.has("request_json") { return "not_open" }
+    let w = ob([("expired", t3.js_bool(true)), ("value", t3.js_null()), ("withdrawn", ob([("by", s(by)), ("reason", reason.clone())]))])
+    if !t3.flows_store.signalled(run, name, w, "")? { return "not_open" }
+    wake(wait, w)?
+    "withdrawn"
+}
+priv fn signal_all(address: t3.V, value: t3.V) -> i64 needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let n: i64 = 0
+    for wait in t3.flows_store.waits_on(address.str("channel"), address.get("workflow"))? {
+        if checked(wait, value, t3.js_null(), false)?.has("problem") || !t3.flows_store.signalled(wait.str("run_id"), wait.str("name"), woke(value), "")? { continue }
+        wake(wait, woke(value))?
+        n += 1
+    }
+    n
+}
+/// Tells the run that invoked this one, if one did, how it ended.
+priv fn ended(run: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let row = t3.flows_store.run(run)?
+    if row.is_null() || !row.has("parent_run_id") || !row.has("parent_wait") || !row.has("ended_at") { return }
+    let v = ob([("outcome", row.get("status")), ("value", if row.has("result_json") { t3.js(row.str("result_json")) } else { t3.js_null() })])
+    if row.has("detail") { v.set("reason", row.get("detail")) }
+    let _ = signal(ob([("runId", row.get("parent_run_id")), ("wait", row.get("parent_wait"))]), v, ob([("id", s("$run/ended"))])) catch { t3.flows_read.Wrong { .. } => return, _ => ? }
+}
+
+// Places in pools.
+
+/// Lets a queued step in, and resumes a run that has all its places back.
+priv fn places_taken(given: Vec<t3.V>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let resumed = t3.js("[]")
+    for p in given {
+        let run = p.str("run_id")
+        if p.str("state") == "queued" {
+            let _ = signal_wait(ob([("runId", s(run)), ("wait", p.get("name"))]), t3.js_null(), ob([("id", s("place:$run/${p.str("name")}"))]), .Grant) catch { t3.flows_read.Wrong { .. } => continue, _ => ? }
+            continue
+        }
+        if resumed.holds(run) || t3.flows_store.places_returning(run)? { continue }
+        resumed.push(s(run))
+        hold(run)
+        if (try t3.flows_store.resumed(run)) is .Err(e) { release(run); fail e }
+        t3.jobs.Jobs.start("flows.resume", run)
+    }
+}
+priv fn places_freed() needs { t3.World } fails { t3.sqlite.SqlError } { places_taken(t3.flows_store.places_given()?)? }
+
+/// Job: resumes a run whose places came back, then wakes what was held back meanwhile.
+pub fn resumed(run: str) needs { t3.World } {
+    try { resume(run, t3.js_null())? } catch { t3.flows_read.Wrong { .. } => {}, t3.sqlite.SqlError { message, .. } => t3.flows_worker.warn("A workflow run was not resumed: $message") }
+    release(run)
+    try { for w in t3.flows_store.claimed(run)? { wake(w, t3.js(w.str("woke_json")))? } } catch { t3.sqlite.SqlError { message, .. } => t3.flows_worker.warn("A workflow run was not woken: $message") }
+}
+
+// Resuming and cancelling.
+
+/// Resumes a paused run. `pause` is the sweep's own: the row it read, whose pause alone it ends.
+pub fn resume(run: str, pause: t3.V) needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let row = t3.flows_read.found(run)?
+    if t3.flows_read.by_tag(t3.flows_read.defs(), row.str("engine_tag")).is_null() { fail t3.flows_read.wrong("WorkflowNotRegisteredError", "workflow", row.str("engine_tag")) }
+    if row.has("ended_at") || !resume_held(row, pause)? { return }
+    // Read once nothing holds the run, so a wake kept back meanwhile is among them.
+    for w in t3.flows_store.claimed(run)? { send(w, t3.js(w.str("woke_json")))? }
+}
+priv fn resume_held(row: t3.V, pause: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let run = row.str("run_id")
+    let tag = row.str("engine_tag")
+    hold(run)
+    defer release(run)
+    // Marked first: once it goes on, the step may fail again, and that must be the last word.
+    if row.str("status") == "paused" && !t3.flows_store.unpaused(run, pause)? && !pause.is_null() { return false }
+    // The places its pause gave up come back first, in its old turn.
+    if t3.flows_store.places_back(run)? || t3.flows_store.places_returning(run)? { places_freed()?; return false }
+    // A step marks its run paused a moment before the engine records the failure.
+    for _ in 0..80 {
+        let state = t3.flows_journal.poll(run, tag)?.str("state")
+        if state == "suspended" || state == "failed" { break }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    t3.flows_journal.go(run, tag, true)?
+    t3.flows_store.unheld(run)?
+    true
+}
+
+/// A run the engine holds as failed while its row says it goes on: paused, after all.
+priv fn reconcile(row: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let run = row.str("run_id")
+    let tag = row.str("engine_tag")
+    if resuming(run) || t3.flows_read.by_tag(t3.flows_read.defs(), tag).is_null() || t3.flows_store.places_pending(run)? { return }
+    let now = t3.flows_journal.poll(run, tag)?
+    if now.str("state") == "none" && !there("flows:e:given:$run") {
+        // A start cut off before the engine got it: once is enough.
+        if hand_over(row)? { t3.memory.Memory.put("flows:e:given:$run", []) }
+        return
+    }
+    if now.str("state") != "failed" || resuming(run) || t3.flows_store.places_pending(run)? { return }
+    let first = now.get("cause").item(0)
+    let e = if first.has("error") { first.get("error") } else { first.get("defect") }
+    let why = if now.get("cause").is_null() { "A step failed." } else { t3.flows_forge.line(e) }
+    // Held as it was: a run that waited for a person still does.
+    let as_read = ob([("pauses", row.get("pauses")), ("updatedAt", row.get("updated_at")), ("held", row.get("held")), ("status", row.get("status"))])
+    if t3.flows_store.paused(run, t3.flows_store.detail_cut(why), t3.js_null(), as_read)? { places_freed()? }
+}
+
+/// Job: a cancelled run's `onEnd`, which runs in the worker and may take minutes.
+pub fn finish(arg: str) needs { t3.World } {
+    let row = t3.js(arg)
+    let _ = t3.flows_worker.ask("end", [("row", row.clone())])
+    let _ = t3.memory.Memory.remove("flows:ending:${row.str("run_id")}")
+}
+priv fn end_cancelled(row: t3.V) needs { t3.World } {
+    let run = row.str("run_id")
+    if !t3.flows_read.by_tag(t3.flows_read.defs(), row.str("engine_tag")).bool("onEnd") || !t3.memory.Memory.claim("flows:ending:$run", []) { return }
+    t3.jobs.Jobs.start("flows.end", row.json())
+}
+priv fn busy(run: str) -> bool needs { t3.World } { t3.flows_worker.ask("busy", [("runId", s(run))]).bool("busy") }
+
+/// A step under way cannot be cut off, so the agent it waits on is stopped instead.
+// ponytail: one agent at a time, the original four; a run rarely has more, and each stop is short here.
+priv fn stop_steps(run: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let idle = !busy(run)
+    let stopped: Vec<t3.V> = []
+    for w in t3.flows_store.running_threads(run)? {
+        let _ = t3.flows_agents.interrupt(w, true) catch {
+            t3.flows_read.Wrong { error } => {
+                if !error.bool("final") { continue }
+                t3.flows_worker.warn("Workflow agent stop refused: ${error.str("reason")}")
+                t3.js_null()
+            }
+            _ => ?
+        }
+        stopped.push(w.clone())
+    }
+    t3.flows_store.steps_cancelled(run, END, stopped, idle && !busy(run))?
+}
+
+/// Cancels a run and what it invoked, then waits a little for its cleanup.
+pub fn cancel(run: str, reason: t3.V) needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } { cancel_run(t3.flows_read.found(run)?, reason, true)? }
+priv fn cancel_run(row: t3.V, reason: t3.V, now: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let run = row.str("run_id")
+    if row.has("ended_at") || !cut_off(row, reason, now)? || !now { return }
+    for child in t3.flows_store.children(run, "unfinished", false)? { cancel_run(t3.flows_store.run(child.str("run_id"))?, reason, true)? }
+    let last = row.clone()
+    last.set("detail", reason)
+    end_cancelled(last)
+    // Waited for briefly, so the caller usually hears of a run that is cleaned up; the rest goes on by itself.
+    for _ in 0..3000 { if !there("flows:ending:$run") || t3.jobs.Jobs.stopped() { return }; std.sys.Clock.sleep(std.time.millis(10)) }
+}
+priv fn cut_off(row: t3.V, reason: t3.V, now: bool) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let run = row.str("run_id")
+    if !t3.memory.Memory.claim("flows:cancelling:$run", []) { return false }
+    defer { let _ = t3.memory.Memory.remove("flows:cancelling:$run") }
+    while there("flows:handing:$run") { std.sys.Clock.sleep(std.time.millis(2)) }
+    // Ended first, so nothing the run still does can be recorded as its outcome.
+    if !t3.flows_store.ended(run, "cancelled", reason, t3.js_null())? { return false }
+    t3.flows_journal.interrupt(run, row.str("engine_tag"))?
+    ended(run)?
+    places_freed()?
+    if now { stop_steps(run)? }
+    true
+}
+/// Job, every 30 seconds: a cancel that was cut short has its agents stopped after all.
+pub fn recover() needs { t3.World } {
+    if !t3.memory.Memory.claim("flows:recovering", []) { return }
+    defer { let _ = t3.memory.Memory.remove("flows:recovering") }
+    try {
+        for row in t3.flows_store.cut_short(END)? {
+            let run = row.str("run_id")
+            if !row.has("ended_at") || there("flows:cancelling:$run") { continue }
+            t3.flows_journal.interrupt(run, row.str("engine_tag"))?
+            stop_steps(run)?
+        }
+    } catch { t3.sqlite.SqlError { message, .. } => t3.flows_worker.warn("Workflow sweep failed: $message") }
+}
+
+// Triggers.
+
+priv fn triggers() -> t3.V needs { t3.World } { if t3.memory.Memory.get("flows:triggers") is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js("[]") } }
+
+priv fn fire_schedules() needs { t3.World } fails { t3.sqlite.SqlError } {
+    let all = triggers()
+    for i in 0..all.len() {
+        let g = all.item(i)
+        if g.str("kind") != "schedule" { continue }
+        let id = g.str("state")
+        let due = t3.flows_store.trigger_next(id)?
+        if due.len > 0 && t3.core.parse_iso(due) > t3.core.now_ms() { continue }
+        let r = t3.flows_worker.ask("due", [("schedule", g.get("schedule")), ("due", if due.len > 0 { s(due) } else { t3.js_null() })])
+        if r.is_null() || r.bool("early") { continue }
+        if r.has("start") {
+            // The key is the time it was due, so a crash before the next line starts no second run.
+            let at = r.str("start")
+            try { let _ = start(g.str("workflow"), ob([("input", ob([("scheduledAt", s(at))]))]), ob([("idempotencyKey", s("trigger:$id:$at"))]))? } catch {
+                t3.flows_read.Wrong { error } => { t3.flows_worker.warn("A scheduled workflow run did not start: $id: ${error.json()}"); continue }
+                _ => ?
+            }
+        }
+        if r.has("next") { t3.flows_store.trigger_set(id, r.str("next"))? }
+        else if r.bool("never") && t3.memory.Memory.claim("flows:e:never:$id", []) { t3.flows_worker.warn("A scheduled workflow's next run time is out of range: $id") }
+    }
+}
+
+/// Whether this was last looked at a minute ago or more; if so, it is looked at now.
+priv fn look(id: str) -> bool needs { t3.World } {
+    let key = "flows:e:looked:$id"
+    let now = t3.core.now_ms()
+    if t3.memory.Memory.get(key) is .Some(b) { if now - (t3.js_bytes(b.view_of()).raw.as_i64() ?? 0) < LOOK_EVERY { return false } }
+    t3.memory.Memory.put(key, std.bytes.of_str("$now"))
+    true
+}
+
+/// Starts a run for each issue or pull request opened since the last look. The first look only notes the time.
+priv fn fire_opened() needs { t3.World } fails { t3.sqlite.SqlError } {
+    let all = triggers()
+    for i in 0..all.len() {
+        let g = all.item(i)
+        if g.str("kind") != "issues" && g.str("kind") != "pullRequests" { continue }
+        let id = g.str("state")
+        let since = t3.flows_store.trigger_next(id)?
+        if since.len == 0 { t3.flows_store.trigger_set(id, t3.core.now_iso())?; continue }
+        if !look(id) { continue }
+        opened(g, id, t3.core.parse_iso(since)) catch {
+            t3.flows_read.Wrong { error } => t3.flows_worker.warn("A workflow could not look for new work: $id: ${t3.flows_read.Wrong { error }.words()}")
+            _ => ?
+        }
+    }
+}
+priv fn opened(g: t3.V, id: str, since: i64) needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let issues = g.str("kind") == "issues"
+    let ask = ob([("project", g.get("project")), ("state", s("all")), ("limit", t3.js_int(LOOK_AT_MOST))])
+    if g.has("query") { ask.set("query", g.get("query")) }
+    let entries: Vec<t3.V> = []
+    let incomplete = false
+    if issues {
+        ask.sets("sort", "created")
+        if g.has("labels") { ask.set("labels", g.get("labels")) }
+        let (page, _) = t3.flows_forge.call("issues.listPage", ob_list([ask.clone()]))?
+        incomplete = page.bool("incomplete")
+        for k in 0..page.get("entries").len() { entries.push(page.get("entries").item(k)) }
+    } else {
+        // Newest update first: read on until each repository on a page has a row older than the mark.
+        loop {
+            let (page, _) = t3.flows_forge.call("pullRequests.listPage", ob_list([ask.clone()]))?
+            incomplete = incomplete || page.bool("incomplete")
+            let oldest = t3.js("{}")
+            for k in 0..page.get("entries").len() {
+                let e = page.get("entries").item(k)
+                let key = "${e.str("host")}\n${e.str("repository")}"
+                let at = t3.core.parse_iso(e.str("updatedAt"))
+                let was = oldest.get_key(key).raw.as_i64() ?? at
+                oldest.seti(key, if was < at { was } else { at })
+                entries.push(e)
+            }
+            let on = false
+            for k in oldest.keys() { if (oldest.get_key(k).raw.as_i64() ?? 0) >= since { on = true } }
+            if !on || !page.has("cursors") { break }
+            ask.set("cursors", page.get("cursors"))
+        }
+    }
+    let fresh: Vec<t3.V> = []
+    for e in entries { if t3.core.parse_iso(e.str("createdAt")) >= since { fresh.push(e.clone()) } }
+    if issues && entries.len() >= LOOK_AT_MOST.to_u64() && fresh.len() == entries.len() { t3.flows_worker.warn("More new items than one look reads; older ones among them start no run: $id") }
+    fresh.sort_by_key({ e => t3.core.parse_iso(e.str("createdAt")) })
+    for e in fresh {
+        // The key is the address, so one seen twice is still one run.
+        let key = "trigger:$id:${e.str("url")}"
+        if !there("flows:e:refused:$key") && !t3.flows_store.seen(g.str("workflow"), key)? {
+            try {
+                let run = start(g.str("workflow"), ob([("input", e.clone())]), ob([("idempotencyKey", s(key))]))?
+                t3.flows_store.noted(run, t3.js_null(), t3.flows_forge.seen(if issues { t3.flows_read.issue(e) } else { t3.flows_read.pull_request(e, e.str("url")) }, e, issues))?
+            } catch {
+                t3.flows_read.Wrong { error } => {
+                    if error.str("_tag") != "WorkflowInputError" { fail t3.flows_read.Wrong { error } }
+                    t3.memory.Memory.put("flows:e:refused:$key", [])
+                    t3.flows_worker.warn("A workflow turned down an item it was started on: ${error.str("problem")}")
+                }
+                _ => ?
+            }
+        }
+        // A listing that could not read everything may hide an earlier one until the next look.
+        if !incomplete { t3.flows_store.trigger_set(id, t3.core.iso(t3.core.parse_iso(e.str("createdAt"))))? }
+    }
+}
+priv fn ob_list(items: [t3.V]) -> t3.V { let v = t3.js("[]"); for x in items { v.push(x) }; v }
+
+/// Ends each wait on a pull request that has got where the wait wanted it.
+priv fn fire_watches() needs { t3.World } fails { t3.sqlite.SqlError } {
+    for wait in t3.flows_store.watches()? {
+        let w = t3.js(wait.str("watch_json"))
+        if w.has("agent") { see_turn(wait); continue }
+        let id = "watch:${wait.str("run_id")}/${wait.str("name")}"
+        if !look(id) { continue }
+        watched(wait, w, id) catch {
+            // The wait's own timeout is what ends a wait on something that cannot be read.
+            t3.flows_read.Wrong { error } => t3.flows_worker.warn("A workflow could not look at a pull request: $id: ${t3.flows_forge.line(error)}")
+            _ => ?
+        }
+    }
+}
+priv fn watched(wait: t3.V, w: t3.V, id: str) needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let (detail, refs) = t3.flows_forge.call("pullRequests.read", ob_list([w.get("pullRequest")]))?
+    for i in 0..refs.len() { t3.flows_store.noted(wait.str("run_id"), wait.get("name"), refs.item(i))? }
+    let standing = t3.flows_forge.standing(detail)
+    let none = "flows:e:unchecked:$id"
+    let now = t3.core.now_ms()
+    if standing.str("checks") != "none" { let _ = t3.memory.Memory.remove(none) } else { let _ = t3.memory.Memory.claim(none, std.bytes.of_str("$now")) }
+    let without = if t3.memory.Memory.get(none) is .Some(b) { now - (t3.js_bytes(b.view_of()).raw.as_i64() ?? now) } else { 0 }
+    if !t3.flows_forge.settled(w.str("until"), standing, without) || !t3.flows_store.signalled(wait.str("run_id"), wait.str("name"), woke(standing), "")? { return }
+    let _ = t3.memory.Memory.remove("flows:e:looked:$id")
+    let _ = t3.memory.Memory.remove(none)
+    wake(wait, woke(standing))?
+}
+
+// Hooks.
+
+pub fn hooks() -> t3.V needs { t3.World } { if t3.memory.Memory.get("flows:hooks") is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js("[]") } }
+
+/// A request to a workflow's hook. `None` for an unknown hook or a wrong token, which read the same.
+/// `request` is the original's `WebhookRequest`; `delivery` the relay's own id for it, or "".
+pub fn deliver(hook: str, token: str, request: t3.V, delivery: str) -> Option<str> needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let all = hooks()
+    let h = t3.js_null()
+    for i in 0..all.len() { if all.item(i).str("hookId") == hook { h = all.item(i) } }
+    // Compared as digests, so the time it takes tells nothing of the token.
+    if h.is_null() || std.crypto.sha256(h.str("token")) != std.crypto.sha256(token) { return .None }
+    let name = h.str("name")
+    let r = t3.flows_worker.ask("key", [("workflow", h.get("workflow")), ("name", h.get("name")), ("request", request.clone())])
+    if r.has("problem") { fail t3.flows_read.input("The key of hook $name could not be read from the request: ${r.str("problem")}") }
+    let key = if r.defined("key") { r.get("key").raw.as_str() ?? r.get("key").json() } else { "" }
+    if !r.defined("key") {
+        for x in DELIVERY_HEADERS { let v = request.get("headers").get_key(x).text(); if key.len == 0 && v.len > 0 { key = "$x:$v" } }
+        if key.len == 0 { key = if delivery.len > 0 { delivery.clone() } else { t3.core.uuid() } }
+    }
+    let whole = "hook:$hook:$key"
+    // A retry of a run that exists starts nothing, so it takes none of the minute.
+    if !t3.flows_store.seen(h.str("workflow"), whole)? {
+        let now = t3.core.now_ms()
+        let recent = t3.js("[]")
+        if t3.memory.Memory.get("flows:hook:$hook") is .Some(b) {
+            let was = t3.js_bytes(b.view_of())
+            for i in 0..was.len() { if now - (was.item(i).raw.as_i64() ?? 0) < 60_000 { recent.push(was.item(i)) } }
+        }
+        if recent.len() >= HOOK_RUNS.to_u64() { fail t3.flows_read.wrong("WorkflowHookBusyError", "hook", name) }
+        recent.push(t3.js_int(now))
+        t3.memory.Memory.put("flows:hook:$hook", recent.bytes().view_of())
+    }
+    .Some(start(h.str("workflow"), ob([("input", request.clone())]), ob([("idempotencyKey", s(whole))]))?)
+}
+
+// The sweep.
+
+priv fn swept() needs { t3.World } fails { t3.sqlite.SqlError } {
+    let late = ob([("expired", t3.js_bool(true)), ("value", t3.js_null())])
+    for w in t3.flows_store.past_deadline()? { if t3.flows_store.signalled(w.str("run_id"), w.str("name"), late, "")? { wake(w, late)? } }
+    // A claim whose wake a crash swallowed. Waking twice is harmless.
+    for w in t3.flows_store.to_wake()? { wake(w, t3.js(w.str("woke_json")))? }
+    places_freed()?
+    let unwoken: Vec<t3.V> = []
+    for p in t3.flows_store.places_unwoken()? { if !resuming(p.str("run_id")) { unwoken.push(p.clone()) } }
+    places_taken(unwoken)?
+    for child in t3.flows_store.orphans()? { cancel_run(child, s("the run that invoked it was cancelled"), false)? }
+    for child in t3.flows_store.untold()? { ended(child.str("run_id"))? }
+    t3.flows_store.mail_expire()?
+    fire_schedules()?
+    fire_opened()?
+    fire_watches()?
+    let now = t3.core.now_ms()
+    for row in t3.flows_store.to_end(END, END_TRIES, ending_tags())? {
+        let tries = row.int("end_attempts")
+        if row.has("end_ended_at") && tries >= 1 && tries <= END_AFTER.len.to_i64() && now < t3.core.parse_iso(row.str("end_ended_at")) + END_AFTER[(tries - 1).to_u64()] { continue }
+        if !there("flows:cancelling:${row.str("run_id")}") && !busy(row.str("run_id")) { end_cancelled(row) }
+    }
+    for status in ["running", "waiting"] { for row in t3.flows_store.every(status)? { reconcile(row)? } }
+    let d = t3.flows_read.defs()
+    for row in t3.flows_store.every("paused")? {
+        let due = t3.flows_read.resumes(row, d)
+        if due == 0 || due > now { continue }
+        resume(row.str("run_id"), row) catch { t3.flows_read.Wrong { .. } => {}, _ => ? }
+    }
+    for row in t3.flows_store.prunable(t3.core.iso(now - 3_600_000))? { t3.flows_journal.prune(row.str("run_id"), row.str("engine_tag"))? }
+    t3.flows_store.prune_skipped(t3.settings.number("workflowSkippedRunsKept") ?? 500)?
+}
+/// The versions with an `onEnd`: only they have anything to clean up once cancelled.
+pub fn ending_tags() -> Vec<str> needs { t3.World } {
+    let d = t3.flows_read.defs()
+    let out: Vec<str> = []
+    for i in 0..d.len() { if d.item(i).bool("onEnd") { out.push(d.item(i).str("tag")) } }
+    out
+}
+/// Job, every 15 seconds while definitions are loaded.
+pub fn sweep() needs { t3.World } {
+    if !t3.memory.Memory.claim("flows:sweeping", []) { return }
+    defer { let _ = t3.memory.Memory.remove("flows:sweeping") }
+    swept() catch { t3.sqlite.SqlError { message, .. } => t3.flows_worker.warn("Workflow sweep failed: $message") }
+}
+
+/// Takes over with these definitions, which the worker has just loaded: hooks, schedules, and
+/// every run that was going on.
+pub fn boot(d: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for k in t3.memory.Memory.keys("flows:e:") { let _ = t3.memory.Memory.remove(k) }
+    t3.memory.Memory.put("flows:defs", d.bytes().view_of())
+    let hooks = t3.js("[]")
+    let all = t3.js("[]")
+    let asked = t3.js("[]")
+    for def in t3.flows_read.newest(d) {
+        let workflow = def.str("name")
+        for i in 0..def.get("triggers").len() {
+            let g = def.get("triggers").item(i)
+            g.sets("workflow", workflow)
+            if g.str("kind") == "webhook" {
+                let id = "wf-${part(workflow)}.${part(g.str("name"))}"
+                let token = t3.flows_store.hook_token(id, t3.core.uuid())?
+                hooks.push(ob([("hookId", s(id)), ("token", s(token)), ("workflow", s(workflow)), ("name", g.get("name")), ("path", s("/api/hooks/${t3.ids.enc(id)}/$token"))]))
+                continue
+            }
+            asked.push(ob([("workflow", s(workflow)), ("id", g.get("id")), ("schedule", t3.js_bool(g.str("kind") == "schedule"))]))
+            all.push(g)
+        }
+    }
+    let saved = t3.js("[]")
+    for x in t3.flows_store.trigger_ids()? { saved.push(s(x)) }
+    let ids = if all.len() > 0 { t3.flows_worker.ask("keeps", [("ids", asked), ("saved", saved)]).get("ids") } else { t3.js("[]") }
+    let keep: Vec<str> = []
+    let named = t3.js("[]")
+    for i in 0..all.len() {
+        let g = all.item(i)
+        g.set("state", ids.item(i))
+        keep.push(ids.item(i).text())
+        named.push(g)
+    }
+    // A schedule taken out and put back is new again.
+    if ids.len() == all.len() { t3.flows_store.triggers_keep(keep)? }
+    t3.memory.Memory.put("flows:hooks", hooks.bytes().view_of())
+    t3.memory.Memory.put("flows:triggers", named.bytes().view_of())
+    let tags: Vec<str> = []
+    for i in 0..d.len() { tags.push(d.item(i).str("tag")) }
+    for r in t3.flows_journal.unfinished(tags)? { t3.flows_journal.go(r.str("run"), r.str("tag"), false)? }
+    if d.len() > 0 { t3.jobs.Jobs.start("flows.round", "") }
+}
+/// The dot between the two parts of a hook's id is never in either.
+priv fn part(x: str) -> str { t3.ids.enc(x).replace(".", "%2E") }
+
+// What the worker asks.
+
+/// A call answered at once, on the task that reads the worker. `None`: `slow` answers it.
+pub fn quick(name: str, a: t3.V) -> Option<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let run = a.item(0).text()
+    let tag = a.item(1).text()
+    match name {
+        "journal" => return .Some(t3.flows_journal.open(run, tag)?)
+        "activity" => t3.flows_journal.activity(run, tag, a.item(2).text(), a.item(3).raw.as_i64() ?? 1, a.item(4))?
+        "deferred" => t3.flows_journal.done(run, tag, a.item(2).text(), a.item(3))?
+        "clock" => t3.flows_journal.clock(run, tag, a.item(2).text(), a.item(3).raw.as_i64() ?? 0)?
+        "settled" => if a.item(3).raw.as_bool() != .Some(true) { t3.flows_journal.settled(run, tag, a.item(2))? }
+        "watchTurn" => {
+            let wait = t3.flows_store.wait_at(ob([("runId", a.item(0)), ("wait", a.item(1))]))?
+            if !wait.is_null() { see_turn(wait) }
+        }
+        _ => return t3.flows_store.call(name, a)?
+    }
+    .Some(t3.js_null())
+}
+
+/// A call that may wait or ask the worker in turn: what it answers and, when it failed, why.
+pub fn slow(id: i64, name: str, a: t3.V) -> (t3.V, t3.V) needs { t3.World } {
+    let r = slowly(id, name, a) catch {
+        t3.flows_read.Wrong { error } => return (t3.js_null(), error)
+        t3.sqlite.SqlError { message, .. } => return (t3.js_null(), s(message))
+    }
+    (r, t3.js_null())
+}
+priv fn slowly(id: i64, name: str, a: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let x = a.item(0)
+    match name {
+        "signal" => {
+            let r = signal(x, a.item(1), a.item(2))?
+            // A retried step sends its numbered signals again; to its code they were delivered.
+            return s(if r == "already_delivered" { "delivered" } else { r })
+        }
+        "signalAll" => return t3.js_int(signal_all(x, a.item(1))?)
+        "start" => return ob([("runId", s(start(x.text(), a.item(1), a.item(2))?))])
+        "cancel" => cancel(x.text(), a.item(1))?
+        "withdraw" => return s(withdraw(x.text(), a.item(1).text(), a.item(2).str("by"), a.item(2).get("reason"))?)
+        "ended" => ended(x.text())?
+        "placeAsked" => {
+            let (held, given) = t3.flows_store.place_asked(x)?
+            places_taken(given)?
+            if held { places_taken([ob([("run_id", x.get("runId")), ("name", x.get("name")), ("state", s("queued"))])])? }
+            return t3.js_bool(held)
+        }
+        "placeLeft" => { t3.flows_store.place_left(x.text(), a.item(1).text())?; places_freed()? }
+        "placesFreed" => places_freed()?
+        "turnEnded" => if t3.flows_store.signalled(x.str("run_id"), x.str("name"), a.item(1), "")? { wake(x, a.item(1))? }
+        "list" => return listed(x)?
+        "agentStart" => return t3.flows_agents.start(x)?
+        "agentResult" => return t3.flows_agents.result(id, x, a.item(1))?
+        "agentInterrupt" => return t3.flows_agents.interrupt(x, a.item(1).raw.as_bool() == .Some(true))?
+        "forge" => {
+            let rest = t3.js("[]")
+            for i in 1..a.len() { rest.push(a.item(i)) }
+            let (value, refs) = t3.flows_forge.call(x.text(), rest)?
+            return ob([("value", value), ("refs", refs)])
+        }
+        _ => fail t3.flows_read.input("Nothing answers `$name`.")
+    }
+    t3.js_null()
+}
+/// Runs as a workflow's own code lists them.
+priv fn listed(f: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    if f.has("before") && !t3.flows_store.run_exists(f.str("before"))? { fail t3.flows_read.Wrong { error: s("runs' `before` names no run: ${f.str("before")}.") } }
+    let g = f.clone()
+    g.setb("omitResult", true)
+    let out = t3.js("[]")
+    for r in t3.flows_store.runs_where(g)? {
+        out.push(ob([("id", r.get("run_id")), ("workflow", r.get("workflow")), ("key", r.get("idempotency_key")), ("title", r.get("title")), ("status", r.get("status")), ("detail", r.get("detail")), ("tags", t3.js(r.str("tags_json"))), ("subject", if r.has("subject_json") { t3.js(r.str("subject_json")) } else { t3.js_null() }), ("startedAt", r.get("started_at")), ("endedAt", r.get("ended_at"))]))
+    }
+    out
+}

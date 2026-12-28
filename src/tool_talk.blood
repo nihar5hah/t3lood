@@ -1,0 +1,407 @@
+/// `create_threads`, `t3_thread_send`, `t3_thread_wait`, `t3_thread_interrupt` and `t3_thread_force_stop`
+/// (`OrchestratorMcpService.ts`, `ThreadManagementService.ts`).
+namespace t3.tool_talk
+
+priv fn no(code: str, message: str) -> t3.tools.Answer { t3.tools.failed(code, message) }
+
+// Sending
+
+/// The newest turn of a thread a message can still join; "" when it runs none.
+pub fn steerable(thread: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.text(t3.store.Store.reader(), "select r.run_id from orchestration_v2_projection_runs r join orchestration_v2_projection_provider_turns p on p.run_attempt_id = json_extract(r.payload_json,'$.activeAttemptId') where r.thread_id = ? and r.status = 'running' and p.status = 'running' order by r.ordinal desc limit 1", [.Text(thread.clone())])? ?? ""
+}
+
+/// What was asked of a thread by a message: words, files, how, and for what.
+pub struct Send {
+    text: str,
+    attachments: t3.V,
+    mode: str,
+    fresh: bool = false,
+    /// The JSON Schema of the result asked for, or `null`.
+    schema: t3.V,
+    command: str,
+    message: str,
+}
+
+/// Why a result cannot be asked for in a message; "" when it can (`outputRequestProblem`).
+fn asks_badly(text: str, files: t3.V, schema: t3.V) -> str {
+    let m = t3.js("{}")
+    m.sets("text", text)
+    m.set("attachments", files)
+    let w = std.text.lower(t3.shape.trim(text))
+    if files.len() == 0 && (w == "/compact" || w == "/logout" || t3.send.goal(m).len > 0) { "A command cannot be asked for a result. Ask for it in a message." } else { t3.json_schema.problem(schema) }
+}
+/// The agent on a linked environment that sends this.
+fn sender(who: t3.tools.Caller) -> t3.V {
+    let p = std.text.split(who.sender, "/")
+    let l = t3.js("{}")
+    l.sets("environmentId", t3.tool_threads.plain(p[0]))
+    l.sets("threadId", t3.tool_threads.plain(p[1]))
+    l.sets("title", t3.tool_threads.plain(p[2]))
+    l
+}
+
+/// Sends a message to a thread as `sendToThread` does: joins, replaces or follows its turn.
+pub fn send(who: t3.tools.Caller, t: t3.V, s: Send) -> Result<t3.V, t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = t.str("id")
+    let own = s.fresh || !s.schema.is_null()
+    let mode = if own && (s.mode == "steer" || s.mode == "restart") { "queue" } else { s.mode.clone() }
+    if t.has("archivedAt") { return .Err(no("thread_not_sendable", "Thread $id is archived and cannot receive messages.")) }
+    if !s.schema.is_null() {
+        let bad = asks_badly(s.text, s.attachments, s.schema)
+        if bad.len > 0 { return .Err(no("invalid_request", bad)) }
+    }
+    let run = if mode == "queue" { "" } else { steerable(id)? }
+    let joins = mode == "steer" || mode == "restart"
+    if joins && run.len == 0 && !t3.tool_shared.known(s.command)? { return .Err(no("thread_not_sendable", "Thread $id has no running turn that can be ${if mode == "steer" { "steered" } else { "restarted" }}. Send with mode: \"auto\" or \"queue\" to start a new turn there.")) }
+    let c = t3.js(r#"{"type":"message.dispatch","createdBy":"agent","creationSource":"mcp"}"#)
+    c.sets("commandId", s.command)
+    c.sets("threadId", id)
+    c.sets("messageId", s.message)
+    c.sets("text", s.text)
+    c.set("attachments", s.attachments)
+    if who.thread.len > 0 { c.sets("senderThreadId", who.thread) } else if who.sender.len > 0 {
+        c.set("linkedSender", sender(who))
+    }
+    if s.fresh { c.setb("freshContext", true) }
+    if !s.schema.is_null() { c.set("outputSchema", s.schema) }
+    let d = t3.js("{}")
+    if !own && run.len > 0 { d.sets("type", if mode == "restart" { "restart_active" } else { "steer_active" }); d.sets("targetRunId", run) } else { d.sets("type", if mode == "queue" || (own && run.len > 0) { "queue_after_active" } else { "start_immediately" }) }
+    c.set("dispatchMode", d)
+    if mode == "auto" { c.sets("deliveryIntent", "auto") }
+    if mode == "queue" { c.setb("explicitQueue", true) }
+    if !(joins && run.len == 0) {
+        let gone = t3.restore.unsendable(t, c)?
+        if gone.len > 0 { return .Err(no("thread_not_sendable", gone)) }
+    }
+    if t3.tool_shared.dispatch(who, c)? is .Err(e) {
+        return .Err(match e.name {
+            "ThreadManagementProviderInstanceDisabledError" => no("invalid_request", e.message)
+            "OrchestratorSteerBlockedByQuestionError" | "OrchestratorSubagentThreadReadOnlyError" => no("thread_not_sendable", e.message)
+            _ => no("orchestration_error", "Unable to send to thread $id: ${t3.tool_shared.why(e)}")
+        })
+    }
+    let r = t3.orch.one("runs", "run_id", t3.orch.one("messages", "message_id", s.message)?.str("runId"))?
+    let i = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') = 'user_message' and json_extract(payload_json,'$.messageId') = ? order by ordinal limit 1", [.Text(id.clone()), .Text(s.message.clone())])?
+    if r.is_null() || (i.is_null() && r.str("status") != "queued") { return .Err(no("orchestration_error", "Message ${s.message} was accepted on thread $id without a durable run projection.")) }
+    // An agent that cannot be cut short stops first and takes the message as its next turn.
+    let next = mode == "restart" && t3.orch.count("select count(*) from orchestration_events where command_id = ? and event_type = 'turn-item.updated' and json_extract(payload_json,'$.type') = 'run_interrupt_request' and json_extract(payload_json,'$.runId') <> ?", [.Text(s.command.clone()), .Text(r.str("id"))])? > 0
+    let how = if next { "restarted" } else if i.is_null() || i.str("inputIntent") == "queued_turn" { "queued" } else if i.str("inputIntent") == "turn_start" { "started" } else if mode == "restart" { "restarted" } else { "steered" }
+    let o = t3.js("{}")
+    o.sets("threadId", id)
+    o.sets("link", t3.tool_shared.link_for(who, id, t.str("title")))
+    o.sets("messageId", s.message)
+    o.set("runId", r.get("id"))
+    if r.has("delegatedTaskId") { o.set("taskId", r.get("delegatedTaskId")) }
+    o.set("status", r.get("status"))
+    o.sets("delivery", how)
+    if how == "steered" { o.setb("read", i.str("status") == "completed" && i.has("startedAt") && i.str("completedAt") > i.str("startedAt")) }
+    .Ok(o)
+}
+
+/// Refuses a thread its provider runs itself (`assertSendableThread`).
+pub fn sendable(who: t3.tools.Caller, t: t3.V) -> Option<t3.tools.Answer> {
+    if !t3.tool_threads.native(t) { return .None }
+    let parent = t.str("lineage.parentThreadId")
+    .Some(no("thread_not_sendable", "Nothing was sent: thread ${t.str("id")} is a subagent its provider runs, so it is read-only. Do not send to it again. t3_thread_read shows its work.${if parent.len > 0 && parent == who.thread { " It is your own subagent: use your provider's subagent tool if it can still reach it." } else if parent.len == 0 { "" } else { " To change its work, message its parent thread $parent." }}"))
+}
+
+pub fn thread_send(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = match t3.tool_threads.target(who, i.str("threadId"))? { .Ok(t) => t, .Err(a) => return a }
+    if sendable(who, t) is .Some(a) { return a }
+    let key = t3.tool_shared.key(i)
+    answer(send(who, t, Send { text: i.str("message"), attachments: t3.js("[]"), mode: if i.has("mode") { i.str("mode") } else { "auto" }, fresh: i.bool("freshContext"), schema: i.get("outputSchema"), command: t3.tool_shared.command(who, "thread-send", key), message: t3.tool_shared.message(who, "thread-send", key) })?)
+}
+pub fn answer(r: Result<t3.V, t3.tools.Answer>) -> t3.tools.Answer { match r { .Ok(o) => .Ok(o.bytes()), .Err(a) => a.clone() } }
+
+// Waiting
+
+/// The newest run that is not held in the queue, nor dropped from it for a turn that outlived it (`latestUnheldRun`).
+priv fn unheld(runs: Vec<t3.V>) -> t3.V {
+    let last = t3.js_null()
+    for r in runs {
+        if r.str("status") == "queued" && r.bool("queueHeld") { continue }
+        if r.str("status") == "cancelled" && !r.has("startedAt") && r.has("completedAt") && runs.any({ e => e.int("ordinal") < r.int("ordinal") && e.str("status") != "queued" && (!e.has("completedAt") || e.str("completedAt") >= r.str("completedAt")) }) { continue }
+        if last.is_null() || r.int("ordinal") > last.int("ordinal") { last = r.clone() }
+    }
+    last
+}
+priv fn ended(s: str) -> bool { t3.tool_tasks.over(s) || s == "rolled_back" }
+
+/// Where a wait stands.
+struct Look {
+    run: t3.V,
+    settled: bool,
+    result: t3.V,
+    questions: Vec<str>,
+    /// Questions other than the ones the caller knows ended the wait.
+    asked: bool,
+}
+
+/// How a wait's run stands now. `target` moves with the run that answers for the one asked about.
+fn look(id: str, i: t3.V, mut target: str, cursor: str) -> Look needs { t3.World } fails { t3.sqlite.SqlError } {
+    let runs = t3.orch.all("runs", id)?
+    let named = i.str("runId")
+    let r = t3.orch.find(runs, target)
+    if named.len > 0 {
+        // A queued message sent into the running turn: that turn answers for it.
+        if r.str("status") == "cancelled" { let to = t3.orch.one("messages", "message_id", r.str("userMessageId"))?.str("runId"); let x = t3.orch.find(runs, to); if !x.is_null() { r = x } }
+    } else if r.str("status") == "cancelled" {
+        let before: Vec<t3.V> = []
+        for x in runs { if x.int("ordinal") <= r.int("ordinal") { before.push(x.clone()) } }
+        let x = unheld(before)
+        if !x.is_null() { r = x }
+    }
+    target = r.str("id")
+    let anchor = r.clone()
+    let hops: u64 = 0
+    while hops < runs.len() { let n = next_of(runs, r.str("id")); if n.is_null() { break }; r = n; hops += 1 }
+    let s = r.str("status")
+    let owes = i.bool("untilOutput") && s == "completed" && r.has("outputSchema") && !r.has("output")
+    let l = Look { settled: ended(s) && !owes && !t3.recover.pending(r.str("id"))?, run: r.clone(), result: t3.js_null(), questions: [], asked: false }
+    let of: Vec<str> = [r.str("id")]
+    let whole = l.settled && i.bool("untilDelegatedWorkSettled")
+    if whole { let (x, kept) = work(id, named, anchor, r)?; l.result = x; of = kept }
+    if cursor.len > 0 {
+        l.questions = blocking(id, of)?
+        if t3.shape.digest(t3.js(t3.shell_rows.list_of(l.questions)).raw) != cursor { l.settled = true; l.asked = true; l.result = t3.js_null(); return l }
+        l.questions = []
+    }
+    if whole { l.settled = !l.result.is_null() }
+    l
+}
+priv fn next_of(runs: Vec<t3.V>, id: str) -> t3.V { for r in runs { if r.str("restartContinuationOfRunId") == id { return r.clone() } }; t3.js_null() }
+
+/// The questions a running turn among these runs waits for.
+priv fn blocking(id: str, runs: Vec<str>) -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.shell_rows.column(t3.store.Store.reader(), "select q.runtime_request_id from orchestration_v2_projection_runtime_requests q join orchestration_v2_projection_nodes n on n.node_id = q.node_id join orchestration_v2_projection_runs r on r.run_id = n.run_id where q.thread_id = ? and q.status = 'pending' and q.kind = 'user_input' and json_extract(q.payload_json,'$.responseCapability.type') = 'live' and r.status not in ('queued','completed','failed','cancelled','interrupted','rolled_back') and r.run_id in (select value from json_each(?)) order by q.runtime_request_id", [.Text(id.clone()), .Text(t3.shell_rows.list_of(runs))])?
+}
+
+/// The run whose result stands for all the work a run led to, `null` while some is left, and the runs that count.
+priv fn work(id: str, named: str, anchor: t3.V, run: t3.V) -> (t3.V, Vec<str>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if named.len > 0 && run.str("status") == "cancelled" && !run.has("startedAt") { return (run.clone(), []) }
+    let c = t3.tool_tasks.child(id)?
+    let gone = t3.js("[]")
+    if named.len > 0 {
+        let goes_on = t3.js("[]")
+        let a = anchor.str("restartContinuationOfRunId")
+        while a.len > 0 && !goes_on.holds(a) { goes_on.push(t3.js_str(a)); a = t3.orch.find(c.runs, a).str("restartContinuationOfRunId") }
+        for r in c.runs { if r.int("ordinal") < anchor.int("ordinal") && !goes_on.holds(r.str("id")) { gone.push(r.get("id")) } }
+        for r in c.runs {
+            if r.int("ordinal") <= anchor.int("ordinal") { continue }
+            if r.has("restartContinuationOfRunId") { if gone.holds(r.str("restartContinuationOfRunId")) { gone.push(r.get("id")) }; continue }
+            // A later run counts when it wakes the thread for one that does.
+            let wakes = false
+            let ours = false
+            let typed = false
+            for m in t3.orch.rows("select json_object('p', json_extract(payload_json,'$.delegatedCompletion.parentRunId'), 's', json_extract(payload_json,'$.notification.sourceRunId'), 'n', json_type(payload_json,'$.notification') is not null) from orchestration_v2_projection_messages where run_id = ? and role = 'user'", [.Text(r.str("id"))])? {
+                let from = if m.has("p") { m.str("p") } else { m.str("s") }
+                if from.len > 0 { wakes = true; if !gone.holds(from) { ours = true } }
+                if m.int("n") == 0 { typed = true }
+            }
+            if !ours && (wakes || typed) { gone.push(r.get("id")) }
+        }
+    }
+    let kept = t3.tool_tasks.Child { thread: c.thread.clone(), runs: [], messages: [], transfers: [], tasks: [], work: [] }
+    let ids: Vec<str> = []
+    for r in c.runs { if !gone.holds(r.str("id")) { kept.runs.push(r.clone()); ids.push(r.str("id")) } }
+    for m in c.messages { if !gone.holds(m.str("run")) { kept.messages.push(m.clone()) } }
+    for t in c.tasks { if !gone.holds(t.str("runId")) { kept.tasks.push(t.clone()) } }
+    for w in c.work { if !gone.holds(w.str("runId")) { kept.work.push(w.clone()) } }
+    let p = t3.tool_tasks.progress(kept)
+    if p.run.is_null() && kept.runs.all({ r => ended(r.str("status")) }) { return (t3.queue.latest_executed(kept.runs), ids) }
+    if p.state != "result_available" || p.run.is_null() { return (t3.js_null(), ids) }
+    for r in kept.runs { if (r.str("id") == p.run.str("id") || t3.queue.after(r, p.run)) && t3.recover.pending(r.str("id"))? { return (t3.js_null(), ids) } }
+    (p.run.clone(), ids)
+}
+
+pub fn wait(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = i.str("threadId")
+    let t = match t3.tool_threads.target(who, id)? { .Ok(t) => t, .Err(a) => return a }
+    let ms: f64 = 30000.0
+    if i.defined("timeoutMs") {
+        ms = i.get("timeoutMs").raw.as_f64() ?? 30000.0
+        let said = i.get("timeoutMs").json()
+        if who.linked { ms = std.f64.min(45000.0, std.f64.max(1.0, ms)) }
+        if ms < 1.0 { return no("invalid_request", "timeoutMs ($said) must be between 1 and 45000 ms for t3_thread_wait (default 30000).") }
+        if ms > 45000.0 { return no("invalid_request", "timeoutMs ($said) exceeds the 45000 ms maximum for t3_thread_wait. Pass timeoutMs <= 45000 (default 30000) and call again on timeout.") }
+    }
+    let until = t3.core.now_ms() + ms.to_i64()
+    let seen = t3.tool_shared.sequence()?
+    let runs = t3.orch.all("runs", id)?
+    let named = i.str("runId")
+    let first = if named.len > 0 { t3.orch.find(runs, named) } else { unheld(runs) }
+    if named.len > 0 && first.is_null() { return no("run_not_found", "Run $named does not belong to thread $id.") }
+    let o = t3.js("{}")
+    o.sets("threadId", id)
+    if first.is_null() { o.setn("runId"); o.sets("status", "idle"); o.setb("timedOut", false); return .Ok(o.bytes()) }
+    let target = first.str("id")
+    let l = look(id, i, mut target, who.question)?
+    while !l.settled && t3.tool_shared.change(who, id, id, mut seen, until)? {
+        if t3.orch.thread(id)?.has("deletedAt") { return no("thread_not_found", "Thread $id was not found in project ${t.str("projectId")}.") }
+        l = look(id, i, mut target, who.question)?
+    }
+    if t3.mcp.cancelled(who) { return t3.tool_shared.unavailable() }
+    if !l.settled { l = look(id, i, mut target, who.question)? }
+    let status = t3.delegate.outcome(l.run)
+    if l.run.str("status") == "rolled_back" { status = "rolled_back" }
+    o.set("runId", l.run.get("id"))
+    o.sets("status", status)
+    if l.asked { o.set("pendingQuestionRequestIds", t3.js(t3.shell_rows.list_of(l.questions))) }
+    o.setb("timedOut", !l.settled)
+    if !l.settled && status != "waiting" && who.thread.len > 0 {
+        let task = if l.run.has("delegatedTaskId") { l.run.str("delegatedTaskId") } else if t.str("forkedFrom.type") == "node" { t.str("forkedFrom.nodeId") } else { "" }
+        let k = t3.orch.one("subagents", "subagent_id", task)?
+        let mine = k.str("origin") == "app_owned" && k.str("threadId") == who.thread && k.str("childThreadId") == id && k.str("completionDelivery.state") != "disposed" && (l.run.has("delegatedTaskId") || !k.has("result"))
+        if mine && t3.orch.count("select count(*) from orchestration_v2_projection_runtime_requests where thread_id = ? and status = 'pending' and json_extract(payload_json,'$.responseCapability.type') = 'live'", [.Text(id.clone())])? == 0 { o.sets("next", t3.tool_tasks.NEXT) }
+    }
+    if !l.result.is_null() {
+        let r = t3.js("{}")
+        r.set("runId", l.result.get("id"))
+        r.sets("status", if l.result.str("status") == "rolled_back" { "rolled_back" } else { t3.delegate.outcome(l.result) })
+        o.set("resultRun", r)
+    }
+    if l.run.defined("output") { o.set("output", l.run.get("output.value")) }
+    .Ok(o.bytes())
+}
+
+// Stopping
+
+priv fn stopped(id: str, run: str, status: str) -> t3.tools.Answer { .Ok(t3.json.bytes("{\"threadId\":${t3.q(id)},\"runId\":${t3.qn(run)},\"status\":${t3.q(status)}}")) }
+
+pub fn interrupt(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = i.str("threadId")
+    if t3.tool_threads.target(who, id)? is .Err(a) { return a }
+    let key = t3.tool_shared.key(i)
+    let why = if i.defined("reason") { "Stopped by an agent: ${i.str("reason")}" } else { "Stopped by an agent" }
+    if i.bool("stop") {
+        let command = t3.tool_shared.command(who, "thread-stop", key)
+        let c = t3.js(r#"{"type":"thread.stop","stopDelegatedTasks":false}"#)
+        c.sets("commandId", command)
+        c.sets("threadId", id)
+        c.sets("reason", why)
+        if t3.tool_shared.dispatch(who, c)? is .Err(_) { return no("orchestration_error", "Unable to stop thread $id.") }
+        if t3.tool_tasks.stop_under(id, command, why)? is .Some(_) { return no("orchestration_error", "Unable to stop thread $id.") }
+        // From the stop's own events, so that a repeat names the same run.
+        let run = t3.store.text(t3.store.Store.reader(), "select json_extract(payload_json,'$.runId') from (select sequence, case event_type when 'run.updated' then json_set(payload_json,'$.runId',json_extract(payload_json,'$.id')) else payload_json end payload_json, event_type from orchestration_events where command_id = ? and event_type in ('run.updated','turn-item.updated')) where (event_type = 'run.updated' and json_extract(payload_json,'$.status') = 'interrupted') or (event_type = 'turn-item.updated' and json_extract(payload_json,'$.type') = 'run_interrupt_request' and json_extract(payload_json,'$.providerTurnId') is not null) order by sequence limit 1", [.Text(command.clone())])? ?? ""
+        return stopped(id, run, if run.len > 0 { "interrupt_requested" } else { "no_active_run" })
+    }
+    let runs = t3.orch.all("runs", id)?
+    let named = i.str("runId")
+    let r = t3.orch.find(runs, named)
+    if named.len > 0 && r.is_null() { return no("run_not_found", "Run $named does not belong to thread $id.") }
+    if named.len > 0 && ended(r.str("status")) { return stopped(id, named, r.str("status")) }
+    let active = t3.mcp_access.active_run(id)?
+    let c = t3.js("{}")
+    c.sets("commandId", t3.tool_shared.command(who, "thread-interrupt", key))
+    c.sets("threadId", id)
+    if r.str("status") == "queued" { c.sets("type", "queued-run.cancel"); c.sets("runId", named) } else {
+        if active.len == 0 && named.len == 0 { return stopped(id, "", "no_active_run") }
+        if named.len > 0 && active != named { return no("thread_not_interruptible", "Run $named is not currently interruptible.") }
+        c.sets("type", "run.interrupt")
+        c.sets("runId", active)
+        c.sets("reason", why)
+    }
+    if t3.tool_shared.dispatch(who, c)? is .Err(e) { return if e.name == "ThreadManagementProviderInstanceDisabledError" { no("invalid_request", e.message) } else { no("orchestration_error", "Unable to interrupt thread $id: ${t3.tool_shared.why(e)}") } }
+    stopped(id, c.str("runId"), "interrupt_requested")
+}
+
+pub fn force_stop(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    if who.thread.len > 0 { return no("capability_denied", "Force stop requires an external MCP client.") }
+    if t3.tool_threads.target(who, i.str("threadId"))? is .Err(a) { return a }
+    let c = t3.js("{}")
+    for k in ["threadId", "runId"] { if i.defined(k) { c.set(k, i.get(k)) } }
+    match t3.force.stop(c)? {
+        .Ok(b) => .Ok(b)
+        .Fail(b) => {
+            let e = t3.js_bytes(b.view_of())
+            if e.str("reason") == "superseded" { no("thread_not_interruptible", "A new turn started, so nothing was force stopped.") } else { no("orchestration_error", "Failed to force stop the agent.") }
+        }
+        _ => t3.tool_shared.unavailable()
+    }
+}
+
+// Creating
+
+pub fn create(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t3.orch.thread(who.thread)?
+    let run = t3.orch.one("runs", "run_id", t3.mcp_access.active_run(who.thread)?)?
+    if run.is_null() || !run.has("rootNodeId") || run.str("providerInstanceId") != who.instance { return no("parent_not_active", "Thread creation requires an active run owned by this MCP provider session.") }
+    let key = t3.tool_shared.key(i)
+    let out = t3.js("[]")
+    let all = i.get("threads")
+    for n in 0..all.len() {
+        let a = all.item(n)
+        let tail = "${t3.ids.enc(who.session)}:${t3.ids.enc(key)}:$n"
+        let id = "thread:mcp:$tail"
+        let command = t3.tool_shared.command(who, "create-thread", key, "$n")
+        let again = t3.tool_shared.known(command)?
+        let want = a.get("target")
+        if again { let old = t3.orch.thread(id)?; if !old.is_null() { if want.is_null() { want = t3.js("{}") }; want.set("providerInstanceId", old.get("modelSelection.instanceId")) } }
+        let to = match t3.tool_models.pick(t, want, again)? { .Ok(x) => x, .Err(e) => return e }
+        let runtime = match t3.tool_models.runtime(t.str("runtimeMode"), a.str("runtimeMode"), to) { .Ok(m) => m, .Err(e) => return e }
+        let (_, interaction) = match t3.mcp_access.modes(t3.mcp_access.Ground { thread: t.clone(), runtime: t.str("runtimeMode"), interaction: t.str("interactionMode") }, "", a.str("interactionMode")) { .Ok(m) => m, .Err(e) => return e }
+        if t3.tool_shared.off(t.str("projectId"), command, to.selection.str("instanceId"))? is .Some(e) { return e }
+        let c = t3.js(r#"{"type":"thread.create","createdBy":"agent","creationSource":"mcp"}"#)
+        c.sets("commandId", command)
+        c.sets("threadId", id)
+        c.set("projectId", t.get("projectId"))
+        c.sets("title", titled(t.str("title"), a.str("prompt"), a.str("title"), n))
+        if t3.shape.trim(a.str("title")).len > 0 { c.setb("titleRenamed", true) }
+        c.set("modelSelection", to.selection)
+        c.sets("runtimeMode", runtime)
+        c.sets("interactionMode", interaction)
+        for k in ["branch", "worktreePath"] { c.set(k, t.get(k)) }
+        for k in ["toolOverrides", "linkOrigin"] { if t.has(k) { c.set(k, t.get(k)) } }
+        let m = t3.js("{}")
+        if a.defined("prompt") {
+            m.sets("senderThreadId", who.thread)
+            m.sets("messageId", "message:mcp:$tail")
+            m.sets("text", a.str("prompt"))
+            m.set("attachments", t3.js("[]"))
+            c.set("initialMessage", m)
+        }
+        let done = match t3.commands.dispatch(c)? { .Ok(d) => d, .Err(e) => return no("orchestration_error", "Unable to create thread ${n + 1}: ${t3.tool_shared.why(e)}") }
+        let made = t3.orch.thread(id)?
+        if a.defined("prompt") && t3.orch.count("select count(*) from orchestration_events where command_id = ? and event_type = 'run.created'", [.Text(command.clone())])? == 0 {
+            m.sets("type", "message.dispatch")
+            m.sets("createdBy", "agent")
+            m.sets("creationSource", "mcp")
+            m.sets("commandId", t3.tool_shared.command(who, "dispatch-thread", key, "$n"))
+            m.sets("threadId", id)
+            m.set("modelSelection", made.get("modelSelection"))
+            m.set("dispatchMode", t3.js(r#"{"type":"start_immediately"}"#))
+            if t3.commands.dispatch(m)? is .Err(e) { return if e.name == "ThreadManagementProviderInstanceDisabledError" { no("invalid_request", e.message) } else { no("orchestration_error", "Unable to start thread ${n + 1}: ${t3.tool_shared.why(e)}") } }
+        }
+        let runs = t3.orch.all("runs", id)?
+        let first = if runs.len() > 0 { runs[runs.len() - 1].clone() } else { t3.js_null() }
+        let r = t3.js(r#"{"type":"thread.created.record"}"#)
+        r.sets("commandId", t3.tool_shared.command(who, "record-created-thread", key, "$n"))
+        r.sets("parentThreadId", who.thread)
+        r.set("parentRunId", run.get("id"))
+        r.set("parentNodeId", run.get("rootNodeId"))
+        r.sets("targetThreadId", id)
+        r.setq("targetRunId", first.str("id"))
+        if t3.commands.dispatch(r)? is .Err(e) { return no("orchestration_error", "Unable to record thread ${n + 1} in the parent timeline: ${t3.tool_shared.why(e)}") }
+        if !again && !done.replayed { t3.tool_shared.join_group(who, who.thread, id)? }
+        let now = t3.orch.thread(id)?
+        let o = t3.js("{}")
+        o.sets("threadId", id)
+        o.sets("link", t3.tool_shared.link(t3.core.Cfg.get().environment_id, id, now.str("title")))
+        o.setq("runId", first.str("id"))
+        o.sets("status", if first.is_null() { "idle" } else { first.str("status") })
+        for k in ["title", "createdBy", "creationSource"] { o.set(k, now.get(k)) }
+        o.set("providerInstanceId", made.get("modelSelection.instanceId"))
+        o.set("model", made.get("modelSelection.model"))
+        out.push(o)
+    }
+    .Ok(t3.json.bytes("{\"threads\":${out.json()}}"))
+}
+
+/// The title of a created thread: its own first line, or its prompt's, or its parent's with a number.
+priv fn titled(parent: str, prompt: str, title: str, n: u64) -> str {
+    let s = t3.tool_shared.one_line(title)
+    if s.len == 0 { s = t3.tool_shared.one_line(prompt) }
+    if s.len == 0 { return "$parent thread ${n + 1}" }
+    if t3.tool.units(s) <= 80 { s } else { "${t3.tool.clusters(s, 77)}..." }
+}

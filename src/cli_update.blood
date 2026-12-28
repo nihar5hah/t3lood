@@ -1,0 +1,646 @@
+/// `t3 update`: fetches a release, checks it against this database, and moves the `t3` command and the service to it.
+/// This build has no published releases yet, so it does that only from the place T3CODE_RELEASE_BASE_URL names.
+namespace t3.cli_update
+
+priv const REPOSITORY: str = "pingdotgg/t3code"
+priv const SUMS: str = "SHA256SUMS"
+priv const PAGES: u64 = 10
+// Below this in a minute, a connection is dropped and the download goes on over a new one.
+priv const LEAST_IN_A_MINUTE: u64 = 3 << 20
+// ponytail: this build is for Apple silicon; other targets need their own key here.
+priv const TARGET: str = "${t3.here.OS}-arm64"
+
+// ---- What is shown while it works, on standard error
+
+struct Progress { live: bool, colours: bool, wide: u64, open: bool = false, bar: bool = false, stage: str = "", drawn: i64 = 0 }
+
+priv fn watch() -> Progress needs { t3.cli.Hands } {
+    let live = std.sys.Stdio.is_tty(2) && (std.sys.Env.var("TERM") ?? "") != "dumb"
+    let fd = std.os.from_raw(2)
+    let size = (try std.sys.Tty.winsize(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    let wide: u64 = if size is .Some(w) { w.cols.to_u64() } else { 0 }
+    Progress { live, colours: live && (std.sys.Env.var("NO_COLOR") ?? "").len == 0, wide: if wide == 0 { 80 } else { wide } }
+}
+
+priv fn tint(p: Progress, code: str, text: str) -> str { if p.colours { "\u{1B}[${code}m$text\u{1B}[0m" } else { text.clone() } }
+priv fn put(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text)) }
+
+priv fn finish(mut p: Progress) needs { std.sys.Stdio } {
+    if p.open { put(if p.bar { "\n" } else { "\r\u{1B}[2K" }) }
+    p.open = false
+}
+
+
+priv fn status(mut p: Progress, message: str) needs { std.sys.Stdio } {
+    finish(mut p)
+    if p.live { put("\r\u{1B}[2K${tint(p, "2", t3.wire.head_units("  $message", p.wide - 1))}") } else { put("  $message\n") }
+    p.open = p.live
+    p.bar = false
+}
+
+priv fn stage(mut p: Progress, name: str) needs { std.sys.Stdio } {
+    if p.stage == name { return }
+    p.stage = name.clone()
+    status(mut p, match name {
+        "download" => "Downloading..."
+        "verify" => "Verifying the download..."
+        "extract" => "Extracting T3 Code..."
+        "validate" => "Checking the new executable..."
+        _ => "Using the downloaded release..."
+    })
+}
+
+/// 1.5 for 1572864.
+priv fn megabytes(n: u64) -> str { let tenths = (n * 10 + (1 << 19)) >> 20; "${tenths / 10}.${tenths % 10}" }
+
+/// How far the download is. `total` is 0 when nobody said.
+priv fn line(p: Progress, received: u64, total: u64) -> str {
+    if total == 0 || p.wide < 9 {
+        return if p.wide >= 32 { "  ${tint(p, "2", "Downloading")}  ${megabytes(received)} MB" } else { t3.wire.head_units("  ${megabytes(received)} MB", p.wide - 1) }
+    }
+    let percent = std.num.min(100, received * 100 / total)
+    let width = std.num.max(1, std.num.min(32, std.num.max(p.wide, 11) - 10))
+    let filled = percent * width / 100
+    let space = if percent < 10 { "  " } else if percent < 100 { " " } else { "" }
+    let end = if p.wide >= 68 { "  ${tint(p, "2", "${megabytes(received)} / ${megabytes(total)} MB")}" } else { "" }
+    "  ${tint(p, "94", std.text.repeat("■", filled))}${tint(p, "2", std.text.repeat("·", width - filled))} $space$percent%$end"
+}
+
+priv fn received(mut p: Progress, n: u64, total: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    stage(mut p, "download")
+    let now = t3.core.now_ms()
+    if !p.live || (now - p.drawn < 100 && n != total) { return }
+    p.drawn = now
+    put("\r\u{1B}[2K${line(p, n, total)}")
+    p.open = true
+    p.bar = true
+}
+
+// ---- Fetching
+
+/// Why a release could not be put in place. `status` and `host` are those of a download that was answered.
+struct Broken { step: str, code: Option<i32> = .None, status: u16 = 0, host: str = "" }
+priv struct Lost { status: u16 = 0, again: bool = false, slow: bool = false, late: bool = false }
+
+/// One request, its answer added to `got`. With `resume` it goes on after the bytes that are there.
+priv fn pull(first: str, headers: Vec<(str, str)>, resume: bool, wait: u64, mut got: std.bytes.Bytes, mut p: Progress, shown: bool) needs { t3.World } fails { Lost } {
+    provide { http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let url = first.clone()
+        let hops: u64 = 0
+        let home: Option<http.Url> = try http.parse_url(url)
+        loop {
+            let base: Option<http.Url> = try http.parse_url(url)
+            let base = base ?? fail Lost {}
+            let (to, host) = t3.web.route(url)
+            let q = http.ClientRequest.new(.Get, to)
+            q.timeout = http.ClientTimeout { headers_ms: wait, idle_ms: wait, total_ms: 0 }
+            q.max_response_bytes = 1 << 40
+            let _ = try q.headers.set("user-agent", "t3code")
+            if host.len > 0 { let _ = try q.headers.set("x-lab-host", host) }
+            // A token goes only to the server it was meant for.
+            let same = if home is .Some(h) { t3.web.origin(h) == t3.web.origin(base) } else { false }
+            for (name, value) in headers { if name != "Authorization" || same { if (try q.headers.set(name, value)) is .Err(_) { fail Lost {} } } }
+            if got.len() > 0 { let _ = try q.headers.set("range", "bytes=${got.len()}-") }
+            let opened = http.Client.open(q) catch { e => fail Lost { late: late(e), again: late(e) } }
+            let (status, answer, body) = http.OpenedResponse.into_parts(move opened)
+            defer http.Client.close_body_quiet(move body)
+            let to = answer.get("location") ?? ""
+            if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && to.len > 0 {
+                hops += 1
+                let next: Option<http.Url> = try http.resolve_location(base, to)
+                url = http.url_text(next ?? fail Lost {})
+                if hops > 20 { fail Lost {} }
+                continue
+            }
+            // Nothing comes after the bytes already here; the checksum tells whether they are all.
+            if status == 416 && got.len() > 0 { return }
+            if status < 200 || status > 299 { fail Lost { status, again: status >= 500 || status == 429 || status == 408 } }
+            let range: Option<(u64, u64)> = if status == 206 { ranged(answer.get("content-range") ?? "") } else { .None }
+            if status == 206 {
+                let from = if range is .Some(r) { r.0 } else { 1 << 62 }
+                if from != got.len() { got.clear(); fail Lost { again: true } }
+            }
+            let keeps = resume && (range is .Some(_) || got.len() == 0)
+            if range is .None { got.clear() }
+            let length: Option<u64> = try std.num.parse_u64(answer.get("content-length") ?? "")
+            let total = if range is .Some(r) { r.1 } else { length ?? 0 }
+            if shown { received(mut p, got.len(), total) }
+            let start = got.len()
+            let since: i64 = 0
+            let lately: u64 = 0
+            let slow = false
+            loop {
+                let c = http.Client.read_body(mut body, 1 << 18) catch { e => fail Lost { again: true, late: late(e) } }
+                if c.data.len() > 0 {
+                    got.push_bytes(c.data)
+                    if shown { received(mut p, got.len(), total) }
+                    let trickles = slow
+                    slow = false
+                    let now = t3.core.now_ms()
+                    if since == 0 { since = now }
+                    lately += c.data.len()
+                    if keeps && now - since >= 60_000 {
+                        if lately < LEAST_IN_A_MINUTE { if total == 0 { slow = true } else if got.len() < total { trickles = true } }
+                        since = now
+                        lately = 0
+                    }
+                    if trickles { fail Lost { slow: true, again: true } }
+                }
+                if c.done { break }
+            }
+            // A server may end a part before the length it told; the next attempt asks for the rest.
+            if resume && range is .Some(_) && got.len() > start && got.len() < total { fail Lost { again: true } }
+            if shown && total == 0 && got.len() > 0 { received(mut p, got.len(), got.len()) }
+            return
+        }
+    }
+}
+
+/// Where a part starts and how long the whole is (0 when unsaid), from `bytes 5-9/10`.
+priv fn ranged(text: str) -> Option<(u64, u64)> {
+    if !text.starts_with("bytes ") { return .None }
+    let dash = text.find("-") ?? return .None
+    let slash = text.find("/") ?? return .None
+    if dash > slash { return .None }
+    let from: Option<u64> = try std.num.parse_u64(text[t3.cut.from(text, "bytes ".len, dash)..t3.cut.at(text, dash)])
+    let all: Option<u64> = try std.num.parse_u64(text[t3.cut.at(text, slash + 1)..text.len])
+    .Some((from ?? return .None, all ?? 0))
+}
+
+priv fn late(e: http.ClientError) -> bool { if e is .Request { kind, .. } { kind is .Timeout { .. } } else { false } }
+
+/// A file of a release, tried again when the failure may pass.
+priv fn fetch(url: str, headers: Vec<(str, str)>, step: str, resume: bool, mut p: Progress, shown: bool) -> std.bytes.Bytes needs { t3.World } fails { Broken } {
+    let got = std.bytes.Bytes.new()
+    let tries: u64 = 0
+    loop {
+        if !resume { got.clear() }
+        let r = try pull(url, headers.clone(), resume, 60_000, mut got, mut p, shown)
+        let e = if r is .Err(e) { e } else { return got }
+        if e.slow { continue }
+        if !e.again || tries == 3 {
+            let u: Option<http.Url> = try http.parse_url(url)
+            fail Broken { step: if e.late { "$step (timed out)" } else { step.clone() }, status: e.status, host: if u is .Some(h) { h.host.clone() } else { "" } }
+        }
+        std.sys.Clock.sleep(std.time.millis((2000u64 << tries).to_i64()))
+        tries += 1
+    }
+}
+
+priv fn index_url(page: u64, size: u64) -> str { "https://api.github.com/repos/$REPOSITORY/releases?per_page=$size&page=$page" }
+priv fn index_headers(token: str) -> Vec<(str, str)> {
+    let h: Vec<(str, str)> = [("Accept", "application/vnd.github+json")]
+    if token.len > 0 { h.push(("Authorization", "Bearer $token")) }
+    h
+}
+
+/// `base` with a path added, its query kept: a mirror's may hold its token.
+fn below(base: str, parts: Vec<str>) -> str {
+    let at = base.find("?") ?? base.len
+    let root = base[0..t3.cut.at(base, at)].clone()
+    while root.ends_with("/") { root = root[0..t3.cut.at(root, t3.cut.less(root.len, 1))].clone() }
+    for s in parts { root = "$root/${std.text.replace(t3.mcp_oauth.escaped(s), "+", "%20")}" }
+    "$root${base[t3.cut.at(base, at)..base.len]}"
+}
+
+/// The checksum of a file in a `SHA256SUMS`.
+fn sum_of(text: str, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for raw in std.text.split(text, "\n") {
+        let l = raw.trim()
+        if l.len < 66 || !l.is_char_boundary(64) || !t3.schemas.all(l[0..t3.cut.at(l, 64)], { c => std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }) { continue }
+        let rest = l[t3.cut.at(l, 64)..l.len]
+        let file = rest.trim()
+        if file.len == rest.len { continue }
+        let file = if file.starts_with("*") { file[t3.cut.at(file, 1)..file.len].clone() } else { file.clone() }
+        if file == name { found = .Some(std.text.ascii_lower_str(l[0..t3.cut.at(l, 64)].clone())) }
+    }
+    found
+}
+
+// ---- Versions
+
+/// `1.2.3`, `1.2.3-nightly.20260101.5`: written exactly as releases are.
+pub fn exact(v: str) -> bool {
+    let plus = v.find("+") ?? v.len
+    let core = v[0..t3.cut.at(v, plus)].clone()
+    let dash = core.find("-") ?? core.len
+    let numbers = std.text.split(core[0..t3.cut.at(core, dash)].clone(), ".")
+    if numbers.len() != 3 { return false }
+    for n in numbers { if !number(n) { return false } }
+    if dash < core.len { for s in std.text.split(core[t3.cut.at(core, dash + 1)..core.len].clone(), ".") { if !wordy(s) || (digits(s) && !number(s)) { return false } } }
+    if plus < v.len { for s in std.text.split(v[t3.cut.at(v, plus + 1)..v.len].clone(), ".") { if !wordy(s) { return false } } }
+    true
+}
+priv fn digits(s: str) -> bool { s.len > 0 && t3.schemas.all(s, { c => std.text.is_ascii_digit(c) }) }
+priv fn number(s: str) -> bool { digits(s) && (s.len == 1 || s.byte(0) != '0') }
+priv fn wordy(s: str) -> bool { s.len > 0 && t3.schemas.all(s, { c => std.text.is_ascii_alnum(c) || c == '-' }) }
+
+fn channel_of(v: str) -> str {
+    let dash = v.find("-") ?? return "stable"
+    let parts = std.text.split(v[t3.cut.at(v, dash + 1)..v.len].clone(), ".")
+    if parts.len() != 3 || (parts[0] != "nightly" && parts[0] != "preview") || parts[1].len != 8 || !digits(parts[1]) || !digits(parts[2]) || v[0..t3.cut.at(v, dash)].contains("+") { return "stable" }
+    parts[0].clone()
+}
+
+priv fn no(why: str) -> t3.cli.Mistake { t3.cli.no("CliUpdateError", why) }
+
+/// The newest version in a page of releases. Drafts can be downloaded only by someone signed in.
+fn newest(releases: std.json.Value, channel: str, drafts: bool) -> Option<str> {
+    for r in t3.dom.list(releases) {
+        if (t3.dom.get(r, "draft").as_bool() ?? false) && !drafts { continue }
+        let tag = t3.dom.text(r, "tag_name")
+        if !tag.starts_with("v") { continue }
+        let v = tag[t3.cut.at(tag, 1)..tag.len].clone()
+        if exact(v) && !v.contains("+") && channel_of(v) == channel { return .Some(v) }
+    }
+    .None
+}
+
+priv fn listed(channel: str, token: str, retry: str, mut p: Progress) -> str needs { t3.World } fails { t3.cli.Mistake } {
+    // The answers are long, so a short first page comes before the full ones.
+    let few: u64 = if channel == "nightly" { 5 } else { 20 }
+    for page in (if channel == "preview" { 1u64 } else { 0u64 })..PAGES + 1 {
+        let got = std.bytes.Bytes.new()
+        pull(if page == 0 { index_url(1, few) } else { index_url(page, 100) }, index_headers(token), false, 30_000, mut got, mut p, false) catch { Lost { status, late, .. } => {
+            if late { fail no("Timed out listing t3 releases.") }
+            if token.len > 0 && (status == 401 || status == 403) { fail no("GitHub rejected the provided token while listing t3 releases. Check `--github-token` (or GH_TOKEN / GITHUB_TOKEN).") }
+            fail no("Could not list t3 releases.")
+        } }
+        let all = t3.shape.parse(std.text.from_utf8_lossy(got.view_of()))
+        if !t3.shape.fits("[(tag_name:s,draft?:bool)]", all) { fail no("The t3 release index had an unexpected shape.") }
+        if newest(all, channel, channel == "preview" && token.len > 0) is .Some(v) { return v }
+        if t3.dom.list(all).len() == 0 { break }
+    }
+    if channel != "preview" { fail no("No published $channel release was found.") }
+    fail no(if token.len == 0 { "No published preview release was found. If it's behind auth, run `$retry`." } else { "No preview release was found. Make sure your GitHub token has access to $REPOSITORY." })
+}
+
+/// The version an update mirror offers, from the file the desktop app reads there.
+priv fn mirrored(who: str, feed: str, channel: str, mut p: Progress) -> str needs { t3.World } fails { t3.cli.Mistake } {
+    if channel == "preview" { fail no("$who's update mirror has no preview builds.") }
+    let name = "${if channel == "nightly" { "nightly" } else { "latest" }}-mac.yml"
+    let unreadable = no("Could not read $name from $who's update mirror.")
+    let got = std.bytes.Bytes.new()
+    pull(below(feed, [name]), [], false, 30_000, mut got, mut p, false) catch { Lost { .. } => fail unreadable.clone() }
+    for l in std.text.split(std.text.from_utf8_lossy(got.view_of()), "\n") {
+        if !l.starts_with("version:") { continue }
+        let v = std.text.replace(std.text.replace(l[t3.cut.at(l, "version:".len)..l.len].clone(), "'", ""), "\"", "").trim().clone()
+        if exact(v) && channel_of(v) == channel { return v }
+    }
+    fail unreadable
+}
+
+// ---- Putting a release in place
+
+/// Where a release comes from.
+struct Source { version: str, base: str, token: str, listed: bool }
+
+priv fn asset(s: Source, name: str, step: str, resume: bool, assets: std.json.Value, mut p: Progress, shown: bool) -> std.bytes.Bytes needs { t3.World } fails { Broken } {
+    if assets is .Null { return fetch(below(if s.base.len > 0 { s.base } else { "https://github.com/$REPOSITORY/releases/download" }, ["v${s.version}", name.clone()]), [], step, resume, mut p, shown)? }
+    for a in t3.dom.list(assets) {
+        if t3.dom.text(a, "name") != name { continue }
+        let url = t3.dom.text(a, "url")
+        let headers: Vec<(str, str)> = [("Accept", "application/octet-stream")]
+        if url.starts_with("https://api.github.com/") { headers.push(("Authorization", "Bearer ${s.token}")) }
+        return fetch(url, headers, step, resume, mut p, shown)?
+    }
+    fail Broken { step: "finding $name in the t3 release assets" }
+}
+
+/// The files of a release that only someone signed in sees.
+priv fn assets_of(s: Source, mut p: Progress) -> std.json.Value needs { t3.World } fails { Broken } {
+    for page in 1u64..PAGES + 1 {
+        let got = fetch(index_url(page, 100), index_headers(s.token), "listing t3 releases", false, mut p, false)?
+        let all = t3.shape.parse(std.text.from_utf8_lossy(got.view_of()))
+        if !t3.shape.fits("[(tag_name:s,assets?:[(name:s,url:s)])]", all) { fail Broken { step: "decoding the t3 release index" } }
+        let list = t3.dom.list(all)
+        for r in list { if t3.dom.text(r, "tag_name") == "v${s.version}" { let a = t3.dom.get(r, "assets"); return if a is .Null { t3.dom.of_list([]) } else { a } } }
+        if list.len() == 0 { break }
+    }
+    fail Broken { step: "finding t3@${s.version} in GitHub releases" }
+}
+
+/// Whether the release simply is not there for this machine.
+fn unpublished(b: Broken) -> bool { b.step.starts_with("finding ") || (b.step.starts_with("downloading the t3 release") && b.status == 404) }
+
+priv fn archive_name(version: str) -> str { "t3-$version-$TARGET.tar.gz" }
+
+/// The archive's checksum, and the release's files when they had to be asked for with the token.
+priv fn published(s: Source, mut p: Progress) -> (str, std.json.Value) needs { t3.World } fails { Broken } {
+    let step = "downloading the t3 release checksums"
+    let signed = s.base.len == 0 && s.token.len > 0
+    let assets: std.json.Value = .Null
+    // Previews stay drafts, whose public addresses never answer.
+    if signed && channel_of(s.version) == "preview" { assets = assets_of(s, mut p)? }
+    let first = try asset(s, SUMS, step, false, assets, mut p, false)
+    let sums = match move first {
+        .Ok(b) => move b
+        .Err(e) => {
+            if !signed || !(assets is .Null) || !unpublished(e) { fail Broken { step: e.step.clone(), status: e.status, host: e.host.clone() } }
+            assets = assets_of(s, mut p)?
+            asset(s, SUMS, step, false, assets, mut p, false)?
+        }
+    }
+    let name = archive_name(s.version)
+    (sum_of(std.text.from_utf8_lossy(sums.view_of()), name) ?? fail Broken { step: "finding $name in the t3 release checksums" }, assets)
+}
+
+priv fn whole(dir: str, version: str) -> bool needs { std.sys.Fs } {
+    let mark: Option<str> = try std.sys.Fs.read_text("$dir/.install-complete")
+    (std.sys.Fs.exists("$dir/t3") ?? false) && (mark ?? "").trim() == version
+}
+
+/// Asks a release whether it can run on this database. The reason it gives when not, "" when it can.
+priv fn preflight(program: str, version: str, database: str) -> str needs { t3.World } fails { Broken } {
+    let step = "running the staged service preflight"
+    // Builds from before protocol 4 still speak 3.
+    let protocol = if t3.semver.compare(version, t3.core.VERSION) < 0 { "3" } else { "4" }
+    let env = t3.core.Cfg.get().env.clone()
+    t3.instances.put(mut env, "T3_SERVICE_LAUNCHER_CONTEXT", "")
+    let r = t3.instances.run([program.clone(), "__service-preflight", "--database-path", database.clone(), "--launcher-protocol", protocol.clone()], t3.paths.dir(program), env, 180)
+    if r is .Done { code, out, .. } {
+        if code != 0 { fail Broken { step, code: .Some(code) } }
+        let v = t3.V { raw: t3.shape.parse(out.trim()) }
+        if v.raw is .Null { fail Broken { step: "decoding the staged service preflight" } }
+        if v.str("version") != version { fail Broken { step: "verifying the staged service preflight" } }
+        if v.str("status") == "ready" && "${v.int("launcherProtocol")}" == protocol { return "" }
+        if v.str("status") == "blocked" && v.has("reason") { return v.str("reason") }
+        fail Broken { step: "verifying the staged service preflight" }
+    }
+    fail Broken { step }
+}
+
+/// Puts the release at `<base>/runtime/versions/<version>`. The reason this database refuses it, "" when all is well.
+priv fn place(s: Source, base: str, database: str, mut p: Progress) -> str needs { t3.World } fails { Broken } {
+    let versions = t3.launchers.versions(base)
+    let dir = "$versions/${s.version}"
+    if whole(dir, s.version) {
+        if s.listed { let _ = published(s, mut p)? }
+        stage(mut p, "cached")
+        let why = preflight("$dir/t3", s.version, database)?
+        // Written anew, so that nobody cleans it up before something points at it.
+        if why.len == 0 { std.sys.Fs.write_atomic("$dir/.install-complete", "${s.version}\n") catch { std.sys.IoError { .. } => fail Broken { step: "reserving the cached runtime" } } }
+        return why
+    }
+    if std.sys.Fs.exists(dir) ?? false { std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => fail Broken { step: "removing an incomplete pinned runtime" } } }
+    std.sys.Fs.make_dir_all(versions) catch { std.sys.IoError { .. } => fail Broken { step: "preparing the pinned runtime directory" } }
+    received(mut p, 0, 0)
+    let (sum, assets) = published(s, mut p)?
+    let archive = asset(s, archive_name(s.version), "downloading the t3 release archive", true, assets, mut p, true)?
+    stage(mut p, "verify")
+    if std.enc.hex_str(std.crypto.sha256(archive.view_of())) != sum { fail Broken { step: "verifying the t3 release archive checksum" } }
+    let part = "$versions/.staging-${t3.core.uuid()}"
+    std.sys.Fs.make_dir_all(part) catch { std.sys.IoError { .. } => fail Broken { step: "preparing the pinned runtime directory" } }
+    defer { let _ = try std.sys.Fs.remove_tree(part) }
+    let file = "$part/t3-runtime-archive"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, archive.view_of())?
+    } catch { std.sys.IoError { .. } => fail Broken { step: "writing the t3 release archive" } }
+    stage(mut p, "extract")
+    match t3.instances.run(["tar", "-xf", file.clone(), "-C", part.clone(), "--strip-components=1"], part, t3.core.Cfg.get().env, 600) {
+        .Done { code: 0, .. } => {}
+        .Done { code, .. } => fail Broken { step: "extracting the t3 release archive", code: .Some(code) }
+        _ => fail Broken { step: "extracting the t3 release archive" }
+    }
+    let _ = try std.sys.Fs.remove(file)
+    stage(mut p, "validate")
+    let why = preflight("$part/t3", s.version, database)?
+    if why.len > 0 { return why }
+    std.sys.Fs.write_atomic("$part/.install-complete", "${s.version}\n") catch { std.sys.IoError { .. } => fail Broken { step: "recording the completed install" } }
+    // Another process may have put the same release there meanwhile.
+    if (try std.sys.Fs.rename(part, dir)) is .Err(_) {
+        if !whole(dir, s.version) { fail Broken { step: "publishing the pinned runtime" } }
+        return preflight("$dir/t3", s.version, database)?
+    }
+    ""
+}
+
+// ---- Cleaning up
+
+/// Removes the versions nothing uses: not those in `keep`, not the newest one's kin, and nothing from the last hour.
+priv fn prune(p: t3.cli.Place, move keep: Vec<str>, unit: str) needs { t3.cli.Hands } {
+    let versions = t3.launchers.versions(p.base)
+    let there = t3.launchers.real(versions) ?? versions.clone()
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(versions)
+    let old = t3.core.now_ms() - 3_600_000
+    let done: Vec<str> = []
+    for e in listed ?? [] {
+        let at = "$versions/${e.name}"
+        if e.name.starts_with(".pruned-") || (e.name.starts_with(".staging-") && older(at, old)) { let _ = try std.sys.Fs.remove_tree(at); continue }
+        if exact(e.name) && t3.launchers.link(at) is .None && whole(at, e.name) && older("$at/.install-complete", old) { done.push(e.name.clone()) }
+    }
+    if done.len() == 0 { return }
+    let state: Option<str> = try std.sys.Fs.read_text("${p.base}/runtime/service-state.json")
+    if state is .Some(text) {
+        let s = t3.js(text)
+        // A state this version cannot read may name versions in ways it does not know.
+        if !exact(s.str("activeVersion")) { return }
+        keep.push(s.str("activeVersion"))
+        if s.has("update") { keep.push(s.str("update.targetVersion")); if s.str("update.status") != "committed" { keep.push(s.str("update.fromVersion")) } }
+    } else if std.sys.Fs.exists("${p.base}/runtime/service-state.json") ?? true { return }
+    // Without the list of what runs, a version in use would look unused.
+    let used: Vec<str> = [unit.clone()]
+    if t3.instances.run(["lsof", "-nP", "-w", "-d", "txt", "-F", "n"], "/", t3.core.Cfg.get().env, 10) is .Done { code, out, .. } && code == 0 && out.len > 0 { used.push(out) } else { return }
+    let known = t3.launchers.recorded(versions)
+    let maybe = known.clone()
+    maybe.push("${t3.paths.resolve(p.here, t3.launchers.folder(p.home))}/t3")
+    for d in std.text.split(std.sys.Env.var("PATH") ?? "", ":") { if d.starts_with("/") { maybe.push(t3.paths.resolve("/", "$d/t3")) } }
+    for l in maybe {
+        let r = t3.launchers.real(l) ?? continue
+        let script = t3.launchers.target(r)
+        let to = if script is .Some(t) { (t3.launchers.real(t) ?? t).clone() } else { r.clone() }
+        // A version's own program on PATH is no launcher.
+        if script is .None && (l.starts_with("$versions/") || l.starts_with("$there/")) { continue }
+        if !known.contains(l) && t3.launchers.is_version(there, to) { let _ = try t3.launchers.record(p.base, l) }
+        used.push(to)
+    }
+    for v in done {
+        if keep.contains(v) { continue }
+        let busy = false
+        for u in used { if u.contains("$versions/$v/") || u.contains("$there/$v/") { busy = true } }
+        if busy { continue }
+        // Renamed first: a removal cut short never leaves something that looks whole.
+        let gone = "$versions/.pruned-$v"
+        let _ = try std.sys.Fs.remove_tree(gone)
+        if (try std.sys.Fs.rename("$versions/$v", gone)) is .Ok(_) { let _ = try std.sys.Fs.remove_tree(gone) }
+    }
+}
+
+priv fn older(path: str, than: i64) -> bool needs { std.sys.Fs } {
+    let s: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if s is .Some(x) { x.modified.ns / 1_000_000 < than } else { false }
+}
+
+// ---- The service
+
+/// Points the installed service at another version, which it starts the next time.
+priv fn point(base: str, version: str, unit: str, down: bool) needs { t3.World } fails { t3.service.Trouble } {
+    let trouble = "Could not set up the T3 Code background service."
+    let file = "$base/runtime/service-state.json"
+    try {
+        let a = t3.service.hold(file)?
+        defer t3.service.release(a)
+        let b = t3.service.hold(unit)?
+        defer t3.service.release(b)
+        let was: Option<str> = try std.sys.Fs.read_text(file)
+        if was is .Some(text) {
+            let s = t3.js(text)
+            if s.str("update.status") == "pending" { fail t3.service.Trouble { message: "A remote server update is still pending. Wait for it to finish, then retry." } }
+            let v = s.str("activeVersion")
+            if exact(v) && !down && t3.semver.compare(version, v) < 0 { fail t3.service.Trouble { message: "Refusing to replace t3@$v with older t3@$version. Run the command again with --allow-downgrade to continue." } }
+        }
+        t3.settings.replace_file("$base/runtime/.restart-pending", "$version\n", 0o600)?
+        t3.settings.replace_file(file, "{\n  \"protocol\": 4,\n  \"activeVersion\": \"$version\"\n}\n", 0o600)?
+        // macOS ties its permissions to the program's place, so the launcher is replaced where it is.
+        let to = "$base/runtime/launcher"
+        let next = "$to/.staging-${t3.core.uuid()}"
+        std.sys.Fs.make_dir_all(next)?
+        defer t3.service.sweep(next)
+        if !(t3.instances.run(["/bin/cp", if std.os.linux() { "--reflink=auto" } else { "-c" }, "-R", "-p", "${t3.launchers.versions(base)}/$version/t3", "$next/t3"], base, t3.core.Cfg.get().env, 600) is .Done { code: 0, .. }) { fail t3.service.Trouble { message: trouble } }
+        std.sys.Fs.write_atomic("$next/.install-complete", "$version\n")?
+        std.sys.Fs.rename("$next/t3", "$to/t3")?
+        std.sys.Fs.rename("$next/.install-complete", "$to/.install-complete")?
+    } catch { std.sys.IoError { .. } => fail t3.service.Trouble { message: trouble }, t3.service.Trouble { message } => fail t3.service.Trouble { message } }
+}
+
+/// A server someone started by hand, which keeps running the version it has.
+priv fn by_hand(state: str, service: bool) -> Option<t3.cli.Record> needs { t3.cli.Hands } {
+    let r = t3.cli.running_record(state) ?? return .None
+    if r.managed { return .None }
+    if service {
+        if std.os.linux() && t3.here.text("/proc/${r.pid}/cgroup").contains("/t3code.service") { return .None }
+        let up = (t3.cli.output(["ps", "-o", "ppid=", "-p", "${r.pid}"]) ?? "").trim().clone()
+        if digits(up) && (t3.cli.output(["ps", "-o", "command=", "-p", up]) ?? "").contains("__service-launcher") { return .None }
+    }
+    .Some(r)
+}
+
+// ---- The command
+
+/// The same command again, with a token from GitHub's own tool.
+priv fn again(a: t3.cli_parse.Args) -> str {
+    let out = "t3 update"
+    let v = a.arg("version")
+    if v.len > 0 { out = "$out $v" } else if a.get("channel") is .Some(c) { out = "$out --channel $c" }
+    if a.on("allow-downgrade") { out = "$out --allow-downgrade" }
+    if a.on("yes") { out = "$out --yes" }
+    "$out --github-token $$(gh auth token)"
+}
+
+pub fn run(a: t3.cli_parse.Args, p: t3.cli.Place) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    // ponytail: the published releases are the original program and would replace this one; drop this once this build publishes its own.
+    if (std.sys.Env.var("T3CODE_RELEASE_BASE_URL") ?? "").trim().len == 0 { fail no("This build of T3 Code is not updated with `t3 update`: the published releases are a different program and would replace it. To update, build the newer version and put it in place of ${t3.launchers.program()}. Nothing was changed.") }
+    let now = t3.core.VERSION.clone()
+    let mine = channel_of(now)
+    let asked = a.get("<version>")
+    let token = ""
+    for t in [a.get("github-token") ?? "", std.sys.Env.var("GH_TOKEN") ?? "", std.sys.Env.var("GITHUB_TOKEN") ?? ""] { if token.len == 0 { token = t.trim().clone() } }
+    let loaded = t3.policy.read(std.sys.Env.var("T3CODE_DEV_MANAGED_POLICY_PATH")) catch { t3.policy.Broken { path, reason } => fail t3.cli.no("ManagedPolicyError", "The managed policy at $path cannot be enforced: $reason.") }
+    let policy = t3.V { raw: loaded.doc }
+    let limits = policy.get("limits.updates")
+    let who = policy.str("organization")
+    let channel = a.get("channel") ?? mine
+    if limits.str("mode") == "off" { fail no("$who manages T3 Code updates.") }
+    if limits.get("allowNightly").raw.as_bool() is .Some(false) && (if asked is .Some(v) { channel_of(v) } else { channel }) != "stable" { fail no("$who manages T3 Code updates. Only stable releases can be installed.") }
+    if asked is .Some(v) { if !exact(v) { fail no("'$v' is not an exact t3 version.") } }
+    let feed = limits.str("feedUrl")
+    let w = watch()
+    status(mut w, "Checking for updates...")
+    let found = try { if asked is .Some(v) { v } else if feed.len > 0 { mirrored(who, feed, channel, mut w)? } else { listed(channel, token, again(a), mut w)? } }
+    finish(mut w)
+    let target = found?
+    let kind = channel_of(target)
+    if kind == "preview" && mine != "preview" {
+        t3.cli.say("t3@$target is a preview build.\n  Preview builds are cut by maintainers from unreleased branches to exercise the release\n  pipeline. They can be broken, receive no fixes, and are never offered as updates; you\n  will have to switch back to $mine yourself with `t3 update --channel $mine --allow-downgrade`.")
+        if !t3.cli_prompt.possible() { fail no("Refusing to install a preview build without confirmation. Run this from a terminal to confirm, or pass --channel preview from an interactive shell.") }
+        if !(t3.cli_prompt.sure("Install the preview build anyway?", false) ?? false) { return t3.cli.say("Left as is.") }
+    }
+    let s = t3.service.status()
+    let serves = s.base is .Some(_) && s.other is .None
+    let service = s.supported && s.installed && serves
+    let server = by_hand(p.state, service)
+    let has: Option<str> = if service { s.version.clone() } else { .None }
+    let same = target == now
+    let waiting = s.problems.contains("restart-pending")
+    let current = !service || ((has ?? "") == target && (if same { s.current } else { s.problems.len() == 0 }))
+    let top = if has is .Some(v) && t3.semver.compare(v, now) > 0 { v } else { now.clone() }
+    if same && current { return t3.cli.say("t3 ${if has is .Some(_) { "and its background service are" } else { "is" }} already on $target ($kind).") }
+    if !a.on("allow-downgrade") && t3.semver.compare(target, top) < 0 { fail no("t3@$target is older than the installed $top. Pass --allow-downgrade to install it anyway.") }
+
+    let mark: Option<str> = try std.sys.Fs.read_text("${t3.launchers.versions(p.base)}/$target/.install-complete")
+    let head = if same && waiting { "The background service is still running the version before $target ($kind)." }
+        else if same { "Updating the background service ${has ?? "(unknown version)"} -> $target ($kind)." }
+        else if (mark ?? "").trim() == target { "Switching T3 Code" } else { "Updating T3 Code" }
+    let detail = if same { "" } else { " ${tint(w, "1", "$now → $target${if kind == "stable" { "" } else { " ($kind)" }}")}" }
+    put("  ${tint(w, "2", head)}$detail\n\n")
+    let restart = false
+    if service && !current {
+        t3.cli.say("  A background service is installed for this T3 home. Restarting it interrupts anything running in it: agent turns, terminals, remote clients.")
+        if a.on("yes") { restart = true } else if t3.cli_prompt.possible() { restart = t3.cli_prompt.sure("Restart the background service once the download is verified?", true) ?? false }
+        else { t3.cli.say("  Not a terminal, so the service keeps running its current version. Rerun with --yes to restart it now, or run `t3 service restart` later.") }
+    }
+
+    let base = if feed.len > 0 { feed.clone() } else { (std.sys.Env.var("T3CODE_RELEASE_BASE_URL") ?? "").trim().clone() }
+    let from = Source { version: target.clone(), base: base.clone(), token: if base.len == 0 { token.clone() } else { "" }, listed: feed.len > 0 }
+    let put_there = try place(from, p.base, "${p.state}/statev2.sqlite", mut w)
+    finish(mut w)
+    match put_there {
+        .Ok(why) => if why.len > 0 { fail no(why) }
+        .Err(b) => {
+            if base.len == 0 && token.len > 0 && b.host == "api.github.com" && (b.status == 401 || b.status == 403) { fail no("GitHub rejected the provided token while downloading t3. Check `--github-token` (or GH_TOKEN / GITHUB_TOKEN).") }
+            if unpublished(b) {
+                if feed.len > 0 { fail no("$who's update mirror has no t3@$target for this machine.") }
+                fail no("No release archive was found for t3@$target. ${if token.len == 0 { "If it's behind auth, run `${again(a)}`." } else { "Make sure the release exists and your GitHub token has access to $REPOSITORY." }}")
+            }
+            if b.code is .Some(c) {
+                if b.step == "running the staged service preflight" { fail no("t3@$target could not confirm it supports this database (its check exited with code $c), so t3 did not switch to it.") }
+                fail t3.cli.no("PinnedRuntimeInstallError", "Pinned runtime install failed while ${b.step} (exit code $c).")
+            }
+            fail t3.cli.no("PinnedRuntimeInstallError", "Pinned runtime install failed while ${b.step}.")
+        }
+    }
+
+    let program = "${t3.launchers.versions(p.base)}/$target/t3"
+    let moved = false
+    if t3.launchers.started_as(p.here) is .Some(me) {
+        for l in t3.launchers.starting(me, t3.launchers.versions(p.base), p) {
+            // Written down first, so cleaning up never meets one it does not know.
+            if (try t3.launchers.record(p.base, l)) is .Err(_) { fail no("Could not record the t3 launcher at $l.") }
+            if (try t3.launchers.write(l, program, false)) is .Err(_) { fail no("Could not repoint the t3 launcher at $l.") }
+            moved = true
+        }
+    }
+    if service && !current {
+        t3.cli.say(if restart { "Restarting the background service..." } else { "Updating the background service..." })
+        let done = try { point(p.base, target, s.unit, a.on("allow-downgrade"))?; if restart { let _ = t3.service.restart()? } }
+        if done is .Err(e) { fail no("t3@$target is installed but the background service could not be ${if restart { "updated" } else { "pointed at it" }}: ${e.message}") }
+    }
+    let unit: Option<str> = try std.sys.Fs.read_text(s.unit)
+    prune(p, [now, target.clone()], unit ?? "")
+
+    put("  ${tint(w, "32", "Installed T3 Code $target")}\n\n")
+    t3.cli.say("  Run ${if moved { "t3 to get started." } else { t3.cli.word(program) }}\n")
+    if service && !current && restart { t3.cli.say("  Background service restarted on $target") }
+    else if service && current { t3.cli.say("  Background service already on $target") }
+    else if service {
+        let runs = if has is .Some(v) { if waiting { "the version before $v" } else { v } } else { "an unknown version" }
+        t3.cli.say("  Background service still running $runs. Run `t3 service restart` when you are ready to switch it to $target.")
+    }
+    else if s.installed && s.base is .None { t3.cli.say("  A background service definition was found, but its T3 home could not be determined, so it was left unchanged. Check ${s.unit}.") }
+    else if s.installed { t3.cli.say("  The background service serves ${s.base ?? ""} and was left unchanged.") }
+    if server is .Some(r) { t3.cli.say("  A server started by hand is still running at ${r.origin} (pid ${r.pid}). Stop it and start it again to pick up $target.") }
+}
+
+test "release versions, channels and files" {
+    assert exact("1.2.3-nightly.20260101.5") && exact("0.0.1+a.b") && !exact("v1.2.3") && !exact("1.2") && !exact("01.2.3") && !exact("1.2.3-") && !exact("../../x")
+    assert channel_of("1.2.3-nightly.20260101.5") == "nightly" && channel_of("1.2.3-preview.20260101.5") == "preview" && channel_of("1.2.3-nightly.1") == "stable"
+    let all = t3.shape.parse("[{\"tag_name\":\"v2.0.0-preview.20260101.1\",\"draft\":true},{\"tag_name\":\"v2.0.0-nightly.20260101.1\"},{\"tag_name\":\"v1.0.0\"}]")
+    assert (newest(all, "stable", false) ?? "") == "1.0.0" && newest(all, "preview", false) is .None && newest(all, "preview", true) is .Some(_)
+    assert below("https://m.invalid/t3/?sig=a", ["v1", "a b"]) == "https://m.invalid/t3/v1/a%20b?sig=a"
+    let sum = std.text.repeat("aB", 32)
+    assert (sum_of("x\n$sum *t3.tar.gz\r\n", "t3.tar.gz") ?? "") == std.text.ascii_lower_str(sum) && sum_of("$sum  other", "t3.tar.gz") is .None
+}

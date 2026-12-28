@@ -1,0 +1,268 @@
+/// `t3_thread_launch` (`toolkits/project`): a new top-level thread, its workspace, model and modes checked before anything is stored.
+namespace t3.tool_launch
+
+priv fn no(code: str, message: str) -> t3.tools.Answer { t3.tools.failed(code, message) }
+priv fn bad(message: str) -> t3.tools.Answer { no("invalid_request", message) }
+
+pub fn launch(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let g = match t3.mcp_access.ground(who)? { .Ok(g) => g, .Err(a) => return a }
+    let (runtime, interaction) = match t3.mcp_access.modes(g, i.str("runtimeMode"), i.str("interactionMode")) { .Ok(m) => m, .Err(a) => return a }
+    let pull = t3.js_null()
+    if i.defined("reviewPullRequest") {
+        if !t3.tools.has(who.capabilities, "pull-requests") { return no("capability_denied", "A review thread requires pull request access.") }
+        pull = t3.forge.target(i.str("reviewPullRequest"))
+        if pull.is_null() { return bad("Pass a recognized pull request URL in reviewPullRequest.") }
+    }
+    let keyed = i.has("clientRequestId")
+    let id = if keyed { t3.tool_shared.launch_id(who, i.str("clientRequestId")) } else { "mcp:${t3.core.uuid()}" }
+    let text = i.str("message")
+    let blank = t3.shape.trim(text).len == 0
+    let files = i.get("attachments")
+    let naming = i.bool("generateTitle")
+    if naming && blank && files.len() == 0 { return bad("Title generation requires a message or attachments. No thread was created.") }
+    if i.has("outputSchema") {
+        let why = t3.tool_talk.asks_badly(text, files, i.get("outputSchema"))
+        if why.len > 0 || blank { return bad(if why.len > 0 { why } else { "outputSchema needs a message that asks for the result." }) }
+    }
+    for n in 0..files.len() { if !t3.tool_files.pending(files.item(n).str("id")) { return bad("A new thread accepts only pending attachment uploads.") } }
+    let s = i.get("workspaceStrategy")
+    let project = i.str("projectId")
+    if i.bool("scratch") {
+        if project.len > 0 || !s.is_null() { return bad("scratch:true picks its own project and folder; omit projectId and workspaceStrategy.") }
+        project = try { t3.projects.scratch()? } catch { t3.projects.Refused { message, .. } => return no("orchestration_error", message), t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message } }
+    } else if project.len == 0 {
+        if g.thread.is_null() { return no("target_required", "Pass projectId: this MCP client is not running inside a T3 thread.") }
+        project = g.thread.str("projectId")
+    }
+    // A retry of an accepted launch replays it, whatever the project has become since.
+    let old = if keyed { t3.orch.thread(id)? } else { t3.js_null() }
+    let again = !old.is_null() && !old.has("deletedAt")
+    if again && old.str("projectId") != project { return bad("A launch retry must use the original project.") }
+    let root = t3.projects.root(project)?
+    if root.len == 0 && (!again || s.str("type") == "existing_worktree") { return bad("The project was not found.") }
+    if s.str("type") == "existing_worktree" {
+        let path = registered(root, s.str("worktreePath"))
+        if path.len == 0 { return bad("worktreePath must be one of the project's git worktrees. t3_worktree_list shows them.") }
+        s.sets("worktreePath", path)
+    } else if s.str("type") == "worktree" && !s.has("baseRef") {
+        let base = "HEAD"
+        if !again {
+            let remote = t3.refs.primary(t3.refs.remotes(root))
+            let main = if remote.len > 0 { t3.refs.default_branch(root, remote) } else { "" }
+            if main.len > 0 { base = "$remote/$main" } else { let b = match checked_out(root) { .Ok(b) => b, .Err(a) => return a }; if b.len > 0 { base = b } }
+        }
+        s.sets("baseRef", base)
+    }
+    let want = i.get("modelSelection")
+    if !want.is_null() && !again {
+        want = match model(g, want, if s.str("type") == "existing_worktree" { s.str("worktreePath") } else { root }) { .Ok(m) => m, .Err(a) => return a }
+    }
+    // An outside caller that names no workspace follows the new-threads-in-a-worktree default, as the composer does.
+    if !again && s.is_null() && g.thread.is_null() && thread_mode(setting(project, "defaultThreadEnvMode").text(), root) == "worktree" {
+        let b = match checked_out(root) { .Ok(b) => b, .Err(a) => return a }
+        if b.len > 0 { s = t3.js(r#"{"type":"worktree"}"#); s.sets("baseRef", b) }
+    }
+    if !again && s.str("type") == "worktree" {
+        if !s.has("startFromOrigin") { s.setb("startFromOrigin", setting(project, "newWorktreesStartFromOrigin").raw.as_bool() ?? false) }
+        if !t3.projects.is_scratch(project)? { if unfit(t3.projects.row(project)?, s) is .Some((why, hint)) { return bad("$why No thread was created. $hint") } }
+    }
+    let outside = g.thread.is_null() && !again
+    let sel = if again { old.get("modelSelection") } else if !want.is_null() { want } else if !g.thread.is_null() { g.thread.get("modelSelection") } else { preferred(project) }
+    if sel.is_null() { return bad("Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.") }
+    let to = t3.tool_models.Target { selection: sel.clone(), modes: t3.js_null() }
+    if outside && !i.has("runtimeMode") { if t3.tool_models.runtime(runtime, setting(project, "defaultRuntimeMode").text(), to) is .Ok(m) { runtime = m } }
+    if !again {
+        to.modes = t3.tool_models.provider_of(t3.tool_models.providers(""), sel.str("instanceId")).get("supportedRuntimeModes")
+        runtime = match t3.tool_models.runtime(runtime, i.str("runtimeMode"), to) { .Ok(m) => m, .Err(a) => return a }
+    }
+    let c = t3.js(r#"{"createdBy":"agent","creationSource":"mcp"}"#)
+    c.sets("commandId", id)
+    c.sets("threadId", id)
+    c.sets("projectId", project)
+    if !pull.is_null() { c.set("reviewPullRequest", pull) }
+    let title = t3.tool_shared.one_line(i.str("title"))
+    c.sets("title", title)
+    if i.defined("generateTitle") { c.setb("generateTitle", naming) }
+    if !naming { c.setb("titleRenamed", true) }
+    c.set("modelSelection", sel)
+    c.sets("runtimeMode", runtime)
+    c.sets("interactionMode", interaction)
+    if g.thread.has("toolOverrides") { c.set("toolOverrides", g.thread.get("toolOverrides")) }
+    c.set("workspaceStrategy", if s.is_null() { t3.js(r#"{"type":"root"}"#) } else { s })
+    if t3.tool_shared.off(project, id, c.str("modelSelection.instanceId"))? is .Some(a) { return a }
+    let claims: Vec<str> = []
+    if !blank || files.len() > 0 {
+        let m = t3.js("{}")
+        m.sets("messageId", id)
+        if who.thread.len > 0 { m.sets("senderThreadId", who.thread) } else if who.sender.len > 0 { m.set("linkedSender", t3.tool_talk.sender(who)) }
+        m.sets("text", text)
+        // A retry sends what the first launch stored; its uploads may be gone by now.
+        if again { files = t3.js("[]") }
+        match t3.tool_files.claim(id, files) { .Ok(x) => { m.set("attachments", x.files); claims = x.paths.clone() }, .Err(why) => return no("orchestration_error", why) }
+        if i.has("outputSchema") { m.set("outputSchema", i.get("outputSchema")) }
+        c.set("initialMessage", m)
+    }
+    let link = t3.mcp_access.link_of(who, g)
+    if !link.is_null() { c.set("linkOrigin", link); if i.has("workflowRun") { c.set("workflowRun", i.get("workflowRun")) } }
+    if i.has("delegatedFrom") { c.set("delegatedFrom", i.get("delegatedFrom")) }
+    let made: Result<t3.V, t3.launch.Failed> = try { .Ok(t3.launch.launch(c)?) } catch { t3.launch.Failed { name, message, cause, taken } => .Err(t3.launch.Failed { name, message, cause, taken }), t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message } }
+    let resumed = match made {
+        .Ok(v) => v.bool("resumed")
+        .Err(e) => {
+            if !t3.tool_shared.known(id)? { t3.tool_files.release(claims) }
+            return if e.name == "OrchestratorDispatchError" { bad(e.message) } else if e.cause.contains("above the administrator's") { bad(e.cause) } else { t3.tool_shared.unavailable() }
+        }
+    }
+    let t = t3.orch.thread(id)?
+    let r = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? and json_extract(payload_json,'$.userMessageId') = ?", [.Text(id.clone()), .Text(id.clone())])?
+    if who.thread.len > 0 && !again && !resumed { t3.tool_shared.join_group(who, who.thread, id)? }
+    let href = t3.tool_shared.link_for(who, id, t.str("title"))
+    if i.bool("notifyOnCompletion") && who.thread.len > 0 && !r.is_null() {
+        let n = t3.js("{}")
+        n.sets("caller", who.thread)
+        n.sets("thread", id)
+        n.set("run", r.get("id"))
+        n.sets("link", href)
+        n.seti("until", t3.core.now_ms() + 86_400_000)
+        t3.memory.Memory.put("mcp-launched:$id", n.bytes().view_of())
+    }
+    let o = t3.js("{}")
+    o.sets("threadId", id)
+    o.sets("link", href)
+    o.set("projectId", t.get("projectId"))
+    o.set("modelSelection", t.get("modelSelection"))
+    o.set("runId", r.get("id"))
+    o.set("status", r.get("status"))
+    .Ok(o.bytes())
+}
+
+priv fn setting(project: str, key: str) -> t3.V needs { t3.World } { t3.V { raw: t3.settings.project_value(project, key) } }
+
+/// The path Git registered for a worktree of the project; "" when it is none of them.
+priv fn registered(root: str, path: str) -> str needs { t3.World } {
+    let want = (try std.path.resolve(path)).ok() ?? return ""
+    for l in std.text.split(t3.git.ask(root, ["worktree", "list", "--porcelain"]), "\n") { if l.starts_with("worktree ") { let p = l[t3.cut.at(l, 9)..l.len].clone(); if t3.projects.real(p) == want { return p } } }
+    ""
+}
+
+/// The branch a new worktree starts from; "" when the checkout has no commit, no branch, or is no repository, which keeps the launch shared.
+priv fn checked_out(root: str) -> Result<str, t3.tools.Answer> needs { t3.World } {
+    let unread: t3.tools.Answer = no("orchestration_error", "Could not read the project's current branch for the new worktree. No thread was created. Retry, or pass workspaceStrategy.")
+    let c = head(root, ["rev-parse", "--verify", "--quiet", "HEAD"]) ?? return .Err(unread)
+    let none = std.text.ascii_lower_str(std.text.from_utf8_lossy(c.err.view_of()))
+    if c.code == 1 || none.contains("fatal: not a git repository") || none.contains("fatal: gitfile does not point to a valid repository") { return .Ok("") }
+    if c.code != 0 { return .Err(unread) }
+    let h = head(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? return .Err(unread)
+    if h.code == 1 { return .Ok("") }
+    let b = std.text.from_utf8_lossy(h.out.view_of()).trim().clone()
+    if h.code != 0 || b.len == 0 { .Err(unread) } else { .Ok(b) }
+}
+
+priv fn head(root: str, args: Vec<str>) -> Option<t3.git.Out> needs { t3.World } { (try t3.git.run("mcp.defaultWorktreeStrategy", root, args, t3.git.Options { any_exit: true, timeout_ms: 5000 })).ok() }
+
+/// Where new threads of a project start: the setting, else the project's `t3.json`, else its own folder.
+priv fn thread_mode(set: str, root: str) -> str needs { t3.World } {
+    if set.len > 0 { return set.clone() }
+    let own = t3.js((try std.sys.Fs.read_text("$root/t3.json")).ok() ?? "").str("defaultThreadEnvMode")
+    if own == "worktree" { own } else { "local" }
+}
+
+/// Why a new worktree cannot start as asked, and what to do instead (`checkWorktreeBase`).
+priv fn unfit(p: t3.V, s: t3.V) -> Option<(str, str)> needs { t3.World } {
+    let root = p.str("workspaceRoot")
+    let title = p.str("title")
+    let base = s.str("baseRef")
+    let branch = s.str("branch")
+    let found: Result<bool, t3.git.Failed> = try t3.checkpoints.is_repository(root)
+    if found is .Err(_) { return .Some((t3.launch.unusable(p), "Fix the repository's Git configuration, or use workspaceStrategy: {type: \"root\"}.")) }
+    if !(found.ok() ?? false) { return .Some(("Project \"$title\" ($root) is not a Git repository.", "Use workspaceStrategy: {type: \"root\"}, or pass the projectId of a Git repository.")) }
+    if !commit(root, base) {
+        let (remote, theirs) = if s.bool("startFromOrigin") { t3.worktree_setup.base_remote(root, base) } else { ("", "") }
+        let fetched: Option<str> = if remote.len > 0 { (try t3.worktree_setup.fetch(t3.worktree_setup.Want { thread: "launch-check", cwd: root.clone(), base: base.clone() }, remote, theirs)).ok() } else { .None }
+        let named = t3.git.ask(root, ["for-each-ref", "--format=%(refname)", "--count=1", "refs/heads/$base", "refs/tags/$base", "refs/remotes/$base", "refs/remotes/*/$base"])
+        if (fetched ?? "").len == 0 && named.len == 0 && commit(root, "HEAD") {
+            return .Some(("Base ref \"$base\" does not resolve to a commit in project \"$title\" ($root).", "Pass a branch, tag, or commit that exists there${if s.bool("startFromOrigin") { "; no remote of the project has it either." } else { ", or set startFromOrigin:true if it exists only on a remote." }}"))
+        }
+    }
+    if branch.len == 0 { return .None }
+    let names = std.text.split(t3.git.ask(root, ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"]), "\n")
+    for n in names { if n == branch { return .Some(("Branch \"$branch\" already exists in project \"$title\".", "Pass a branch name that does not exist yet, or omit branch to get a generated name.")) } }
+    if t3.launch.temporary(branch) { return .None }
+    let flat = branch.replace("/", "-")
+    for n in names { if n.starts_with("$branch/") || branch.starts_with("$n/") { return .Some(("Branch \"$branch\" cannot be created in project \"$title\": branch \"$n\" exists.", "Use a name that does not nest under or contain an existing branch${if flat == branch { "" } else { ", such as \"$flat\"" }}.")) } }
+    .None
+}
+
+priv fn commit(cwd: str, r: str) -> bool needs { t3.World } { r.starts_with(":") || t3.git.holds(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", "${if r == "-" { "@{-1}" } else { r }}^{commit}"]) }
+
+/// The model asked for, checked against what its agent offers in the folder the thread will run in.
+priv fn model(g: t3.mcp_access.Ground, want: t3.V, cwd: str) -> Result<t3.V, t3.tools.Answer> needs { t3.World } {
+    let id = want.str("instanceId")
+    let r = fitting(g, want, t3.tool_models.provider_of(t3.tool_models.providers(cwd), id))
+    if r is .Err(.Fail(b)) { if t3.js_bytes(b.view_of()).str("code") == "model_unavailable" { t3.provider_store.refresh_directory(id, cwd, false); return fitting(g, want, t3.tool_models.provider_of(t3.tool_models.providers(cwd), id)) } }
+    r
+}
+priv fn fitting(g: t3.mcp_access.Ground, want: t3.V, p: t3.V) -> Result<t3.V, t3.tools.Answer> {
+    let name = want.str("model")
+    let options = want.get("options")
+    let all = t3.js("[]")
+    let list = p.get("models")
+    for i in 0..list.len() { let d = t3.tool_models.descriptors(list.item(i)); for k in 0..d.len() { all.push(d.item(k)) } }
+    if t3.tool_models.own_mode(g.runtime, options, all, if g.thread.str("modelSelection.instanceId") == want.str("instanceId") { g.thread.get("modelSelection.options") } else { t3.js_null() }) is .Some(a) { return .Err(a) }
+    if p.is_null() { return .Ok(want.clone()) }
+    let other = t3.tool_models.switched(p, name, options)
+    if other.is_null() { if t3.tool_models.listed(p, name) is .Some(a) { return .Err(a) } }
+    let out = want.clone()
+    if !options.is_null() { match t3.tool_models.checked(p, name, options, t3.tool_models.descriptors(if other.is_null() { t3.tool_models.advertised(p, name) } else { other })) { .Ok(o) => out.set("options", o), .Err(a) => return .Err(a) } }
+    .Ok(out)
+}
+
+/// The project's default model, or its fallback while the default's plan is used up (`resolveNewThreadModelSelection`).
+pub fn preferred(project: str) -> t3.V needs { t3.World } {
+    let own = setting(project, "defaultModelSelection")
+    let next = setting(project, "fallbackModelSelection")
+    if own.is_null() || next.is_null() { return own }
+    let all = t3.tool_models.providers("")
+    let p = t3.tool_models.provider_of(all, own.str("instanceId"))
+    let f = t3.tool_models.provider_of(all, next.str("instanceId"))
+    let now = t3.core.now_ms()
+    if p.is_null() || t3.usage_limits.exhausted(p.raw, now, own.str("model")) is .None || !f.bool("enabled") || !f.bool("installed") || f.str("auth.status") == "unauthenticated" || f.str("availability") == "unavailable" || t3.usage_limits.exhausted(f.raw, now, next.str("model")) is .Some(_) || !t3.tool_models.enabled(project, next.str("instanceId")) { own } else { next }
+}
+
+/// Starts looking at the launches somebody waits for; once a second.
+pub fn tick() needs { t3.World } { if t3.memory.Memory.keys("mcp-launched:").len() > 0 && t3.memory.Memory.claim("mcp-launches", []) { t3.jobs.Jobs.start("mcp.launched", "") } }
+
+/// Tells callers which of the threads they launched are done (`notifyWhenLaunchEnds`). Best effort: a restart forgets them.
+pub fn told() needs { t3.World } {
+    defer { let _ = t3.memory.Memory.remove("mcp-launches") }
+    for key in t3.memory.Memory.keys("mcp-launched:") {
+        let n = t3.js_bytes((t3.memory.Memory.get(key) ?? continue).view_of())
+        let done = notice(n) catch { t3.sqlite.SqlError { .. } => true }
+        if done || t3.core.now_ms() > n.int("until") { let _ = t3.memory.Memory.remove(key) }
+    }
+}
+priv fn notice(n: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = n.str("thread")
+    if t3.orch.thread(id)?.has("deletedAt") { return true }
+    let ask = t3.js(r#"{"untilDelegatedWorkSettled":true}"#)
+    ask.set("runId", n.get("run"))
+    let run = n.str("run")
+    let l = t3.tool_talk.look(id, ask, mut run, "")?
+    if !l.settled { return false }
+    let caller = t3.orch.thread(n.str("caller"))?
+    if caller.is_null() || caller.has("deletedAt") || caller.has("archivedAt") { return true }
+    let status = t3.delegate.outcome(if l.result.is_null() { l.run } else { l.result })
+    let key = "here:$id:${n.str("run")}"
+    let c = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"queue_after_active"},"createdBy":"agent","creationSource":"server"}"#)
+    c.sets("commandId", "server:launch-notice:$key")
+    c.sets("messageId", "message:launch-notice:$key")
+    c.set("threadId", n.get("caller"))
+    c.sets("text", "The thread you launched, ${n.str("link")}, ended: $status. Read it with t3_thread_read threadId $id.")
+    let o = t3.js("{}")
+    o.set("source", t3.js("{\"kind\":\"system\",\"launchedThreadId\":${t3.q(id)}}"))
+    o.sets("outcome", match status { "completed" | "failed" => status, "cancelled" | "interrupted" => "cancelled", _ => "unknown" })
+    o.sets("summary", "Launched thread $status")
+    c.set("notification", o)
+    let _ = t3.commands.dispatch(c)?
+    true
+}

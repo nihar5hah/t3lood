@@ -1,0 +1,621 @@
+/// What the runs ask of a Codex session: threads, turns, goals and steers.
+namespace t3.codex
+
+const IN_USE: str = "This conversation is open in another Codex client, such as the Codex app, the Codex CLI, or an IDE extension. Codex lets one client write to a conversation at a time. Quit that client, then send your message again."
+const SLOW: i64 = 120_000
+
+priv fn native_or_fail(provider_thread: str) -> str fails { Refused } {
+    let native = native_of(provider_thread)
+    if native.len == 0 { fail Refused { cause: protocol("Provider thread ${peek(provider_thread, "id")} is missing a native Codex thread id.") } }
+    native
+}
+
+/// Takes the settings that may change while a session lives. The open input wins when it holds plain values.
+priv fn refresh(mut s: Session) needs { t3.World } {
+    let b = t3.memory.Memory.get("settings:now")
+    let c: Option<str> = if b is .Some(v) { .Some(std.text.from_utf8_lossy(v.view_of())) } else { .None }
+    let now = c ?? "{}"
+    let own = peek_raw(s.opened, "backgroundCompaction")
+    s.background = (if own == "true" || own == "false" { own } else { peek_raw(now, "backgroundCompactionEnabled") }) == "true"
+    let hints = peek_raw(s.opened, "promptSuggestions")
+    s.suggest = (if hints == "true" || hints == "false" { hints } else { peek_raw(now, "promptSuggestionsEnabled") }) != "false"
+}
+
+priv fn record_load(mut s: Session, thread: str, servers: Servers, app: str) needs { t3.World } {
+    s.loads.retain(|e| e.0 != thread)
+    s.loads.push((thread.clone(), Load { servers: servers.all.clone(), background: s.background, own: tools_of(app).len > 0 }))
+}
+
+priv fn know(mut s: Session, native: str, app: str) {
+    if app.len == 0 { return }
+    let threads = s.threads.clone()
+    put(mut threads, native, app)
+    s.threads = threads
+}
+
+priv fn unarchived(mut s: Session, native: str) {
+    let all = s.archived.clone()
+    let _ = drop(mut all, native)
+    s.archived = all
+}
+
+/// Asks for a thread again once whatever kept it away is out of the way. Answers Codex's response.
+priv fn load_thread(mut s: Session, native: str, params: Vec<(str, str)>, servers: Servers, app: str) -> str needs { t3.World } fails { Refused } {
+    let fields: Vec<(str, str)> = [("threadId", t3.wire.q(native)), ("excludeTurns", "true")]
+    for (k, v) in params { fields.push((k.clone(), v.clone())) }
+    let request = t3.wire.ob(fields.view_of())
+    let r: Result<str, Refused> = try call(mut s, "thread/resume", request, 0)
+    if r is .Err(e) {
+        if is_archived(e.cause) {
+            let _ = call(mut s, "thread/unarchive", t3.wire.ob([("threadId", t3.wire.q(native))]), 0)?
+            unarchived(mut s, native)
+        } else if is_closing(e.cause) {
+            let until = t3.core.now_ms() + 10_000
+            while has(s.closings, native) && t3.core.now_ms() < until { if !pump(mut s, until) { break } }
+        } else { fail Refused { cause: e.cause.clone() } }
+        r = .Ok(call(mut s, "thread/resume", request, 0)?)
+    }
+    let body = if r is .Ok(v) { v.clone() } else { "{}" }
+    unarchived(mut s, native)
+    record_load(mut s, native, servers, app)
+    if peek(peek_raw(body, "thread"), "id") == native && peek(body, "model").len > 0 {
+        let rerouted = s.rerouted.clone()
+        let _ = drop(mut rerouted, native)
+        s.rerouted = rerouted
+        select(mut s, native, .Some(peek(body, "model")), t3.wire.or_null(peek_raw(body, "reasoningEffort")), t3.wire.or_null(peek_raw(body, "serviceTier")))
+    }
+    body
+}
+
+/// Loads a thread the way its last request left it, for work that starts no turn.
+priv fn reload(mut s: Session, native: str, app: str) needs { t3.World } fails { Refused } {
+    refresh(mut s)
+    let meta: Option<str> = try call(mut s, "thread/read", t3.wire.ob([("threadId", t3.wire.q(native)), ("includeTurns", "false")]), 0)
+    let config = config_read(mut s, peek(peek_raw(meta ?? "{}", "thread"), "cwd"))
+    let servers = servers_of(config)
+    let params = thread_params(s, app, servers, "", "{}", "")
+    let _ = load_thread(mut s, native, params, servers, app)?
+}
+
+/// Takes a thread off Codex. It is gone at once, or when `thread/closed` says so.
+priv fn unsubscribe(mut s: Session, native: str) needs { t3.World } fails { Refused } {
+    let pending = has(s.closings, native)
+    let all = s.closings.clone()
+    add(mut all, native)
+    s.closings = all
+    let status = peek(call(mut s, "thread/unsubscribe", t3.wire.ob([("threadId", t3.wire.q(native))]), SLOW)?, "status")
+    if status != "notLoaded" && (status != "notSubscribed" || pending) { return }
+    let left = s.closings.clone()
+    let _ = drop(mut left, native)
+    s.closings = left
+    s.loads.retain(|e| e.0 != native)
+}
+
+priv fn provider_thread(s: Session, thread: str, app: str, owner: str, from: str) -> str needs { std.sys.Clock } {
+    let native = peek(thread, "id")
+    let now = t3.core.now_iso()
+    t3.wire.ob([
+        ("id", t3.wire.q(t3.wire.thread_id(DRIVER, native))), ("driver", "\"codex\""), ("providerInstanceId", t3.wire.q(s.instance)), ("providerSessionId", t3.wire.q(s.id)),
+        ("appThreadId", if app.len > 0 { t3.wire.q(app) } else { "null" }), ("ownerNodeId", if owner.len > 0 { t3.wire.q(owner) } else { "null" }), ("nativeThreadRef", strong(native)), ("nativeConversationHeadRef", "null"),
+        ("status", "\"idle\""), ("firstRunOrdinal", "null"), ("lastRunOrdinal", "null"), ("handoffIds", "[]"), ("forkedFrom", t3.wire.or_null(from)),
+        ("createdAt", t3.wire.q(when(int_of(thread, "createdAt"), now))), ("updatedAt", t3.wire.q(when(int_of(thread, "updatedAt"), now))),
+    ])
+}
+
+priv fn ensure(mut s: Session, input: str) -> str needs { t3.World } fails { Refused } {
+    refresh(mut s)
+    let app = peek(input, "threadId")
+    let policy = peek_raw(input, "runtimePolicy")
+    let selection = peek_raw(input, "modelSelection")
+    let servers = servers_of(config_read(mut s, peek(policy, "cwd")))
+    let fields = thread_params(s, app, servers, peek(selection, "model"), policy, effort_of(s, selection))
+    fields.push(("threadSource", if app.starts_with("thread:delegated-task:") { "\"subagent\"" } else { "\"user\"" }))
+    let r = call(mut s, "thread/start", t3.wire.ob(fields.view_of()), 0)?
+    let thread = peek_raw(r, "thread")
+    let native = peek(thread, "id")
+    record_load(mut s, native, servers, app)
+    know(mut s, native, app)
+    report_phase(mut s)
+    report_startups(mut s, native)
+    provider_thread(s, thread, app, "", "")
+}
+
+priv fn resume(mut s: Session, input: str) -> str needs { t3.World } fails { Refused } {
+    refresh(mut s)
+    let given = peek_raw(input, "providerThread")
+    let native = native_or_fail(given)?
+    let app = peek(input, "threadId")
+    if app.len == 0 { app = peek(given, "appThreadId") }
+    know(mut s, native, app)
+    let policy = peek_raw(input, "runtimePolicy")
+    let selection = peek_raw(input, "modelSelection")
+    let run = peek(input, "restartContinuationRunId")
+    let servers = servers_of(config_read(mut s, peek(policy, "cwd")))
+    let params = thread_params(s, app, servers, peek(selection, "model"), policy, if selection.len > 0 { effort_of(s, selection) } else { "" })
+    if run.len > 0 && policy.len > 0 { for p in load_permissions(policy) { params.push(p.clone()) } }
+    let before = get(s.roots, native)
+    let roots = s.roots.clone()
+    put(mut roots, native, given)
+    s.roots = roots
+    let ended = false
+    if restart_of(s, native) is .Some(k) && s.restarts[k].ended { ended = true; s.restarts[k].loaded = false }
+    if !ended {
+        s.restarts.retain(|r| r.thread != native)
+        if run.len > 0 { s.restarts.push(Restart { thread: native.clone(), run: run.clone(), loaded: false }) }
+    }
+    let quiet = s.goal_quiet.clone()
+    add(mut quiet, native)
+    s.goal_quiet = quiet
+    if app.len > 0 { s.resuming = app.clone(); report_phase(mut s) }
+    let r: Result<str, Refused> = try load_thread(mut s, native, params, servers, app)
+    if app.len > 0 { s.resuming = ""; report_phase(mut s) }
+    if r is .Err(e) {
+        if before is .Some(b) { let old = s.roots.clone(); put(mut old, native, b); s.roots = old }
+        speak_goal(mut s, native)
+        fail Refused { cause: e.cause.clone() }
+    }
+    let thread = if r is .Ok(v) { peek_raw(v, "thread") } else { "{}" }
+    if restart_of(s, native) is .Some(k) { s.restarts[k].loaded = true }
+    let resumed = t3.wire.with(given, [
+        ("providerSessionId", t3.wire.q(s.id)), ("providerInstanceId", t3.wire.q(s.instance)), ("status", "\"idle\""), ("nativeThreadRef", strong(peek(thread, "id"))), ("updatedAt", t3.wire.q(when(int_of(thread, "updatedAt"), t3.core.now_iso()))),
+    ])
+    let now = s.roots.clone()
+    put(mut now, native, resumed)
+    s.roots = now
+    speak_goal(mut s, native)
+    get(s.roots, native) ?? resumed
+}
+
+// ---- turns
+
+/// When a retry that is starting its next turn gives up.
+priv fn retry_deadline(s: Session, thread: str) -> i64 needs { std.sys.Clock } {
+    for i in 0..s.turns.len() { if s.turns[i].retrying && !s.turns[i].live && s.turns[i].native_thread == thread && retry_of(s, i) is .Some(k) { return t3.core.now_ms() + retry_left(s.retries[k]) } }
+    NEVER
+}
+
+priv fn in_time(s: Session, thread: str) needs { t3.World } fails { Refused } {
+    if retry_deadline(s, thread) <= t3.core.now_ms() { fail Refused { cause: protocol("Codex retry deadline elapsed before turn/start.") } }
+}
+
+priv fn orphaned(s: Session, thread: str) -> bool { for o in s.orphans { if o.thread == thread { return true } }; false }
+
+priv fn not_pending(mut s: Session, thread: str, attempt: str) { s.pending.retain(|p| p.thread != thread || p.input.attempt != attempt) }
+
+/// Starts a turn with `items`. With `goes_on`, an active goal is told to go on with the message.
+priv fn start_native(mut s: Session, input: In, items: str, goes_on: bool) needs { t3.World } fails { Refused } {
+    let thread = native_or_fail(input.provider_json)?
+    refresh(mut s)
+    unarchived(mut s, thread)
+    if get(s.threads, thread) is .None { know(mut s, thread, input.thread); report_phase(mut s) }
+    let config = config_read(mut s, peek(input.policy_json, "cwd"))
+    if config.len > 0 {
+        let servers = servers_of(config)
+        let stale = false
+        for (t, l) in s.loads {
+            if t != thread { continue }
+            if l.background != s.background { stale = true }
+            for name in l.servers { if !has(servers.all, name) { stale = true } }
+        }
+        if stale {
+            unsubscribe(mut s, thread)?
+            s.loads.retain(|e| e.0 != thread)
+            let params = thread_params(s, input.thread, servers, "", "{}", effort_of(s, input.selection_json))
+            let _ = load_thread(mut s, thread, params, servers, input.thread)?
+        }
+    }
+    let (params, context) = turn_params(s, input, thread, config)
+    not_pending(mut s, thread, input.attempt)
+    s.pending.retain(|p| p.thread != thread)
+    s.pending.push(Pending { thread: thread.clone(), input: input.clone(), prompt: items != "[]", sent: false })
+    let contexts = s.contexts.clone()
+    if context.len > 0 { put(mut contexts, thread, context) } else { let _ = cut(mut contexts, thread) }
+    s.contexts = contexts
+    let known: Vec<(str, str)> = []
+    for t in s.turns { if t.live || t.settled { known.push((t.native.clone(), t.input.attempt.clone())) } }
+    let r: Result<str, Refused> = try submit(mut s, input, thread, params, items, goes_on)
+    if r is .Err(e) { not_pending(mut s, thread, input.attempt); fail Refused { cause: e.cause.clone() } }
+    let turn = if r is .Ok(v) { peek_raw(v, "turn") } else { "{}" }
+    let native = peek(turn, "id")
+    for (n, attempt) in known {
+        if n == native && attempt != input.attempt {
+            not_pending(mut s, thread, input.attempt)
+            fail Refused { cause: protocol("Codex returned a turn belonging to an earlier run. Stop the existing turn before retrying this message.") }
+        }
+    }
+    for p in s.pending.clone() {
+        if p.thread != thread || p.input.attempt != input.attempt { continue }
+        let started = int_of(turn, "startedAt")
+        let _ = begin(mut s, input, p.prompt, native, when(started, t3.core.now_iso()), started is .None)
+    }
+}
+
+/// Waits for the previous turn to be over, and sends `turn/start`.
+priv fn submit(mut s: Session, input: In, thread: str, params: str, items: str, goes_on: bool) -> str needs { t3.World } fails { Refused } {
+    in_time(s, thread)?
+    let until = lesser(t3.core.now_ms() + DEADLINE, retry_deadline(s, thread))
+    while orphaned(s, thread) {
+        if t3.core.now_ms() >= until {
+            in_time(s, thread)?
+            fail Refused { cause: protocol("Codex did not report the end of the previous turn within 2 minutes; the new turn was not started.") }
+        }
+        if !pump(mut s, until) { fail Refused { cause: s.over.clone() } }
+    }
+    let sent = items.clone()
+    if goes_on && goal_status(s, thread) == "active" {
+        let b = t3.wire.own(input.message_json)
+        let text = t3.wire.str(over(b), "text")
+        let note = "This thread's goal was not paused or changed, and it is still active. Do not call create_goal. For context, the goal is: ${peek(get(s.goals, thread) ?? "", "objective")}"
+        sent = to_input(t3.wire.with(input.message_json, [("text", t3.wire.q(if text.len == 0 { note } else { "$text\n\n$note" }))]))?
+    }
+    let prompt = sent != "[]"
+    for k in 0..s.pending.len() { if s.pending[k].thread == thread { s.pending[k].prompt = prompt; s.pending[k].sent = true } }
+    let carries = prompt && peek_raw(input.message_json, "carriedSteerMessageIds").len > 0
+    call(mut s, "turn/start", t3.wire.with(params, [("input", sent.clone()), ("turnTrigger", if prompt { trigger(input) } else { "" }), ("clientUserMessageId", if carries { peek_raw(input.message_json, "messageId") } else { "" })]), 0)?
+}
+
+priv fn start_turn(mut s: Session, input: In) needs { t3.World } fails { Refused } {
+    let b = t3.wire.own(input.json)
+    let c = over(b)
+    let resumed = t3.wire.flag(c, "resume")
+    let continues = resumed || peek(input.json, "restartContinuationOfRunId").len > 0
+    if !continues {
+        let (command, objective) = goal_command(input.message_json)
+        if command.len > 0 { return run_goal(mut s, input, command, objective)? }
+    }
+    let thread = native_of(input.provider_json)
+    let goes_on = thread.len > 0 && goes_on_load(mut s, input, thread)?
+    if !continues && thread.len > 0 {
+        let shown = peek_raw(input.provider_json, "goal")
+        if peek(shown, "status") == "paused" && peek_raw(shown, "resumeOnWake") == "true" && get(s.goals, thread) is .None {
+            let r = call(mut s, "thread/goal/get", t3.wire.ob([("threadId", t3.wire.q(thread))]), 0)?
+            note_goal(mut s, thread, goal_from(r), shown)
+        }
+        if has(s.goal_wakes, thread) && goal_status(s, thread) == "paused" {
+            activate(mut s, input, thread, to_input(input.message_json)?)?
+            s.restarts.retain(|r| r.thread != thread)
+            return
+        }
+    }
+    if thread.len > 0 { name_thread(mut s, thread, peek(input.app_json, "title")) }
+    start_native(mut s, input, if resumed { "[]" } else { to_input(input.message_json)? }, goes_on)?
+    s.restarts.retain(|r| r.thread != thread)
+}
+
+priv fn compact(mut s: Session, input: In) needs { t3.World } fails { Refused } {
+    let thread = native_or_fail(input.provider_json)?
+    s.pending.retain(|p| p.thread != thread)
+    s.pending.push(Pending { thread: thread.clone(), input: input.clone(), prompt: false, sent: true })
+    let r: Result<str, Refused> = try call(mut s, "thread/compact/start", t3.wire.ob([("threadId", t3.wire.q(thread))]), SLOW)
+    if r is .Err(e) { s.pending.retain(|p| p.thread != thread); fail Refused { cause: e.cause.clone() } }
+}
+
+// ---- goals
+
+/// `/goal …` as a command and its objective; "" for any other message.
+priv fn goal_command(message: str) -> (str, str) {
+    let b = t3.wire.own(message)
+    let m = over(b)
+    if t3.wire.items(m, "attachments").len() > 0 { return ("", "") }
+    let text = t3.wire.str(m, "text").trim().clone()
+    if !text.starts_with("/goal") { return ("", "") }
+    let rest = text[t3.cut.at(text, 5)..text.len].clone()
+    let argument = rest.trim().clone()
+    if rest.len > 0 && rest.trim_start().len == rest.len { return ("", "") }
+    match t3.wire.lower(argument) {
+        "" | "edit" => ("show", "")
+        "clear" => ("clear", "")
+        "pause" => ("pause", "")
+        "resume" => ("resume", "")
+        _ => ("set", argument)
+    }
+}
+
+priv fn goal_from(response: str) -> str {
+    let b = t3.wire.own(response)
+    if t3.wire.at(over(b), "goal") is .Some(g) { goal_of(g) } else { "null" }
+}
+
+priv fn set_status(mut s: Session, thread: str, status: str, ms: i64) -> str needs { t3.World } fails { Refused } {
+    goal_from(call(mut s, "thread/goal/set", t3.wire.ob([("threadId", t3.wire.q(thread)), ("status", t3.wire.q(status))]), ms)?)
+}
+
+priv fn restart_of(s: Session, thread: str) -> Option<u64> {
+    for k in 0..s.restarts.len() { if s.restarts[k].thread == thread { return .Some(k) } }
+    .None
+}
+
+/// Learns a goal Codex has not mentioned yet.
+priv fn read_goal(mut s: Session, thread: str) needs { t3.World } fails { Refused } {
+    if get(s.goals, thread) is .Some(_) { return }
+    let r: Result<str, Refused> = try call(mut s, "thread/goal/get", t3.wire.ob([("threadId", t3.wire.q(thread))]), 0)
+    if get(s.goals, thread) is .Some(_) && s.over.len == 0 { return }
+    let goal = match r {
+        .Ok(v) => goal_from(v)
+        .Err(e) => if no_goals(e.cause) { "null" } else { fail Refused { cause: e.cause.clone() } }
+    }
+    note_goal(mut s, thread, goal, peek_raw(get(s.roots, thread) ?? "", "goal"))
+    emit_goal(mut s, thread, false)
+}
+
+/// The run a thread was loaded for ended or changed: its goal must not go on by itself.
+priv fn end_load(mut s: Session, thread: str, run_ended: bool) needs { t3.World } {
+    let k = restart_of(s, thread) ?? return
+    if !s.restarts[k].loaded {
+        if run_ended { s.restarts[k].ended = true } else { s.restarts.retain(|r| r.thread != thread) }
+        return
+    }
+    let quiet = s.goal_quiet.clone()
+    add(mut quiet, thread)
+    s.goal_quiet = quiet
+    let r: Result<(), Refused> = try pause_loaded(mut s, thread)
+    if restart_of(s, thread) is .Some(n) {
+        if r is .Err(_) && run_ended { s.restarts[n].ended = true }
+        if r is .Ok(_) || !s.restarts[n].ended { s.restarts.retain(|x| x.thread != thread) }
+    }
+    let loud = s.goal_quiet.clone()
+    let _ = drop(mut loud, thread)
+    s.goal_quiet = loud
+    emit_goal(mut s, thread, run_ended)
+}
+
+priv fn pause_loaded(mut s: Session, thread: str) needs { t3.World } fails { Refused } {
+    read_goal(mut s, thread)?
+    if goal_status(s, thread) != "active" { return }
+    let goal = set_status(mut s, thread, "paused", 0)?
+    note_goal(mut s, thread, goal, "")
+}
+
+/// Whether this turn is the one its thread was loaded for, so an active goal may go on.
+priv fn goes_on_load(mut s: Session, input: In, thread: str) -> bool needs { t3.World } fails { Refused } {
+    let k = restart_of(s, thread)
+    let stopped = false
+    let run = ""
+    if k is .Some(n) { stopped = s.restarts[n].ended && s.restarts[n].loaded; run = s.restarts[n].run.clone() }
+    if stopped || (peek(input.json, "restartContinuationOfRunId").len == 0 && (k is .None || run != input.run)) {
+        if k is .Some(_) {
+            end_load(mut s, thread, false)
+            if restart_of(s, thread) is .Some(_) { fail Refused { cause: protocol("Codex did not pause the stopped goal; the new turn was not started.") } }
+        }
+        return false
+    }
+    read_goal(mut s, thread)?
+    true
+}
+
+/// Starts a turn and sets the thread's goal going with it.
+priv fn activate(mut s: Session, input: In, thread: str, items: str) needs { t3.World } fails { Refused } {
+    let wakes = s.goal_wakes.clone()
+    let wake = if drop(mut wakes, thread) { peek(get(s.goals, thread) ?? "", "objective") } else { "" }
+    s.goal_wakes = wakes
+    s.activations.retain(|a| a.0 != thread)
+    s.activations.push((thread.clone(), false, wake))
+    let r: Result<(), Refused> = try activating(mut s, input, thread, items)
+    if r is .Err(_) {
+        let (stopped, objective) = activation(s, thread)
+        let goal = get(s.goals, thread) ?? ""
+        if !stopped && objective.len > 0 && peek(goal, "status") == "paused" && peek(goal, "objective") == objective {
+            let back = s.goal_wakes.clone()
+            add(mut back, thread)
+            s.goal_wakes = back
+            emit_goal(mut s, thread, false)
+        }
+    }
+    s.activations.retain(|a| a.0 != thread)
+    if goal_status(s, thread) != "active" { release_hold(mut s, thread) }
+    r?
+}
+
+priv fn activation(s: Session, thread: str) -> (bool, str) {
+    for (t, stopped, wake) in s.activations { if t == thread { return (stopped, wake.clone()) } }
+    (false, "")
+}
+
+priv fn activating(mut s: Session, input: In, thread: str, items: str) needs { t3.World } fails { Refused } {
+    let before = get(s.goals, thread) ?? ""
+    name_thread(mut s, thread, peek(input.app_json, "title"))
+    start_native(mut s, input, items, false)?
+    if activation(s, thread).0 { return }
+    let after = get(s.goals, thread) ?? ""
+    if after != before && peek(after, "status") == "blocked" { return }
+    let going = set_status(mut s, thread, "active", SLOW)?
+    set_goal(mut s, thread, going)
+    if !activation(s, thread).0 { return }
+    let paused = set_status(mut s, thread, "paused", SLOW)?
+    set_goal(mut s, thread, paused)
+}
+
+priv fn run_goal(mut s: Session, input: In, command: str, objective: str) needs { t3.World } fails { Refused } {
+    let n: i64 = 0
+    for _ in std.text.char_indices(objective) { n += 1 }
+    if n > 4000 {
+        fail Refused { cause: t3.wire.ob([("_tag", "\"CodexGoalObjectiveTooLongError\""), ("length", "$n"), ("limit", "4000"), ("message", t3.wire.q("The goal objective is $n characters; Codex supports at most 4000. Shorten it and send /goal again. The current goal was not changed."))]) }
+    }
+    let thread = native_or_fail(input.provider_json)?
+    let roots = s.roots.clone()
+    put(mut roots, thread, input.provider_json)
+    s.roots = roots
+    let r: Result<(), Refused> = try goal_step(mut s, input, thread, command, objective)
+    if has(s.goal_quiet, thread) { speak_goal(mut s, thread) }
+    r?
+}
+
+priv fn goal_step(mut s: Session, input: In, thread: str, command: str, objective: str) needs { t3.World } fails { Refused } {
+    let named = t3.wire.ob([("threadId", t3.wire.q(thread))])
+    let current = goal_from(call(mut s, "thread/goal/get", named, SLOW)?)
+    note_goal(mut s, thread, current, peek_raw(input.provider_json, "goal"))
+    if command == "show" { goal_turn(mut s, input, if current == "null" { "No goal is set." } else { goal_line(current) }); return }
+    let wakes = s.goal_wakes.clone()
+    let _ = drop(mut wakes, thread)
+    s.goal_wakes = wakes
+    s.restarts.retain(|r| r.thread != thread)
+    if command == "clear" {
+        let cleared = peek_raw(call(mut s, "thread/goal/clear", named, SLOW)?, "cleared") == "true"
+        set_goal(mut s, thread, "null")
+        goal_turn(mut s, input, if cleared { "" } else { "No goal is set." })
+        return
+    }
+    if current == "null" && command != "set" { goal_turn(mut s, input, "No goal is set."); return }
+    if command == "pause" {
+        let paused = set_status(mut s, thread, "paused", SLOW)?
+        set_goal(mut s, thread, paused)
+        goal_turn(mut s, input, "")
+        return
+    }
+    let items = "[]"
+    if command == "set" {
+        let quiet = s.goal_quiet.clone()
+        add(mut quiet, thread)
+        s.goal_quiet = quiet
+        if current != "null" { let _ = call(mut s, "thread/goal/clear", named, SLOW)? }
+        let set = call(mut s, "thread/goal/set", t3.wire.ob([("threadId", t3.wire.q(thread)), ("objective", t3.wire.q(objective)), ("status", "\"paused\"")]), SLOW)?
+        set_goal(mut s, thread, goal_from(set))
+        items = to_input(t3.wire.with(input.message_json, [("text", t3.wire.q("This thread's goal is already set. Do not call create_goal. Start working on it now: $objective"))]))?
+    }
+    activate(mut s, input, thread, items)?
+}
+
+/// Answers a goal command with a turn of its own, which Codex never sees.
+priv fn goal_turn(mut s: Session, input: In, text: str) needs { t3.World } {
+    let native = "goal-command:${input.attempt}"
+    let now = t3.core.now_iso()
+    let i = s.turns.len()
+    s.turns.push(Turn {
+        input: input.clone(), native: native.clone(), id: t3.wire.turn_id(DRIVER, native), ordinal: input.ordinal, thread: input.thread.clone(), run: t3.wire.q(input.run), app: input.app_json.clone(), node: input.root.clone(), parent: input.root.clone(),
+        root: input.root.clone(), node_started: now.clone(), started: now.clone(), provider: input.provider_json.clone(), provider_id: peek(input.provider_json, "id"), native_thread: native_of(input.provider_json), live: false,
+    })
+    emit_turn(s, i, turn_json(s, i, "running", "", [("nativeTurnRef", "null")]))
+    remember(mut s, input.provider_json)
+    if text.len > 0 {
+        let (node, message, item) = message_parts(mut s, i, native, text, true, "completed")
+        emit_node(s, node)
+        emit(s, "message.updated", [("message", message.clone())])
+        emit_item(s, item)
+    }
+    emit_turn(s, i, turn_json(s, i, "completed", now, [("nativeTurnRef", "null")]))
+    close_run(mut s, i, terminal(mut s, End { turn: i, status: "completed", at: now.clone() }, .None))
+    lighten(mut s, i)
+}
+
+// ---- steering
+
+/// The latest turn of the run `id` belongs to.
+priv fn latest(s: Session, id: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.turns.len() { if s.turns[i].id == id { found = .Some(i) } }
+    let i = found ?? return .None
+    let c = chain_of(s, i)
+    .Some(c[c.len() - 1])
+}
+
+priv fn apply_tier(mut s: Session, thread: str, selection: str) needs { t3.World } {
+    let tier = tier_of(selection)
+    if tier.len == 0 { return }
+    let r: Result<str, Refused> = try call(mut s, "thread/settings/update", t3.wire.ob([("threadId", t3.wire.q(thread)), ("serviceTier", t3.wire.q(tier))]), SLOW)
+    if r is .Err(_) { return }
+    for i in 0..s.turns.len() { if s.turns[i].live && s.turns[i].native_thread == thread { s.turns[i].tier = tier.clone() } }
+}
+
+/// Hands the running turn another message. `false` when that must wait for the turn that carries the run on.
+priv fn steer(mut s: Session, input: str) -> bool needs { t3.World } fails { Refused } {
+    let given = peek_raw(input, "providerThread")
+    let thread = native_or_fail(given)?
+    let asked_for = peek(input, "providerTurnId")
+    let at = latest(s, asked_for)
+    if at is .Some(i) {
+        if s.turns[i].retrying { return false }
+        if hold_of(s, thread) is .Some(k) && s.goal_hold[k].turn == i { return false }
+    }
+    let i: Option<u64> = if at is .Some(n) && s.turns[n].live { .Some(n) } else { .None }
+    let t = i ?? fail Refused { cause: protocol("Provider turn $asked_for is not active and cannot be steered.") }
+    let message = peek_raw(input, "message")
+    if peek_raw(input, "modelSelection").len > 0 { apply_tier(mut s, thread, peek_raw(input, "modelSelection")) }
+    let items: Vec<str> = []
+    let sent = get(s.contexts, thread) ?? "{}"
+    let fresh: Vec<(str, str)> = []
+    let ib = t3.wire.own(input)
+    for e in t3.wire.items(over(ib), "appContext") {
+        let key = peek(e, "key")
+        let text = peek(e, "text")
+        if peek(peek_raw(sent, key), "value") == text && peek_raw(sent, key).len > 0 { continue }
+        items.push(t3.wire.ob([("type", "\"text\""), ("text", t3.wire.q("<external_$key>$text</external_$key>"))]))
+        put(mut fresh, key, noted("untrusted", text))
+    }
+    let mb = t3.wire.own(to_input(message)?)
+    for e in t3.wire.elements(over(mb)) { items.push(e.clone()) }
+    let id = peek(message, "messageId")
+    let update = t3.wire.ob([("threadId", peek_raw(input, "threadId")), ("runId", peek_raw(input, "runId")), ("messageId", t3.wire.q(id)), ("status", "\"pending\"")])
+    let steers = s.turns[t].steers.clone()
+    steers.push(Steer { id: id.clone(), update: update.clone(), message: message.clone() })
+    s.turns[t].steers = steers
+    emit_body(s, "steer.updated", update)
+    let r: Result<str, Refused> = try call(mut s, "turn/steer", t3.wire.ob([("clientUserMessageId", t3.wire.q(id)), ("expectedTurnId", t3.wire.q(s.turns[t].native)), ("input", t3.wire.list(items)), ("threadId", t3.wire.q(thread))]), SLOW)
+    if r is .Err(e) {
+        let left: Vec<Steer> = []
+        for one in s.turns[t].steers { if one.id != id { left.push(one.clone()) } }
+        if left.len() < s.turns[t].steers.len() {
+            s.turns[t].steers = left
+            emit_body(s, "steer.updated", t3.wire.with(update, [("status", if peek_raw(input, "requeuedIfUnread") == "true" { "\"cancelled\"" } else { "\"completed\"" })]))
+        }
+        fail Refused { cause: e.cause.clone() }
+    }
+    if fresh.len() > 0 {
+        let contexts = s.contexts.clone()
+        put(mut contexts, thread, t3.wire.with(sent, fresh.view_of()))
+        s.contexts = contexts
+    }
+    true
+}
+
+// ---- leaving a thread
+
+priv fn unload(mut s: Session, input: str) needs { t3.World } fails { Refused } {
+    let given = peek_raw(input, "providerThread")
+    let thread = native_or_fail(given)?
+    s.allowed.retain(|e| e.0 != thread)
+    s.restarts.retain(|r| r.thread != thread)
+    if peek_raw(input, "archive") == "true" {
+        let loaded = false
+        for (t, _) in s.loads { if t == thread { loaded = true } }
+        let gone = s.archived.clone()
+        if !has(gone, thread) && !loaded && was_archived(mut s, thread) { add(mut gone, thread) }
+        if !has(gone, thread) {
+            let r: Result<str, Refused> = try call(mut s, "thread/archive", t3.wire.ob([("threadId", t3.wire.q(thread))]), SLOW)
+            if r is .Err(e) {
+                if t3.wire.lower(refusal(e.cause).1).contains("no rollout found") { let all = s.archived.clone(); add(mut all, thread); s.archived = all }
+                fail Refused { cause: e.cause.clone() }
+            }
+            add(mut gone, thread)
+        }
+        s.archived = gone
+        s.loads.retain(|e| e.0 != thread)
+    } else {
+        unsubscribe(mut s, thread)?
+        if peek_raw(input, "awaitClosed") == "true" { while has(s.closings, thread) { if !pump(mut s, NEVER) { fail Refused { cause: s.over.clone() } } } }
+    }
+    s.orphans.retain(|o| o.thread != thread)
+    let id = peek(given, "id")
+    for i in 0..s.turns.len() { if s.turns[i].live && s.turns[i].interrupting && s.turns[i].provider_id == id { finish(mut s, End { turn: i, status: "interrupted", at: t3.core.now_iso() }) } }
+}
+
+priv fn was_archived(mut s: Session, thread: str) -> bool needs { t3.World } {
+    let r: Option<str> = try call(mut s, "thread/list", t3.wire.ob([("archived", "true"), ("includedThreadIds", "[${t3.wire.q(thread)}]"), ("modelProviders", "[]"), ("useStateDbOnly", "true"), ("limit", "1")]), 1_000)
+    let b = t3.wire.own(r ?? "{}")
+    for t in t3.wire.items(over(b), "data") { if peek(t, "id") == thread { return true } }
+    false
+}
+
+/// Whether something the agent started is still running, for the whole session or one provider thread.
+priv fn has_work(s: Session, provider: str) -> bool {
+    for i in 0..s.turns.len() {
+        if provider.len > 0 {
+            let mine = s.turns[i].provider_id == provider
+            if !mine { for k in 0..s.turns.len() { if (s.turns[k].live || s.turns[k].settled) && s.turns[k].provider_id == provider && descends(s, i, k) { mine = true } } }
+            if !mine { continue }
+            if s.turns[i].live && s.turns[i].sub is .Some(_) { return true }
+        }
+        if (s.turns[i].live || s.turns[i].settled) && (holds_work(s, i) || (provider.len == 0 && s.turns[i].tools.len() > 0)) { return true }
+    }
+    if provider.len == 0 { for k in s.subs { if peek(k.task, "status") == "running" { return true } } }
+    false
+}

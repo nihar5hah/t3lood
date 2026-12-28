@@ -1,0 +1,378 @@
+/// Grok Build (Cursor) through its web API: the account, its models, its plan usage and the browser sign-in.
+/// The key a sign-in makes lives in the secret store only.
+namespace t3.cursor
+
+/// The version of the Cursor SDK this release follows; clients show it as the agent's version.
+const VERSION: str = "1.5.5"
+const API: str = "https://api2.cursor.sh"
+
+priv fn text(s: str) -> Option<std.json.Value> { .Some(t3.dom.of_str(s)) }
+
+priv fn host(name: str, fallback: str) -> str needs { t3.World } {
+    let s = t3.instances.get(t3.core.Cfg.get().env, name) ?? fallback.clone()
+    while s.ends_with("/") { s = s[0..t3.cut.at(s, t3.cut.less(s.len, 1))].clone() }
+    s
+}
+
+/// The key from the instance's own environment, "" when it has none.
+pub fn own_key(i: t3.instances.Instance) -> str { (t3.instances.get(i.env, "CURSOR_API_KEY") ?? "").trim().clone() }
+
+priv fn slot(i: t3.instances.Instance) -> str { "provider-auth-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("6:cursor${i.id}")))}" }
+
+/// The key to use: the instance's own or the one a sign-in made, "" for none.
+pub fn key(i: t3.instances.Instance) -> str needs { t3.World } {
+    let own = own_key(i)
+    if own.len > 0 { return own }
+    let v = t3.dom.parse(t3.instances.secret(slot(i)))
+    if (t3.dom.num(v, "version") ?? 0.0) != 1.0 || t3.dom.opt(v, "backendUrl") is .None || t3.dom.num(v, "createdAtMs") is .None { return "" }
+    if t3.dom.num(v, "apiKeyExpiresAtMs") is .Some(end) { if end <= t3.core.now_ms().to_f64() { return "" } }
+    t3.dom.text(v, "apiKey")
+}
+
+priv fn bearer(k: str) -> Vec<(str, str)> { [("Authorization", "Bearer $k"), ("Accept", "application/json")] }
+
+/// The answer to a catalog read, or `(status, code)` of the refusal, status 0 when nobody answered.
+priv fn read(k: str, path: str, ms: i64) -> Result<std.json.Value, (u16, str)> needs { t3.World } {
+    let a = t3.web.ask(.Get, "${host("CURSOR_BACKEND_URL", "https://api.cursor.com")}$path", bearer(k), "", (ms / 1000).to_u64(), 8_000_000) ?? return .Err((0u16, ""))
+    let v = t3.dom.parse(std.text.from_utf8_lossy(a.body.view_of()))
+    if a.status >= 200 && a.status < 300 { return if v.is_object() { .Ok(v) } else { .Err((0u16, "")) } }
+    let e = t3.dom.get(v, "error")
+    .Err((a.status, t3.dom.text(if e.is_object() { e } else { v }, "code")))
+}
+
+/// Whether Cursor itself turned the last catalog read down, instead of not answering well.
+pub fn refused(id: str) -> bool needs { t3.World } { t3.memory.Memory.get("cursor:refused:$id") is .Some(_) }
+
+/// The account and its models. The latency of api.cursor.com varies, so one slow read is tried again; `.Err((1, ""))` when both were late.
+priv fn catalog(k: str, ms: i64) -> Result<(std.json.Value, std.json.Value), (u16, str)> needs { t3.World } {
+    for _ in 0..2 {
+        let until = t3.core.now_ms() + ms
+        let user = read(k, "/v1/me", ms)
+        // An account that may not read its own profile can still have models.
+        if user is .Err((s, code)) { if s == 403u16 && code != "plan_required" { user = .Ok(.Null) } }
+        if user is .Ok(v) { if v.is_object() && (t3.dom.opt(v, "apiKeyName") is .None || t3.dom.opt(v, "createdAt") is .None) { user = .Err((0u16, "")) } }
+        match user {
+            .Ok(me) => match read(k, "/v1/models", std.num.max(until - t3.core.now_ms(), 1000)) {
+                .Ok(v) => return if t3.dom.get(v, "items").is_array() { .Ok((me.clone(), v.clone())) } else { .Err((0u16, "")) }
+                .Err((s, code)) => if t3.core.now_ms() < until { return .Err((s, code.clone())) }
+            }
+            .Err((s, code)) => if t3.core.now_ms() < until { return .Err((s, code.clone())) }
+        }
+    }
+    .Err((1u16, ""))
+}
+
+pub fn check(i: t3.instances.Instance, at: str) -> t3.provider_status.Draft needs { t3.World } {
+    let web = own_key(i).len == 0
+    let d = t3.provider_status.Draft { installed: true, status: "error", models: t3.provider_status.resting_models(i) }
+    d.extra = t3.dom.of([("setup", .Some(t3.dom.of([("canAuthenticate", .Some(t3.dom.of_bool(web))), ("canInstall", .Some(t3.dom.of_bool(false)))])))])
+    let k = key(i)
+    let limit = t3.provider_status.limit_ms("CURSOR", 15_000, i.env)
+    let who: Vec<(str, Option<std.json.Value>)> = [("status", text("unauthenticated"))]
+    if k.len == 0 { d.message = "Sign in with Grok Build or add CURSOR_API_KEY in provider settings." } else {
+        let list = catalog(k, limit)
+        let _ = t3.memory.Memory.remove("cursor:refused:${i.id}")
+        if list is .Err((s, _)) { if s >= 100u16 && s < 500u16 { t3.memory.Memory.put("cursor:refused:${i.id}", "1") } }
+        match list {
+            .Err((s, code)) => {
+                who = [("status", text(if s == 401u16 { "unauthenticated" } else { "unknown" }))]
+                d.message = if s == 401u16 { if web { "Grok Build sign-in expired or was rejected. Sign in again in provider settings." } else { "Cursor SDK authentication failed. Check CURSOR_API_KEY." } }
+                    else if code == "plan_required" { "Grok Build needs a paid plan to run in T3 Code. ${if web { "Upgrade this account or sign in with a different one." } else { "Upgrade the account that owns CURSOR_API_KEY or use a key from a paid account." }}" }
+                    else if s == 1u16 { "Cursor SDK catalog request timed out after ${limit}ms." }
+                    else { "Cursor SDK catalog request failed. Check server logs for details." }
+            }
+            .Ok((me, v)) => {
+                let name = t3.dom.text(me, "apiKeyName").trim()
+                let mail = t3.dom.text(me, "userEmail").trim()
+                who = [("status", text("authenticated")), ("type", text(if web { "browser" } else { "api-key" })), ("label", text(if web { "Grok Build account" } else if name.len > 0 { "Grok Build API key ($name)" } else { "Grok Build API key" })), ("email", if mail.len > 0 { text(mail) } else { .None })]
+                let found = models(t3.dom.items(v, "items"))
+                t3.memory.Memory.put("cursor:models:${i.id}", std.bytes.of_str(t3.dom.get(v, "items").encode()))
+                d.version = VERSION
+                d.status = if found.len() > 0 { "ready" } else { "warning" }
+                if found.len() == 0 { d.message = "Cursor SDK model discovery returned no built-in models." }
+                d.models = t3.models.with_custom(found, i.config, t3.agent_checks.fallback("cursor"))
+                d.commands = [t3.provider_status.compact()]
+                d.usage = usage(i, at)
+            }
+        }
+    }
+    who.push(("canLogout", .Some(t3.dom.of_bool(web))))
+    d.auth = t3.dom.of(who)
+    d
+}
+
+/// The API's models as clients show them.
+pub fn models(items: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for m in items {
+        let slug = t3.dom.text(m, "id").trim().clone()
+        let name = t3.dom.text(m, "displayName").trim().clone()
+        if slug.len == 0 || name.len == 0 || seen.contains(slug) { continue }
+        seen.push(slug.clone())
+        let aliases: Vec<std.json.Value> = []
+        for a in t3.maintenance.texts(m, "aliases") { if a.trim().len > 0 { aliases.push(t3.dom.of_str(a.trim())) } }
+        out.push(t3.dom.of([("slug", text(slug)), ("name", text(name)), ("aliases", if aliases.len() > 0 { .Some(t3.dom.of_list(aliases)) } else { .None }), ("isCustom", .Some(t3.dom.of_bool(false))), ("capabilities", .Some(t3.models.with_descriptors(options(m))))]))
+    }
+    out
+}
+
+/// T3's names for two of Cursor's parameters.
+pub fn option_id(parameter: str) -> str { match parameter { "context" => "contextWindow", "fast" => "fastMode", _ => parameter.clone() } }
+
+priv fn rank(parameter: str) -> u8 { match parameter { "effort" | "reasoning" => 0u8, "context" => 1u8, "fast" => 2u8, "thinking" => 3u8, _ => 4u8 } }
+
+priv fn options(m: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    let presets: Vec<std.json.Value> = []
+    for v in t3.dom.items(m, "variants") { if t3.dom.flag(v, "isDefault") { presets = t3.dom.items(v, "params"); break } }
+    for r in 0u8..5u8 {
+        for p in t3.dom.items(m, "parameters") {
+            if rank(t3.dom.text(p, "id")) != r { continue }
+            let native = t3.dom.text(p, "id").trim().clone()
+            let id = option_id(native)
+            if id.len == 0 || seen.contains(id) { continue }
+            seen.push(id.clone())
+            let preset = ""
+            for x in presets { if t3.dom.text(x, "id") == native { preset = t3.dom.text(x, "value"); break } }
+            let values: Vec<std.json.Value> = []
+            let plain: Vec<str> = []
+            for v in t3.dom.items(p, "values") {
+                let value = t3.dom.text(v, "value").trim().clone()
+                if value.len == 0 { continue }
+                let shown = t3.dom.text(v, "displayName").trim().clone()
+                plain.push(std.text.ascii_lower_str(value))
+                values.push(t3.dom.of([("id", text(value)), ("label", text(if shown.len > 0 { shown } else { value.clone() })), ("isDefault", if value == preset { .Some(t3.dom.of_bool(true)) } else { .None })]))
+            }
+            if values.len() == 0 { continue }
+            let named = t3.dom.text(p, "displayName").trim().clone()
+            let label = if named.len > 0 { named } else { titled(id) }
+            if plain.len() == 2 && plain.contains("true") && plain.contains("false") {
+                out.push(t3.dom.of([("id", text(id)), ("label", text(label)), ("type", text("boolean")), ("currentValue", if preset == "true" || preset == "false" { .Some(t3.dom.of_bool(preset == "true")) } else { .None })]))
+            } else { out.push(t3.models.select(id, label, values, if plain.contains(std.text.ascii_lower_str(preset)) { .Some(preset) } else { .None })) }
+        }
+    }
+    out
+}
+
+/// `cursorSdkModelSelection`: Cursor's own words for a model with its options, the catalog's values for those left open.
+pub fn selection(id: str, sel: std.json.Value) -> std.json.Value needs { t3.World } {
+    let raw = if t3.memory.Memory.get("cursor:models:$id") is .Some(b) { t3.dom.list(t3.dom.parse(std.text.from_utf8_lossy(b.view_of()))) } else { [] }
+    native(sel, t3.dom.items(t3.provider_store.one(id), "models"), raw)
+}
+
+priv fn listed(items: Vec<std.json.Value>, key: str, model: str) -> std.json.Value {
+    for m in items { if t3.dom.text(m, key) == model { return m.clone() } }
+    for m in items { if t3.maintenance.texts(m, "aliases").contains(model) { return m.clone() } }
+    .Null
+}
+
+priv fn native(sel: std.json.Value, shown: Vec<std.json.Value>, own: Vec<std.json.Value>) -> std.json.Value {
+    let model = t3.dom.text(sel, "model")
+    let set: Vec<(str, str)> = []
+    let given: Vec<str> = []
+    for o in t3.dom.items(sel, "options") {
+        given.push(t3.dom.text(o, "id"))
+        set.push((parameter(t3.dom.text(o, "id")), plain(t3.dom.get(o, "value"))))
+    }
+    for d in t3.models.descriptors(t3.dom.get(listed(shown, "slug", model), "capabilities")) {
+        let id = t3.dom.text(d, "id")
+        if given.contains(id) { continue }
+        let v = if id == "fastMode" { t3.dom.of_bool(false) } else { t3.models.current(d) }
+        if !v.is_null() { set.push((parameter(id), plain(v))) }
+    }
+    let params: Vec<std.json.Value> = []
+    for (k, v) in set { params.push(t3.dom.of([("id", text(k)), ("value", text(v))])) }
+    let fits: u64 = 0
+    let max: u64 = 0
+    for v in t3.dom.items(listed(own, "id", model), "variants") {
+        let all = true
+        for (k, x) in set {
+            let hit = false
+            for p in t3.dom.items(v, "params") { if t3.dom.text(p, "id").trim() == k.trim() && t3.dom.text(p, "value").trim() == x.trim() { hit = true } }
+            if !hit { all = false }
+        }
+        if all { fits += 1; if t3.dom.flag(v, "isMaxMode") { max += 1 } }
+    }
+    let some = params.len() > 0
+    t3.dom.of([("id", text(if model == "auto" { "default" } else { model })), ("params", if some { .Some(t3.dom.of_list(params)) } else { .None }), ("maxMode", if some && fits > 0 && fits == max { .Some(t3.dom.of_bool(true)) } else { .None })])
+}
+
+priv fn parameter(option: str) -> str { match option { "contextWindow" => "context", "fastMode" => "fast", _ => option.clone() } }
+
+priv fn plain(v: std.json.Value) -> str { v.as_str() ?? v.encode() }
+
+/// How the worker with the Cursor Agent SDK is started: `T3CODE_CURSOR_WORKER`, else the original's server beside the web client, in Node.
+pub fn worker() -> Option<(Vec<str>, Vec<str>)> needs { t3.World } {
+    let cfg = t3.core.Cfg.get()
+    let env = cfg.env.clone()
+    t3.instances.put(mut env, "ELECTRON_RUN_AS_NODE", "1")
+    let entry = t3.instances.get(env, "T3CODE_CURSOR_WORKER") ?? "${cfg.client}/../bin.mjs"
+    let node = t3.instances.which("node", env) ?? return .None
+    if std.sys.Fs.exists(entry) ?? false { .Some(([node, entry, "__cursor-sdk-worker"], env)) } else { .None }
+}
+
+test "a model's parameters are Cursor's own, with the catalog's values" {
+    let shown = t3.dom.parse("[{\"slug\":\"a\",\"aliases\":[\"b\"],\"capabilities\":{\"optionDescriptors\":[{\"id\":\"contextWindow\",\"type\":\"select\",\"options\":[{\"id\":\"1m\",\"isDefault\":true}]},{\"id\":\"fastMode\",\"type\":\"boolean\",\"currentValue\":true}]}}]")
+    let own = t3.dom.parse("[{\"id\":\"a\",\"aliases\":[\"b\"],\"variants\":[{\"isMaxMode\":true,\"params\":[{\"id\":\"context\",\"value\":\"1m\"},{\"id\":\"fast\",\"value\":\"false\"}]}]}]")
+    assert native(t3.dom.parse("{\"model\":\"b\"}"), t3.dom.list(shown), t3.dom.list(own)).encode() == "{\"id\":\"b\",\"params\":[{\"id\":\"context\",\"value\":\"1m\"},{\"id\":\"fast\",\"value\":\"false\"}],\"maxMode\":true}"
+    assert native(t3.dom.parse("{\"model\":\"auto\"}"), [], []).encode() == "{\"id\":\"default\"}"
+}
+
+priv fn titled(id: str) -> str {
+    let out = ""
+    let spaced = id.replace("_", " ").replace("-", " ")
+    for w in std.text.split(spaced, " ") { if w.len > 0 { let low = std.text.ascii_lower_str(w); out = "$out${if out.len > 0 { " " } else { "" }}${std.text.ascii_upper_str(low[0..t3.cut.at(low, 1)].clone())}${low[t3.cut.at(low, 1)..low.len]}" } }
+    out
+}
+
+/// What of the plan is used this billing cycle.
+pub fn usage(i: t3.instances.Instance, at: str) -> std.json.Value needs { t3.World } {
+    let failed = t3.usage_limits.unavailable(at, "probeFailed", .Some("Grok Build could not read usage limits."))
+    let own = t3.dom.text(i.config, "apiEndpoint").trim().clone()
+    let set = (t3.instances.get(i.env, "CURSOR_API_ENDPOINT") ?? "").trim().clone()
+    let base = if own.len > 0 { own } else if set.len > 0 { set } else { API.clone() }
+    if base.ends_with("/") { base = base[0..t3.cut.at(base, t3.cut.less(base.len, 1))].clone() }
+    let token = (t3.instances.get(i.env, "CURSOR_AUTH_TOKEN") ?? "").trim().clone()
+    let k = key(i)
+    if token.len == 0 && k.len > 0 {
+        if base != API { return t3.usage_limits.unavailable(at, "unsupported", .Some("Grok Build usage for an API key requires the default Cursor endpoint.")) }
+        let a = t3.web.ask(.Post, "$API/auth/exchange_user_api_key", [("Authorization", "Bearer $k"), ("Content-Type", "application/json")], "{}", 10, 1_000_000) ?? return failed
+        token = if a.status >= 200 && a.status < 300 { t3.dom.text(t3.dom.parse(std.text.from_utf8_lossy(a.body.view_of())), "accessToken") } else { "" }
+        if token.len == 0 { return failed }
+    }
+    if token.len == 0 { return t3.usage_limits.unavailable(at, "unsupported", .None) }
+    let v = post("$base/aiserver.v1.DashboardService/GetCurrentPeriodUsage", token, "{}", 10) ?? return failed
+    t3.usage_limits.cursor(v, at)
+}
+
+priv fn post(url: str, token: str, body: str, seconds: u64) -> Option<std.json.Value> needs { t3.World } {
+    let headers = bearer(token)
+    for (k, v) in [("Content-Type", "application/json"), ("connect-protocol-version", "1"), ("x-cursor-client-type", "cli")] { headers.push((k.clone(), v.clone())) }
+    let a = t3.web.ask(.Post, url, headers, body, seconds, 1_000_000) ?? return .None
+    let v = t3.dom.parse(std.text.from_utf8_lossy(a.body.view_of()))
+    if a.status >= 200 && a.status < 300 && v.is_object() { .Some(v) } else { .None }
+}
+
+// Sign-in
+
+const FAILED: str = "Grok Build sign-in failed or timed out. Check that this machine can reach Grok Build, then start sign-in again."
+
+/// A sign-in page and the secret that proves this program opened it: `(id, verifier, link)`.
+pub fn invite() -> (str, str, str) needs { t3.World } {
+    let verifier = std.enc.base64_str((try std.sys.Random.bytes(32)).ok() ?? [], .UrlNoPad)
+    let id = t3.core.uuid()
+    let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)
+    let link = "${host("CURSOR_WEBSITE_URL", "https://cursor.com")}/loginDeepControl?challenge=$challenge&uuid=$id&mode=login&redirectTarget=sdk"
+    (id, verifier, link)
+}
+
+/// How the looks for a finished sign-in went so far.
+pub struct Looks { misses: u64 = 0, plain: bool = false, known: bool = false }
+
+/// One look whether the person finished: the access token, "" while they have not. Three failed looks in a row end it.
+/// A backend whose 404 is not "Not found" has no POST for this, so the next look, made at once, is a GET.
+pub fn poll(id: str, verifier: str, mut l: Looks) -> Result<str, str> needs { t3.World } {
+    let url = "${host("CURSOR_BACKEND_URL", API)}/auth/poll"
+    let a = if l.plain { t3.web.ask(.Get, "$url?uuid=$id&verifier=$verifier", [("Accept", "application/json")], "", 30, 1_000_000) }
+        else { t3.web.ask(.Post, url, [("Accept", "application/json"), ("Content-Type", "application/json")], "{\"uuid\":\"$id\",\"verifier\":\"$verifier\"}", 30, 1_000_000) }
+    if a is .Some(a) {
+        let said = std.text.from_utf8_lossy(a.body.view_of())
+        if a.status == 404u16 {
+            if !l.known {
+                if !l.plain && said.trim() != "Not found" { l.plain = true; return poll(id, verifier, mut l) }
+                let why = t3.dom.text(t3.dom.parse(said), "message")
+                if l.plain && why.starts_with("Route ") && why.contains("not found") { return .Err(FAILED) }
+                l.known = true
+            }
+            l.misses = 0
+            return .Ok("")
+        }
+        if a.status >= 200 && a.status < 300 {
+            let v = t3.dom.parse(said)
+            if v.is_object() { return if t3.dom.opt(v, "accessToken") is .Some(token) && t3.dom.opt(v, "refreshToken") is .Some(_) && token.len > 0 { .Ok(token) } else { .Err(FAILED) } }
+        }
+    }
+    l.misses += 1
+    if l.misses >= 3 { .Err(FAILED) } else { .Ok("") }
+}
+
+/// A call to Cursor's backend in its own wire format, as `@cursor/sdk` makes it.
+priv fn call(url: str, token: str, move body: Vec<u8>) -> Option<Vec<u8>> needs { t3.World } {
+    let a = t3.web.post_bytes(url, [("Authorization", "Bearer $token"), ("connect-protocol-version", "1"), ("Content-Type", "application/proto")], move body, 30, 1_000_000) ?? return .None
+    if a.status == 200 { .Some(a.body.view_of().to_vec()) } else { .None }
+}
+
+priv fn varint(mut out: Vec<u8>, n: u64) { let left = n; while left > 127 { out.push(((left & 127) | 128).to_u8()); left = left >> 7 }; out.push(left.to_u8()) }
+
+/// `CreateUserApiKeyRequest`: `1 name`, `3 expires_at`.
+priv fn wanted(name: str, end: i64) -> Vec<u8> {
+    let out: Vec<u8> = [10u8]
+    varint(mut out, name.len)
+    for k in 0..name.len { out.push(name.byte(k)) }
+    out.push(24u8)
+    varint(mut out, end.to_u64())
+    out
+}
+
+/// The text in field `n` of a message, "" without one.
+priv fn string_of(b: [u8], n: u64) -> str {
+    let at: u64 = 0
+    let found = ""
+    while at < b.len {
+        let (tag, a) = number(b, at) ?? return found
+        let (size, z) = match tag & 7 { 2 => number(b, a) ?? return found, 0 => { let (_, end) = number(b, a) ?? return found; (0u64, end) }, 1 => (8u64, a), 5 => (4u64, a), _ => return found }
+        if z + size > b.len { return found }
+        if tag == n * 8 + 2 { found = std.text.from_utf8_lossy(b[z..z + size]) }
+        at = z + size
+    }
+    found
+}
+
+priv fn number(b: [u8], from: u64) -> Option<(u64, u64)> {
+    let n: u64 = 0
+    for k in 0..10 {
+        if from + k >= b.len { return .None }
+        let c = b[from + k].to_u64()
+        n = n | ((c & 127) << (k * 7))
+        if c < 128 { return .Some((n, from + k + 1)) }
+    }
+    .None
+}
+
+test "Cursor's wire format" {
+    assert std.enc.hex_str(wanted("Lab", 1805776940048)) == "0a034c61621890d8c585c734"
+    assert string_of([8u8, 200u8, 1u8, 26u8, 2u8, 104u8, 105u8], 3) == "hi" && string_of([10u8, 9u8, 1u8], 1) == ""
+}
+
+/// Makes a key of 90 days for this server and keeps it.
+pub fn adopt(i: t3.instances.Instance, token: str) -> Result<bool, str> needs { t3.World } {
+    let backend = host("CURSOR_BACKEND_URL", API)
+    let now = t3.core.now_ms()
+    let end = now + 7_776_000_000
+    let name = "T3 Code - ${if i.label.len > 0 { i.label } else { "Grok Build" }}"
+    let a = call("$backend/aiserver.v1.DashboardService/CreateUserApiKey", token, wanted(name, end))
+        ?? return .Err("Grok Build signed you in but could not create an API key. Your team's settings may restrict API keys: ask a team admin, or add CURSOR_API_KEY in provider settings.")
+    let made = string_of(a.view_of(), 1)
+    if made.len == 0 { return .Err("Grok Build sign-in failed. Start sign-in again.") }
+    let mail = if call("$backend/aiserver.v1.DashboardService/GetMe", token, []) is .Some(me) { string_of(me.view_of(), 3) } else { "" }
+    let kept = t3.dom.of([("version", .Some(t3.dom.of_int(1))), ("backendUrl", text(backend)), ("apiKey", text(made)), ("createdAtMs", .Some(t3.dom.of_int(t3.core.now_ms()))), ("email", if mail.len > 0 { text(mail) } else { .None }), ("apiKeyExpiresAtMs", .Some(t3.dom.of_int(end)))])
+    if t3.mcp_oauth.save(slot(i), kept) { .Ok(true) } else { .Err("Could not save the Grok Build sign-in. Try again.") }
+}
+
+/// Forgets the key of a sign-in. False when it is still there.
+pub fn forget(i: t3.instances.Instance) -> bool needs { t3.World } {
+    let path = "${t3.core.Cfg.get().state}/secrets/${slot(i)}.bin"
+    let _ = try std.sys.Fs.remove(path)
+    !((try std.sys.Fs.exists(path)).ok() ?? true)
+}
+
+test "models and their options" {
+    let m = t3.dom.parse("{\"id\":\"c\",\"displayName\":\"C\",\"parameters\":[{\"id\":\"fast\",\"values\":[{\"value\":\"true\"},{\"value\":\"false\"}]},{\"id\":\"effort\",\"values\":[{\"value\":\"low\"},{\"value\":\"high\"}]}],\"variants\":[{\"isDefault\":true,\"params\":[{\"id\":\"fast\",\"value\":\"false\"},{\"id\":\"effort\",\"value\":\"high\"}]}]}")
+    let list = models([m.clone(), m])
+    assert list.len() == 1
+    let o = t3.models.descriptors(t3.dom.get(list[0], "capabilities"))
+    assert o.len() == 2 && t3.dom.text(o[0], "id") == "effort" && t3.dom.text(o[0], "currentValue") == "high" && t3.dom.text(o[1], "label") == "Fastmode"
+    assert t3.dom.get(o[1], "currentValue").as_bool() == .Some(false) && titled("weird_opt-name") == "Weird Opt Name"
+}

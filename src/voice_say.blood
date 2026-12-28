@@ -1,0 +1,402 @@
+/// Speech in the worker process: audio.cpp through its C interface (`audiocpp.h`, ABI 0, whose library
+/// the first speech model brings along). One model that speaks, or the one that times words.
+namespace t3.voice_say
+
+pub bundle Uses = { t3.voice_native.Native, std.sys.Fs }
+
+pub struct Refused { message: str }
+
+/// Interleaved samples from -1 to 1.
+pub struct Sound { samples: Vec<f32>, rate: i64, channels: u64 }
+
+pub struct Engine {
+    priv lib: u64 = 0,
+    priv registry: u64 = 0,
+    priv model: u64 = 0,
+    priv session: u64 = 0,
+    priv streams: bool = false,
+    priv backend: str = "",
+    /// The recordings of speakers to imitate that were read already.
+    priv clips: Vec<(str, Sound)> = [],
+}
+
+pub fn new() -> Engine { Engine {} }
+
+priv fn Engine.at(e: Engine, name: str, args: [u64]) -> u64 needs { t3.voice_native.Native } { t3.voice_native.call(t3.voice_native.find(e.lib, "audiocpp_$name"), args) }
+priv fn Engine.int(e: Engine, name: str, args: [u64]) -> u32 needs { t3.voice_native.Native } { (e.at(name, args) & 0xffff_ffff).to_u32() }
+priv fn Engine.check(e: Engine, status: u32, what: str) needs { t3.voice_native.Native } fails { Refused } {
+    if status == 0 { return }
+    let detail = t3.voice_native.string(e.at("last_error", []))
+    let kind = t3.voice_native.string(e.at("status_string", [status.to_u64()]))
+    fail Refused { message: "audio.cpp $what failed ($kind)${if detail.len > 0 { ": $detail" } else { "" }}" }
+}
+priv fn free(p: u64) needs { t3.voice_native.Native } { if p != 0 { t3.voice_native.Native.free(p) } }
+
+/// Calls `name` with these arguments and a place for an address after them; the address.
+priv fn Engine.made(e: Engine, name: str, args: Vec<u64>, what: str) -> u64 needs { t3.voice_native.Native } fails { Refused } {
+    let out = t3.voice_native.alloc(8)
+    let all = args.clone()
+    all.push(out)
+    let status = e.int(name, all)
+    let p = t3.voice_native.word(out)
+    free(out)
+    e.check(status, what)?
+    p
+}
+
+priv fn Engine.open(mut e: Engine, path: str) needs { t3.voice_native.Native } fails { Refused } {
+    if e.registry != 0 { return }
+    e.lib = t3.voice_native.open(path)
+    if e.lib == 0 { fail Refused { message: "The native speech library is unavailable." } }
+    // These calls are those of this ABI; another library's would differ.
+    if t3.voice_native.find(e.lib, "audiocpp_abi_version") == 0 || (e.at("abi_version", []) & 0xffff_ffff) >> 16 != 0 { fail Refused { message: "Unsupported audio.cpp ABI version." } }
+    e.registry = e.made("registry_create", [0], "registry creation")?
+}
+
+priv fn Engine.supports(e: Engine, task: str, mode: str) -> u32 needs { t3.voice_native.Native } {
+    let (t, m) = (t3.voice_native.text(task), t3.voice_native.text(mode))
+    defer { free(t); free(m) }
+    e.int("model_supports", [e.model, t, m])
+}
+
+priv fn Engine.open_session(e: Engine, task: str, mode: str, backend: str, threads: u32) -> u64 needs { t3.voice_native.Native } fails { Refused } {
+    let (t, m, b, config) = (t3.voice_native.text(task), t3.voice_native.text(mode), t3.voice_native.text(backend), t3.voice_native.alloc(16))
+    defer { free(t); free(m); free(b); free(config) }
+    t3.voice_native.put(config, b)
+    t3.voice_native.put_half(config + 12, threads)
+    e.made("session_create", [e.model, t, m, config, 0], "$backend session creation")?
+}
+
+/// Loads a model for `task`, on the processor when `backend` has no device here. What it can, as JSON.
+pub fn Engine.load(mut e: Engine, v: std.json.Value, task: str) -> str needs { t3.voice_native.Native } fails { Refused } {
+    e.open(t3.dom.text(v, "library"))?
+    let path = t3.voice_native.text(t3.dom.text(v, "path"))
+    defer free(path)
+    e.model = e.made("model_load", [e.registry, path, 0, 0], "model load")?
+    let ready = false
+    defer { if !ready { let _ = e.at("model_free", [e.model]); e.model = 0 } }
+    e.streams = task == "tts" && e.supports(task, "streaming") == 1
+    if !e.streams && e.supports(task, "offline") == 0 { fail Refused { message: "This model does not support ${if task == "tts" { "text to speech" } else { "forced alignment" }}." } }
+    let mode = if e.streams { "streaming" } else { "offline" }
+    let threads = (t3.dom.get(v, "threads").as_i64() ?? 1).to_u32()
+    e.backend = t3.dom.text(v, "backend")
+    let first = try e.open_session(task, mode, e.backend, threads)
+    e.session = match move first {
+        .Ok(s) => s,
+        .Err(why) => { if e.backend == "cpu" { fail move why }; e.backend = "cpu"; e.open_session(task, mode, "cpu", threads)? }
+    }
+    ready = true
+    let languages: Vec<std.json.Value> = []
+    let name = t3.voice_native.alloc(8)
+    defer free(name)
+    for i in 0..e.at("model_language_count", [e.model]) {
+        t3.voice_native.put(name, 0)
+        if e.int("model_language", [e.model, i, name]) != 0 { continue }
+        let l = t3.voice_native.string(t3.voice_native.word(name))
+        if l.len > 0 { languages.push(t3.dom.of_str(l)) }
+    }
+    "{\"backend\":${std.json.encode(e.backend)},\"languages\":${t3.dom.of_list(languages).encode()}}"
+}
+
+pub fn Engine.loaded(e: Engine) -> bool { e.model != 0 }
+
+/// A text option of a request.
+priv fn Engine.option(e: Engine, request: u64, key: str, value: str) needs { t3.voice_native.Native } fails { Refused } {
+    let (k, v) = (t3.voice_native.text(key), t3.voice_native.text(value))
+    defer { free(k); free(v) }
+    e.check(e.int("request_set_option", [request, k, v]), "request option $key")?
+}
+priv fn Engine.words(e: Engine, request: u64, text: str, language: str) needs { t3.voice_native.Native } fails { Refused } {
+    let (t, l) = (t3.voice_native.text(text), if language.len > 0 { t3.voice_native.text(language) } else { 0 })
+    defer { free(t); free(l) }
+    e.check(e.int("request_set_text", [request, t, l]), "request text")?
+}
+priv fn Engine.sound(e: Engine, request: u64, name: str, samples: [u8], rate: i64, channels: u64, what: str) needs { t3.voice_native.Native } fails { Refused } {
+    let p = t3.voice_native.alloc(samples.len)
+    defer free(p)
+    t3.voice_native.write(p, samples)
+    e.check(e.int("request_set_$name", [request, p, samples.len / 4 / channels, rate.to_u64(), channels]), what)?
+}
+
+/// The sound of a result. Models that speak in chunks name each piece; those that speak in one go do not.
+priv fn Engine.read(e: Engine, result: u64) -> Sound needs { t3.voice_native.Native } fails { Refused } {
+    let p = t3.voice_native.alloc(32)
+    defer free(p)
+    let status = if e.at("result_named_audio_count", [result]) > 0 { e.int("result_named_audio", [result, 0, p, p + 8, p + 16, p + 24, p + 28]) } else { e.int("result_audio", [result, p + 8, p + 16, p + 24, p + 28]) }
+    e.check(status, "audio read")?
+    let (rate, channels) = (t3.voice_native.half(p + 24).to_i64(), t3.voice_native.half(p + 28).to_u64())
+    let b = t3.voice_native.read(t3.voice_native.word(p + 8), t3.voice_native.word(p + 16) * channels * 4)
+    let samples = std.Vec.with_capacity<f32>(b.len() / 4)
+    for i in 0..b.len() / 4 { samples.push(t3.voice_audio.float(b, i)) }
+    Sound { samples, rate, channels }
+}
+
+/// The recording of a speaker at `path`.
+priv fn Engine.clip(mut e: Engine, path: str) -> u64 needs { Uses } fails { Refused } {
+    for i in 0..e.clips.len() { if e.clips[i].0 == path { return i } }
+    let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(path)) catch { _ => fail Refused { message: "The voice clip cannot be read." } }
+    e.clips.push((path.clone(), wav(bytes)?))
+    e.clips.len() - 1
+}
+
+/// The samples of a 16-bit PCM WAV.
+pub fn wav(b: [u8]) -> Sound fails { Refused } {
+    let (channels, rate, bits): (u64, i64, u64) = (0, 0, 0)
+    let at: u64 = 12
+    while at + 8 <= b.len {
+        let size = std.bytes.load_u32_le(b, at + 4).to_u64()
+        let id = std.bytes.load_u32_le(b, at)
+        if id == 0x2074_6d66 {
+            if at + 24 > b.len { break }
+            channels = std.bytes.load_u16_le(b, at + 10).to_u64()
+            rate = std.bytes.load_u32_le(b, at + 12).to_i64()
+            bits = std.bytes.load_u16_le(b, at + 22).to_u64()
+        } else if id == 0x6174_6164 {
+            if bits != 16 || channels == 0 { fail Refused { message: "Voice clips must be 16-bit PCM WAV." } }
+            let n = std.num.min(size, b.len - at - 8) / 2
+            let samples = std.Vec.with_capacity<f32>(n)
+            for i in 0..n { samples.push((t3.voice_audio.sample(b[at + 8..b.len], i).to_f64() / 32768.0).to_f32()) }
+            return Sound { samples, rate, channels }
+        }
+        at += 8 + size + (size & 1)
+    }
+    fail Refused { message: "The voice clip has no audio." }
+}
+
+/// One line being spoken.
+pub struct Line { priv request: u64 = 0, priv open: bool = true }
+
+priv fn Engine.build(mut e: Engine, request: u64, text: str, v: std.json.Value) needs { Uses } fails { Refused } {
+    e.words(request, text, t3.dom.text(v, "language"))?
+    let options = t3.dom.get(v, "options")
+    for k in t3.dom.keys(options) { e.option(request, k, t3.dom.text(options, k))? }
+    let path = t3.dom.text(v, "clip")
+    if path.len > 0 {
+        let i = e.clip(path)?
+        let c = e.clips[i].1
+        let b = std.bytes.Bytes.with_capacity(c.samples.len() * 4)
+        for s in c.samples { b.push_u32_le(std.f32.to_bits(s)) }
+        e.sound(request, "voice_audio", b.view_of(), c.rate, c.channels, "voice audio")?
+    }
+}
+
+pub fn Engine.begin(mut e: Engine, text: str, v: std.json.Value) -> Line needs { Uses } fails { Refused } {
+    let request = e.at("request_create", [])
+    if request == 0 { fail Refused { message: "audio.cpp could not allocate a request." } }
+    if !e.streams { return Line { request } }
+    // Starting copies the request into the session.
+    defer { let _ = e.at("request_free", [request]) }
+    e.build(request, text, v)?
+    e.check(e.int("stream_start", [e.session, request]), "stream start")?
+    Line {}
+}
+
+/// The next stretch of sound, `None` once the line is said.
+pub fn Engine.next(mut e: Engine, mut l: Line, text: str, v: std.json.Value) -> Option<Sound> needs { Uses } fails { Refused } {
+    if !l.open { return .None }
+    if !e.streams {
+        defer e.end(mut l)
+        e.build(l.request, text, v)?
+        let result = e.made("session_run", [e.session, l.request], "synthesis")?
+        defer { let _ = e.at("result_free", [result]) }
+        return .Some(e.read(result)?)
+    }
+    let made = try e.made("stream_next_event", [e.session], "synthesis")
+    let event = match move made { .Ok(p) => p, .Err(why) => { e.end(mut l); fail move why } }
+    if event == 0 { e.end(mut l); return .None }
+    defer { let _ = e.at("event_free", [event]) }
+    .Some(e.read(e.at("event_as_result", [event]))?)
+}
+
+pub fn Engine.end(e: Engine, mut l: Line) needs { t3.voice_native.Native } {
+    if !l.open { return }
+    l.open = false
+    let _ = if e.streams { e.at("stream_reset", [e.session]) } else { e.at("request_free", [l.request]) }
+}
+
+/// When each word of `text`, which is spelled in ASCII letters, is said in mono samples: seconds from their start.
+pub fn Engine.align(e: Engine, text: str, language: str, samples: [u8], rate: i64) -> Vec<(f64, f64)> needs { t3.voice_native.Native } fails { Refused } {
+    let request = e.at("request_create", [])
+    if request == 0 { fail Refused { message: "audio.cpp could not allocate a request." } }
+    defer { let _ = e.at("request_free", [request]) }
+    e.words(request, text, language)?
+    e.sound(request, "audio", samples, rate, 1, "request audio")?
+    // A star before every word lets it pass over speech the text does not spell, such as "twenty five" for "25".
+    e.option(request, "text_normalization", "pre_romanized")?
+    e.option(request, "star_frequency", "segment")?
+    let result = e.made("session_run", [e.session, request], "alignment")?
+    defer { let _ = e.at("result_free", [result]) }
+    let out: Vec<(f64, f64)> = []
+    let p = t3.voice_native.alloc(32)
+    defer free(p)
+    for i in 0..e.at("result_word_count", [result]) {
+        e.check(e.int("result_word", [result, i, p, p + 8, p + 16, p + 24]), "word read")?
+        out.push((t3.voice_native.word(p + 8).to_f64() / rate.to_f64(), t3.voice_native.word(p + 16).to_f64() / rate.to_f64()))
+    }
+    out
+}
+
+/// Turns down peaks above `CEILING` smoothly instead of clipping them, which sounds like a pop. It holds
+/// back the last few milliseconds of each part to see the peaks ahead.
+pub struct Limiter { priv span: u64, priv channels: u64, priv release: f64, priv gain: f64 = 1.0, priv held: Vec<f32>, priv recent: Vec<f32> }
+priv const CEILING: f64 = 0.89
+
+pub fn limiter(rate: i64, channels: u64) -> Limiter {
+    let span = std.num.max(t3.voice_audio.round(rate.to_f64() * 0.005).to_i64(), 1).to_u64()
+    let held: Vec<f32> = []
+    // Starts with a span of silence, so even a peak at the very start ramps down in time.
+    for _ in 0..span * channels { held.push(0.0) }
+    let recent: Vec<f32> = []
+    for _ in 0..span { recent.push(1.0) }
+    Limiter { span, channels, release: 1.0 - std.f64.exp(-1.0 / (rate.to_f64() * 0.15)), held, recent }
+}
+
+/// The samples that are ready; all of them at the end.
+pub fn Limiter.run(mut l: Limiter, input: [f32], last: bool) -> Vec<f32> {
+    let samples = l.held.clone()
+    for x in input { samples.push(x) }
+    let (span, channels) = (l.span, l.channels)
+    let frames = samples.len() / channels
+    let ready = if last { frames } else if frames > span { frames - span } else { 0 }
+    let needed = std.Vec.with_capacity<f32>(frames)
+    for f in 0..frames {
+        let peak: f64 = 0.0
+        for c in 0..channels { let x = std.f64.abs(samples[f * channels + c].to_f64()); if x > peak { peak = x } }
+        needed.push(if peak > CEILING { (CEILING / peak).to_f32() } else { 1.0f32 })
+    }
+    // Each frame's target is the lowest gain due within the next span; averaging the targets over the
+    // last span ramps the gain down to each peak's by the time the peak plays.
+    let ahead: Vec<f32> = needed.clone()
+    let queue: Vec<u64> = []
+    let head: u64 = 0
+    for k in 0..frames {
+        let f = frames - 1 - k
+        while queue.len() > head && needed[queue[queue.len() - 1]] >= needed[f] { let _ = queue.pop() ?? 0 }
+        queue.push(f)
+        if queue[head] >= f + span { head += 1 }
+        ahead[f] = needed[queue[head]]
+    }
+    let sum: f64 = 0.0
+    for t in l.recent { sum += t.to_f64() }
+    let out = std.Vec.with_capacity<f32>(ready * channels)
+    for f in 0..ready {
+        sum += ahead[f].to_f64() - (if f < span { l.recent[f] } else { ahead[f - span] }).to_f64()
+        let ramp = sum / span.to_f64()
+        l.gain = if ramp < l.gain { ramp } else { l.gain + (ramp - l.gain) * l.release }
+        for c in 0..channels { out.push((samples[f * channels + c].to_f64() * l.gain).to_f32()) }
+    }
+    let recent: Vec<f32> = []
+    if ready < span { for i in ready..span { recent.push(l.recent[i]) } }
+    for i in (if ready >= span { ready - span } else { 0 })..ready { recent.push(ahead[i]) }
+    l.recent = recent
+    let held: Vec<f32> = []
+    for i in ready * channels..samples.len() { held.push(samples[i]) }
+    l.held = held
+    out
+}
+
+/// Interleaved samples as mono 16-bit ones, clipped.
+pub fn mono(samples: [f32], channels: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(samples.len / channels * 2)
+    for f in 0..samples.len / channels {
+        let sum: f64 = 0.0
+        for c in 0..channels { sum += samples[f * channels + c].to_f64() }
+        let x = sum / channels.to_f64()
+        let s = if x != x { 0.0f64 } else if x < -1.0 { -1.0 } else if x > 1.0 { 1.0 } else { x }
+        b.push_u16_le(((if s < 0.0 { s * 32768.0 } else { s * 32767.0 }).to_i64() & 0xffff).to_u16())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// What a reading sends while it speaks, and whether it was told to stop.
+pub service Out {
+    /// Mono 16-bit samples that speak the units `from..to` of the text.
+    fn samples(pcm: [u8], rate: i64, from: u64, to: u64);
+    fn mp3(bytes: [u8]);
+    fn stopped() -> bool;
+}
+
+/// About half a second at 44.1 kHz.
+priv const SLICE: u64 = 1152 * 20 * 2
+
+priv fn emit(js: t3.voice_js.Engine, pcm: [u8], rate: i64, line: std.json.Value) needs { Uses, Out } fails { t3.voice_js.Thrown } {
+    if pcm.len > 0 { Out.samples(pcm, rate, (t3.dom.get(line, "start").as_i64() ?? 0).to_u64(), (t3.dom.get(line, "end").as_i64() ?? 0).to_u64()) }
+    let at: u64 = 0
+    while at < pcm.len && !Out.stopped() {
+        let end = std.num.min(at + SLICE, pcm.len)
+        Out.mp3(js.push_mp3(pcm[at..end])?)
+        at = end
+    }
+}
+
+/// The one MP3 stream of a reading, open since its first sound.
+priv struct Stream { js: t3.voice_js.Engine, limits: Vec<Limiter> = [], rate: i64 = 0, channels: u64 = 1 }
+
+priv fn Stream.push(mut s: Stream, a: Sound, line: std.json.Value) needs { Uses, Out } fails { t3.voice_js.Thrown } {
+    if s.limits.len() == 0 {
+        s.rate = a.rate
+        s.channels = a.channels
+        s.js.open_mp3(a.rate)?
+        s.limits.push(limiter(a.rate, a.channels))
+    }
+    emit(s.js, mono(s.limits[0].run(a.samples, false), s.channels), s.rate, line)?
+}
+
+/// Speaks one line; `spoke` tells whether some of it was heard.
+priv fn Engine.say(mut e: Engine, mut s: Stream, line: std.json.Value, v: std.json.Value, mut spoke: bool) needs { Uses, Out } fails { Refused } {
+    let text = t3.dom.text(line, "text")
+    let l = e.begin(text, v)?
+    defer e.end(mut l)
+    while !Out.stopped() {
+        let a = e.next(mut l, text, v)? ?? return
+        spoke = true
+        s.push(a, line) catch { t3.voice_js.Thrown { message } => fail Refused { message } }
+    }
+}
+
+/// Speaks the text of `v` sentence by sentence.
+pub fn Engine.speak(mut e: Engine, js: t3.voice_js.Engine, v: std.json.Value) needs { Uses, Out } fails { Refused, t3.voice_js.Thrown } {
+    let queue = t3.dom.list(t3.dom.parse(js.text("lines", [std.json.encode(t3.dom.text(v, "text")), if t3.dom.flag(v, "clean") { "true" } else { "false" }])?))
+    let s = Stream { js: js.clone() }
+    let last: std.json.Value = .Null
+    while queue.len() > 0 && !Out.stopped() {
+        last = queue[0].clone()
+        let spoke = false
+        let done = try e.say(mut s, last, v, mut spoke)
+        if done is .Err(why) {
+            // A line already partly heard cannot be said again without repeating it.
+            if spoke { fail Refused { message: why.message.clone() } }
+            let again = t3.dom.parse(js.text("again", [std.json.encode(t3.dom.text(last, "text")), std.json.encode(why.message)])?)
+            if again is .Null { fail Refused { message: why.message.clone() } }
+            let next: Vec<std.json.Value> = [.Null]
+            for t in t3.dom.list(again) { let q = last.clone(); t3.dom.set(mut q, "text", t.clone()); next.push(q) }
+            for i in 1..queue.len() { next.push(queue[i].clone()) }
+            queue = next
+        }
+        let _ = try queue.remove(0)
+    }
+    if Out.stopped() || s.limits.len() == 0 { return }
+    emit(js, mono(s.limits[0].run([], true), s.channels), s.rate, last)?
+    Out.mp3(js.end_mp3()?)
+}
+
+/// When each of `words` is said in mono 16-bit samples: seconds from their start, null for one the aligner
+/// cannot spell. `v` also tells the model, which is loaded for the first words there are to time.
+pub fn Engine.times(mut e: Engine, js: t3.voice_js.Engine, v: std.json.Value, pcm: [u8]) -> str needs { Uses } fails { Refused, t3.voice_js.Thrown } {
+    let spelled = t3.dom.list(t3.dom.parse(js.text("spelled", [t3.dom.get(v, "words").encode()])?))
+    let some: Vec<str> = []
+    for w in spelled { if (w.as_str() ?? "").len > 0 { some.push(w.as_str() ?? "") } }
+    if some.len() == 0 { return "[]" }
+    if !e.loaded() { let _ = e.load(v, "align")? }
+    let times = e.align(std.text.join(some, " "), t3.dom.text(v, "language"), t3.voice_audio.widen(pcm), t3.dom.get(v, "rate").as_i64() ?? 24_000)?
+    // Without a time for every word it was given, none is trusted.
+    if times.len() != some.len() { return "[]" }
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for w in spelled {
+        if (w.as_str() ?? "").len == 0 { out.push("null"); continue }
+        out.push("[${t3.dom.of_num(times[at].0).encode()},${t3.dom.of_num(times[at].1).encode()}]")
+        at += 1
+    }
+    "[${std.text.join(out, ",")}]"
+}

@@ -1,0 +1,501 @@
+/// Reads what a tool call returned, whatever envelope its provider put around it, and cuts long text for the wire.
+namespace t3.tool
+
+const NAMES: str = " link_pull_request link_pull_requests unlink_pull_request unlink_pull_requests list_thread_pull_requests watch_pull_request unwatch_pull_request write_pull_request_guides read_pull_request_guide list_issues read_issue create_issue comment_on_issue set_issue_state link_issue unlink_issue list_thread_issues pull_request_read pull_request_list pull_request_create pull_request_update pull_request_respond pull_request_review ci_logs ci_rerun pull_request_merge orchestrator_capabilities delegate_task task_status task_cancel schedule_task list_scheduled_tasks update_scheduled_task delete_scheduled_task request_secret create_threads t3_thread_start t3_thread_list t3_thread_read t3_thread_send t3_thread_wait t3_workflow_stop t3_background_wait t3_thread_interrupt t3_thread_force_stop t3_worktree_handoff t3_worktree_status preview_status preview_open preview_navigate preview_dialog preview_snapshot preview_act preview_click preview_press preview_type preview_hover preview_select preview_drag preview_upload preview_scroll preview_resize preview_evaluate preview_wait_for preview_set_appearance preview_recording_start preview_recording_stop device_list device_open device_screenshot device_close run_scheduled_task_now t3_queue t3_pending_request t3_workflow t3_submit_output t3_queue_list t3_queue_read t3_queue_edit t3_queue_cancel t3_queue_reorder t3_queue_promote_to_steer t3_pending_request_list t3_pending_request_read t3_pending_request_respond t3_thread_configuration t3_thread_configure t3_thread_transfer t3_thread_fork t3_thread_merge_back t3_thread_search t3_thread_transfers t3_thread_organize t3_thread_group t3_thread_update t3_worktree_list t3_preview_list t3_preview_close t3_environment_read t3_thread_handoff t3_environment_links t3_environment_link t3_environment_unlink t3_environment_preferences_update t3_theme_read t3_theme_set t3_widget_set t3_widget_list t3_widget_delete t3_mcp_servers_read t3_mcp_server_update t3_thread_launch t3_thread_import t3_project_list t3_project_read t3_project_create t3_project_update t3_project_delete t3_project_clone t3_attachment_prepare_upload t3_attachment_discard t3_thread_send_attachments html_preview html_render send_to_user t3_feedback tool_search "
+
+const MARKER: str = "\n… output truncated for transport"
+const PARSED_BYTES: u64 = 16384
+const METADATA_BYTES: u64 = 8192
+
+// ---- Text as JavaScript measures it
+
+/// The length in UTF-16 units.
+pub fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) { if b & 192 != 128 { n += if b >= 240 { 2 } else { 1 } } }
+    n
+}
+
+/// The byte offset after at most `n` UTF-16 units.
+pub fn offset(s: str, n: u64) -> u64 {
+    if s.len <= n { return s.len }
+    let at: u64 = 0
+    let left = n
+    while at < s.len {
+        let b = s.byte(at)
+        let u: u64 = if b >= 240 { 2 } else { 1 }
+        if u > left { break }
+        left -= u
+        at += std.text.scalar_len(b)
+    }
+    at
+}
+
+fn space(c: std.text.Char) -> bool { c == 65279 || c != 133 && std.text.is_whitespace(c) }
+
+pub fn blank(s: str) -> bool {
+    for c in std.text.chars(s) { if !space(c) { return false } }
+    true
+}
+
+/// The longest prefix of whole visible characters within `limit` UTF-16 units.
+fn clusters(s: str, limit: u64) -> str {
+    let end = offset(s, limit)
+    if end == s.len { return s.clone() }
+    if end > 0 && s.byte(end) < 128 && s.byte(end - 1) < 128 && !(s.byte(end) == 10 && s.byte(end - 1) == 13) { return s[0..t3.cut.at(s, end)].clone() }
+    let at: u64 = 0
+    while at < s.len {
+        let next = std.text.next_grapheme(s, at)
+        if next > end { break }
+        at = next
+    }
+    s[0..t3.cut.at(s, at)].clone()
+}
+
+/// `s` on one line, cut to `max` units.
+pub fn preview(s: str, max: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    let gap = false
+    for c in std.text.chars(s) {
+        if space(c) { gap = n > 0; continue }
+        if gap { out.push(" "); n += 1; gap = false }
+        out.push_char(c)
+        n += if c >= 65536 { 2 } else { 1 }
+        if n > max { return "${clusters(out, max - 1).trim_end()}…" }
+    }
+    out
+}
+
+/// `s` within `max` bytes, with a note when it was cut.
+pub fn truncate(s: str, max: u64) -> str {
+    if s.len <= max { return s.clone() }
+    "${s[0..t3.cut.at(s, s.floor_char_boundary(max - MARKER.len))]}$MARKER"
+}
+
+// ---- T3's own tools
+
+fn known(name: str) -> bool { name != "" && !name.contains(" ") && NAMES.contains(" $name ") }
+
+fn alias(server: str) -> bool {
+    let s = server.ascii_lower_str()
+    s == "t3-code" || s == "t3_code" || s == "t3code" || s == "t3-code-direct" || s == "t3_code_direct"
+}
+
+/// The T3 tool a provider's tool label names, or "" when it is not one of T3's.
+pub fn t3_name(tool: str) -> str {
+    let label = tool.trim()
+    let low = label.ascii_lower_str()
+    for end in ["completed", "complete"] {
+        if low.ends_with(end) && low.len > end.len && std.text.is_ascii_space(low.byte(low.len - end.len - 1)) { label = label[0..t3.cut.at(label, t3.cut.less(label.len, end.len))].trim(); low = label.ascii_lower_str(); break }
+    }
+    let name = parsed(label, low)
+    if known(name) { name } else { "" }
+}
+
+fn parsed(label: str, low: str) -> str {
+    if low.starts_with("mcp__") {
+        // A server has at least one character.
+        if low.len > 6 && (try low.find_from("__", 6)) is .Ok(at) {
+            if at + 2 < low.len { return if alias(low[t3.cut.from(low, 5, at)..t3.cut.at(low, at)]) { label[t3.cut.at(label, at + 2)..label.len].clone() } else { "" } }
+        }
+    }
+    for s in ["t3-code-direct", "t3_code_direct", "t3-code_direct", "t3_code-direct", "t3-code", "t3_code", "t3code"] {
+        if !low.starts_with(s) { continue }
+        let rest = label[t3.cut.at(label, s.len)..label.len].clone()
+        if rest.len > 1 && (rest.starts_with(".") || rest.starts_with(":") || rest.starts_with("/")) { return rest[t3.cut.at(rest, 1)..rest.len].clone() }
+        let dot = rest.trim_start()
+        if dot.starts_with("·") && dot.len > 2 { return dot[t3.cut.at(dot, 2)..dot.len].trim_start() }
+    }
+    let at: u64 = 0
+    if low.starts_with("mcp__") || low.starts_with("mcp--") || low.starts_with("mcp_-") || low.starts_with("mcp-_") { at = 5 } else if low.starts_with("mcp_") || low.starts_with("mcp-") { at = 4 }
+    let rest: view str = low[t3.cut.at(low, at)..low.len]
+    for s in ["t3-code", "t3_code", "t3 code", "t3code"] {
+        if !rest.starts_with(s) { continue }
+        let from = at + s.len
+        if rest[t3.cut.at(rest, s.len)..rest.len].starts_with("__") && known(label[t3.cut.at(label, from + 2)..label.len]) { return label[t3.cut.at(label, from + 2)..label.len].clone() }
+        if from + 1 < label.len && t3.core.among(label.byte(from), "-_.:/ ") && known(label[t3.cut.at(label, from + 1)..label.len]) { return label[t3.cut.at(label, from + 1)..label.len].clone() }
+    }
+    if known(label) || !low.starts_with("t3-code-") { return label.clone() }
+    let best = ""
+    for t in NAMES.trim().split(" ") { if t.len > best.len && label.ends_with("_$t") { best = t.clone() } }
+    best
+}
+
+// ---- What a call returned
+
+struct Budget {
+    bytes: u64,
+    nodes: u64 = 128,
+    exceeded: bool = false,
+}
+
+struct Read {
+    /// The result object's JSON; "" when there is none.
+    data: str,
+    failed: bool,
+}
+
+fn nothing() -> Read { Read { data: "", failed: false } }
+
+fn read(raw: str, mut b: Budget, depth: u64) -> Read {
+    if depth > 4 || b.nodes == 0 { b.exceeded = true; return nothing() }
+    b.nodes -= 1
+    if raw.starts_with("\"") {
+        // Escapes only shorten, so a much longer literal cannot fit.
+        if raw.len > b.bytes * 6 + 2 { b.exceeded = true; return nothing() }
+        let s = t3.doc.unquote(raw)
+        if s.len > b.bytes { b.exceeded = true; return nothing() }
+        b.bytes -= s.len
+        let inner = s.trim_bytes(|c| c == 32 || c == 9 || c == 10 || c == 13)
+        if !inner.starts_with("{") && !inner.starts_with("[") && !inner.starts_with("\"") { return nothing() }
+        if (try std.json.Doc.parse(inner)) is .Err(_) { return nothing() }
+        return read(inner, mut b, depth + 1)
+    }
+    if raw.starts_with("[") {
+        let blocks = t3.doc.items(raw)
+        if blocks.len() > 32 { b.exceeded = true; return nothing() }
+        let out = nothing()
+        for block in blocks {
+            let text = if block.starts_with("{") { t3.doc.raw(block, "text") } else { "" }
+            if text.starts_with("{") {
+                let nested = t3.doc.raw(text, "text")
+                if nested != "" && nested != "null" { text = nested }
+            }
+            let r = read(text, mut b, depth + 1)
+            if out.data == "" { out.data = r.data.clone() }
+            out.failed = out.failed || r.failed
+            if b.exceeded { break }
+        }
+        return out
+    }
+    if !raw.starts_with("{") { return nothing() }
+    let f = t3.doc.fields(raw)
+    let error = t3.doc.get(f, "error")
+    let failed = t3.doc.get(f, "isError") == "true" || t3.doc.get(f, "is_error") == "true" || t3.doc.get(f, "_tag") == "\"OrchestratorMcpFailure\"" || error != "" && error != "null"
+    let content = t3.doc.get(f, "structuredContent")
+    if content == "" || content == "null" { content = t3.doc.get(f, "content") }
+    if content == "" || content == "null" {
+        content = ""
+        // Antigravity's terminal tool puts timestamps and the exit status before a result.
+        let terminal = t3.doc.unquote(t3.doc.get(f, "output"))
+        if (try terminal.find("\nCommand output:\n")) is .Ok(at) { content = std.json.encode(terminal[t3.cut.at(terminal, at + 17)..terminal.len]) }
+    }
+    if content == "" { return Read { data: raw.clone(), failed } }
+    let r = read(content, mut b, depth + 1)
+    Read { data: r.data.clone(), failed: failed || r.failed }
+}
+
+/// A string of 1 to `max` units that is not blank, as raw JSON; "" otherwise.
+fn name(raw: str, max: u64) -> str {
+    let s = t3.doc.unquote(raw)
+    if units(s) > max || blank(s) { "" } else { raw.clone() }
+}
+
+fn object(raw: str) -> bool { raw.starts_with("{") }
+
+fn list(v: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    t3.json.arr(mut b)
+    for i in v { t3.json.raw(mut b, std.bytes.of_str(i)) }
+    t3.json.end_arr(mut b)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Every entry of `raw` reduced to one field, or "" when any lacks a valid one.
+fn entries(raw: str, key: str, valid: str) -> str {
+    let all = t3.doc.items(raw)
+    if !raw.starts_with("[") || all.len() > 100 { return "" }
+    let out: Vec<str> = []
+    for e in all {
+        let v = t3.doc.raw(e, key)
+        if v == "" || !valid.contains(" $v ") { return "" }
+        out.push("{\"$key\":$v}")
+    }
+    list(out)
+}
+
+fn number(raw: str) -> Option<f64> {
+    if raw == "" { return .None }
+    if (try std.json.Cursor.new(std.bytes.of_str(raw)).as_f64()) is .Ok(x) { .Some(x) } else { .None }
+}
+
+fn height(x: f64) -> i64 { (x.clamp(80.0, 2000.0) + 0.5).to_i64() }
+
+fn page(raw: str) -> str {
+    let id = t3.doc.raw(raw, "attachmentId")
+    let title = t3.doc.raw(raw, "title")
+    let n = units(t3.doc.unquote(id))
+    if !object(raw) || n == 0 || n > 256 || !title.starts_with("\"") { return "" }
+    let tall = number(t3.doc.raw(raw, "height")) ?? return ""
+    let shown = t3.doc.unquote(title).trim()
+    shown = shown[0..t3.cut.at(shown, offset(shown, 200))].clone()
+    let out: Vec<t3.doc.Field> = []
+    t3.doc.set(mut out, "attachmentId", id)
+    t3.doc.set(mut out, "title", std.json.encode(if shown == "" { "HTML" } else { shown }))
+    t3.doc.set(mut out, "height", "${height(tall)}")
+    let measured: Vec<(i64, i64)> = []
+    let sizes = t3.doc.items(t3.doc.raw(raw, "heights"))
+    for s in sizes {
+        let pair = t3.doc.items(s)
+        if pair.len() != 2 { break }
+        let w = std.text.parse_i64(pair[0]) ?? 0
+        if w < 1 || w > 10000 { break }
+        measured.push((w, height(number(pair[1]) ?? break)))
+    }
+    if sizes.len() > 0 && sizes.len() <= 24 && measured.len() == sizes.len() {
+        measured.sort_by_key(|m| m.0)
+        t3.doc.set(mut out, "heights", list(measured.map(|m| "[${m.0},${m.1}]")))
+    }
+    t3.doc.encode(out)
+}
+
+/// `scheme://host`, with an optional `*.` and port and nothing after them.
+fn origin(d: str) -> bool {
+    let low = d.ascii_lower_str()
+    let at: u64 = 0
+    for s in ["https://", "http://", "wss://", "ws://"] { if low.starts_with(s) { at = s.len; break } }
+    if at == 0 || d.len > 256 { return false }
+    if low[t3.cut.at(low, at)..low.len].starts_with("*.") { at += 2 }
+    let host = low[t3.cut.at(low, at)..low.len].clone()
+    if (try host.rfind(":")) is .Ok(colon) {
+        let digits = host.len - colon - 1
+        if digits < 1 || digits > 5 { return false }
+        for i in colon + 1..host.len { if !std.text.is_ascii_digit(host.byte(i)) { return false } }
+        host = host[0..t3.cut.at(host, colon)].clone()
+    }
+    for part in host.split(".") {
+        if part == "" { return false }
+        for b in std.bytes.of_str(part) { if b != 45 && !std.text.is_ascii_alnum(b) { return false } }
+    }
+    true
+}
+
+/// The reference to an MCP app's page, reduced to what a client may see; "" when it is not a valid one.
+pub fn app(raw: str) -> str {
+    let out: Vec<t3.doc.Field> = []
+    if !object(raw) { return "" }
+    for k in ["attachmentId", "server", "tool"] {
+        let v = name(t3.doc.raw(raw, k), 256)
+        if v == "" { return "" }
+        t3.doc.set(mut out, k, v)
+    }
+    let uri = t3.doc.text(raw, "resourceUri")
+    if !uri.starts_with("ui://") || units(uri) > 4096 { return "" }
+    t3.doc.set(mut out, "resourceUri", std.json.encode(uri))
+    let given = t3.doc.raw(raw, "csp")
+    let csp: Vec<t3.doc.Field> = []
+    if object(given) {
+        for k in ["connectDomains", "resourceDomains", "frameDomains", "baseUriDomains"] {
+            let ok: Vec<str> = []
+            for d in t3.doc.items(t3.doc.raw(given, k)) { if ok.len() < 32 && origin(t3.doc.unquote(d)) { ok.push(d.clone()) } }
+            if ok.len() > 0 { t3.doc.set(mut csp, k, list(ok)) }
+        }
+    }
+    if csp.len() > 0 { t3.doc.set(mut out, "csp", t3.doc.encode(csp)) }
+    let asked = t3.doc.raw(raw, "permissions")
+    let allowed: Vec<t3.doc.Field> = []
+    if object(asked) { for k in ["camera", "microphone", "geolocation", "clipboardWrite"] { if object(t3.doc.raw(asked, k)) { t3.doc.set(mut allowed, k, "{}") } } }
+    if allowed.len() > 0 { t3.doc.set(mut out, "permissions", t3.doc.encode(allowed)) }
+    let border = t3.doc.raw(raw, "prefersBorder")
+    if border == "true" || border == "false" { t3.doc.set(mut out, "prefersBorder", border) }
+    t3.doc.encode(out)
+}
+
+fn size(v: Vec<t3.doc.Field>) -> u64 { t3.doc.encode(v).len }
+
+/// The few fields of a tool's result that clients read, as an object; "" when it has none.
+pub fn compact(raw: str, tool: str) -> str {
+    let out: Vec<t3.doc.Field> = []
+    if raw == "" || raw == "null" { return "" }
+    let reads = t3_name(tool) == "t3_thread_read"
+    let b = Budget { bytes: if reads { 131072 } else { PARSED_BYTES } }
+    let r = read(raw, mut b, 0)
+    if r.failed { t3.doc.set(mut out, "isError", "true") }
+    if r.data != "" && !b.exceeded { gather(t3.doc.fields(r.data), reads && !r.failed, mut out) }
+    if out.len() == 0 { return "" }
+    if size(out) > METADATA_BYTES {
+        for k in ["threads", "threadId", "status", "guides", "checks"] { t3.doc.drop(mut out, k) }
+        let page = t3.doc.fields(t3.doc.get(out, "t3McpApp"))
+        if t3.doc.has(page, "csp") && size(out) > METADATA_BYTES {
+            t3.doc.drop(mut page, "csp")
+            t3.doc.set(mut out, "t3McpApp", t3.doc.encode(page))
+        }
+        if size(out) > METADATA_BYTES { t3.doc.drop(mut out, "t3McpApp") }
+        let thread = t3.doc.get(out, "thread")
+        if reads && thread != "" && size(out) > METADATA_BYTES { t3.doc.set(mut out, "thread", "{\"threadId\":${t3.doc.raw(thread, "threadId")}}") }
+        if out.len() == 0 { return "" }
+    }
+    t3.doc.encode(out)
+}
+
+/// `compact`, and for T3's own recording tool also the file it kept.
+pub fn kept(raw: str, tool: str) -> str {
+    let said = compact(raw, tool)
+    if t3_name(tool) != "preview_recording_stop" { return said }
+    let b = Budget { bytes: PARSED_BYTES }
+    let r = read(raw, mut b, 0)
+    let id = if r.failed || b.exceeded { "" } else { name(t3.doc.raw(r.data, "id"), 256) }
+    if id == "" { return said }
+    let out = t3.doc.fields(said)
+    t3.doc.set(mut out, "id", id)
+    t3.doc.encode(out)
+}
+
+fn gather(d: Vec<t3.doc.Field>, titled: bool, mut out: Vec<t3.doc.Field>) {
+    for k in ["threadId", "messageId", "taskId", "scheduledTaskId"] { let v = name(t3.doc.get(d, k), 256); if v != "" { t3.doc.set(mut out, k, v) } }
+    if t3.doc.get(d, "status") == "\"rolled_back\"" { t3.doc.set(mut out, "status", "\"rolled_back\"") }
+    for k in ["linkedCount", "unlinkedCount"] { let n = std.text.parse_i64(t3.doc.get(d, k)) ?? continue; t3.doc.set(mut out, k, "$n") }
+    let created = t3.doc.get(d, "created")
+    if created == "true" || created == "false" { t3.doc.set(mut out, "created", created) }
+    let state = t3.doc.get(d, "state")
+    if state == "\"open\"" || state == "\"closed\"" || state == "\"merged\"" { t3.doc.set(mut out, "state", state) }
+    let guides = entries(t3.doc.get(d, "guides"), "outcome", " \"started\" \"running\" \"failed\" ")
+    if guides != "" { t3.doc.set(mut out, "guides", guides) }
+    let checks = entries(t3.doc.get(d, "checks"), "rerun", " true false ")
+    if checks != "" { t3.doc.set(mut out, "checks", checks) }
+    let sent = name(t3.doc.get(d, "sentMessage"), 4000)
+    if sent != "" { t3.doc.set(mut out, "sentMessage", sent) }
+    let widget = t3.doc.get(d, "widget")
+    let home = name(if object(widget) { t3.doc.raw(widget, "id") } else { t3.doc.get(d, "homeWidgetId") }, 256)
+    if home != "" { t3.doc.set(mut out, "homeWidgetId", home) }
+    let html = page(t3.doc.get(d, "htmlRender"))
+    if html != "" { t3.doc.set(mut out, "htmlRender", html) }
+    let shown = app(t3.doc.get(d, "t3McpApp"))
+    if shown != "" { t3.doc.set(mut out, "t3McpApp", shown) }
+    let thread = t3.doc.get(d, "thread")
+    let id = if object(thread) { name(t3.doc.raw(thread, "threadId"), 256) } else { "" }
+    if id != "" {
+        let t: Vec<t3.doc.Field> = []
+        t3.doc.set(mut t, "threadId", id)
+        if titled {
+            let title = t3.shape.trim(t3.doc.text(thread, "title"))
+            if title != "" && units(title) <= 1024 { t3.doc.set(mut t, "title", std.json.encode(title)) }
+            let link = t3.doc.raw(thread, "link")
+            if link.starts_with("\"") && units(t3.doc.unquote(link)) <= 2048 { t3.doc.set(mut t, "link", link) }
+        }
+        t3.doc.set(mut out, "thread", t3.doc.encode(t))
+    }
+    let threads = t3.doc.get(d, "threads")
+    if !threads.starts_with("[") { return }
+    let made: Vec<str> = []
+    let all = t3.doc.items(threads)
+    for e in all {
+        let one: Vec<t3.doc.Field> = []
+        let id = if object(e) { name(t3.doc.raw(e, "threadId"), 256) } else { "" }
+        if id != "" { t3.doc.set(mut one, "threadId", id) }
+        if object(e) && t3.doc.raw(e, "status") == "\"rolled_back\"" { t3.doc.set(mut one, "status", "\"rolled_back\"") }
+        if one.len() == 0 { break }
+        made.push(t3.doc.encode(one))
+    }
+    if all.len() <= 100 && made.len() == all.len() { t3.doc.set(mut out, "threads", list(made)) } else {
+        // Part of a batch would make the summary count wrongly.
+        t3.doc.drop(mut out, "threadId")
+        t3.doc.drop(mut out, "status")
+    }
+}
+
+/// Whether any of these tool calls (objects with `toolName` and `output`) showed the user a message or a page.
+pub fn replied(calls: str) -> bool {
+    for c in t3.doc.items(calls) {
+        if shows(t3.doc.text(c, "toolName"), t3.doc.raw(c, "output")) { return true }
+    }
+    false
+}
+
+fn shows(tool: str, output: str) -> bool {
+    let t = if tool == "execute" { tool.clone() } else { t3_name(tool) }
+    if t != "execute" && t != "send_to_user" && t != "html_render" { return false }
+    let f = t3.doc.fields(compact(output, ""))
+    if t3.doc.has(f, "isError") { return false }
+    t != "html_render" && t3.doc.has(f, "sentMessage") || t != "send_to_user" && t3.doc.has(f, "htmlRender")
+}
+
+/// Whether a tool's stored item shows a page or an app in the conversation.
+pub fn embeds(item: str) -> bool {
+    let tool = t3.doc.text(item, "toolName")
+    let output = t3.doc.raw(item, "output")
+    if t3.doc.text(item, "status") == "completed" && (tool == "execute" || t3_name(tool) == "html_render") {
+        let f = t3.doc.fields(compact(output, ""))
+        if !t3.doc.has(f, "isError") && t3.doc.has(f, "htmlRender") { return true }
+    }
+    if !tool.contains(".") && !tool.starts_with("mcp__") { return false }
+    let app = t3.doc.raw(compact(output, tool), "t3McpApp")
+    let server = t3.doc.text(app, "server")
+    app != "" && (tool == "$server.${t3.doc.text(app, "tool")}" || tool == "mcp__${plain_name(server)}__${plain_name(t3.doc.text(app, "tool"))}")
+}
+
+/// The attachment a tool's stored item made for its thread: a page, an app or a browser recording; "" for none.
+pub fn file(item: str) -> str {
+    let tool = t3.doc.text(item, "toolName")
+    let output = t3.doc.raw(item, "output")
+    if output == "" || output == "null" { return "" }
+    let own = t3_name(tool)
+    if own == "preview_recording_stop" {
+        let b = Budget { bytes: PARSED_BYTES }
+        let r = read(output, mut b, 0)
+        return if r.failed || b.exceeded { "" } else { t3.doc.unquote(name(t3.doc.raw(r.data, "id"), 256)) }
+    }
+    let f = compact(output, tool)
+    if tool == "execute" || own == "html_render" {
+        let page = t3.doc.text(t3.doc.raw(f, "htmlRender"), "attachmentId")
+        if page != "" && t3.doc.raw(f, "isError") == "" { return page }
+    }
+    if embeds(item) { t3.doc.text(t3.doc.raw(f, "t3McpApp"), "attachmentId") } else { "" }
+}
+
+/// A name as Claude writes it in a tool's.
+fn plain_name(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() { let x: u32 = c; std.text.push_scalar(mut out, if x < 128 && (std.text.is_ascii_alnum(x.to_u8()) || x == '-') { x } else { '_' }) }
+    out
+}
+
+// ---- Whether a command failed
+
+/// Whether `s` holds a number above 0 at `at`; the byte after it, or 0.
+fn positive(s: str, at: u64) -> u64 {
+    if at >= s.len || s.byte(at) < 49 || s.byte(at) > 57 { return 0 }
+    s.skip_bytes(at, |b| std.text.is_ascii_digit(b))
+}
+
+fn word(b: u8) -> bool { b == 95 || std.text.is_ascii_alnum(b) }
+
+fn says_failed(text: str) -> bool {
+    let s = text.ascii_lower_str()
+    for w in ["file not found", "no files found", "enoent", "no such file", "commandnotfoundexception", "command not found", "is not recognized as the name of a cmdlet", "a parameter cannot be found that matches parameter name"] { if s.contains(w) { return true } }
+    if s.contains("cannot find path") && s.contains("because it does not exist") { return true }
+    if s.contains("is not recognized") && s.contains("the term '") { return true }
+    let from: u64 = 0
+    while (try s.find_from("exit code", from)) is .Ok(at) {
+        from = at + 9
+        let gap = s.skip_bytes(from, |b| std.text.is_ascii_space(b))
+        let end = if gap < s.len && s.byte(gap) == 58 { s.skip_bytes(gap + 1, |b| std.text.is_ascii_space(b)) } else { gap }
+        let n = if end > from { positive(s, end) } else { 0 }
+        if n > 0 && (n == s.len || !word(s.byte(n))) { return true }
+        let head: view str = s[0..t3.cut.at(s, at)]
+        if gap > from && positive(s, gap) > 0 && (head.ends_with("exit with ") || head.ends_with("exited with ")) { return true }
+    }
+    if !s.contains("with code") { return false }
+    for l in s.lines_views() {
+        let t = l.trim_bytes(|b| b == 32 || b == 9 || b == 13)
+        for w in ["command", "process"] { if t.starts_with(w) && t.len > w.len && (t.byte(w.len) == 32 || t.byte(w.len) == 9) { t = t[t3.cut.at(t, w.len)..t.len].trim_bytes(|b| b == 32 || b == 9) } }
+        for w in ["exit with code", "exited with code"] {
+            if !t.starts_with(w) { continue }
+            let at = t.skip_bytes(w.len, |b| b == 32 || b == 9)
+            let n = if at > w.len { positive(t, at) } else { 0 }
+            if n > 0 && (n == t.len || n + 1 == t.len && t.byte(n) == 46) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a command failed. A reported exit code outranks the text it printed, whose end counts as well as its start.
+pub fn command_failed(item: Vec<t3.doc.Field>) -> bool {
+    let code = t3.doc.get(item, "exitCode")
+    if code != "" { return code != "0" }
+    if t3.doc.get(item, "outputIndicatesFailure") == "true" { return true }
+    let out = t3.doc.unquote(t3.doc.get(item, "output"))
+    if out.len <= 32768 { return says_failed(out) }
+    says_failed(out[0..t3.cut.at(out, offset(out, 32768))]) || says_failed(out[t3.cut.at(out, out.floor_char_boundary(out.len - 32768))..out.len])
+}

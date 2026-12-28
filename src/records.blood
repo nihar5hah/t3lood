@@ -1,0 +1,332 @@
+/// The records that surround a thread's turn items: all of them, or those one window of items needs.
+namespace t3.records
+
+/// One of a projection's lists, each record as stored.
+pub struct Group {
+    key: str,
+    rows: Vec<str>,
+}
+
+pub fn group(v: Vec<Group>, key: str) -> Vec<str> {
+    for g in v { if g.key == key { return g.rows.clone() } }
+    []
+}
+
+const SETTLED_TODO: str = "kind = 'todo_list' AND run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS todo_run INDEXED BY orchestration_v2_projection_runs_run_status_idx WHERE todo_run.run_id = live.run_id AND todo_run.status IN ('queued','preparing','starting','running','waiting'))"
+
+fn lists() -> Vec<(str, str)> { [
+    ("runs", "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1 ORDER BY ordinal"),
+    ("attempts", "SELECT payload_json FROM orchestration_v2_projection_run_attempts WHERE thread_id = ?1 ORDER BY run_id, attempt_ordinal"),
+    ("nodes", "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE thread_id = ?1 ORDER BY COALESCE(started_at, ''), node_id"),
+    ("subagents", "SELECT payload_json FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 ORDER BY COALESCE(started_at, ''), subagent_id"),
+    ("providerSessions", "SELECT sessions.payload_json FROM orchestration_v2_projection_provider_sessions AS sessions INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings ON bindings.provider_session_id = sessions.provider_session_id WHERE bindings.thread_id = ?1 ORDER BY sessions.updated_at, sessions.provider_session_id"),
+    ("providerThreads", r#"SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE thread_id = ?1
+        OR owner_node_id IN (SELECT owner.node_id FROM orchestration_v2_projection_provider_threads AS owned INDEXED BY orchestration_v2_projection_provider_threads_owner_idx
+          CROSS JOIN orchestration_v2_projection_nodes AS owner ON owner.node_id = owned.owner_node_id WHERE owned.owner_node_id IS NOT NULL AND owner.thread_id = ?1)
+        OR provider_thread_id IN (SELECT provider_thread_id FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 AND provider_thread_id IS NOT NULL)
+        ORDER BY COALESCE(first_run_ordinal, 0), provider_thread_id"#),
+    ("providerTurns", "SELECT payload_json FROM orchestration_v2_projection_provider_turns WHERE thread_id = ?1 ORDER BY provider_thread_id, ordinal"),
+    ("runtimeRequests", "SELECT payload_json FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ?1 ORDER BY created_at, runtime_request_id"),
+    ("messages", "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 ORDER BY created_at, message_id"),
+    ("plans", "SELECT payload_json FROM orchestration_v2_projection_plans WHERE thread_id = ?1 ORDER BY plan_id"),
+    ("turnItems", "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 ORDER BY ordinal, turn_item_id"),
+    ("checkpointScopes", "SELECT payload_json FROM orchestration_v2_projection_checkpoint_scopes WHERE thread_id = ?1 ORDER BY ordinal_within_parent, scope_id"),
+    ("checkpoints", "SELECT payload_json FROM orchestration_v2_projection_checkpoints WHERE thread_id = ?1 ORDER BY scope_id, ordinal_within_scope"),
+    ("contextHandoffs", "SELECT payload_json FROM orchestration_v2_projection_context_handoffs WHERE thread_id = ?1 ORDER BY rowid"),
+    ("contextTransfers", "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE source_thread_id = ?1 OR target_thread_id = ?1 ORDER BY rowid"),
+] }
+
+/// Every list of the thread except those `wanted` leaves out; an empty `wanted` asks for all.
+pub fn full(db: t3.sqlite.Db, thread: str, wanted: Vec<str>) -> Vec<Group> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let out: Vec<Group> = []
+    for q in lists() {
+        let rows = if wanted.len() == 0 || t3.shell_rows.holds(wanted, q.0) { t3.shell_rows.column(db, q.1, [.Text(thread.clone())])? } else { let none: Vec<str> = []; none }
+        out.push(Group { key: q.0.clone(), rows })
+    }
+    let items = group(out, "turnItems")
+    for i in 0..out.len() { if out[i].key == "messages" { out[i].rows = ordered(out[i].rows, items) } }
+    out
+}
+
+/// The distinct values of each `key` in `items`, as JSON lists.
+fn cohorts(items: Vec<str>, keys: [str]) -> Vec<str> {
+    let found: Vec<Vec<str>> = []
+    let seen: std.Set<str> = std.Set.new()
+    for _ in keys { found.push([]) }
+    for raw in items {
+        let c = std.json.Cursor.new(std.bytes.of_str(raw))
+        while (try c.next_field()) is .Ok(.Some(f)) {
+            let key = f.key_str() ?? break
+            for i in 0..keys.len() {
+                if key != keys[i] { continue }
+                let id = t3.doc.unquote(std.text.from_utf8_lossy(f.value.raw() ?? break))
+                if id != "" && seen.insert("$i $id") { found[i].push(id) }
+            }
+        }
+    }
+    found.map(|v| t3.shell_rows.list_of(v))
+}
+
+const NODES: str = r#"WITH RECURSIVE retained(node_id) AS (
+  SELECT value FROM json_each(?3)
+  UNION SELECT node_id FROM orchestration_v2_projection_nodes AS live INDEXED BY orchestration_v2_projection_nodes_live_idx
+    WHERE thread_id = ?1 AND status IN ('pending','starting','running','waiting') AND NOT (@todo)
+  UNION SELECT root_node_id FROM orchestration_v2_projection_run_attempts INDEXED BY orchestration_v2_projection_run_attempts_live_idx
+    WHERE thread_id = ?1 AND status IN ('pending','starting','running','waiting')
+  UNION SELECT root_node_id FROM orchestration_v2_projection_run_attempts INDEXED BY orchestration_v2_projection_run_attempts_thread_idx
+    WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))
+  UNION SELECT json_extract(payload_json, '$.rootNodeId') FROM orchestration_v2_projection_runs INDEXED BY orchestration_v2_projection_runs_thread_status_idx
+    WHERE thread_id = ?1 AND status IN ('queued','preparing','starting','running','waiting')
+  UNION SELECT json_extract(payload_json, '$.rootNodeId') FROM orchestration_v2_projection_runs
+    WHERE run_id IN (SELECT value FROM json_each(?2)) AND +thread_id = ?1
+  UNION SELECT node_id FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ?1 AND status IN ('pending','waiting')
+  UNION SELECT parent_node_id FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 AND status IN ('pending','starting','running','waiting')
+  UNION SELECT node_id FROM orchestration_v2_projection_provider_turns INDEXED BY orchestration_v2_projection_provider_turns_live_idx
+    WHERE thread_id = ?1 AND status IN ('starting','running','waiting')
+  UNION SELECT parent.parent_node_id FROM orchestration_v2_projection_nodes AS parent INNER JOIN retained ON parent.node_id = retained.node_id
+    WHERE parent.thread_id = ?1 AND parent.parent_node_id IS NOT NULL
+)
+SELECT retained.node_id FROM retained LEFT JOIN orchestration_v2_projection_nodes AS node ON node.node_id = retained.node_id AND node.thread_id = ?1
+WHERE retained.node_id IS NOT NULL ORDER BY COALESCE(node.started_at, ''), retained.node_id"#
+
+const TODO: str = r#"WITH latest_owner AS MATERIALIZED (
+  SELECT plan.plan_id, owner.run_id, owner.provider_thread_id FROM orchestration_v2_projection_plans AS plan
+  INNER JOIN orchestration_v2_projection_runs AS owner ON owner.thread_id = plan.thread_id AND owner.run_id = plan.run_id
+  WHERE plan.thread_id = ?1 AND plan.kind = 'todo_list' AND plan.status <> 'superseded'
+  ORDER BY owner.ordinal DESC, plan.plan_id DESC LIMIT 1
+)
+SELECT COALESCE(CASE WHEN EXISTS (
+  SELECT 1 FROM orchestration_v2_projection_plans WHERE thread_id = ?1 AND run_id = owner.run_id AND kind = 'todo_list' AND status <> 'superseded' AND plan_id <> owner.plan_id
+) THEN (
+  SELECT plan.plan_id FROM orchestration_v2_projection_turn_items AS item
+  CROSS JOIN orchestration_v2_projection_plans AS plan ON plan.plan_id = json_extract(item.payload_json, '$.planId')
+  WHERE item.run_id = owner.run_id AND item.thread_id = ?1 AND item.type = 'todo_list' AND plan.run_id = owner.run_id AND plan.thread_id = ?1
+    AND plan.kind = 'todo_list' AND plan.status <> 'superseded'
+  ORDER BY item.ordinal DESC LIMIT 1
+) END, owner.plan_id), owner.run_id, owner.provider_thread_id,
+(SELECT MAX(plan_id) FROM orchestration_v2_projection_plans WHERE thread_id = ?1 AND run_id = owner.run_id)
+FROM latest_owner AS owner"#
+
+const RUNS: str = r#"SELECT payload_json FROM orchestration_v2_projection_runs WHERE rowid IN (
+  SELECT rowid FROM orchestration_v2_projection_runs INDEXED BY orchestration_v2_projection_runs_thread_status_idx
+    WHERE thread_id = ?1 AND status IN ('queued','preparing','starting','running','waiting')
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_runs WHERE run_id IN (SELECT value FROM json_each(?2)) AND +thread_id = ?1
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_runs WHERE run_id = @shown AND +thread_id = ?1
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_runs WHERE run_id = ?12 AND +thread_id = ?1
+  UNION ALL SELECT rowid FROM (SELECT rowid FROM orchestration_v2_projection_runs
+    WHERE ?12 <> '' AND thread_id = ?1 AND provider_thread_id IS NOT NULL AND json_extract(payload_json, '$.startedAt') IS NOT NULL ORDER BY ordinal DESC LIMIT 1)
+) ORDER BY ordinal"#
+
+const ATTEMPTS: str = r#"SELECT payload_json FROM orchestration_v2_projection_run_attempts WHERE rowid IN (
+  SELECT rowid FROM orchestration_v2_projection_run_attempts INDEXED BY orchestration_v2_projection_run_attempts_live_idx
+    WHERE thread_id = ?1 AND status IN ('pending','starting','running','waiting')
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_run_attempts INDEXED BY orchestration_v2_projection_run_attempts_thread_idx
+    WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))
+) ORDER BY run_id, attempt_ordinal"#
+
+const SUBAGENTS: str = r#"SELECT payload_json FROM orchestration_v2_projection_subagents
+WHERE EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id = ?1) AND rowid IN (
+  SELECT rowid FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 AND status IN ('pending','starting','running','waiting','idle')
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 AND run_id IN (SELECT value FROM json_each(?2))
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_subagents WHERE parent_node_id IN (SELECT value FROM json_each(?10))
+) AND +thread_id = ?1 ORDER BY COALESCE(started_at, ''), subagent_id"#
+
+const SESSIONS: str = r#"SELECT sessions.payload_json FROM orchestration_v2_projection_provider_sessions AS sessions
+INNER JOIN orchestration_v2_projection_provider_session_bindings AS bindings ON bindings.provider_session_id = sessions.provider_session_id
+WHERE bindings.thread_id = ?1 AND (sessions.status IN ('starting','running','waiting') OR sessions.provider_session_id IN (
+  SELECT threads.provider_session_id FROM json_each(?4) AS wanted
+  CROSS JOIN orchestration_v2_projection_provider_threads AS threads ON threads.provider_thread_id = wanted.value))
+ORDER BY sessions.updated_at, sessions.provider_session_id"#
+
+const PROVIDER_THREADS: str = r#"SELECT payload_json FROM orchestration_v2_projection_provider_threads
+WHERE (thread_id = ?1 AND status = 'active') OR provider_thread_id IN (SELECT value FROM json_each(?4))
+  OR rowid IN (SELECT rowid FROM orchestration_v2_projection_provider_threads WHERE owner_node_id IN (SELECT value FROM json_each(?10)))
+  OR (thread_id = ?1 AND provider_thread_id = ?13)
+ORDER BY COALESCE(first_run_ordinal, 0), provider_thread_id"#
+
+const PROVIDER_TURNS: str = r#"SELECT payload_json FROM orchestration_v2_projection_provider_turns WHERE rowid IN (
+  SELECT rowid FROM orchestration_v2_projection_provider_turns INDEXED BY orchestration_v2_projection_provider_turns_live_idx
+    WHERE thread_id = ?1 AND status IN ('starting','running','waiting')
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id IN (SELECT value FROM json_each(?5))
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_provider_turns INDEXED BY orchestration_v2_projection_provider_turns_node_idx
+    WHERE node_id IN (SELECT value FROM json_each(?10))
+) AND +thread_id = ?1 ORDER BY provider_thread_id, ordinal"#
+
+const REQUESTS: str = r#"SELECT payload_json FROM orchestration_v2_projection_runtime_requests
+WHERE thread_id = ?1 AND (status IN ('pending','waiting') OR node_id IN (SELECT value FROM json_each(?10)) OR provider_turn_id IN (SELECT value FROM json_each(?5)))
+ORDER BY created_at, runtime_request_id"#
+
+const MESSAGES: str = r#"SELECT payload_json FROM (
+  SELECT message.payload_json, message.created_at, message.message_id FROM json_each(?6) AS wanted
+  CROSS JOIN orchestration_v2_projection_messages AS message ON message.message_id = wanted.value WHERE message.thread_id = ?1
+  UNION SELECT message.payload_json, message.created_at, message.message_id FROM orchestration_v2_projection_runs AS run
+  CROSS JOIN orchestration_v2_projection_messages AS message ON message.run_id = run.run_id
+  WHERE run.thread_id = ?1 AND run.status IN ('queued','preparing','starting','running','waiting') AND message.thread_id = ?1
+) ORDER BY created_at, message_id"#
+
+// ?2 wanted messages, ?3 runs whose prompt is wanted, ?4 active runs, ?5 whether the first prompt is wanted, ?6 runs whose last reply is wanted.
+const FEWER_MESSAGES: str = r#"SELECT payload_json FROM (
+  SELECT message.payload_json, message.created_at, message.message_id FROM json_each(?2) AS wanted
+  CROSS JOIN orchestration_v2_projection_messages AS message ON message.message_id = wanted.value WHERE message.thread_id = ?1
+  UNION SELECT message.payload_json, message.created_at, message.message_id FROM json_each(?3) AS extra
+  CROSS JOIN orchestration_v2_projection_runs AS run ON run.run_id = extra.value
+  CROSS JOIN orchestration_v2_projection_messages AS message ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
+  WHERE run.thread_id = ?1 AND message.thread_id = ?1
+  UNION SELECT message.payload_json, message.created_at, message.message_id FROM json_each(?4) AS active
+  CROSS JOIN orchestration_v2_projection_messages AS message INDEXED BY orchestration_v2_projection_messages_run_idx ON message.run_id = active.value
+  WHERE message.thread_id = ?1 AND (message.role = 'user' OR message.streaming = 1)
+  UNION SELECT payload_json, created_at, message_id FROM (SELECT payload_json, created_at, message_id FROM orchestration_v2_projection_messages
+    INDEXED BY orchestration_v2_projection_messages_latest_user_idx WHERE thread_id = ?1 AND role = 'user' ORDER BY updated_at DESC, message_id DESC LIMIT 1)
+  UNION SELECT payload_json, created_at, message_id FROM (SELECT payload_json, created_at, message_id FROM orchestration_v2_projection_messages
+    INDEXED BY orchestration_v2_projection_messages_thread_created_idx WHERE ?5 = 1 AND thread_id = ?1 AND role = 'user' ORDER BY created_at, message_id LIMIT 1)
+  UNION SELECT message.payload_json, message.created_at, message.message_id FROM json_each(?6) AS target
+  CROSS JOIN orchestration_v2_projection_messages AS message ON message.message_id = (
+    SELECT candidate.message_id FROM orchestration_v2_projection_messages AS candidate INDEXED BY orchestration_v2_projection_messages_run_idx
+    WHERE candidate.run_id = target.value AND candidate.thread_id = ?1 AND candidate.role = 'assistant' AND candidate.streaming = 0
+    ORDER BY candidate.created_at DESC, candidate.message_id DESC LIMIT 1)
+  WHERE message.thread_id = ?1
+) ORDER BY created_at, message_id"#
+
+const PLANS: str = r#"SELECT payload_json FROM orchestration_v2_projection_plans AS live WHERE thread_id = ?1 AND (
+  (status = 'active' AND NOT (@todo)) OR plan_id = ?11 OR plan_id IN (SELECT value FROM json_each(?7)))
+ORDER BY CASE WHEN plan_id = ?11 THEN ?14 ELSE plan_id END, plan_id = ?11"#
+
+const SCOPES: str = r#"SELECT payload_json FROM orchestration_v2_projection_checkpoint_scopes WHERE thread_id = ?1
+  AND (run_id IN (SELECT value FROM json_each(?2)) OR node_id IN (SELECT value FROM json_each(?10)) OR kind = 'manual')
+ORDER BY ordinal_within_parent, scope_id"#
+
+const CHECKPOINTS: str = r#"SELECT payload_json FROM orchestration_v2_projection_checkpoints WHERE rowid IN (
+  SELECT rowid FROM orchestration_v2_projection_checkpoints INDEXED BY orchestration_v2_projection_checkpoints_live_idx
+    WHERE thread_id = ?1 AND status IN ('pending','capturing')
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_checkpoints INDEXED BY orchestration_v2_projection_checkpoints_baseline_idx
+    WHERE thread_id = ?1 AND run_id IS NULL AND ordinal_within_scope = 0 AND status = 'ready'
+  UNION ALL SELECT rowid FROM (SELECT rowid FROM orchestration_v2_projection_checkpoints INDEXED BY orchestration_v2_projection_checkpoints_latest_ready_idx
+    WHERE thread_id = ?1 AND status = 'ready' AND app_run_ordinal IS NOT NULL ORDER BY app_run_ordinal DESC LIMIT 1)
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_checkpoints WHERE checkpoint_id IN (SELECT value FROM json_each(?8))
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_checkpoints INDEXED BY orchestration_v2_projection_checkpoints_run_idx
+    WHERE run_id IN (SELECT value FROM json_each(?2))
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_checkpoints INDEXED BY orchestration_v2_projection_checkpoints_node_idx
+    WHERE node_id IN (SELECT value FROM json_each(?10))
+) AND +thread_id = ?1 ORDER BY scope_id, ordinal_within_scope"#
+
+// The dropped parts can hold megabytes, and clients never get them.
+const HANDOFFS: str = r#"SELECT json_replace(json_remove(payload_json, '$.history', '$.delivery.omittedItemIds', '$.delivery.runId'), '$.delivery.itemIds', json('[]'))
+FROM orchestration_v2_projection_context_handoffs WHERE thread_id = ?1
+  AND (status IN ('pending','ready') OR context_handoff_id IN (SELECT value FROM json_each(?9))) ORDER BY rowid"#
+
+const TRANSFERS: str = r#"SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE rowid IN (
+  SELECT rowid FROM orchestration_v2_projection_context_transfers WHERE source_thread_id = ?1
+    AND (status IN ('pending','running','waiting') OR json_extract(payload_json, '$.contextHandoffId') IN (SELECT value FROM json_each(?9)))
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_context_transfers WHERE target_thread_id = ?1
+    AND (status IN ('pending','running','waiting') OR json_extract(payload_json, '$.contextHandoffId') IN (SELECT value FROM json_each(?9)))
+  UNION ALL SELECT rowid FROM orchestration_v2_projection_context_transfers WHERE target_run_id IN (SELECT value FROM json_each(?2))
+) AND ?1 IN (source_thread_id, target_thread_id) ORDER BY rowid"#
+
+/// The first column, with as many of `args` bound as `sql` names.
+fn texts(db: t3.sqlite.Db, sql: str, args: Vec<str>) -> Vec<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let n = args.len()
+    while n > 1 && !sql.contains("?$n") { n -= 1 }
+    let vals: Vec<t3.sqlite.Val> = []
+    for i in 0..n { vals.push(.Text(args[i].clone())) }
+    t3.shell_rows.column(db, sql, vals.view_of())?
+}
+
+/// The records beside `items`, plus everything of the thread that is still at work.
+pub fn beside(db: t3.sqlite.Db, thread: str, record: str, items: Vec<str>, prune: bool) -> Vec<Group> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let args: Vec<str> = [thread.clone()]
+    for ids in cohorts(items, ["runId", "nodeId", "providerThreadId", "providerTurnId", "messageId", "planId", "checkpointId", "contextHandoffId"]) { args.push(ids.clone()) }
+    args.push(t3.shell_rows.list_of(texts(db, NODES.replace("@todo", SETTLED_TODO), args)?))
+    let todo = t3.shell_rows.table(db, TODO, [.Text(thread.clone())], 4)?
+    for i in 0..4 { args.push(if todo.len() > 0 { todo[0][i].clone() } else { "" }) }
+    let queries = [
+        ("runs", RUNS.replace("@shown", t3.shell_sql.SHOWN_RUN)),
+        ("attempts", ATTEMPTS),
+        ("nodes", "SELECT node.payload_json FROM json_each(?10) AS retained CROSS JOIN orchestration_v2_projection_nodes AS node ON node.node_id = retained.value WHERE node.thread_id = ?1 ORDER BY retained.key"),
+        ("subagents", SUBAGENTS),
+        ("providerSessions", SESSIONS),
+        ("providerThreads", PROVIDER_THREADS),
+        ("providerTurns", PROVIDER_TURNS),
+        ("runtimeRequests", REQUESTS),
+        ("messages", if prune { "" } else { MESSAGES }),
+        ("plans", PLANS.replace("@todo", SETTLED_TODO)),
+        ("turnItems", ""),
+        ("checkpointScopes", SCOPES),
+        ("checkpoints", CHECKPOINTS),
+        ("contextHandoffs", HANDOFFS),
+        ("contextTransfers", TRANSFERS),
+    ]
+    let out: Vec<Group> = []
+    for q in queries { out.push(Group { key: q.0.clone(), rows: if q.1 == "" { items.clone() } else { texts(db, q.1, args)? } }) }
+    for i in 0..out.len() {
+        if out[i].key != "messages" { continue }
+        if prune { out[i].rows = fewer(db, thread, record, args[5], out)? }
+        out[i].rows = ordered(out[i].rows, items)
+    }
+    out
+}
+
+pub fn at_work(status: str) -> bool { status == "queued" || status == "preparing" || status == "starting" || status == "running" || status == "waiting" }
+
+/// The runs whose last reply a client shows outside the window, from the records it gets.
+pub fn replied_runs(v: Vec<Group>) -> Vec<str> {
+    let out: Vec<str> = []
+    let newest = ""
+    let top: i64 = -1
+    for r in group(v, "runs") {
+        let id = t3.doc.text(r, "id")
+        if t3.doc.int(r, "ordinal") > top { top = t3.doc.int(r, "ordinal"); newest = id.clone() }
+        if at_work(t3.doc.text(r, "status")) { out.push(id) }
+    }
+    if newest != "" { out.push(newest) }
+    for p in group(v, "providerThreads") {
+        for task in t3.doc.items(t3.doc.raw(p, "pendingBackgroundTasks")) { let id = t3.doc.text(task, "runId"); if id != "" { out.push(id) } }
+    }
+    for c in group(v, "checkpoints") { let id = t3.doc.text(c, "runId"); if id != "" { out.push(id) } }
+    out
+}
+
+fn fewer(db: t3.sqlite.Db, thread: str, record: str, shown: str, v: Vec<Group>) -> Vec<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let wanted = t3.doc.items(shown).map(|x| t3.doc.unquote(x))
+    let active: Vec<str> = []
+    let loaded: Vec<str> = []
+    for r in group(v, "runs") {
+        loaded.push(t3.doc.text(r, "id"))
+        wanted.push(t3.doc.text(r, "userMessageId"))
+        let told = t3.doc.text(t3.doc.raw(t3.doc.raw(r, "delegatedCompletion"), "delivery"), "messageId")
+        if told != "" { wanted.push(told) }
+        if at_work(t3.doc.text(r, "status")) { active.push(t3.doc.text(r, "id")) }
+    }
+    for h in group(v, "contextHandoffs") { let id = t3.doc.text(h, "summaryMessageId"); if id != "" { wanted.push(id) } }
+    let replied = replied_runs(v)
+    let extra: Vec<str> = []
+    for id in replied { if !t3.shell_rows.holds(loaded, id) { extra.push(id.clone()) } }
+    texts(db, FEWER_MESSAGES, [thread.clone(), t3.shell_rows.list_of(wanted), t3.shell_rows.list_of(extra), t3.shell_rows.list_of(active), if native_child(record) { "1" } else { "0" }, t3.shell_rows.list_of(replied)])?
+}
+
+/// Whether the provider itself started this thread, as a subagent of another.
+pub fn native_child(record: str) -> bool {
+    t3.doc.text(record, "creationSource") == "provider" && t3.doc.text(t3.doc.raw(record, "lineage"), "relationshipToParent") == "subagent"
+}
+
+struct Placed { ordinal: i64, at: i64, id: str, raw: str }
+
+/// Messages in the order of the items that show them, the others last.
+fn ordered(messages: Vec<str>, items: Vec<str>) -> Vec<str> {
+    let first: std.Map<str, i64> = std.Map.new()
+    for i in items {
+        let kind = t3.doc.text(i, "type")
+        if kind != "user_message" && kind != "assistant_message" { continue }
+        let id = t3.doc.text(i, "messageId")
+        let n = t3.doc.int(i, "ordinal")
+        if first.lookup(id) is .Some(m) { if m <= n { continue } }
+        first.insert(id, n)
+    }
+    let v: Vec<Placed> = []
+    for m in messages {
+        let id = t3.doc.text(m, "id")
+        let ordinal = first.lookup(id) ?? 9007199254740991
+        v.push(Placed { ordinal, at: t3.core.parse_iso(t3.doc.text(m, "createdAt")), id, raw: m.clone() })
+    }
+    v.sort_by(|a, b| if a.ordinal != b.ordinal { a.ordinal.cmp(b.ordinal) } else if a.at != b.at { a.at.cmp(b.at) } else { a.id.cmp(b.id) })
+    v.map(|p| p.raw.clone())
+}

@@ -1,0 +1,505 @@
+/// Linking this environment to a T3 Connect account: what is stored, the proofs the relay asks for,
+/// and the two notes the relay sends when someone connects.
+///
+/// Everything lives in the secret store, under the original's names. The lock `link` guards changes
+/// to the link; the locks `connector` (the tunnel's process) and the host request's nest inside it.
+namespace t3.cloud
+
+const MINT_KEY: str = "cloud-mint-ed25519-public-key"
+const TUNNEL: str = "cloud-endpoint-runtime-config"
+const CONFIRMED: str = "cloud-endpoint-confirmed-origin"
+const USER: str = "cloud-linked-user-id"
+const RELAY_AT: str = "cloud-relay-url"
+const ISSUER: str = "cloud-relay-issuer"
+const CREDENTIAL: str = "cloud-relay-environment-credential"
+const PUBLISH: str = "cloud-publish-agent-activity"
+pub const OWED: str = "cloud-agent-activity-pending-removals"
+const HOLD: str = "cloud-hold-webhooks-while-offline"
+const REVOKED: str = "cloud-link-revoked"
+const WANTED: str = "cloud-cli-desired-link"
+
+const PLACE: str = "(localHttpHost:n,localHttpPort:#1..65535)"
+const ENDPOINT: str = "(httpBaseUrl:n,wsBaseUrl:n,providerKind:'manual|'cloudflare_tunnel|'t3_relay)"
+const RUNTIME: str = "(providerKind:'manual|'cloudflare_tunnel|'t3_relay,connectorToken:n,tunnelId?:null|n,tunnelName?:null|n)"
+const LINKED: str = "(ok:bool,cloudUserId:n,environmentId:n,endpoint:$ENDPOINT,endpointRuntime:null|$RUNTIME,relayIssuer:n,environmentCredential:n,cloudMintPublicKey:n)"
+
+priv fn secret(name: str) -> Option<str> needs { t3.World } { t3.settings.read_secret(name) }
+priv fn store(name: str, v: Option<str>) needs { t3.World } fails { Refused } { t3.settings.write_secret(name, v) catch { std.sys.IoError { .. } => fail no("store", "Could not write the secret store.") } }
+priv fn set(name: str, text: str) needs { t3.World } fails { Refused } { store(name, .Some(text.clone()))? }
+priv fn drop(name: str) needs { t3.World } fails { Refused } { store(name, .None)? }
+/// Failures of the store under the name of what they stopped.
+priv fn named(e: Refused, message: str) -> Refused { if e.kind == "store" { no("internal", message) } else { e.clone() } }
+priv fn words(s: str) -> std.json.Value { t3.dom.of_str(s) }
+priv fn stored(ty: str, text: str) -> std.json.Value { let v: Option<std.json.Value> = try t3.shape.decode(ty, t3.shape.parse(text)); v ?? .Null }
+priv fn disabled() -> std.json.Value { t3.shape.parse("{\"status\":\"disabled\"}") }
+priv fn done(status: std.json.Value) -> std.json.Value { t3.dom.of([("ok", .Some(t3.dom.of_bool(true))), ("endpointRuntimeStatus", .Some(status.clone()))]) }
+priv fn not_started(status: std.json.Value) -> Refused { Refused { kind: "endpoint", message: "Managed endpoint runtime could not be started.", status: status.clone() } }
+priv fn environment_id() -> str needs { t3.core.Cfg } { t3.core.Cfg.get().environment_id.clone() }
+priv fn now_s() -> i64 needs { std.sys.Clock } { t3.core.now_ms() / 1000 }
+
+/// The relay and the credential for it, `None` when this environment is not linked.
+pub fn connection() -> Option<(str, str)> needs { t3.World } {
+    let (url, credential) = (secret(RELAY_AT) ?? "", secret(CREDENTIAL) ?? "")
+    if url.len > 0 && credential.len > 0 { .Some((url, credential)) } else { .None }
+}
+
+/// Where the relay is, what it calls itself and what this environment shows it.
+pub struct Link { url: str, issuer: str, credential: str }
+pub fn link() -> Option<Link> needs { t3.World } { let (url, credential) = connection() ?? return .None; .Some(Link { issuer: secret(ISSUER) ?? url.clone(), url, credential }) }
+
+/// Whether the relay keeps webhooks for this server while it is away.
+pub fn holding() -> bool needs { t3.World } { (secret(HOLD) ?? "") == "true" }
+
+/// A note signed with this environment's key, for the relay that calls itself `audience`.
+pub fn own_note(typ: str, life: i64, more: std.json.Value, audience: str) -> str needs { t3.World } fails { Refused } { note(signer("Could not sign the note for the relay.")?, typ, life, more, audience, now_s()) }
+
+/// Whether clients may hear that this server publishes what its agents do.
+pub fn publishing() -> bool needs { t3.World } { (secret(PUBLISH) ?? "") == "true" && connection() is .Some(_) }
+
+/// `None` when `t3 connect` did not ask for a link, else `managed` or `publish_only`.
+pub fn wanted_link() -> Option<str> needs { t3.World } {
+    let v = secret(WANTED) ?? return .None
+    .Some(if v == "publish_only" { "publish_only" } else { "managed" })
+}
+pub fn want_link(mode: Option<str>) needs { t3.World } fails { Refused } { store(WANTED, mode)? }
+
+/// Where this server listens, as a program on this machine reaches it.
+priv fn own_host() -> str needs { t3.core.Cfg } {
+    let host = t3.core.Cfg.get().host
+    if host.len == 0 || t3.hosts.is_wildcard(host) { return "127.0.0.1" }
+    t3.hosts.in_url(t3.hosts.loopback(host) ?? t3.hosts.normal(host))
+}
+priv fn own_place() -> std.json.Value needs { t3.core.Cfg } { t3.dom.of([("localHttpHost", .Some(words(own_host()))), ("localHttpPort", .Some(t3.dom.of_int(t3.core.Cfg.get().port.to_i64())))]) }
+
+priv fn note(p: Pair, typ: str, life: i64, more: std.json.Value, audience: str, issued: i64) -> str needs { t3.World } {
+    let id = environment_id()
+    let claims = t3.dom.of([
+        ("iss", .Some(words("t3-env:$id"))), ("aud", .Some(words(issuer_of(audience)))), ("sub", .Some(words(id))),
+        ("jti", .Some(words(t3.core.uuid()))), ("iat", .Some(t3.dom.of_int(issued))), ("exp", .Some(t3.dom.of_int(issued + life))),
+    ])
+    sign(p, typ, t3.dom.merge(claims, more))
+}
+
+priv fn signer(message: str) -> Pair needs { t3.World } fails { Refused } { own_pair() catch { BadNote { .. } => fail no("internal", message) } }
+
+/// The proof the relay wants before it links this environment. `endpoint` is how clients reach it.
+pub fn link_proof(challenge: str, issuer: str, endpoint: std.json.Value) -> str needs { t3.World } fails { Refused } {
+    let kind = text_of(endpoint, "providerKind")
+    if kind != "cloudflare_tunnel" && kind != "manual" { fail no("invalid", "Invalid managed endpoint origin.") }
+    if t3.hosts.loopback(own_host()) is .None { fail no("invalid", "Could not resolve local environment origin.") }
+    let p = signer("Failed to sign cloud link JWT.")?
+    // Only the relay's clock is taken from the challenge; the relay itself checks it.
+    let theirs = t3.shape.number(t3.shape.at(peek(challenge), "iat")) ?? 0.0
+    let issued = if theirs > 0.0 && theirs <= 9007199254740991.0 && theirs == theirs.floor() { theirs.to_i64() } else { now_s() }
+    let scopes = if kind == "cloudflare_tunnel" { "[\"agent_activity_notifications\",\"managed_tunnels\"]" } else { "[\"agent_activity_notifications\"]" }
+    note(p, "t3-env-link+jwt", 300, t3.dom.of([
+        ("challenge", .Some(words(challenge))), ("descriptor", .Some(described())), ("environmentId", .Some(words(environment_id()))),
+        ("environmentPublicKey", .Some(words(p.public.trim()))), ("endpoint", .Some(endpoint.clone())), ("origin", .Some(own_place())),
+        ("scopes", .Some(t3.shape.parse(scopes))),
+    ]), issuer, issued)
+}
+
+priv fn described() -> std.json.Value needs { t3.World } { t3.shape.parse(std.text.from_utf8_lossy(t3.environment.descriptor(false).view_of())) }
+
+/// Runs the tunnel `config`, stored as `text`, and notes that the relay sends it to this server.
+/// `None` when another tunnel was stored meanwhile. With `patient`, waits for a program that is missing.
+priv fn activate(config: std.json.Value, text: str, patient: bool) -> Option<std.json.Value> needs { t3.World } fails { Refused } {
+    let wait: i64 = 1000
+    loop {
+        let r = try activate_once(config, text)
+        if r is .Err(e) {
+            if !patient || !(e.kind == "endpoint" && retryable(e.status)) || !pause(jitter(wait)) { return r? }
+            wait = if wait * 2 > 30_000 { 30_000 } else { wait * 2 }
+            continue
+        }
+        return r?
+    }
+}
+
+priv fn activate_once(config: std.json.Value, text: str) -> Option<std.json.Value> needs { t3.World } fails { Refused } {
+    locked("link")
+    defer unlocked("link")
+    if (secret(TUNNEL) ?? "") != text { return .None }
+    let status = apply_config(config)
+    if text_of(status, "status") != "running" { fail not_started(status) }
+    confirm(config)?
+    .Some(status)
+}
+
+priv fn confirm(config: std.json.Value) needs { t3.World } fails { Refused } { set(CONFIRMED, t3.dom.of([("config", .Some(config.clone())), ("origin", .Some(own_place()))]).encode())? }
+
+/// `ms`, give or take a fifth, so that many servers do not ask at once.
+pub fn jitter(ms: i64) -> i64 needs { std.sys.Random } {
+    ms * 4 / 5 + below(ms * 2 / 5)
+}
+/// A random number from 0 up to `ms`.
+priv fn below(ms: i64) -> i64 needs { std.sys.Random } {
+    let b = (try std.sys.Random.bytes(2)).ok() ?? return 0
+    ms * (b[0].to_i64() * 256 + b[1].to_i64()) / 65_536
+}
+
+/// Starts the stored tunnel when the relay is known to send it to where this server listens now.
+pub fn start_confirmed() -> bool needs { t3.World } fails { Refused } {
+    if forbidden() is .Some(_) { return false }
+    locked("link")
+    defer unlocked("link")
+    let config = stored(RUNTIME, secret(TUNNEL) ?? return false)
+    let mark = stored("(config:$RUNTIME,origin:$PLACE)", secret(CONFIRMED) ?? return false)
+    if !is_tunnel(config) || mark is .Null || tunnel_key(t3.shape.at(mark, "config")) != tunnel_key(config) || !t3.shape.same(t3.shape.at(mark, "origin"), own_place()) { return false }
+    let status = apply_config(config)
+    if text_of(status, "status") != "running" { fail not_started(status) }
+    true
+}
+
+/// The tunnel in a request or an answer. A name given as `null` counts as absent, and the store may not have it.
+priv fn tunnel_in(p: std.json.Value) -> std.json.Value {
+    let t = t3.shape.at(p, "endpointRuntime")
+    if t is .Null { return t }
+    for k in ["tunnelId", "tunnelName"] { if t3.shape.at(t, k) is .Null { t = t3.shape.without(t, k) } }
+    t
+}
+
+/// Stores a link and, when the relay already `confirmed` where the tunnel leads, starts it. With `link` locked.
+/// `explicit` when a person asked for this link, which may then replace one the relay no longer accepts.
+priv fn install_link(p: std.json.Value, confirmed: bool, explicit: bool) -> std.json.Value needs { t3.World } fails { Refused } {
+    let url = text_of(p, "relayUrl")
+    let issuer = if t3.shape.at(p, "relayIssuer") is .Null { url } else { text_of(p, "relayIssuer") }
+    let user = text_of(p, "cloudUserId")
+    let tunnel = tunnel_in(p)
+    if relay_origin(url) is .None { fail no("invalid", "Relay URL must be a secure absolute HTTPS URL.") }
+    if relay_origin(issuer) is .None { fail no("invalid", "Relay issuer must be a secure absolute HTTPS URL.") }
+    if text_of(p, "environmentCredential").trim().len == 0 { fail no("invalid", "Relay environment credential is required.") }
+    if user.trim().len == 0 { fail no("invalid", "Cloud user id is required.") }
+    if public_key(text_of(p, "cloudMintPublicKey")) is .None { fail no("invalid", "Cloud mint public key must be a valid Ed25519 public key.") }
+    // Before anything can stop a tunnel that works.
+    if !(tunnel is .Null) && !is_tunnel(tunnel) { fail not_started(t3.shape.parse("{\"status\":\"unsupported\",\"providerKind\":${std.json.encode(text_of(tunnel, "providerKind"))}}")) }
+    // A wrong clock can make a good link look revoked, so only a person's own request replaces it.
+    if explicit && secret(REVOKED) is .Some(_) {
+        if (secret(USER) ?? "") != user { want_link(.None)? }
+        for k in [USER, CREDENTIAL, MINT_KEY, TUNNEL, CONFIRMED, OWED] { drop(k)? }
+        drop(REVOKED)?
+        t3.relay.forget()
+    }
+    if secret(USER) is .Some(have) { if have != user { fail no("conflict", "This environment is already linked to a different cloud account. Unlink it before switching accounts.") } }
+    let _ = apply_config(.Null)
+    drop(CONFIRMED)?
+    drop(TUNNEL)?
+    set(RELAY_AT, url)?
+    set(ISSUER, issuer)?
+    set(CREDENTIAL, text_of(p, "environmentCredential"))?
+    drop(REVOKED)?
+    set(MINT_KEY, text_of(p, "cloudMintPublicKey"))?
+    if !(tunnel is .Null) { set(TUNNEL, tunnel.encode())? }
+    // Last: it marks the link as complete.
+    set(USER, user)?
+    t3.relay.catch_up()
+    if tunnel is .Null || !confirmed { return done(disabled()) }
+    let status = apply_config(tunnel)
+    if text_of(status, "status") != "running" { fail not_started(status) }
+    confirm(tunnel)?
+    done(status)
+}
+
+/// Stores a link a client made with the relay for this environment, and brings its tunnel up.
+pub fn relay_config(p: std.json.Value) -> std.json.Value needs { t3.World } fails { Refused } {
+    allowed()?
+    let made = linking(p)?
+    if !is_tunnel(t3.shape.at(p, "endpointRuntime")) { return made }
+    let left = 2i64
+    loop {
+        let r = register(false) catch {
+            Refused { kind, message, retry_ms, status } => {
+                let e = Refused { kind, message, retry_ms, status }
+                if left == 0 || !worth_retrying(e) || e.kind == "endpoint" { fail e }
+                left -= 1
+                continue
+            }
+        }
+        match r {
+            .Superseded => fail no("conflict", "The managed tunnel configuration changed during registration.")
+            .Ready(status) => return done(status)
+            .Lost(config) => request_recovery(config)
+            _ => {}
+        }
+        fail Refused { kind: "endpoint", message: "Managed endpoint origin could not be confirmed.", status: disabled() }
+    }
+}
+
+priv fn linking(p: std.json.Value) -> std.json.Value needs { t3.World } fails { Refused } {
+    locked("link")
+    defer unlocked("link")
+    install_link(p, false, true)?
+}
+
+pub fn allowed() needs { t3.memory.Memory } fails { Refused } { if forbidden() is .Some(why) { fail no("policy", why) } }
+
+/// How telling the relay about this server's address went.
+pub enum Registered {
+    NotLinked
+    /// The link or its tunnel changed meanwhile.
+    Superseded
+    /// The relay no longer accepts the link.
+    Revoked
+    /// The relay has no such tunnel any more.
+    Lost(std.json.Value)
+    Ready(std.json.Value)
+}
+
+/// The stored link: relay, user, credential and the tunnel's text.
+priv fn whole_link() -> Option<(str, str, str, str)> needs { t3.World } { .Some((secret(RELAY_AT) ?? return .None, secret(USER) ?? return .None, secret(CREDENTIAL) ?? return .None, secret(TUNNEL) ?? return .None)) }
+
+priv fn recovery_proof(action: str, relay: str, user: str, tunnel: Option<str>) -> str needs { t3.World } fails { Refused } {
+    note(signer("Could not sign the managed tunnel recovery request.")?, "t3-env-managed-tunnel-recovery+jwt", 60, t3.dom.of([
+        ("environmentId", .Some(words(environment_id()))), ("cloudUserId", .Some(words(user))), ("action", .Some(words(action))),
+        ("tunnelId", t3.dom.some_str(tunnel)), ("origin", .Some(own_place())),
+    ]), secret(ISSUER) ?? relay, now_s())
+}
+
+/// Tells the relay where this server listens, then starts the tunnel.
+pub fn register(patient: bool) -> Registered needs { t3.World } fails { Refused } {
+    if forbidden() is .Some(_) { return .NotLinked }
+    let (url, user, credential, text) = whole_link() ?? return .NotLinked
+    let config = stored(RUNTIME, text)
+    if !is_tunnel(config) { return .NotLinked }
+    let id = text_of(config, "tunnelId")
+    if id.len == 0 { return .Lost(config) }
+    let body = t3.dom.of([("cloudUserId", .Some(words(user))), ("tunnelId", .Some(words(id))), ("origin", .Some(own_place())), ("proof", .Some(words(recovery_proof("register", url, user, .Some(id.clone()))?)))])
+    let r = relay(.Post, "$url/v1/environments/${t3.ids.enc(environment_id())}/tunnel/recovery", credential, body.encode(), "(status:'ready|'recovery_required)") catch {
+        Refused { kind, message, retry_ms, status } => {
+            if kind != "unauthorized" { fail Refused { kind, message, retry_ms, status } }
+            return if mark_revoked(credential)? { .Revoked } else { .Superseded }
+        }
+    }
+    if !unrevoke(credential, text)? { return .Superseded }
+    if text_of(r, "status") == "recovery_required" { return .Lost(config) }
+    if activate(config, text, patient)? is .Some(status) { .Ready(status) } else { .Superseded }
+}
+
+/// The relay took this link, so an older doubt about it is over. `false` when the link changed.
+priv fn unrevoke(credential: str, text: str) -> bool needs { t3.World } fails { Refused } {
+    locked("link")
+    defer unlocked("link")
+    if (secret(CREDENTIAL) ?? "") != credential || (secret(TUNNEL) ?? "") != text { return false }
+    drop(REVOKED)?
+    true
+}
+
+/// Notes that the relay refused this link. Nothing is deleted: a wrong clock can cause it too.
+priv fn mark_revoked(credential: str) -> bool needs { t3.World } fails { Refused } {
+    locked("link")
+    defer unlocked("link")
+    if (secret(CREDENTIAL) ?? "") != credential { return false }
+    std.sys.Stdio.eprintln("T3 Connect no longer accepts this environment's link. Link it again to restore remote access.")
+    set(REVOKED, "true")?
+    true
+}
+
+/// Asks the relay for a new tunnel in place of the stored one, or of `expected` only. `asked` hears when the relay is.
+pub fn recover(expected: std.json.Value, patient: bool, asked: () -> ()) -> bool needs { t3.World } fails { Refused } {
+    if forbidden() is .Some(_) { return false }
+    let (url, user, credential, text) = whole_link() ?? return false
+    if !(expected is .Null) && tunnel_key(stored(RUNTIME, text)) != tunnel_key(expected) { return false }
+    let body = t3.dom.of([("cloudUserId", .Some(words(user))), ("origin", .Some(own_place())), ("proof", .Some(words(recovery_proof("recover", url, user, .None)?)))])
+    asked()
+    let r = relay(.Post, "$url/v1/environments/${t3.ids.enc(environment_id())}/tunnel", credential, body.encode(), "(endpoint:$ENDPOINT,endpointRuntime:$RUNTIME)", 120) catch {
+        Refused { kind, message, retry_ms, status } => {
+            if kind == "unauthorized" { let _ = mark_revoked(credential)? }
+            fail Refused { kind, message, retry_ms, status }
+        }
+    }
+    let config = tunnel_in(r)
+    if !is_tunnel(config) { fail no("internal", "T3 Connect returned an unsupported managed tunnel configuration.") }
+    if !replace_tunnel(credential, text, config)? { return false }
+    activate(config, config.encode(), patient)? is .Some(_)
+}
+
+priv fn replace_tunnel(credential: str, old: str, config: std.json.Value) -> bool needs { t3.World } fails { Refused } {
+    locked("link")
+    defer unlocked("link")
+    if (secret(CREDENTIAL) ?? "") != credential || (secret(TUNNEL) ?? "") != old { return false }
+    set(TUNNEL, config.encode())?
+    drop(CONFIRMED)?
+    drop(REVOKED)?
+    true
+}
+
+/// Links as `t3 connect link` asked, with the sign-in this machine holds. `None` when it no longer asks.
+pub fn link_as_wanted() -> Option<str> needs { t3.World } fails { Refused } {
+    if forbidden() is .Some(_) { return .None }
+    locked("link")
+    defer unlocked("link")
+    let mode = wanted_link() ?? return .None
+    let managed = mode != "publish_only"
+    let token = access_token()? ?? fail no("no_token", "Run `t3 connect link` to authorize this environment.")
+    let url = relay_url()?
+    let wants = "\"notificationsEnabled\":true,\"liveActivitiesEnabled\":true,\"managedTunnelsEnabled\":$managed"
+    let c = relay(.Post, "$url/v1/client/environment-link-challenges", token, "{$wants}", "(challenge:n,expiresAt:n)")?
+    let proof = own_link_proof(url, text_of(c, "challenge"), managed)?
+    let link = relay(.Post, "$url/v1/client/environment-links", token, "{\"proof\":${std.json.encode(proof)},$wants}", LINKED, 120)?
+    want_link(.Some(mode.clone()))?
+    let _ = install_link(t3.dom.merge(link, t3.dom.of([("relayUrl", .Some(words(url)))])), true, false)?
+    .Some(mode)
+}
+
+priv fn own_link_proof(url: str, challenge: str, managed: bool) -> str needs { t3.World } fails { Refused } {
+    let at = "${own_host()}:${t3.core.Cfg.get().port}"
+    link_proof(challenge, url, t3.shape.parse("{\"httpBaseUrl\":\"http://$at\",\"wsBaseUrl\":\"ws://$at\",\"providerKind\":\"${if managed { "cloudflare_tunnel" } else { "manual" }}\"}"))?
+}
+
+/// Gives the tunnel back when the server stops: Cloudflare counts it while it exists. Only for a link made by
+/// `t3 connect`, and not when the server comes right back after an update.
+pub fn release_tunnel() -> bool needs { t3.World } fails { Refused } {
+    let text = secret(TUNNEL) ?? return false
+    if (wanted_link() ?? "") != "managed" { return false }
+    if t3.updates.restarting() { return false }
+    let url = relay_url() catch { Refused { .. } => return false }
+    if (relay_origin(secret(RELAY_AT) ?? "") ?? "") != url { return false }
+    let token = access_token()? ?? return false
+    let _ = apply_config(.Null)
+    let r = relay(.Delete, "$url/v1/client/environment-links/${t3.ids.enc(environment_id())}/tunnel", token, "", "(ok:bool)")?
+    if !t3.shape.bool_at(r, "ok") { return false }
+    if (secret(TUNNEL) ?? "") == text { drop(TUNNEL)?; drop(CONFIRMED)? }
+    true
+}
+
+priv fn or_null(s: Option<str>) -> Option<std.json.Value> { .Some(if s is .Some(x) { words(x) } else { std.json.Value.Null }) }
+
+/// What clients show about the link.
+pub fn link_state() -> std.json.Value needs { t3.World } {
+    let user = secret(USER)
+    let tunnel = secret(TUNNEL)
+    let c: Option<Connector> = if tunnel is .Some(_) { inspect() } else { .None }
+    let host: Option<str> = if c is .Some(x) && x.hostname.len > 0 { .Some(x.hostname.clone()) } else { .None }
+    t3.dom.of([
+        ("linked", .Some(t3.dom.of_bool(user is .Some(_)))),
+        ("cloudUserId", or_null(user)), ("relayUrl", or_null(secret(RELAY_AT))), ("relayIssuer", or_null(secret(ISSUER))),
+        ("managedTunnelActive", .Some(t3.dom.of_bool(tunnel is .Some(_)))),
+        ("publishAgentActivity", .Some(t3.dom.of_bool((secret(PUBLISH) ?? "") == "true"))),
+        ("holdWebhooksWhileOffline", .Some(t3.dom.of_bool((secret(HOLD) ?? "") == "true"))),
+        ("linkRevoked", .Some(t3.dom.of_bool(user is .Some(_) && secret(REVOKED) is .Some(_)))),
+        ("reachability", latest_reach(tunnel is .Some(_), if c is .Some(x) { x.pid } else { 0 })),
+        ("tunnelHostname", t3.dom.some_str(host)),
+    ])
+}
+
+/// Takes this machine off the account at the relay, for `t3 connect unlink`: `revoked`, `not-linked`, or `not-authenticated` when nobody signed in here.
+pub fn revoke_at_relay() -> str needs { t3.World } fails { Refused } {
+    let .Some(token) = access_token()? else { return "not-authenticated" }
+    let r = relay(.Delete, "${relay_url()?}/v1/client/environment-links/${t3.ids.enc(environment_id())}", token, "", "(ok:bool)")?
+    if t3.shape.bool_at(r, "ok") { "revoked" } else { "not-linked" }
+}
+
+/// Forgets the link and everything about it.
+pub fn unlink() -> std.json.Value needs { t3.World } fails { Refused } {
+    let (request, status) = unlinking()?
+    if is_open(request) { let _ = try post_action(request, "cancel", 5) }
+    done(status)
+}
+
+priv fn unlinking() -> (std.json.Value, std.json.Value) needs { t3.World } fails { Refused } {
+    locked("link")
+    defer unlocked("link")
+    let request = remove_host_request()?
+    let status = apply_config(.Null)
+    defer t3.relay.forget()
+    for k in [USER, RELAY_AT, ISSUER, CREDENTIAL, MINT_KEY, TUNNEL, CONFIRMED, PUBLISH, OWED, HOLD, REVOKED] { drop(k)? }
+    want_link(.None)?
+    (request, status)
+}
+
+priv fn hold_webhooks(on: bool) needs { t3.World } fails { Refused } {
+    let (url, credential) = connection() ?? fail no("not_linked", "Link this environment to T3 Connect first.")
+    let _ = relay(.Post, "$url/v1/environments/${t3.ids.enc(environment_id())}/link-preferences", credential, "{\"holdWebhooksWhileOffline\":$on}", "(holdWebhooksWhileOffline:bool)") catch { Refused { .. } => fail no("internal", "Could not update T3 Connect webhook settings.") }
+}
+
+/// Saves what may leave this machine. The relay is told first about held webhooks; when it refuses, nothing changes.
+pub fn save_preferences(publish: bool, hold: Option<bool>) needs { t3.World } fails { Refused } {
+    allowed()?
+    locked("preferences")
+    defer unlocked("preferences")
+    let unsaved = no("internal", "Could not persist environment cloud preferences.")
+    let (before, held) = (secret(PUBLISH), (secret(HOLD) ?? "") == "true")
+    set(PUBLISH, "$publish") catch { Refused { .. } => fail unsaved }
+    if hold is .Some(on) {
+        let r = try hold_webhooks(on)
+        if r is .Ok(_) {
+            if (try set(HOLD, "$on")) is .Err(_) { if held != on { let _ = try hold_webhooks(held) }; r = Result.Err(unsaved) }
+        }
+        if r is .Err(_) { let _ = try store(PUBLISH, before) }
+        r?
+    }
+    t3.relay.catch_up()
+}
+
+/// Whether this account's phones may show live activities for this environment.
+pub fn live_activities(on: bool) -> std.json.Value needs { t3.World } fails { Refused } {
+    allowed()?
+    locked("link")
+    defer unlocked("link")
+    let none = t3.shape.parse("{\"ok\":false}")
+    let (url, credential) = connection() ?? return none
+    let user = secret(USER) ?? return none
+    if secret(REVOKED) is .Some(_) { return none }
+    relay(.Post, "$url/v1/environments/${t3.ids.enc(environment_id())}/live-activity-preference", credential, "{\"cloudUserId\":${std.json.encode(user)},\"liveActivitiesEnabled\":$on}", "(ok:bool)") catch { Refused { .. } => fail no("internal", "Could not update T3 Connect Live Activity preferences.") }
+}
+
+// The relay's two questions. Its note is good once, for five minutes.
+
+/// Checks the relay's note `proof` for `what` (`health` or `mint`) and uses it up. Gives its payload and the relay's name.
+priv fn asked_by_relay(proof: str, what: str) -> (std.json.Value, str) needs { t3.World } fails { Refused } {
+    allowed()?
+    let key = secret(MINT_KEY) ?? fail no("internal", "Cloud mint public key is not installed for this environment.")
+    let issuer = issuer_of(secret(ISSUER) ?? secret(RELAY_AT) ?? fail no("internal", "Cloud relay issuer is not installed for this environment."))
+    let user = secret(USER) ?? fail no("internal", "Cloud linked user is not installed for this environment.")
+    let bad = no("proof", "Invalid cloud $what request.")
+    let (id, now) = (environment_id(), now_s())
+    let raw = verify(proof, key, "t3-cloud-$what+jwt", issuer, "t3-env:$id", now) catch { BadNote { .. } => fail bad }
+    let more = if what == "mint" { ",clientProofKeyThumbprint:n,cnf:(jkt:n),scope:['environment:connect]" } else { ",scope:['environment:status]" }
+    let p = t3.shape.decode("(iss:n,aud:n,sub:n,jti:n,iat:~..,exp:~..,environmentId:n,nonce:n$more)", raw) catch { t3.shape.Mismatch { .. } => fail bad }
+    let (iat, exp) = (t3.shape.at(p, "iat").as_i64() ?? 0, t3.shape.at(p, "exp").as_i64() ?? 0)
+    if text_of(p, "environmentId") != id || text_of(p, "sub") != user || exp <= iat || exp - iat > 300 || iat > now + 60 { fail bad }
+    if (t3.shape.elements(t3.shape.at(p, "scope")) ?? []).len() != 1 || (what == "mint" && text_of(t3.shape.at(p, "cnf"), "jkt") != text_of(p, "clientProofKeyThumbprint")) { fail bad }
+    let fresh = true
+    // Of the same note sent twice at once exactly one is good.
+    locked("notes")
+    defer unlocked("notes")
+    for (k, v) in [("jti", text_of(p, "jti")), ("nonce", text_of(p, "nonce"))] {
+        let path = "${t3.core.Cfg.get().state}/secrets/cloud-$what-$k-${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(v)))}.bin"
+        let made = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)
+        match move made {
+            .Ok(fd) => { defer std.sys.Fs.close_quiet(move fd); let _ = try std.sys.Fs.write_all(fd, t3.core.now_iso()) }
+            .Err(_) => { if (try std.sys.Fs.stat(path)) is .Ok(_) { fresh = false } else { fail no("internal", if what == "mint" { "Could not issue cloud connection credential." } else { "Could not answer cloud health request." }) } }
+        }
+    }
+    if !fresh { fail no("conflict", "Cloud $what request was already consumed.") }
+    (p, issuer)
+}
+
+/// Tells the relay that this environment is up.
+pub fn answer_health(proof: str) -> std.json.Value needs { t3.World } fails { Refused } {
+    let (p, issuer) = asked_by_relay(proof, "health")?
+    let at = t3.core.now_iso()
+    let (id, about) = (environment_id(), described())
+    let answer = note(signer("Failed to sign cloud health JWT.")?, "t3-env-health+jwt", 300, t3.dom.of([
+        ("environmentId", .Some(words(id))), ("requestNonce", .Some(t3.shape.at(p, "nonce"))), ("status", .Some(words("online"))),
+        ("descriptor", .Some(about.clone())), ("checkedAt", .Some(words(at))),
+    ]), issuer, now_s())
+    t3.dom.of([("environmentId", .Some(words(id))), ("status", .Some(words("online"))), ("descriptor", .Some(about)), ("checkedAt", .Some(words(at))), ("proof", .Some(words(answer)))])
+}
+
+/// Makes a code for a device the relay vouches for; only the holder of that device's key can spend it.
+pub fn mint_credential(proof: str) -> std.json.Value needs { t3.World } fails { Refused } {
+    let (p, issuer) = asked_by_relay(proof, "mint")?
+    let key = text_of(p, "clientProofKeyThumbprint")
+    let unissued = no("internal", "Could not issue cloud connection credential.")
+    let (code, expires) = t3.auth.connect_code(key, t3.settings.flag("requireConnectDeviceApproval")) catch {
+        t3.sqlite.SqlError { .. } => fail unissued
+        std.os.Errno { .. } => fail unissued
+        t3.auth.Denied { .. } => fail unissued
+    }
+    let now = now_s()
+    let answer = note(signer("Failed to sign cloud mint JWT.")?, "t3-env-mint+jwt", t3.core.parse_iso(expires) / 1000 - now, t3.dom.of([
+        ("environmentId", .Some(words(environment_id()))), ("clientProofKeyThumbprint", .Some(words(key))), ("requestNonce", .Some(t3.shape.at(p, "nonce"))), ("credential", .Some(words(code))),
+    ]), issuer, now)
+    t3.dom.of([("credential", .Some(words(code))), ("expiresAt", .Some(words(expires))), ("proof", .Some(words(answer)))])
+}

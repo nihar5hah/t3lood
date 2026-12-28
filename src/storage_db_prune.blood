@@ -1,0 +1,264 @@
+/// Forgets old events and what deleted threads said. Small pages with rests between them, so that
+/// the server stays quick; the order of the statements is what makes a pass safe to break off.
+namespace t3.storage_db_prune
+
+/// How much a pass removed.
+pub struct Gone { events: u64 = 0, receipts: u64 = 0, rows: u64 = 0 }
+
+/// The server is stopping, so the pass ended early.
+struct Stopped {}
+
+/// Rests so that a pass works a tenth of the time at most. An offline pass (`busy`) never rests.
+priv struct Pace { busy: bool, since: u64 }
+
+const DAY: i64 = 86_400_000
+const PAGE: u64 = 50
+const HEADS: u64 = 500
+const WINDOW: i64 = 1000
+const TITLE: str = "Deleted thread"
+/// Everything that holds what a thread said. Its row and what cleanup and usage still read stay.
+const TABLES: [str; 11] = ["orchestration_v2_turn_item_positions", "orchestration_v2_projection_turn_items", "orchestration_v2_projection_messages", "orchestration_v2_projection_nodes", "orchestration_v2_projection_runs", "orchestration_v2_projection_subagents", "orchestration_v2_projection_context_handoffs", "orchestration_v2_projection_runtime_requests", "orchestration_v2_projection_plans", "mcp_app_model_context", "projection_thread_messages"]
+/// Codex usage reads what each running attempt started with, so those events stay.
+const RUNNING: str = "(event_type = 'run.updated' and json_extract(payload_json, '$.status') = 'running')"
+const OWN: str = "application_event_version = 2 and aggregate_kind = 'thread' and stream_id = ?1"
+
+/// One pass over the whole history. `busy` when nothing else uses the database.
+pub fn prune(now: i64, busy: bool) -> Gone needs { t3.World } fails { t3.sqlite.SqlError } {
+    let gone = Gone {}
+    let pace = Pace { busy, since: std.sys.Clock.now() }
+    pass(now, mut pace, mut gone) catch { Stopped {} => {}, t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message } }
+    gone
+}
+
+priv fn pass(now: i64, mut pace: Pace, mut gone: Gone) needs { t3.World } fails { t3.sqlite.SqlError, Stopped } {
+    let projected = number("select last_sequence from orchestration_v2_projection_metadata where projection_name = 'thread-projections'")?
+    let through = number("select last_sequence from orchestration_v2_projection_metadata where projection_name = 'event-log-pruned-through'")?
+    let mark = t3.orch.row("select json_object('n', last_sequence, 'at', updated_at) from orchestration_v2_projection_metadata where projection_name = 'event-log-prune-mark'", [])?
+    // Fixed bounds: what is written during the pass waits for the next one.
+    let head = number("select max(sequence) from orchestration_events")?
+    let newest = number("select max(rowid) from orchestration_command_receipts")?
+    let due = !mark.is_null() && now - (t3.tasks_schedule.parse(mark.str("at")) ?? now) >= DAY
+    if due {
+        let to = std.num.max(std.num.min(mark.int("n"), projected), through)
+        // First, so that a client that comes back takes a snapshot, never a partial replay.
+        if to > through { note("event-log-pruned-through", to, now)? }
+        gone.events += events(to, head, mut pace)?
+    }
+    if mark.is_null() || due { note("event-log-prune-mark", head, now)? }
+    for id in forgettable()? { gone.rows += forget(id, now, mut pace)? }
+    legacy(now, head, newest, mut pace, mut gone)?
+}
+
+priv fn number(sql: str) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.int(t3.store.Store.reader(), sql, [])? }
+
+priv fn note(name: str, n: i64, now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = write("insert into orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) values (?1, 2, ?2, ?3) on conflict(projection_name) do update set last_sequence = excluded.last_sequence, updated_at = excluded.updated_at", [.Text(name.clone()), .Int(n), .Text(t3.core.iso(now))])?
+}
+
+/// One statement in a transaction of its own; how many rows it changed.
+priv fn write(sql: str, args: [t3.sqlite.Val]) -> u64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let n: u64 = t3.store.tx { db => db.exec(sql, args)? }?
+    n
+}
+
+priv fn rest(mut p: Pace) needs { t3.World } fails { Stopped } {
+    if p.busy { return }
+    if t3.jobs.Jobs.stopped() { fail Stopped {} }
+    let spent = std.sys.Clock.now() - p.since
+    if spent < 25_000_000 { return }
+    std.sys.Clock.sleep(std.time.millis((spent * 9 / 1_000_000).to_i64()))
+    p.since = std.sys.Clock.now()
+}
+
+/// Removes events up to `through` that nothing needs any more.
+priv fn events(through: i64, head: i64, mut pace: Pace) -> u64 needs { t3.World } fails { t3.sqlite.SqlError, Stopped } {
+    // Events whose prompt a kept one borrows.
+    let needed: Set<i64> = Set.new<i64>()
+    let at = through
+    while at < head {
+        let end = std.num.min(at + WINDOW, head)
+        for n in numbers(t3.store.Store.reader(), "select json_extract(payload_json, '$.promptSequence') from orchestration_events where sequence > ? and sequence <= ? and event_type in ('subagent.updated','turn-item.updated') and json_type(payload_json, '$.promptSequence') = 'integer'", [.Int(at), .Int(end)])? { let _ = needed.insert(n) }
+        at = end
+        rest(mut pace)?
+    }
+    // The newest event of every stream stays, and what it borrows. One index seek for each stream.
+    let from = "select aggregate_kind, stream_id, sequence, 1 from (select aggregate_kind, stream_id, sequence from orchestration_events order by aggregate_kind desc, stream_id desc, sequence desc limit 1)".clone()
+    let args: Vec<t3.sqlite.Val> = [.Int(through)]
+    while true {
+        let list = t3.orch.rows("""
+            with recursive heads(aggregate_kind, stream_id, sequence, n) as (
+              $from
+              union all
+              select event.aggregate_kind, event.stream_id, event.sequence, heads.n + 1 from heads
+              join orchestration_events as event on event.sequence = coalesce(
+                (select sequence from orchestration_events where aggregate_kind = heads.aggregate_kind and stream_id < heads.stream_id order by stream_id desc, sequence desc limit 1),
+                (select sequence from orchestration_events where aggregate_kind < heads.aggregate_kind order by aggregate_kind desc, stream_id desc, sequence desc limit 1))
+              where heads.n < $HEADS
+            )
+            select json_object('kind', event.aggregate_kind, 'stream', event.stream_id, 'prompt', case when event.sequence <= ?1 and event.event_type in ('subagent.updated','turn-item.updated') and json_type(event.payload_json, '$.promptSequence') = 'integer' then json_extract(event.payload_json, '$.promptSequence') end)
+            from heads join orchestration_events as event on event.sequence = heads.sequence order by heads.n
+            """, args)?
+        for i in 0..list.len() { let p = list[i].get("prompt"); if !p.is_null() { let _ = needed.insert(p.raw.as_i64() ?? 0) } }
+        rest(mut pace)?
+        if list.len() < HEADS { break }
+        let last = list[list.len() - 1]
+        from = "select ?2, ?3, null, 0".clone()
+        args = [.Int(through), .Text(last.str("kind")), .Text(last.str("stream"))]
+    }
+    let seen = head
+    let removed: u64 = 0
+    let below = through + 1
+    while below > 1 {
+        // Newest first: an event that borrows its prompt goes before the one it borrows from.
+        let page = t3.orch.rows("""
+            select json_object('n', event.sequence, 'old', case
+              when event.application_event_version = 1 or event.event_type = 'thread.created' then 0
+              when event.event_type = 'run.updated' and json_extract(event.payload_json, '$.status') = 'running' then 0
+              when event.sequence = (select max(newer.sequence) from orchestration_events as newer where newer.aggregate_kind = event.aggregate_kind and newer.stream_id = event.stream_id) then 0
+              else 1 end)
+            from orchestration_events as event where event.sequence < ? order by event.sequence desc limit $PAGE
+            """, [.Int(below)])?
+        let old: Vec<i64> = []
+        for i in 0..page.len() { below = page[i].int("n"); if page[i].int("old") == 1 { old.push(below) } }
+        if old.len() > 0 {
+            let after = seen
+            let done: (u64, i64, Vec<i64>) = t3.store.tx { db =>
+                // An event written since may borrow from one of these.
+                let more = numbers(db, "select json_extract(payload_json, '$.promptSequence') from orchestration_events where sequence > ? and event_type in ('subagent.updated','turn-item.updated') and json_type(payload_json, '$.promptSequence') = 'integer'", [.Int(after)])?
+                let last = std.num.max(after, t3.store.int(db, "select max(sequence) from orchestration_events", [])?)
+                let ids = std.bytes.Bytes.new()
+                for n in old {
+                    if needed.contains(n) || more.contains(n) { continue }
+                    if ids.len() > 0 { ids.push_byte(44) }
+                    ids.push_str("$n")
+                }
+                let n = if ids.len() == 0 { 0 } else { db.exec("delete from orchestration_events where sequence in (${std.bytes.Bytes.into_str_lossy(move ids)})", [])? }
+                (n, last, more)
+            }?
+            removed += done.0
+            seen = done.1
+            for n in done.2 { let _ = needed.insert(n) }
+        }
+        rest(mut pace)?
+        if page.len() < PAGE { break }
+    }
+    removed
+}
+
+/// The first column of every row that is not NULL.
+priv fn numbers(db: t3.sqlite.Db, sql: str, args: [t3.sqlite.Val]) -> Vec<i64> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let st = db.prepare(sql)?
+    defer st.finish()
+    st.bind_all(args)?
+    let v: Vec<i64> = []
+    while st.step()? { if !st.is_null(0) { v.push(st.i64(0)) } }
+    v
+}
+
+/// Deleted threads that still hold something, and that no thread somebody can see shows or waits for.
+priv fn forgettable() -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let left = std.bytes.Bytes.new()
+    for t in TABLES { left.push_str(" or exists (select 1 from $t where thread_id = thread.thread_id)") }
+    let list = t3.orch.rows("""
+        with recursive shown(thread_id) as (
+          select case when json_valid(payload_json) then json_extract(payload_json, '$.forkedFrom.threadId') end from orchestration_v2_projection_threads
+          where deleted_at is null and (case when json_valid(payload_json) then json_extract(payload_json, '$.forkedFrom.type') end) = 'run'
+          union
+          select transfer.source_thread_id from orchestration_v2_projection_context_transfers as transfer
+          join orchestration_v2_projection_threads as target on target.thread_id = transfer.target_thread_id
+          where transfer.type = 'merge_back' and transfer.status = 'pending' and target.deleted_at is null
+          union
+          select json_extract(fork.payload_json, '$.forkedFrom.threadId') from shown
+          join orchestration_v2_projection_threads as fork on fork.thread_id = shown.thread_id
+          where json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
+        )
+        select json_object('id', thread.thread_id) from orchestration_v2_projection_threads as thread
+        where thread.deleted_at is not null
+          and thread.thread_id not in (select thread_id from shown where thread_id is not null)
+          and not exists (select 1 from orchestration_v2_effect_outbox as effect where effect.thread_id = thread.thread_id and effect.status in ('pending','running') and effect.effect_type not in ('thread-content.purge','thread-title.generate'))
+          and not exists (select 1 from orchestration_v2_projection_subagents as task join orchestration_v2_projection_threads as parent on parent.thread_id = task.thread_id
+            where task.child_thread_id = thread.thread_id and task.status in ('idle','pending','running','waiting') and parent.deleted_at is null)
+          and (thread.title <> '$TITLE' or json_type(thread.payload_json, '$.guestShare') is not null
+            or exists (select 1 from orchestration_events indexed by idx_orchestration_events_agent_stream_sequence
+              where application_event_version = 2 and aggregate_kind = 'thread' and stream_id = thread.thread_id
+                and case when event_type in ('thread.created','thread.deleted') then json_extract(payload_json, '$.title') is not '$TITLE' else not $RUNNING end)
+            or exists (select 1 from orchestration_v2_effect_outbox as effect where effect.thread_id = thread.thread_id and effect.effect_type <> 'thread-content.purge'
+              and (effect.status in ('succeeded','cancelled') or (effect.status = 'failed' and effect.last_error is not null)))
+            ${std.bytes.Bytes.into_str_lossy(move left)})
+        """, [])?
+    let ids: Vec<str> = []
+    for i in 0..list.len() { ids.push(list[i].str("id")) }
+    ids
+}
+
+/// Removes what one deleted thread said and leaves its tombstone. A new import may bring the thread
+/// back meanwhile, so every statement checks again that it is still deleted.
+priv fn forget(id: str, now: i64, mut pace: Pace) -> u64 needs { t3.World } fails { t3.sqlite.SqlError, Stopped } {
+    let one: [t3.sqlite.Val] = [.Text(id.clone())]
+    let still = "exists (select 1 from orchestration_v2_projection_threads where thread_id = ?1 and deleted_at is not null)"
+    let stone = "(select json_remove(json_set(payload_json, '$.title', '$TITLE'), '$.guestShare') from orchestration_v2_projection_threads where thread_id = ?1)"
+    let last = "(select max(sequence) from orchestration_events where $OWN)"
+    let ends = "event_type in ('thread.created','thread.deleted')"
+    let _ = write("update orchestration_events set payload_json = json_remove(json_set(payload_json, '$.title', '$TITLE'), '$.guestShare') where $OWN and $ends and $still", one)?
+    // Before the rest, so that the newest event never borrows from one that is gone.
+    let _ = write("update orchestration_events set event_type = 'thread.deleted', payload_json = $stone, metadata_json = '{}' where sequence = $last and not $ends and not $RUNNING and $still", one)?
+    let gone: u64 = 0
+    for t in TABLES { gone += drain("delete from $t where rowid in (select rowid from $t where thread_id = ?1 limit $PAGE) and $still", one, mut pace)? }
+    gone += drain("delete from orchestration_events where sequence in (select sequence from orchestration_events indexed by idx_orchestration_events_agent_stream_sequence where $OWN and not $ends and not $RUNNING and sequence < $last order by sequence desc limit $PAGE) and $still", one, mut pace)?
+    // Finished work can hold answers and titles. Failed work stays: it keeps the thread's worktree.
+    let _ = write("delete from orchestration_v2_effect_outbox where thread_id = ?1 and status in ('succeeded','cancelled') and $still", one)?
+    let _ = write("update orchestration_v2_effect_outbox set payload_json = case when json_type(payload_json, '$.title') = 'text' then json_set(payload_json, '$.title', '$TITLE') else json_remove(payload_json, '$.feedback', '$.answers') end, last_error = null where thread_id = ?1 and status = 'failed' and $still", one)?
+    let _ = write("update orchestration_v2_legacy_imports set transcript_imported_at = ?2 where thread_id = ?1 and transcript_imported_at is null and $still", [.Text(id.clone()), .Text(t3.core.iso(now))])?
+    let _ = write("update projection_threads set title = '$TITLE' where thread_id = ?1 and $still", one)?
+    // Last: the new title says that everything else is done.
+    let _ = write("update orchestration_v2_projection_threads set title = '$TITLE', payload_json = $stone where thread_id = ?1 and deleted_at is not null", one)?
+    gone
+}
+
+priv fn drain(sql: str, args: [t3.sqlite.Val], mut pace: Pace) -> u64 needs { t3.World } fails { t3.sqlite.SqlError, Stopped } {
+    let all: u64 = 0
+    while true {
+        let n = write(sql, args)?
+        all += n
+        rest(mut pace)?
+        if n < PAGE { break }
+    }
+    all
+}
+
+/// Threads imported from before version 0.1 are served from new rows; nothing reads their old events.
+priv fn legacy(now: i64, head: i64, newest: i64, mut pace: Pace, mut gone: Gone) needs { t3.World } fails { t3.sqlite.SqlError, Stopped } {
+    let imported = "exists (select 1 from orchestration_v2_legacy_imports as l where l.transcript_imported_at is not null and l.thread_id ="
+    let at: i64 = 0
+    while true {
+        let page = t3.orch.rows("select json_object('n', sequence, 'old', aggregate_kind = 'thread' and $imported stream_id)) from orchestration_events indexed by idx_orchestration_events_application_sequence where application_event_version = 1 and sequence > ? and sequence <= ? order by sequence limit $PAGE", [.Int(at), .Int(head)])?
+        gone.events += old(page, "orchestration_events", "sequence", mut at)?
+        rest(mut pace)?
+        if page.len() < PAGE { break }
+    }
+    let known = t3.orch.row("select json_object('n', last_sequence) from orchestration_v2_projection_metadata where projection_name = 'legacy-receipts-through'", [])?
+    // Only the change to version 2 made such receipts, so nothing beyond the last one needs a look.
+    let to = if known.is_null() { newest } else { std.num.min(newest, known.int("n")) }
+    let kept: i64 = 0
+    at = 0
+    while true {
+        let page = t3.orch.rows("select json_object('n', rowid, 'old', $imported aggregate_id)) from orchestration_command_receipts where command_type = 'legacy' and aggregate_kind = 'thread' and rowid > ? and rowid <= ? order by rowid limit $PAGE", [.Int(at), .Int(to)])?
+        for i in 0..page.len() { if page[i].int("old") == 0 { kept = page[i].int("n") } }
+        gone.receipts += old(page, "orchestration_command_receipts", "rowid", mut at)?
+        rest(mut pace)?
+        if page.len() < PAGE { break }
+    }
+    if known.is_null() || kept != known.int("n") { note("legacy-receipts-through", kept, now)? }
+}
+
+/// Deletes the rows of a page that are marked old, and moves `at` to its last row.
+priv fn old(page: Vec<t3.V>, table: str, key: str, mut at: i64) -> u64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let ids = std.bytes.Bytes.new()
+    for i in 0..page.len() {
+        at = page[i].int("n")
+        if page[i].int("old") == 0 { continue }
+        if ids.len() > 0 { ids.push_byte(44) }
+        ids.push_str("$at")
+    }
+    if ids.len() == 0 { 0 } else { write("delete from $table where $key in (${std.bytes.Bytes.into_str_lossy(move ids)})", [])? }
+}

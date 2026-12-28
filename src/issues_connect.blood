@@ -1,0 +1,205 @@
+/// Trackers that are no git host's own, as Settings manages them: one key per account in the secret store, and the
+/// project bindings beside it. The original's `IssueTrackerConnections`.
+namespace t3.issue_trackers
+
+/// The standalone trackers as Settings shows them.
+priv const KINDS: [(str, str); 2] = [
+    ("linear", r#"{"tracker":"linear","displayName":"Linear","host":"linear.app","scopeNoun":"team","credential":{"label":"Personal API key","helpUrl":"https://linear.app/settings/account/security"}}"#),
+    ("jira", r#"{"tracker":"jira","displayName":"Jira","host":"atlassian.net","scopeNoun":"project","credential":{"label":"API token","helpUrl":"https://id.atlassian.com/manage-profile/security/api-tokens","fields":[{"key":"site","label":"Site","placeholder":"yourteam.atlassian.net"},{"key":"email","label":"Account email","placeholder":"you@example.com"}]}}"#),
+]
+
+priv fn about(tracker: str) -> t3.V { for (k, v) in KINDS { if k == tracker { return t3.js(v) } }; t3.js_null() }
+
+/// Where a standalone tracker is served from; "" for a kind that is none.
+pub fn host(tracker: str) -> str { about(tracker).str("host") }
+
+pub fn name(tracker: str) -> str { let n = about(tracker).str("displayName"); if n == "" { tracker.clone() } else { n } }
+pub fn connected(tracker: str, account: str) -> bool needs { t3.World } { t3.settings.read_secret(secret(tracker, account)) is .Some(_) }
+
+pub fn rpc(c: t3.rpc.Call, i: t3.V) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    try {
+        let v = match c.tag {
+            "issueTrackers.list" => list()?
+            "issueTrackers.connect" => connect(i)?
+            "issueTrackers.bindProject" => bind(i)?
+            _ => return .Unknown
+        }
+        if v.is_null() { .Done } else { .Ok(v.bytes()) }
+    } catch {
+        Refused { tracker, reason, detail, cause } => .Fail(t3.json.bytes("{\"_tag\":\"IssueTrackerConnectionError\",\"tracker\":${t3.q(tracker)},\"reason\":${t3.q(reason)},\"detail\":${t3.q(detail)}${if cause != "" { ",\"cause\":$cause" } else { "" }}}"))
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+    }
+}
+priv struct Refused { tracker: str, reason: str = "failed", detail: str, cause: str = "" }
+
+/// The first account's name predates accounts and has no id, so a key saved long ago is still found.
+priv fn secret(tracker: str, account: str) -> str {
+    let kind = std.enc.base64_str(std.bytes.of_str(tracker), .UrlNoPad)
+    if account == "" { "issue-tracker-$kind-token" } else { "issue-tracker-$kind-account-$account-token" }
+}
+
+/// A key alone is stored as itself; one with fields as `{token, fields}`.
+priv fn opened(stored: str) -> (str, t3.V) {
+    let v = t3.js(stored)
+    if v.get("token").is_null() || v.get("fields").is_null() { (stored.clone(), t3.js("{}")) } else { (v.str("token"), v.get("fields")) }
+}
+
+/// The key and the other fields of the account `at` is read with; for `tracker_linear.blood` and `tracker_jira.blood`.
+pub fn credential(at: t3.trackers.At, op: str) -> (str, t3.V) needs { t3.World } fails { t3.trackers.Failed } {
+    let stored = t3.settings.read_secret(secret(at.tracker, at.account)) ?? fail t3.trackers.Failed { tracker: at.tracker.clone(), op: op.clone(), host: at.host.clone(), kind: "unauthenticated", detail: "${name(at.tracker)} is not connected on this server." }
+    opened(stored)
+}
+
+/// How one account is now. A refusal is its state, not a failure.
+priv fn current(kind: t3.V, account: str) -> t3.V needs { t3.World } {
+    let tracker = kind.str("tracker")
+    let v = kind.clone()
+    if account != "" { v.sets("accountId", account) }
+    let stored = t3.settings.read_secret(secret(tracker, account))
+    v.setb("connected", stored is .Some(_))
+    v.setn("account")
+    v.setn("detail")
+    v.set("scopes", t3.js("[]"))
+    let (token, fields) = opened(stored ?? return v)
+    match (try t3.trackers.probe(tracker, token, fields)) { .Ok(p) => tell(mut v, p), .Err(e) => v.sets("detail", t3.issues.words(e)) }
+    v.set("fields", fields)
+    v
+}
+priv fn tell(mut v: t3.V, p: t3.trackers.Probed) {
+    v.sets("account", p.account)
+    if p.workspace != "" { v.sets("workspace", p.workspace) }
+    v.set("scopes", p.scopes)
+}
+priv fn now_of(tracker: str, account: str) -> str needs { t3.World } { current(about(tracker), account).json() }
+
+/// Four at a time: each asks its tracker.
+priv fn all_now(which: Vec<(str, str)>) -> t3.V needs { t3.World } {
+    let out = t3.js("[]")
+    let at: u64 = 0
+    while at < which.len() {
+        let end = std.num.min(at + 4, which.len())
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for i in at..end { tasks.push_linear(fork { now_of(which[i].0, which[i].1) }) }
+            std.Vec.drain_with(move tasks) { move t => out.push(t3.js(std.tasks.Task.join_ok(move t))) }
+        }
+        at = end
+    }
+    out
+}
+
+priv fn accounts() -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } { t3.orch.rows("select json_object('tracker', tracker, 'accountId', account_id) from issue_tracker_accounts order by created_at, account_id", [])? }
+
+priv fn list() -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let v = t3.js("{\"trackers\":[],\"accounts\":[],\"bindings\":{},\"accountBindings\":{}}")
+    let which: Vec<(str, str)> = []
+    for (k, _) in KINDS { which.push((k.clone(), "")) }
+    v.set("trackers", all_now(which))
+    which = []
+    for a in accounts()? { if !about(a.str("tracker")).is_null() { which.push((a.str("tracker"), a.str("accountId"))) } }
+    v.set("accounts", all_now(which))
+    let first = t3.js("{}")
+    let added = t3.js("{}")
+    for b in bindings("")? { let id = b.str("projectId"); let x = b.clone(); x.del("projectId"); if b.has("accountId") { added.set(id, x) } else { first.set(id, x) } }
+    v.set("bindings", first)
+    v.set("accountBindings", added)
+    v
+}
+
+priv fn bindings(project: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.V> = []
+    for r in t3.orch.rows("select json_object('projectId', project_id, 'tracker', tracker, 'scope', scope, 'accountId', account_id, 'additionalScopes', json(additional_scopes)) from issue_tracker_bindings where ? = '' or project_id = ?", [.Text(project.clone()), .Text(project.clone())])? {
+        let v = r.clone()
+        if !v.has("accountId") { v.del("accountId") }
+        if v.get("additionalScopes").len() == 0 { v.del("additionalScopes") }
+        out.push(v)
+    }
+    out
+}
+
+priv fn known(tracker: str) -> t3.V fails { Refused } {
+    let k = about(tracker)
+    if k.is_null() { fail Refused { tracker: tracker.clone(), reason: "unknown-tracker", detail: "This server has no such issue tracker." } }
+    k
+}
+priv fn saved(tracker: str, account: str) needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    if account == "" { return }
+    for a in accounts()? { if a.str("tracker") == tracker && a.str("accountId") == account { return } }
+    fail Refused { tracker: tracker.clone(), detail: "This account is not saved on the server." }
+}
+
+priv fn connect(i: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let tracker = i.str("tracker")
+    let kind = known(tracker)?
+    let account = i.str("accountId")
+    if !i.has("token") {
+        t3.git.lock(LOCK)
+        defer t3.git.unlock(LOCK)
+        if i.bool("addAccount") { fail Refused { tracker, detail: "A new account needs a credential." } }
+        saved(tracker, account)?
+        let before = t3.settings.read_secret(secret(tracker, account))
+        if (try t3.settings.write_secret(secret(tracker, account), .None)) is .Err(_) { fail Refused { tracker, detail: "The credential could not be removed." } }
+        // Bindings to an account nobody is signed into would only produce errors in every listing.
+        let done: Option<()> = try t3.store.tx { db =>
+            let _ = db.exec("delete from issue_tracker_bindings where tracker = ? and coalesce(account_id, '') = ?", [.Text(tracker.clone()), .Text(account.clone())])?
+            let _ = db.exec("delete from issue_tracker_accounts where tracker = ? and account_id = ?", [.Text(tracker.clone()), .Text(account.clone())])?
+        }
+        if done is .None { let _ = try t3.settings.write_secret(secret(tracker, account), before); fail Refused { tracker, detail: "The project bindings could not be cleared." } }
+        if account == "" { let _ = t3.memory.Memory.add("$ENDED$tracker", 1) }
+        return current(kind, account)
+    }
+    let fields = kind.get("credential.fields")
+    for k in 0..fields.len() { let f = fields.item(k); if !i.get("fields").defined(f.str("key")) { fail Refused { tracker, reason: "rejected", detail: "${kind.str("displayName")} needs its ${std.text.lower(f.str("label"))} too." } } }
+    let own = t3.js("{}")
+    for k in 0..fields.len() { let f = fields.item(k).str("key"); own.set(f, i.get("fields").get_key(f)) }
+    let first = account == "" && !i.bool("addAccount")
+    let ended = t3.memory.Memory.add("$ENDED$tracker", 0)
+    // Asked before the lock, so a slow tracker holds nothing up. A key nobody checked is never stored.
+    let p = t3.trackers.probe(tracker, i.str("token"), own) catch { e => fail Refused { tracker, reason: if e.kind == "unauthenticated" { "rejected" } else { "failed" }, detail: t3.issues.words(e), cause: t3.issues.cause(e) } }
+    t3.git.lock(LOCK)
+    defer t3.git.unlock(LOCK)
+    if i.bool("addAccount") { account = t3.core.uuid() } else { saved(tracker, account)? }
+    if first && t3.memory.Memory.add("$ENDED$tracker", 0) != ended { fail Refused { tracker, detail: "This account was disconnected while checking the credential." } }
+    let text = if own.keys().len() == 0 { i.str("token") } else { "{\"token\":${t3.q(i.str("token"))},\"fields\":${own.json()}}" }
+    let others: Vec<str> = [""]
+    for a in accounts()? { if a.str("tracker") == tracker { others.push(a.str("accountId")) } }
+    for o in others { if o != account && t3.settings.read_secret(secret(tracker, o)) == .Some(text.clone()) { fail Refused { tracker, detail: "This credential is already connected as another account." } } }
+    if (try t3.settings.write_secret(secret(tracker, account), .Some(text))) is .Err(_) { fail Refused { tracker, detail: "The credential could not be stored." } }
+    if i.bool("addAccount") {
+        let done: Option<()> = try t3.store.tx { db => { let _ = db.exec("insert into issue_tracker_accounts (tracker, account_id, created_at) values (?, ?, ?)", [.Text(tracker.clone()), .Text(account.clone()), .Text(t3.core.now_iso())])? } }
+        if done is .None { let _ = try t3.settings.write_secret(secret(tracker, account), .None); fail Refused { tracker, detail: "The account could not be saved." } }
+    }
+    let v = kind.clone()
+    if account != "" { v.sets("accountId", account) }
+    v.setb("connected", true)
+    v.setn("detail")
+    tell(mut v, p)
+    v.set("fields", own)
+    v
+}
+/// Checks of an account, writes and removals run one at a time, so a removal cannot land between a check and the write that relied on it.
+priv const LOCK: str = "issue-trackers"
+/// The first account has no row, so how often it was disconnected tells a check that came too late.
+priv const ENDED: str = "issue-trackers:ended:"
+
+priv fn bind(i: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    t3.git.lock(LOCK)
+    defer t3.git.unlock(LOCK)
+    let project = i.str("projectId")
+    let b = i.get("binding")
+    if b.is_null() {
+        // Older clients cannot see a binding to an added account: an unbind that does not name the account leaves it.
+        for have in bindings(project)? { if have.str("accountId") != i.str("accountId") { return t3.js_null() } }
+        t3.store.tx { db => { let _ = db.exec("delete from issue_tracker_bindings where project_id = ?", [.Text(project.clone())])? } }?
+        return t3.js_null()
+    }
+    let _ = known(b.str("tracker"))?
+    saved(b.str("tracker"), b.str("accountId"))?
+    let more = if b.has("additionalScopes") { b.get("additionalScopes").json() } else { "[]" }
+    let now = t3.core.now_iso()
+    t3.store.tx { db => {
+        let _ = db.exec("insert into issue_tracker_bindings (project_id, tracker, account_id, scope, additional_scopes, updated_at) values (?, ?, nullif(?, ''), ?, ?, ?) on conflict (project_id) do update set tracker = excluded.tracker, account_id = excluded.account_id, scope = excluded.scope, additional_scopes = excluded.additional_scopes, updated_at = excluded.updated_at",
+            [.Text(project.clone()), .Text(b.str("tracker")), .Text(b.str("accountId")), .Text(b.str("scope").trim().clone()), .Text(more.clone()), .Text(now.clone())])?
+    } }?
+    t3.js_null()
+}

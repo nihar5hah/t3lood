@@ -1,0 +1,466 @@
+/// The work a commit leaves behind: rows of `orchestration_v2_effect_outbox`, claimed one per thread
+/// at a time, each run by its own job, retried when it fails.
+namespace t3.effects
+
+/// Why an effect did not work out. `done` marks one that no retry can help.
+pub struct Failed {
+    message: str,
+    done: bool = false,
+    /// The adapter's error class, when an adapter said it.
+    tag: str = "",
+    /// What a person may read of it, "" when nothing.
+    shown: str = "",
+    /// A turn's prompt never reached the agent, nor what went along with it.
+    unsent: bool = false,
+    /// The agent could not load its conversation again, or went while it tried.
+    lost: bool = false,
+}
+
+const CONTROL: str = "'provider-turn.interrupt','runtime-request.respond','provider-session.detach','provider-session.apply-model-selection','provider-session.apply-thread-title','delegated-tasks.stop'"
+const TURNS: str = "'provider-turn.start','provider-turn.restart','provider-turn.steer','provider-runtime.continue'"
+const TITLES: str = "'thread-title.generate'"
+/// Effects that make sense only in the process that queued them.
+pub fn bound_kinds() -> Vec<str> { ["provider-session.apply-model-selection", "provider-session.apply-thread-title", "provider-turn.start", "provider-turn.interrupt", "provider-turn.steer", "provider-turn.restart", "runtime-request.respond"] }
+const ATTEMPTS: i64 = 5
+/// The dispatcher: wakes for every commit, and once a second for retries that came due.
+pub fn work() needs { t3.World } {
+    if !t3.jobs.Jobs.open("runs:effects") { return }
+    while !t3.jobs.Jobs.stopped() {
+        try { while claim()? {} } catch { t3.sqlite.SqlError { message, .. } => std.sys.Stdio.eprintln("effects: $message") }
+        let _ = t3.jobs.Jobs.take("runs:effects")
+        while t3.jobs.Jobs.try_take("runs:effects") is .Some(_) {}
+    }
+    t3.jobs.Jobs.close("runs:effects")
+}
+
+/// Which effects `c` are of a thread whose agent is alive.
+priv fn living() -> str needs { t3.World } {
+    let alive = t3.jobs.Jobs.names("session:")
+    "exists (select 1 from orchestration_v2_projection_provider_threads p where p.provider_thread_id = (select t.active_provider_thread_id from orchestration_v2_projection_threads t where t.thread_id = c.thread_id) and 'session:' || p.provider_session_id in (${std.text.join(alive.map { x => "'${x.replace("'", "''")}'" }, ",")}))"
+}
+/// How many more agents find room in their share of the threads: each holds two, one of OpenCode three, and a start one more.
+// ponytail: without room only living agents take turns and no further one starts. One reader for the output of all agents would lift it.
+pub fn room() -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let starts = "select count(*) from orchestration_v2_effect_outbox c where c.status = 'running' and c.effect_type in ($TURNS)"
+    let coming = t3.orch.count("$starts and not ${living()}", [])?
+    (t3.jobs.share(t3.jobs.AGENTS).to_i64() - 2 * t3.jobs.Jobs.names("session:").len().to_i64() - t3.memory.Memory.add("agents:third", 0) - t3.orch.count(starts, [])? - 3 * coming) / 4
+}
+
+/// Starts the next due effect of any lane that has room.
+priv fn claim() -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let lanes: Vec<(str, i64)> = [("effect_type in ($CONTROL)", 16), ("effect_type in ($TURNS)", 64), ("effect_type in ($TITLES)", 3), ("effect_type not in ($CONTROL,$TURNS,$TITLES)", 8)]
+    for (own, most) in lanes {
+        let busy = t3.orch.count("select count(*) from orchestration_v2_effect_outbox where status = 'running' and $own", [])?
+        if busy >= most { continue }
+        let live = if own == "effect_type in ($TURNS)" && room()? <= 0 { "and ${living()}" } else { "" }
+        let now = t3.core.now_iso()
+        let id = t3.store.tx { db =>
+            let found: Option<str> = t3.store.text(db, """
+                select coalesce((select c.effect_id from orchestration_v2_effect_outbox c where c.status = 'pending' and c.available_at <= ?1 and c.$own $live and not exists (
+                  select 1 from orchestration_v2_effect_outbox a where a.thread_id = c.thread_id and (a.status = 'running' or (a.status = 'pending' and a.rowid < c.rowid))
+                  and (c.effect_type = 'thread-title.generate') = (a.effect_type = 'thread-title.generate')
+                  and not (c.effect_type = 'provider-thread.rollback' and coalesce(json_extract(c.payload_json,'$.restoreFiles'),1) = 0 and a.effect_type = 'checkpoint.capture')
+                  and not (c.effect_type = 'provider-turn.interrupt' and a.effect_type = 'provider-turn.steer'))
+                order by c.available_at, c.created_at, c.effect_id limit 1), '')
+                """, [.Text(now.clone())])?
+            let got = found ?? ""
+            if got.len > 0 { db.exec("update orchestration_v2_effect_outbox set status='running', attempt_count=attempt_count+1, lease_owner='t3b', updated_at=?, last_error=null where effect_id=?", [.Text(now.clone()), .Text(got.clone())])? }
+            got
+        }?
+        if id.len > 0 { t3.jobs.Jobs.start("runs.effect", id); return true }
+    }
+    false
+}
+
+/// Carries out one claimed effect and settles its row.
+pub fn job(id: str) needs { t3.World } {
+    let e = try { t3.orch.row("select json_object('id',effect_id,'thread',thread_id,'command',command_id,'attempt',attempt_count,'createdAt',created_at,'availableAt',available_at,'request',json(payload_json)) from orchestration_v2_effect_outbox where effect_id = ? and status = 'running'", [.Text(id.clone())])? } catch { t3.sqlite.SqlError { .. } => t3.js_null() }
+    if e.is_null() { let _ = t3.jobs.Jobs.post("runs:effects", []); return }
+    let last = e.int("attempt") >= ATTEMPTS
+    let (made, due) = (t3.core.parse_iso(e.str("createdAt")), t3.core.parse_iso(e.str("availableAt")))
+    t3.metrics.claimed(e.str("request.type"), if made > due { made } else { due })
+    let why = ""
+    let final = false
+    try { perform(e, last)? } catch {
+        Failed { message, done, tag } => { why = if message.len > 0 { message } else { "Effect failed." }; final = done; let _ = tag }
+        t3.sqlite.SqlError { message, .. } => { why = message }
+    }
+    // What the end of the server cut short is taken up by the next one, as if this one had been killed.
+    if why.len > 0 && !final && t3.jobs.Jobs.stopped() { return }
+    // For as long as the disk is full: a row left `running` would hold back everything its thread still has to do.
+    loop {
+        let ok = try { settle(id, e, why, final, last)?; true } catch { t3.sqlite.SqlError { .. } => false }
+        if ok || t3.jobs.Jobs.stopped() { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if e.str("request.type") == "checkpoint.capture" {
+        // What waits behind a completed run starts once its files are kept.
+        try { if t3.orch.one("runs", "run_id", e.str("request.runId"))?.str("status") == "completed" { t3.finish.ended(e.str("thread"), e.str("request.runId"))? } } catch { t3.sqlite.SqlError { message, .. } => std.sys.Stdio.eprintln("after run: $message") }
+    }
+    if e.str("request.type") == "provider-thread.rollback" && (why.len == 0 || final || last) { try { t3.queue.rewound(e.str("thread"))? } catch { t3.sqlite.SqlError { message, .. } => std.sys.Stdio.eprintln("after rewind: $message") } }
+    let _ = t3.jobs.Jobs.post("runs:effects", [])
+}
+
+priv fn settle(id: str, e: t3.V, why: str, final: bool, last: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let now = t3.core.now_ms()
+    let at = t3.core.iso(now)
+    let kind = e.str("request.type")
+    // A run that is still starting has nothing else to start it, so its effect never gives up.
+    let owes = last && !final && (kind == "provider-turn.start" || kind == "provider-turn.restart") && t3.orch.one("runs", "run_id", e.str("request.runId"))?.str("status") == "starting"
+    let _ = t3.store.tx { db =>
+        if why.len == 0 {
+            db.exec("update orchestration_v2_effect_outbox set status='succeeded', completed_at=?1, updated_at=?1, lease_owner=null, last_error=null where effect_id=?2 and status='running'", [.Text(at.clone()), .Text(id.clone())])?
+        } else if final || (last && !owes) {
+            db.exec("update orchestration_v2_effect_outbox set status='failed', completed_at=?1, updated_at=?1, lease_owner=null, last_error=?3 where effect_id=?2 and status='running'", [.Text(at.clone()), .Text(id.clone()), .Text(why.clone())])?
+        } else {
+            let wait: i64 = 100
+            for _ in 1..e.int("attempt") { if wait < 30000 { wait *= 2 } }
+            if wait > 30000 { wait = 30000 }
+            db.exec("update orchestration_v2_effect_outbox set status='pending', available_at=?3, updated_at=?1, lease_owner=null, last_error=?4 where effect_id=?2 and status='running'", [.Text(at.clone()), .Text(id.clone()), .Text(t3.core.iso(now + wait)), .Text(why.clone())])?
+        }
+    }?
+}
+
+/// Sends a command of the server's own and says why it was refused.
+pub fn send(v: t3.V) needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    if t3.commands.dispatch(v)? is .Err(r) { fail Failed { message: r.text() } }
+}
+priv fn command(kind: str, id: str, thread: str) -> t3.V {
+    let v = t3.js("{}")
+    v.sets("type", kind)
+    v.sets("commandId", id)
+    v.sets("threadId", thread)
+    v
+}
+
+priv fn perform(e: t3.V, last: bool) needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let r = e.get("request")
+    let thread = e.str("thread")
+    let id = e.str("id")
+    match r.str("type") {
+        "provider-turn.start" => begin(thread, r.str("runId"), last)?
+        "provider-turn.interrupt" => interrupt(e, r, thread, id)?
+        "provider-turn.steer" => steer(e, r, thread, id, last)?
+        "provider-turn.restart" => restart(r, thread, last)?
+        "provider-runtime.continue" => t3.recover.resume(thread, r, last)?
+        "provider-session.detach" => {
+            let run = r.str("handoffRunId")
+            if run.len > 0 && t3.orch.one("runs", "run_id", run)?.str("status") != "starting" { return }
+            if r.bool("revokeMcpCredential") { t3.runs_mcp.end(r.str("providerSessionId"), thread) }
+            try { t3.turns.detach(r.str("providerSessionId"), thread, r.str("detail"), if r.has("handoffProviderThread.nativeThreadRef") { .Some(r.get("handoffProviderThread")) } else { .None }, true)? } catch {
+                Failed { message, done, tag } => {
+                    if last && run.len > 0 { t3.turns.fail_starting(thread, run, "The previous provider did not release this conversation. Wait a moment and try again.")? }
+                    fail Failed { message, done, tag }
+                }
+                t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+            }
+        }
+        "provider-session.apply-model-selection" => {
+            let home = t3.orch.one("provider_threads", "provider_thread_id", t3.orch.thread(thread)?.str("activeProviderThreadId"))?
+            let s = home.str("providerSessionId")
+            if s.len == 0 || (r.has("providerSessionId") && s != r.str("providerSessionId")) || !t3.send.alive(s) || t3.send.running(thread)?.is_null() { return }
+            let i = t3.js("{}")
+            i.set("providerThread", home)
+            i.set("modelSelection", r.get("modelSelection"))
+            let _ = t3.turns.ask(s, "applyModelSelection", i)?
+        }
+        "provider-session.apply-thread-title" => {
+            let home = t3.orch.one("provider_threads", "provider_thread_id", t3.orch.thread(thread)?.str("activeProviderThreadId"))?
+            // Only these two keep a title of their own.
+            if (home.str("driver") != "codex" && home.str("driver") != "claudeAgent") || !t3.send.alive(home.str("providerSessionId")) || !home.has("nativeThreadRef") { return }
+            let i = t3.js("{}")
+            i.set("providerThread", home)
+            i.set("title", r.get("title"))
+            let _ = t3.turns.ask(home.str("providerSessionId"), "applyThreadTitle", i)?
+        }
+        "runtime-request.respond" => respond(e, r, thread, last)?
+        "provider-thread.rollback" => {
+            try { t3.rewind.run(thread, e.str("command"), r)? } catch {
+                Failed { message, done, tag } => {
+                    if (last || done) && !t3.jobs.Jobs.stopped() {
+                        let c = command("checkpoint.rollback.fail", "${e.str("command")}:rollback-failed", thread)
+                        c.sets("requestId", e.str("command"))
+                        c.sets("message", t3.rewind.client_text(message))
+                        send(c)?
+                    }
+                    fail Failed { message, done, tag }
+                }
+                t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+            }
+        }
+        "checkpoint.capture" => t3.finish.keep(thread, r.str("runId"), r.str("scopeId"))?
+        "thread-title.generate" => t3.titles.run(thread, e.str("command"), r.get("kind"))?
+        "thread-content.purge" => { purge(thread)?; t3.storage.wake() }
+        "delegated-tasks.stop" => if t3.tool_tasks.stop_under(thread, e.str("command"), r.str("reason"))? is .Some(bad) { fail Failed { message: bad.text() } }
+        "attachment.cleanup" => attachments(thread, r)?
+        // Their owners listen for them by name; a module that is not there leaves nothing to clean.
+        "terminal.cleanup" => {
+            t3.terminal.close_thread(thread, true)
+            // This one also gives up the thread's devices; a host that is away is asked again.
+            let why = t3.devices.release_thread(thread)
+            if why.len > 0 { fail Failed { message: why } }
+        }
+        "scheduled-tasks.cleanup" | "preview.cleanup" => { let _ = t3.jobs.Jobs.start(r.str("type"), thread) }
+        _ => fail Failed { message: "Unreadable effect.", done: true }
+    }
+}
+
+priv fn begin(thread: str, run: str, last: bool) needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    try { t3.turns.start(thread, run, !last)? } catch {
+        Failed { message, done, tag } => {
+            if last || done { t3.turns.fail_starting(thread, run, "")? }
+            fail Failed { message, done, tag }
+        }
+        t3.sqlite.SqlError { code, message } => {
+            if last { t3.turns.fail_starting(thread, run, "")? }
+            fail t3.sqlite.SqlError { code, message }
+        }
+    }
+}
+
+/// What an interrupt, steer or answer is aimed at: `{thread, home, turn, run, attempt}`.
+priv fn target(thread: str, r: t3.V) -> t3.V needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let home = t3.orch.one("provider_threads", "provider_thread_id", r.str("providerThreadId"))?
+    let turn = t3.orch.one("provider_turns", "provider_turn_id", r.str("providerTurnId"))?
+    if home.is_null() || turn.is_null() || home.str("providerSessionId") != r.str("providerSessionId") || turn.str("providerThreadId") != home.str("id") { fail Failed { message: "The recorded provider execution target is no longer valid." } }
+    let v = t3.js("{}")
+    v.set("home", home)
+    v.set("turn", turn)
+    let a = t3.orch.one("run_attempts", "attempt_id", turn.str("runAttemptId"))?
+    v.set("attempt", a)
+    v.set("run", t3.orch.one("runs", "run_id", a.str("runId"))?)
+    let _ = thread
+    v
+}
+
+/// Whether the turn ended within `seconds`. The end of the server fails it, and the next one takes the effect up again.
+priv fn over(turn: str, seconds: i64) -> bool needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let end = t3.core.now_ms() + seconds * 1000
+    while t3.core.now_ms() < end {
+        let u = t3.orch.one("provider_turns", "provider_turn_id", turn)?
+        let a = t3.orch.one("run_attempts", "attempt_id", u.str("runAttemptId"))?
+        if !t3.orch.unfinished(u.str("status")) && !t3.orch.unfinished(a.str("status")) { return true }
+        if t3.jobs.Jobs.stopped() { fail Failed { message: "The server is stopping." } }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    false
+}
+
+priv fn interrupt(e: t3.V, r: t3.V, thread: str, id: str) needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let t = target(thread, r)?
+    let session = r.str("providerSessionId")
+    let done = command("thread.background-work.settle", "$id:background-work-settled", thread)
+    done.set("providerThreadId", r.get("providerThreadId"))
+    done.set("providerTurnId", r.get("providerTurnId"))
+    let i = t3.js("{}")
+    i.set("providerThread", t.get("home"))
+    if r.has("subagent") {
+        if !t3.send.alive(session) { return }
+        i.set("nativeTaskId", r.get("subagent.nativeTaskId"))
+        i.set("requestedAt", e.get("createdAt"))
+        let out = t3.turns.ask(session, "stopSubagent", i)?
+        if out.is_null() { return }
+        let s = t3.js("{}")
+        s.set("id", r.get("subagent.id"))
+        s.set("stoppedAt", e.get("createdAt"))
+        s.set("outcome", out)
+        done.set("subagent", s)
+        send(done)?
+        return
+    }
+    if t3.send.alive(session) {
+        i.set("providerTurnId", r.get("providerTurnId"))
+        i.setb("requestRuntimeRestart", true)
+        let quiet = false
+        try { let _ = t3.turns.ask(session, "interrupt", i)? } catch {
+            Failed { message, done: d, tag } => {
+                if tag == "ProviderAdapterInterruptTimeoutError" { quiet = true }
+                else if !(message.contains("is not active") || message.contains("hard teardown is already in progress") || message.contains("treating as already interrupted") || message.contains("treating as already stopped")) { fail Failed { message, done: d, tag } }
+            }
+        }
+        if !quiet { let _ = over(r.str("providerTurnId"), 5)? }
+        if quiet {
+            let c = command("thread.interrupt.unresponsive", "$id:unresponsive", thread)
+            c.set("providerThreadId", r.get("providerThreadId"))
+            c.set("providerTurnId", r.get("providerTurnId"))
+            send(c)?
+            return
+        }
+    }
+    send(done)?
+}
+
+priv fn restart(r: t3.V, thread: str, last: bool) needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let run = r.str("runId")
+    if t3.orch.one("runs", "run_id", run)?.str("status") != "starting" { return }
+    let session = r.str("providerSessionId")
+    try {
+        let t = target(thread, r)?
+        if t3.send.alive(session) && t3.orch.unfinished(t.str("turn.status")) {
+            let i = t3.js("{}")
+            i.set("providerThread", t.get("home"))
+            i.set("providerTurnId", r.get("providerTurnId"))
+            let _ = t3.turns.ask(session, "interrupt", i)?
+            if !over(r.str("providerTurnId"), 10)? { fail Failed { message: "Provider turn ${r.str("providerTurnId")} did not settle after its interrupt." } }
+        }
+        let how = r.str("sessionTransition")
+        if how == "replace" { t3.turns.detach(session, thread, "Selection change requires a provider session restart.")? }
+        if how == "detach" { t3.turns.detach(session, thread, "Provider thread handoff replaced this session binding.")? }
+    } catch {
+        Failed { message, done, tag } => {
+            if last && !t3.jobs.Jobs.stopped() { t3.turns.fail_starting(thread, run, "")? }
+            fail Failed { message, done, tag }
+        }
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+    }
+    begin(thread, run, last)?
+}
+
+priv fn steer(e: t3.V, r: t3.V, thread: str, id: str, last: bool) needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let _ = e
+    let m = t3.orch.one("messages", "message_id", r.str("messageId"))?
+    let over = false
+    let declined = false
+    let why = ""
+    try {
+        let t = target(thread, r)?
+        let run = t.get("run")
+        let live = t.str("turn.status") == "running" || (run.str("status") == "running" && run.str("activeAttemptId") == t.str("attempt.id"))
+        if !live { over = true; fail Failed { message: "Provider turn ${r.str("providerTurnId")} has already completed." } }
+        let session = r.str("providerSessionId")
+        if !t3.send.alive(session) { fail Failed { message: "Provider session $session is not active." } }
+        let i = t3.js("{}")
+        i.sets("threadId", thread)
+        i.set("runId", run.get("id"))
+        i.set("providerThread", t.get("home"))
+        i.set("providerTurnId", r.get("providerTurnId"))
+        if r.has("modelSelection") { i.set("modelSelection", r.get("modelSelection")) }
+        if m.str("creationSource") == "server" && m.str("notification.source.kind") == "system" && m.has("notification.source.launchedThreadId") { i.setb("requeuedIfUnread", true) }
+        i.set("message", t3.turns.said(m))
+        t3.apps.add_notes(mut i, thread)
+        let _ = t3.turns.ask(session, "steer", i)?
+    } catch {
+        Failed { message, tag, .. } => { why = message; if tag == "ProviderAdapterSteerDeclinedError" { over = true; declined = true } }
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+    }
+    if why.len == 0 {
+        if m.has("delegatedCompletion") {
+            let c = command("notification.delivery.accept", "command:mailbox-accepted:$id", thread)
+            c.set("messageId", m.get("id"))
+            send(c)?
+        }
+        return
+    }
+    if t3.jobs.Jobs.stopped() { fail Failed { message: why } }
+    if !over && !last {
+        // The turn may have ended while the steer was on its way.
+        let u = t3.orch.one("provider_turns", "provider_turn_id", r.str("providerTurnId"))?
+        if t3.orch.unfinished(u.str("status")) { fail Failed { message: why } }
+    }
+    // Nor is it sent behind the back of someone who pressed Stop: `finish.unread` tells them.
+    if m.str("createdBy") == "user" && t3.send.stopping(m.str("runId"))? { fail Failed { message: "The provider turn ended before the steering message was delivered.", done: true } }
+    let model = if declined && r.has("modelSelection") { r.get("modelSelection") } else if m.has("delegatedCompletion") { t3.orch.one("runs", "run_id", m.str("runId"))?.get("modelSelection") } else { t3.js_null() }
+    send(follow_up(m, r.str("runId"), thread, "command:steer-follow-up:$id", if r.has("steerFollowUpAfterRunOrdinal") { r.int("steerFollowUpAfterRunOrdinal") } else { -1 }, model))?
+}
+
+/// A message its turn never read, sent again behind that turn and what was queued before it. `after` is the last run
+/// that was there when it was sent, -1 when unknown; `model` is what it asked for, or `null` for the thread's own.
+pub fn follow_up(m: t3.V, run: str, thread: str, id: str, after: i64, model: t3.V) -> t3.V {
+    let c = command("message.dispatch", id, thread)
+    c.set("messageId", m.get("id"))
+    c.sets("steerFollowUpOfRunId", if run.len > 0 { run.clone() } else { m.str("runId") })
+    for k in ["text", "context", "attachments", "createdBy", "creationSource", "delegatedCompletion", "notification", "scheduledTaskId", "senderThreadId", "linkedSender"] { if m.defined(k) { c.set(k, m.get(k)) } }
+    c.set("dispatchMode", t3.js(r#"{"type":"queue_after_active"}"#))
+    if after >= 0 { c.seti("steerFollowUpAfterRunOrdinal", after) }
+    if !model.is_null() { c.set("modelSelection", model) }
+    c
+}
+
+priv fn respond(e: t3.V, r: t3.V, thread: str, last: bool) needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    try {
+        let q = t3.orch.one("runtime_requests", "runtime_request_id", r.str("requestId"))?
+        let session = q.str("responseCapability.providerSessionId")
+        if q.str("status") != "resolved" { fail Failed { message: "Runtime request ${r.str("requestId")} is ${if q.is_null() { "missing" } else { q.str("status") }}, not resolved." } }
+        if q.str("responseCapability.type") != "live" || (r.has("providerSessionId") && r.str("providerSessionId") != session) { fail Failed { message: "Runtime request ${r.str("requestId")} is not live." } }
+        if !t3.send.alive(session) { fail Failed { message: "Provider session $session is not active." } }
+        let i = t3.js("{}")
+        for k in ["requestId", "decision", "feedback", "answers"] { if r.defined(k) { i.set(k, r.get(k)) } }
+        let _ = t3.turns.ask(session, "respond", i)?
+    } catch {
+        Failed { message, done, tag } => {
+            if (last || done) && !t3.jobs.Jobs.stopped() {
+                let c = command("runtime-request.delivery.fail", "${e.str("command")}:delivery-failed", thread)
+                c.set("requestId", r.get("requestId"))
+                send(c)?
+            }
+            fail Failed { message, done, tag }
+        }
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+    }
+}
+
+/// Deletes attachment files no live thread shows any more.
+priv fn attachments(thread: str, r: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let ids = r.get("attachmentIds")
+    // Another message or answer may share the file, or an edit still open may bring it back.
+    let used = if r.bool("skipReferenced") { t3.thread_files.ids(thread, true)? } else { t3.js("[]") }
+    for i in 0..ids.len() {
+        let id = ids.item(i).text()
+        if used.holds(id) { continue }
+        // Ids name files, so one that could leave the folder is skipped.
+        if id.len == 0 || id.contains("/") || id.contains("\\") || id.starts_with(".") { continue }
+        if used.holds(id) { continue }
+        let dir = "${t3.core.Cfg.get().state}/attachments"
+        let list = try std.sys.Fs.list(dir)
+        if list is .Ok(entries) { for f in entries { if f.name == id || f.name.starts_with("$id.") { let _ = try std.sys.Fs.remove("$dir/${f.name}") } } }
+    }
+}
+
+/// Forgets what a deleted thread said, and what the deleted threads it was forked from said.
+pub fn purge(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = thread.clone()
+    for _ in 0..1000 {
+        let t = t3.orch.thread(id)?
+        if t.is_null() || !t.has("deletedAt") { return }
+        {
+            // A result still being written to the thread would bring its rows back.
+            let held = t3.orch.hold([id.clone()])
+            defer t3.orch.release(held)
+            if !shown(id)? { forget(id, t)? }
+        }
+        if t.str("forkedFrom.type") != "run" { return }
+        id = t.str("forkedFrom.threadId")
+    }
+}
+
+/// Whether somebody still needs a deleted thread's history.
+priv fn shown(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.count("""
+        with recursive f(id) as (select ?1 union select t.thread_id from orchestration_v2_projection_threads t join f on json_extract(t.payload_json,'$.forkedFrom.threadId') = f.id where json_extract(t.payload_json,'$.forkedFrom.type') = 'run')
+        select (select count(*) from f join orchestration_v2_projection_threads t on t.thread_id = f.id where t.deleted_at is null)
+          + (select count(*) from orchestration_v2_projection_context_transfers where json_extract(payload_json,'$.sourceThreadId') = ?1 and json_extract(payload_json,'$.type') = 'merge_back' and json_extract(payload_json,'$.status') = 'pending')
+          + (select count(*) from orchestration_v2_effect_outbox where thread_id = ?1 and status in ('pending','running') and effect_type not in ('thread-content.purge','thread-title.generate'))
+          + (select count(*) from orchestration_v2_projection_subagents s join orchestration_v2_projection_threads t on t.thread_id = s.thread_id where json_extract(s.payload_json,'$.childThreadId') = ?1 and s.status in ('pending','running','waiting') and t.deleted_at is null)
+        """, [.Text(id.clone())])? > 0
+}
+
+priv fn forget(id: str, t: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let stone = t.clone()
+    stone.sets("title", "Deleted thread")
+    stone.del("guestShare")
+    let one: [t3.sqlite.Val] = [.Text(id.clone())]
+    let _: i64 = t3.store.tx { db =>
+        let _ = db.exec("update orchestration_events set payload_json = json_remove(json_set(payload_json,'$.title','Deleted thread'),'$.guestShare') where aggregate_kind='thread' and stream_id = ? and event_type in ('thread.created','thread.deleted')", one)?
+        let max = t3.store.int(db, "select coalesce(max(sequence),0) from orchestration_events where aggregate_kind='thread' and stream_id = ?", one)?
+        db.exec("update orchestration_events set event_type='thread.deleted', payload_json=?, metadata_json='{}' where sequence = ? and event_type not in ('thread.created','thread.deleted') and not (event_type='run.updated' and json_extract(payload_json,'$.status')='running')", [.Text(stone.json()), .Int(max)])?
+        for table in ["orchestration_v2_turn_item_positions", "orchestration_v2_projection_turn_items", "orchestration_v2_projection_messages", "orchestration_v2_projection_nodes", "orchestration_v2_projection_runs", "orchestration_v2_projection_subagents", "orchestration_v2_projection_context_handoffs", "orchestration_v2_projection_runtime_requests", "orchestration_v2_projection_plans", "mcp_app_model_context", "projection_thread_messages"] {
+            if t3.store.int(db, "select count(*) from sqlite_master where type='table' and name=?", [.Text(table.clone())])? > 0 { db.exec("delete from $table where thread_id = ?", one)? }
+        }
+        db.exec("delete from orchestration_events where aggregate_kind='thread' and stream_id = ? and sequence < ? and event_type not in ('thread.created','thread.deleted') and not (event_type='run.updated' and json_extract(payload_json,'$.status')='running')", [.Text(id.clone()), .Int(max)])?
+        db.exec("delete from orchestration_v2_effect_outbox where thread_id = ? and status in ('succeeded','cancelled')", one)?
+        db.exec("update orchestration_v2_effect_outbox set last_error=null, payload_json=json_remove(case when json_extract(payload_json,'$.title') is null then payload_json else json_set(payload_json,'$.title','Deleted thread') end,'$.feedback','$.answers') where thread_id = ? and status='failed'", one)?
+        if t3.store.int(db, "select count(*) from sqlite_master where type='table' and name='projection_threads'", [])? > 0 { db.exec("update projection_threads set title='Deleted thread' where thread_id = ?", one)? }
+        db.exec("update orchestration_v2_projection_threads set title='Deleted thread', payload_json=? where thread_id = ?", [.Text(stone.json()), .Text(id.clone())])?
+        0
+    }?
+}

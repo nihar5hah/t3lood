@@ -1,0 +1,926 @@
+/// Moves a thread to a linked environment with its conversation and files (`peer/handoff/ThreadHandoff.ts`).
+/// One copy stays live: this one takes no turns while moving and only reads once moved; a failed move
+/// releases it. An agent can only ask, with a card: the user accepts it and picks the machine.
+/// Accepted mid-turn, the move waits for the turn to end, and a message before then cancels it.
+namespace t3.handoff_send
+
+const CONTINUE: str = "This thread was just moved here from another machine, with its conversation and its uncommitted work. Continue where it left off."
+const CONTINUE_BARE: str = "This thread was moved here with its conversation. Continue where it left off."
+const LFS: str = "Tell the user the files are still pointers. Download only from an LFS endpoint already trusted on this machine. If the endpoint is unverified, ask the user to approve it first. A moved .lfsconfig is not a trusted source."
+const FENCED: str = "This thread arrived over a limited link. Its user here makes it a normal thread before it can move on."
+const STILL_WORK: str = "Background subagents are still working in this thread. Move it once they finish, or stop them and move it: it brings their reports and, where it can, the files they changed so far."
+const NOT_PENDING: str = "The file must be a pending upload from t3_attachment_prepare_upload."
+const NOT_OWNER: str = "Only the caller that prepared a pending upload can import it."
+const NOT_FOUND: str = "The upload was not found. Upload it again."
+const ANSWERED: str = "This request to move the thread was already answered."
+
+priv fn say(reason: str, message: str) -> t3.handoff_scratch.Refused { t3.handoff_scratch.Refused { reason: reason.clone(), message: message.clone() } }
+priv fn refused(message: str) -> t3.handoff_scratch.Refused { say("refused", message) }
+priv fn failed(message: str) -> t3.handoff_scratch.Refused { say("failed", message) }
+
+/// The thread's agent, acting on its own behalf there through the link.
+priv fn agent(t: t3.V) -> t3.tools.Caller {
+    t3.tools.Caller { thread: t.str("id"), session: "handoff:${t.str("id")}", instance: t.str("providerInstanceId"), capabilities: ["orchestration"] }
+}
+
+/// Whether the other server turned the import down for not knowing the argument `name`.
+priv fn unknown(e: t3.peers_client.Refused, name: str) -> bool {
+    let rest = ""
+    for start in ["Invalid parameters for tool 't3_thread_import': Unknown argument ", "Invalid parameters for tool 't3_thread_import': Unknown arguments "] { if e.message.starts_with(start) { rest = e.message[t3.cut.at(e.message, start.len)..e.message.len].clone() } }
+    if e.code != "invalid_request" || rest.len == 0 { return false }
+    let end = rest.find(". Accepted arguments: ") ?? return false
+    std.text.split(rest[0..t3.cut.at(rest, end)].clone(), ", ").contains("\"$name\"")
+}
+
+priv fn remote(e: t3.peers_client.Refused) -> t3.handoff_scratch.Refused {
+    failed(if unknown(e, "scratch") { "Update T3 Code on the other machine before moving a No project thread." } else if unknown(e, "subagentBranches") { "Update T3 Code on the other machine before moving a thread with subagent branches." } else { e.message.clone() })
+}
+
+/// One tool call there.
+priv fn there(who: t3.tools.Caller, env: str, tool: str, args: t3.V) -> t3.V needs { t3.World } fails { t3.peers_client.Refused } {
+    t3.peers_client.send(who, env, tool, args) catch { t3.sqlite.SqlError { .. } => fail t3.peers_client.no("orchestration_error", "The thread could not be read."), _ => ? }
+}
+
+/// The thread, deleted ones left out.
+priv fn thread(id: str) -> t3.V needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let t = t3.orch.thread(id) catch { t3.sqlite.SqlError { .. } => t3.js_null() }
+    if t.is_null() || t.has("deletedAt") { fail say("not_found", "The thread was not found.") }
+    t
+}
+
+priv fn fenced(t: t3.V) -> bool { t.has("linkOrigin") && t.str("linkOrigin.access") != "full-access" && !t.bool("linkOrigin.adopted") }
+
+/// Which repository a folder is, "" when it is none with a remote.
+pub fn repository(root: str) -> str needs { t3.World } {
+    if t3.memory.Memory.get("shell:identity:$root") is .Some(b) {
+        let v = t3.js_bytes(b.view_of())
+        if v.has("canonicalKey") { return v.str("canonicalKey") }
+    }
+    // Nobody looked yet: the first of the remotes the prober would take.
+    let all = t3.handoff_modules.maybe(root, ["remote"]) catch { t3.handoff_modules.Broken { .. } => "" }
+    let names: Vec<str> = ["upstream", "origin"]
+    for n in std.text.split(all, "\n") { names.push(n.trim().clone()) }
+    let url = (t3.handoff_git.remote_of(root, names) catch { t3.handoff_modules.Broken { .. } => ("", "") }).1
+    let colon = url.find(":") ?? url.len
+    let local = url.len == 0 || url.starts_with("file:") || (!url.contains("://") && (url.find("/") ?? url.len) < colon) || colon == url.len
+    if local { "" } else { t3.remotes.key(url) }
+}
+
+// Where to
+
+/// The project there with this one's repository: `{projectId, reason, projectSelectionRequired?, projectChoices?}`.
+priv fn matching(who: t3.tools.Caller, env: str, project: str) -> t3.V needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let out = t3.js("{\"projectId\":null,\"projectSelectionRequired\":true}")
+    let root = t3.projects.root(project) catch { t3.sqlite.SqlError { .. } => "" }
+    let key = if root.len == 0 { "" } else { repository(root) }
+    if key.len == 0 { out.sets("reason", "Choose the destination project for this thread."); return out }
+    let found = t3.js("[]")
+    let ids = t3.js("[]")
+    let at: i64 = 0
+    while true {
+        let ask = t3.js("{\"limit\":100}")
+        ask.seti("cursor", at)
+        let page = there(who, env, "t3_project_list", ask) catch { t3.peers_client.Refused { code, message } => fail remote(t3.peers_client.no(code, message)) }
+        let list = page.get("projects")
+        for i in 0..list.len() {
+            let p = list.item(i)
+            if p.str("repositoryIdentity.canonicalKey") != key || ids.holds(p.str("id")) { continue }
+            ids.push(t3.js_str(p.str("id")))
+            let c = t3.js("{}")
+            for k in ["id", "title", "workspaceRoot"] { c.set(k, p.get(k)) }
+            found.push(c)
+        }
+        if !page.has("nextCursor") || page.int("nextCursor") <= at { break }
+        at = page.int("nextCursor")
+    }
+    if found.len() == 1 {
+        let one = t3.js("{}")
+        one.set("projectId", found.item(0).get("id"))
+        one.setn("reason")
+        return one
+    }
+    let titles: Vec<str> = []
+    for i in 0..found.len() { titles.push(found.item(i).str("title")) }
+    out.sets("reason", if titles.len() == 0 { "No project there has this repository ($key). Add it there first." } else { "Several projects there have this repository; pick one: ${std.text.join(titles, ", ")}." })
+    if titles.len() > 0 { out.set("projectChoices", found) }
+    out
+}
+
+priv fn scratch_project(t: t3.V) -> bool needs { t3.World } { t.has("worktreePath") && (t3.projects.is_scratch(t.str("projectId")) catch { t3.sqlite.SqlError { .. } => false }) }
+
+/// The project the thread lands in there; "" for a folder of its own. A scratch folder that has become a Git checkout still moves with its history.
+priv fn landing(who: t3.tools.Caller, env: str, t: t3.V, asked: str) -> str needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    if scratch_project(t) && !t3.handoff_git.can(t.str("worktreePath")) { return "" }
+    if asked.len > 0 { return asked.clone() }
+    let m = matching(who, env, t.str("projectId"))?
+    if m.has("projectId") { return m.str("projectId") }
+    fail say("project_required", m.str("reason"))
+}
+
+/// Where the thread can go: linked environments that can accept the move.
+pub fn options(id: str) -> t3.V needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let t = thread(id)?
+    let links = t3.peers_links.list() catch { t3.peers_links.Failed { message, .. } => fail failed(message) }
+    let cwd = if t.has("worktreePath") { t.str("worktreePath") } else { t3.projects.root(t.str("projectId")) catch { t3.sqlite.SqlError { .. } => "" } }
+    // The move would refuse it once accepted, so no destination is offered.
+    let bare = cwd.len > 0 && !t3.handoff_git.can(cwd)
+    let scratch = bare && scratch_project(t)
+    let list = t3.js("[]")
+    for i in 0..links.len() {
+        let l = links.item(i)
+        let o = t3.js("{}")
+        for k in ["environmentId", "label"] { o.set(k, l.get(k)) }
+        o.setn("projectId")
+        let status = l.str("status")
+        let why = if status == "expired" { "The link expired." } else if status != "reachable" { "Not answering right now." }
+            else if l.str("access") == "read-only" { "This link is read-only, so nothing can be moved over it." }
+            else if bare && !scratch { "This thread's folder is not a Git repository with a commit, so it cannot move." } else { "" }
+        // ponytail: one machine after another, all at once if somebody links many slow ones.
+        if why.len > 0 { o.sets("reason", why) } else if scratch { o.setn("reason") } else {
+            let m: Result<t3.V, t3.handoff_scratch.Refused> = try matching(agent(t), l.str("environmentId"), t.str("projectId"))
+            match m { .Ok(v) => o.merge(v), .Err(e) => o.sets("reason", e.message) }
+        }
+        list.push(o)
+    }
+    let out = t3.js("{}")
+    out.set("options", list)
+    out.setb("scratch", scratch)
+    out
+}
+
+// The state of a move
+
+/// Writes the move down. `expected` is the state it is in, "" for none; `h` is `null` to clear the move `of`.
+priv fn put(id: str, expected: str, h: t3.V, step: str, of: str = "", accept: str = "") needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let c = t3.js("{\"type\":\"thread.handoff.update\"}")
+    c.sets("commandId", "command:handoff:$id:${if h.has("handoffId") { h.str("handoffId") } else if of.len > 0 { of.clone() } else { "clear" }}:$step")
+    c.sets("threadId", id)
+    c.setq("expected", expected)
+    c.set("handoff", h)
+    if accept.len > 0 { c.sets("acceptRequestId", accept) }
+    send(c)?
+}
+priv fn send(c: t3.V) needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let got = t3.commands.dispatch(c) catch { t3.sqlite.SqlError { .. } => fail refused("The command could not be saved.") }
+    if got is .Err(e) { fail refused(e.message) }
+}
+
+priv fn state(h: t3.V, name: str) -> t3.V {
+    let v = t3.js("{}")
+    v.sets("state", name)
+    for k in ["handoffId", "environmentId", "label"] { v.set(k, h.get(k)) }
+    v
+}
+
+/// Ends a move as failed. An agent whose request the user accepted ended its turn to wait for the move, so it is woken with the reason.
+priv fn give_up(id: str, h: t3.V, why: str) needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let v = state(h, "failed")
+    v.sets("lastError", why)
+    put(id, h.str("state"), v, "failed")?
+    let _: Option<()> = try {
+        let hand = h.str("handoffId")
+        let asked = t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') = 'handoff_request' and json_extract(payload_json,'$.acceptedHandoffId') = ? and json_extract(payload_json,'$.failure') is not null", [.Text(id.clone()), .Text(hand.clone())])?
+        if asked == 0 || thread(id)?.has("archivedAt") { return }
+        let c = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"queue_after_active"},"createdBy":"agent","creationSource":"server"}"#)
+        c.sets("commandId", "command:handoff:$id:$hand:tell-agent")
+        c.sets("threadId", id)
+        c.sets("messageId", "message:handoff-failed:$hand")
+        c.sets("text", "The user accepted moving this thread to ${h.str("label")}, but the move failed: $why The thread stays here.")
+        let n = t3.js(r#"{"source":{"kind":"background_task"},"outcome":"failed"}"#)
+        n.sets("summary", "Could not move to ${h.str("label")}")
+        c.set("notification", n)
+        send(c)?
+    }
+}
+
+// What the thread's subagents did
+
+const REPORT: u64 = 8_000
+
+priv struct Child { s: t3.V, title: str, branch: str, path: str, last: str }
+
+/// The thread's subagents, newest last, each with the thread it ran in, and how many older ones are left out.
+priv fn children(id: str) -> (Vec<Child>, u64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let all = t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where thread_id = ? order by coalesce(started_at,''), subagent_id", [.Text(id.clone())])?
+    let skip = if all.len() > 500 { all.len() - 500 } else { 0 }
+    let out: Vec<Child> = []
+    for i in skip..all.len() {
+        let c = Child { s: all[i].clone(), title: "", branch: "", path: "", last: "" }
+        let own = c.s.str("childThreadId")
+        if own.len > 0 {
+            let t = t3.orch.thread(own)?
+            if !t.is_null() && !t.has("deletedAt") {
+                c.title = t.str("title")
+                c.branch = t.str("branch")
+                c.path = t.str("worktreePath")
+                if t3.shape.trim(c.s.str("result")).len == 0 {
+                    let m = t3.orch.row("select payload_json from orchestration_v2_projection_messages where thread_id = ? and role = 'assistant' order by created_at desc, message_id desc limit 1", [.Text(own.clone())])?
+                    c.last = t3.wire.head_units(t3.shape.trim(m.str("text")), REPORT)
+                }
+            }
+        }
+        out.push(c)
+    }
+    (out, skip)
+}
+
+/// A branch name there for a subagent's work, distinct per move and per subagent checkout.
+priv fn moved(hand: str, n: u64, from: str) -> str {
+    let slug = ""
+    let gap = false
+    for i in 0..from.len {
+        let b = from.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45
+        if ok { slug.push(from[t3.cut.from(from, i, i + 1)..t3.cut.at(from, i + 1)]) } else if !gap { slug.push("-") }
+        gap = !ok
+    }
+    while slug.starts_with("-") { slug = slug[t3.cut.at(slug, 1)..slug.len].clone() }
+    while slug.ends_with("-") { slug = slug[0..t3.cut.at(slug, t3.cut.less(slug.len, 1))].clone() }
+    slug = slug[0..t3.cut.at(slug, std.num.min(slug.len, 80))].clone()
+    "${t3.handoff_git.MOVED}${hand[0..t3.cut.at(hand, std.num.min(hand.len, 8))]}/${n + 1}-${if slug.len > 0 { slug } else { "subagent" }}"
+}
+
+/// Where the work of a subagent's own checkout is now.
+priv fn whereabouts(e: t3.V) -> str {
+    if e.is_null() { return "" }
+    if e.str("pushed").len > 0 { return "Its work is on the remote at commit ${e.str("pushed")}." }
+    if e.str("left").len > 0 { return "The work in its own checkout stayed on that machine. ${e.str("left")}" }
+    if e.str("commit").len == 0 { return "" }
+    let at = "The work from its own checkout is here as the branch ${e.str("branch")}"
+    if e.bool("staged") { return "$at. Its last commit holds the working tree and its parent holds the staged version." }
+    if e.bool("uncommitted") { "$at, whose last commit holds what was uncommitted when the thread moved." } else { "$at." }
+}
+
+priv fn spaced(s: str) -> str {
+    let out = ""
+    for w in std.text.split_whitespace(s) { if out.len > 0 { out.push(" ") }; out.push(w) }
+    out
+}
+
+/// What the subagents were asked and last reported, and where their work is now. They stay here, and
+/// the agent that goes on there cannot ask this machine for them.
+priv fn reports(list: Vec<Child>, unlisted: u64, extras: t3.V) -> Vec<str> {
+    if list.len() == 0 && extras.len() == 0 { return [] }
+    let budget: i64 = 150_000
+    let listing: u64 = 0
+    let unfit: u64 = 0
+    let sections: Vec<str> = []
+    // Newest first: when there are too many to carry in full, the older ones keep one line.
+    for back in 0..list.len() {
+        let c = list[list.len() - 1 - back].clone()
+        let e = t3.js_null()
+        for i in 0..extras.len() { if c.path.len > 0 && extras.item(i).str("cwd") == c.path { e = extras.item(i) } }
+        let name = if c.s.has("title") { c.s.str("title") } else if c.title.len > 0 { c.title.clone() } else { "Subagent" }
+        let heading = "${t3.wire.head_units(name, 200)} (${c.s.str("status")})"
+        let at = whereabouts(e)
+        let task = t3.shape.trim(c.s.str("prompt"))
+        let said = t3.shape.trim(c.s.str("result"))
+        if said.len == 0 { said = c.last.clone() }
+        if said.len == 0 { said = t3.shape.trim(c.s.str("progress")) }
+        if said.len == 0 { said = "It reported nothing." }
+        let section = if budget > 0 {
+            "## $heading\n\nTask: ${t3.wire.head_units(task, 2_000)}\n\n${if at.len > 0 { "$at\n\n" } else { "" }}${t3.wire.head_units(said, REPORT)}"
+        } else { spaced("- $heading Task: ${t3.wire.head_units(task, 100)} Report: ${t3.wire.head_units(said, 160)} $at") }
+        let size = t3.wire.units(section)
+        if listing + size > 190_000 { unfit += 1; continue }
+        budget -= size.to_i64()
+        listing += size + 2
+        sections.push(section)
+    }
+    let branches: Vec<str> = []
+    let missing: u64 = 0
+    for i in 0..extras.len() {
+        let e = extras.item(i)
+        if e.str("commit").len > 0 { branches.push("${e.str("branch")}${if e.bool("lfs") { " (Git LFS pointers)" } else { "" }}") }
+        if e.str("cwd").len == 0 && e.str("left").len > 0 { missing += 1; sections.push("${e.str("branch")} stayed behind. ${e.str("left")}") }
+    }
+    let names = std.text.join(branches, ", ")
+    let long = t3.wire.units(names) > 4_000
+    let summary = "Subagents this thread started before it moved stayed on the source machine. Their reports are in the imported conversation."
+    if names.len > 0 { summary.push(if long { "\n\nThis move carried ${branches.len()} branches. List them with git branch --list 't3code/moved/*'." } else { "\n\nBranches carried by this move: $names." }) }
+    if missing > 0 { summary.push("\n\n$missing previously carried branches did not move this time.") }
+    if unlisted + unfit > 0 { summary.push("\n\n${unlisted + unfit} earlier subagents are not listed.") }
+    if long { for b in branches { sections.push("- $b") } }
+    // Whole messages are kept or dropped there, so long reports are split between sections.
+    let bytes = std.json.encode(summary).len
+    let out: Vec<str> = [summary]
+    for s in sections {
+        let size = std.json.encode(s).len + 4
+        if bytes + size > 12_000 { out.push(s.clone()); bytes = size } else {
+            let last = out.len() - 1
+            out[last] = "${out[last]}\n\n$s"
+            bytes += size
+        }
+    }
+    out
+}
+
+/// The newest of the conversation that one import carries, with the reports before its last exchange.
+priv fn conversation(id: str, told: Vec<str>) -> t3.V needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    // The newest ones, in the order the conversation shows them: an imported report stands before older words.
+    let all = t3.orch.rows("""
+        with m as (select message_id, created_at, payload_json from orchestration_v2_projection_messages where thread_id = ?1 and role in ('user','assistant') order by created_at desc, message_id desc limit 2000),
+             o as (select json_extract(payload_json,'$.messageId') id, min(ordinal) n from orchestration_v2_projection_turn_items where thread_id = ?1 and type in ('user_message', 'assistant_message') and json_valid(payload_json) group by 1)
+        select payload_json from m left join o on o.id = m.message_id order by n is null desc, n desc, created_at desc, message_id desc
+        """, [.Text(id.clone())]) catch { t3.sqlite.SqlError { .. } => fail failed("The conversation could not be read.") }
+    let now = t3.core.now_iso()
+    let bytes: u64 = 0
+    let extra: Vec<t3.V> = []
+    for s in told {
+        let m = said("assistant", s, now)
+        bytes += m.json().len + 1
+        extra.push(m)
+    }
+    // Newest first until the end.
+    let list: Vec<t3.V> = []
+    let (user, reply): (i64, i64) = (-1, -1)
+    for m in all {
+        if list.len() + extra.len() == 2_000 { break }
+        if m.bool("streaming") || m.has("notification") || m.has("delegatedCompletion") || t3.shape.trim(m.str("text")).len == 0 { continue }
+        let role = if m.str("role") == "user" { "user" } else { "assistant" }
+        let one = said(role, t3.wire.head_units(m.str("text"), 200_000), m.str("createdAt"))
+        bytes += one.json().len + 1
+        if bytes > 4 * 1024 * 1024 { break }
+        if role == "user" && user < 0 { user = list.len().to_i64() }
+        if role == "assistant" && reply < 0 { reply = list.len().to_i64() }
+        list.push(one)
+    }
+    let at = std.num.max(user, reply) + 1
+    let out = t3.js("[]")
+    for back in 0..list.len() + 1 {
+        let i = list.len() - back
+        if i.to_i64() == at { for k in 0..extra.len() { out.push(extra[extra.len() - 1 - k].clone()) } }
+        if i > 0 { out.push(list[i - 1].clone()) }
+    }
+    out
+}
+priv fn said(role: str, text: str, at: str) -> t3.V {
+    let m = t3.js("{}")
+    m.sets("role", role)
+    m.sets("text", text)
+    m.sets("createdAt", at)
+    m
+}
+
+// The move itself
+
+/// One move under way. What it learnt outlives a failed try in `Memory`, as `{handoffId, upload?}`.
+priv struct Move {
+    t: t3.V,
+    h: t3.V,
+    who: t3.tools.Caller,
+    env: str,
+    /// `{bundle, extras, lfs}` once a bundle is there. Commits of subagents' work belong to that very upload.
+    sent: t3.V = t3.js_null(),
+    /// The thread may be there already, so this copy is not let go.
+    uncertain: bool = false,
+    replace: bool = false,
+    kept: bool = false,
+}
+
+priv fn note(id: str) -> str { "handoff:recovering:$id" }
+priv fn keep(m: Move) needs { t3.World } {
+    if !m.kept { return }
+    let v = t3.js("{}")
+    v.set("handoffId", m.h.get("handoffId"))
+    if !m.sent.is_null() { v.set("upload", m.sent) }
+    t3.memory.Memory.put(note(m.t.str("id")), v.bytes().view_of())
+}
+priv fn noted(id: str) -> t3.V needs { t3.World } { if t3.memory.Memory.get(note(id)) is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js_null() } }
+
+priv fn slurp(path: str) -> Vec<u8> needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let b = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail failed("The bundle could not be read.") }
+    b
+}
+
+/// Uploads a file there through its signed upload route; its attachment id. `first` notes the id before anything is sent.
+priv fn upload(mut m: Move, path: str, size: u64, snapshot: str, first: bool) -> str needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let mime = if snapshot.len == 0 { "application/x-tar" } else { "application/x-git-bundle" }
+    let what = t3.js("{\"type\":\"file\"}")
+    what.sets("name", if snapshot.len == 0 { "scratch.tar" } else { "${snapshot[0..t3.cut.at(snapshot, std.num.min(snapshot.len, 12))]}.bundle" })
+    what.sets("mimeType", mime)
+    what.seti("sizeBytes", size.to_i64())
+    let ask = t3.js("{}")
+    ask.set("upload", what)
+    let p = there(m.who, m.env, "t3_attachment_prepare_upload", ask) catch { t3.peers_client.Refused { code, message } => fail remote(t3.peers_client.no(code, message)) }
+    let to = t3.peers_links.resolve(m.env) catch { t3.peers_links.Failed { message, .. } => fail failed(message) }
+    let data = slurp(path)?
+    let id = p.str("attachmentId")
+    if first {
+        let h = m.h.clone()
+        h.setb("confirmingImport", true)
+        h.sets("sentScratch", id)
+        put(m.t.str("id"), "departing", h, "replace-scratch:$id")?
+    }
+    let a = t3.web.push("${to.url}${p.str("relativeUrl")}", mime, move data, 600) ?? fail failed("The linked environment stopped answering mid-upload.")
+    if a.status != 204 {
+        let detail = std.text.from_utf8_lossy(a.body.view_of()).trim().clone()
+        fail failed("The linked environment refused the upload (HTTP ${a.status})${if detail.len == 0 { "." } else { ": ${t3.wire.head_units(detail, 300)}" }}")
+    }
+    id
+}
+
+/// A refusal of an older importer that says nothing about whether the thread is there.
+priv fn legacy(s: str) -> bool {
+    s == NOT_OWNER || s == NOT_FOUND || s == NOT_PENDING || s == "The No project folder could not be unpacked safely."
+        || s == "The destination cannot preserve all file names in this folder. Check for names that differ only by case."
+        || s == "This checkout lacks the commits the handoff builds on, even after fetching. Push the branch where it came from, then hand off again."
+        || s.ends_with(" is checked out in another worktree here and differs. Switch that checkout off it, then hand off again.")
+        || s.ends_with(" here has commits the handed-off work lacks. Reconcile the branches, then hand off again.")
+}
+priv fn landed(s: str) -> bool { s.starts_with("This handoff was already imported ") }
+
+/// The import, once more without the group when the server there does not know it.
+priv fn import(m: Move, args: t3.V) -> t3.V needs { t3.World } fails { t3.peers_client.Refused } {
+    there(m.who, m.env, "t3_thread_import", args) catch { t3.peers_client.Refused { code, message } => {
+        let e = t3.peers_client.no(code, message)
+        if args.has("group") && unknown(e, "group") && !unknown(e, "subagentBranches") {
+            let less = args.clone()
+            less.del("group")
+            return there(m.who, m.env, "t3_thread_import", less)?
+        }
+        fail e
+    } }
+}
+
+/// The import. Older importers took a failed lookup for a thread that is not there, so when trying
+/// again their refusals need a look at this very move before the thread here is let go.
+priv fn deliver(m: Move, args: t3.V) -> t3.V needs { t3.World } fails { t3.peers_client.Refused } {
+    import(m, args) catch { t3.peers_client.Refused { code, message } => {
+        if !m.h.bool("confirmingImport") || code != "invalid_request" || landed(message) { fail t3.peers_client.no(code, message) }
+        // Git failures have words of their own. An id that is no pending upload can confirm an import but not prepare a new checkout.
+        if !legacy(message) {
+            if !args.has("bundle") { fail t3.peers_client.no(code, message) }
+            let probe = args.clone()
+            probe.del("group")
+            let b = args.get("bundle").clone()
+            b.sets("attachmentId", "confirm-only")
+            probe.set("bundle", b)
+            let got: Result<t3.V, t3.peers_client.Refused> = try there(m.who, m.env, "t3_thread_import", probe)
+            match got {
+                .Ok(v) => return v
+                .Err(e) => if e.code != "invalid_request" || e.message != NOT_PENDING { fail t3.peers_client.no(code, message) }
+            }
+        }
+        let s = args.get("source")
+        let id = t3.handoff_import.id(s)
+        let ask = t3.js("{\"limit\":1,\"runLimit\":1}")
+        ask.sets("threadId", id)
+        let read: Result<t3.V, t3.peers_client.Refused> = try there(m.who, m.env, "t3_thread_read", ask)
+        let gone = if read is .Err(e) { e.code == "thread_not_found" && e.message == "Thread $id is no longer available." } else { false }
+        fail t3.peers_client.no(if gone { "thread_not_found" } else { "orchestration_error" }, message)
+    } }
+}
+
+priv fn mode_there(env: str, mode: str) -> str needs { t3.World } {
+    let l = t3.peers_links.get(env) catch { t3.peers_links.Failed { .. } => t3.js_null() }
+    let access = l.str("access")
+    if l.is_null() || access == "read-only" || t3.peers_client.rank(mode) <= t3.peers_client.rank(access) { mode.clone() } else { access }
+}
+
+/// The other repositories the thread works in: its task folder's worktrees, or the project's folders
+/// when it runs in the project folder itself.
+priv fn folders(t: t3.V, root: str) -> Vec<t3.handoff_git.Tracked> needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let out: Vec<t3.handoff_git.Tracked> = []
+    let cwd = if t.has("worktreePath") { t.str("worktreePath") } else { root.clone() }
+    if t.has("worktreePath") {
+        let f = t3.task_folders.find(cwd) catch { t3.sqlite.SqlError { .. } => fail refused("Could not read task folders.") }
+        if f is .Some(x) {
+            for r in x.repositories { out.push(t3.handoff_git.Tracked { path: r.path.clone(), name: r.name.clone() }) }
+            return out
+        }
+    }
+    if root.len == 0 || cwd != root { return out }
+    let p = t3.folders.project(t.str("projectId")) catch { t3.sqlite.SqlError { .. } => .None }
+    if p is .Some(x) { for f in t3.folders.of(x) { out.push(t3.handoff_git.Tracked { path: f.path.clone(), name: f.name.clone() }) } }
+    out
+}
+
+/// One try: package, send, import; the import's answer.
+priv fn attempt(mut m: Move) -> t3.V needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let dir = t3.git.scratch("t3-handoff-") catch { _ => fail failed("No temp space for the move.") }
+    let r: Result<t3.V, t3.handoff_scratch.Refused> = try attempt_in(mut m, dir)
+    let _ = try std.sys.Fs.remove_tree(dir)
+    r?
+}
+
+priv fn pack_scratch(mut m: Move, root: str, dir: str, first: bool) -> str needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    if root.len == 0 { fail refused("The No project folder is unavailable.") }
+    let file = t3.handoff_scratch.pack(root, m.t.str("worktreePath"), dir)?
+    let k = std.sys.Fs.stat(file) catch { std.sys.IoError { .. } => fail failed("The bundle could not be read.") }
+    upload(mut m, file, k.len, "", first)?
+}
+
+priv fn attempt_in(mut m: Move, dir: str) -> t3.V needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let id = m.t.str("id")
+    let hand = m.h.str("handoffId")
+    let again = m.h.bool("confirmingImport")
+    let project = if m.h.has("sentScratch") { "" } else if m.h.has("projectId") { m.h.str("projectId") } else { landing(m.who, m.env, m.t, "")? }
+    let root = t3.projects.root(m.t.str("projectId")) catch { t3.sqlite.SqlError { .. } => "" }
+    let cwd = if m.t.has("worktreePath") { m.t.str("worktreePath") } else { root.clone() }
+    // A try that confirms an import skips the other repositories: the one that sent it found them clean.
+    let tracked: Vec<t3.handoff_git.Tracked> = if project.len == 0 || again { [] } else { folders(m.t, root)? }
+    let none: Vec<Child> = []
+    let (subs, unlisted) = children(id) catch { t3.sqlite.SqlError { .. } => (none, 0u64) }
+    let asked: Vec<t3.handoff_git.Asked> = []
+    let old = m.t.get("movedSubagentBranches")
+    for i in 0..old.len() { asked.push(t3.handoff_git.Asked { branch: old.item(i).text() }) }
+    let seen: Vec<str> = []
+    for back in 0..subs.len() {
+        let c = subs[subs.len() - 1 - back].clone()
+        if c.path.len == 0 || c.path == cwd || seen.contains(c.path) { continue }
+        asked.push(t3.handoff_git.Asked { branch: moved(hand, seen.len(), c.branch), cwd: c.path.clone() })
+        seen.push(c.path.clone())
+    }
+    // The saved bundle can outlive its checkout. Only extra branches need commit ids missing from the
+    // saved state: confirm those moves before their bundle is made again.
+    let saved = if m.replace || !m.sent.is_null() { t3.js_null() } else { m.h.get("sentBundle") }
+    let confirm = !saved.is_null() && asked.len() > 0
+    let scratch = m.h.str("sentScratch")
+    if project.len == 0 && scratch.len == 0 { scratch = pack_scratch(mut m, root, dir, false)? }
+    if m.replace && cwd.len == 0 { fail refused("The checkout for this move is unavailable.") }
+    if project.len > 0 && cwd.len > 0 && saved.is_null() && m.sent.is_null() {
+        // A folder outside Git is refused too: moving only the conversation leaves its files behind.
+        let p = t3.handoff_git.pack(cwd, hand, dir, tracked, asked) catch { t3.handoff_modules.Broken { message, .. } => fail refused(message) }
+        if m.replace { m.uncertain = true }
+        let b = t3.js("{}")
+        b.sets("attachmentId", upload(mut m, p.path, p.size, p.snapshot, false)?)
+        b.setq("branch", p.branch)
+        b.sets("tip", p.tip)
+        b.sets("snapshot", p.snapshot)
+        let list = t3.js("[]")
+        for e in p.extras {
+            let x = t3.js("{}")
+            for (k, v) in [("branch", e.branch.clone()), ("cwd", e.cwd.clone()), ("commit", e.commit.clone()), ("pushed", e.pushed.clone()), ("left", e.left.clone())] { x.sets(k, v) }
+            for (k, v) in [("uncommitted", e.uncommitted), ("staged", e.staged), ("lfs", e.lfs)] { x.setb(k, v) }
+            list.push(x)
+        }
+        let s = t3.js("{}")
+        s.set("bundle", b)
+        s.set("extras", list)
+        s.setb("lfs", p.lfs)
+        m.sent = s
+        keep(m)
+    }
+    // Save a bundle made again before the import, even when only an earlier write of it failed.
+    if again && !m.sent.is_null() && m.sent.get("extras").len() == 0 && m.sent.str("bundle.attachmentId") != m.h.str("sentBundle.attachmentId") {
+        let h = m.h.clone()
+        h.set("sentBundle", m.sent.get("bundle"))
+        put(id, "departing", h, "replace-bundle:${m.sent.str("bundle.attachmentId")}")?
+    }
+    let bundle = if !m.sent.is_null() { m.sent.get("bundle") } else { saved.clone() }
+    if m.sent.is_null() && confirm { bundle = bundle.clone(); bundle.sets("attachmentId", "confirm-only") }
+    let extras = if m.sent.is_null() { t3.js("[]") } else { m.sent.get("extras") }
+    let branches = t3.js("[]")
+    let pointers = false
+    for i in 0..extras.len() {
+        let e = extras.item(i)
+        if e.str("commit").len == 0 { continue }
+        if e.bool("lfs") { pointers = true }
+        let b = t3.js("{}")
+        for k in ["branch", "commit"] { b.set(k, e.get(k)) }
+        branches.push(b)
+    }
+    let notice = if !saved.is_null() { " If the moved checkout or its subagent branches contain Git LFS pointers, follow this guidance. $LFS" }
+        else if m.sent.bool("lfs") { " Git LFS files in this checkout arrived as pointers. $LFS" }
+        else if pointers { " Some moved subagent branches contain Git LFS pointers. $LFS" } else { "" }
+    let on = if m.h.has("continuationPrompt") { m.h.str("continuationPrompt") } else if bundle.is_null() && scratch.len == 0 { CONTINUE_BARE } else { CONTINUE }
+    let a = t3.js("{}")
+    let source = t3.js("{}")
+    source.sets("environmentId", t3.core.Cfg.get().environment_id)
+    source.sets("threadId", id)
+    source.sets("handoffId", hand)
+    a.set("source", source)
+    if scratch.len == 0 { a.sets("projectId", project) }
+    for k in ["title", "modelSelection"] { a.set(k, m.t.get(k)) }
+    a.sets("runtimeMode", mode_there(m.env, m.t.str("runtimeMode")))
+    a.set("interactionMode", m.t.get("interactionMode"))
+    a.set("messages", conversation(id, reports(subs, unlisted, extras))?)
+    a.sets("continuationPrompt", "${t3.wire.head_units(on, 120_000 - t3.wire.units(notice))}$notice")
+    if branches.len() > 0 { a.set("subagentBranches", branches) }
+    if !bundle.is_null() { a.set("bundle", bundle) }
+    if m.t.has("group") { a.set("group", m.t.get("group")) }
+    if scratch.len > 0 { a.sets("scratch", scratch) }
+    // Written down before the import goes out, since its answer may be lost.
+    if !again {
+        let h = m.h.clone()
+        h.setb("confirmingImport", true)
+        if !bundle.is_null() { h.set("sentBundle", bundle) }
+        if scratch.len > 0 { h.sets("sentScratch", scratch) }
+        put(id, "departing", h, "confirming-import")?
+        m.kept = true
+        keep(m)
+    }
+    let got: Result<t3.V, t3.peers_client.Refused> = try deliver(m, a)
+    // The server there forgets who sent an upload when it restarts. A lost answer alone must still
+    // confirm the saved upload, even when the folder here is gone.
+    if scratch.len > 0 {
+        let lost = if got is .Err(e) { if (e.code == "invalid_request" || e.code == "thread_not_found") && e.message == NOT_OWNER { e.code.clone() } else { "" } } else { "" }
+        if lost.len > 0 {
+            let gone = lost == "thread_not_found"
+            let command = "command:handoff:$id:$hand:replace-scratch:$scratch"
+            let before = t3.orch.count("select count(*) from orchestration_command_receipts where command_id = ?", [.Text(command)]) catch { t3.sqlite.SqlError { message, .. } => fail failed(message) }
+            if before > 0 {
+                m.uncertain = !gone
+                fail failed(NOT_OWNER)
+            }
+            let next: Result<str, t3.handoff_scratch.Refused> = try pack_scratch(mut m, root, dir, true)
+            if next is .Err(_) { m.uncertain = again && !gone }
+            scratch = next?
+            a.sets("scratch", scratch)
+            got = try deliver(m, a)
+        }
+    }
+    let e = match got { .Ok(v) => return v, .Err(e) => e.clone() }
+    let refusal = e.code == "thread_not_found" || e.code == "invalid_request"
+    if !bundle.is_null() && refusal && (if confirm { e.message == NOT_PENDING } else { e.message == NOT_OWNER || e.message == NOT_FOUND }) {
+        m.sent = t3.js_null()
+        keep(m)
+        // Only a confirmed miss lets a missing checkout end the move. A second lost upload waits for the next sweep.
+        m.uncertain = m.replace || !again || e.code != "thread_not_found"
+        m.replace = true
+        fail remote(e)
+    }
+    if e.code != "orchestration_error" {
+        // When trying again even a refusal can come before the server there looked for the thread.
+        m.uncertain = landed(e.message) || (again && e.code != "thread_not_found")
+        fail remote(e)
+    }
+    m.uncertain = true
+    deliver(m, a) catch { t3.peers_client.Refused { .. } => fail remote(e) }
+}
+
+/// The move from `departing`: once at a time, for a turn ending mid-move would send it twice. The state it is in after, `null` while another task moves it.
+priv fn depart(id: str) -> t3.V needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let t = thread(id)?
+    let h = t.get("handoff")
+    if h.str("state") != "departing" {
+        let _ = t3.memory.Memory.remove(note(id))
+        return h
+    }
+    let key = "handoff:departing:${h.str("handoffId")}"
+    if !t3.memory.Memory.claim(key, []) { return t3.js_null() }
+    let r: Result<t3.V, t3.handoff_scratch.Refused> = try depart_once(t, h)
+    let _ = t3.memory.Memory.remove(key)
+    r?
+}
+
+priv fn depart_once(t: t3.V, h: t3.V) -> t3.V needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let id = t.str("id")
+    let m = Move { t: t.clone(), h: h.clone(), who: agent(t), env: h.str("environmentId") }
+    let before = noted(id)
+    if before.str("handoffId") == h.str("handoffId") {
+        m.kept = true
+        m.sent = before.get("upload")
+    }
+    m.uncertain = h.bool("confirmingImport")
+    if m.uncertain { m.kept = true; keep(m) }
+    let r: Result<t3.V, t3.handoff_scratch.Refused> = try attempt(mut m)
+    // Replaced once per sweep. After the first send the next sweep has to read what was written down.
+    if m.replace && h.bool("confirmingImport") { r = try attempt(mut m) }
+    let v = match r {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            if m.uncertain { fail say(e.reason, e.message) }
+            give_up(id, h, e.message)?
+            let _ = t3.memory.Memory.remove(note(id))
+            fail say(e.reason, e.message)
+        }
+    }
+    let done = state(h, "departed")
+    done.set("threadId", v.get("threadId"))
+    put(id, "departing", done, "departed")?
+    let _ = t3.memory.Memory.remove(note(id))
+    // Either upload may have landed before an answer was lost. Only now can the other one go.
+    let (first, second) = (h.str("sentBundle.attachmentId"), m.sent.str("bundle.attachmentId"))
+    if first.len > 0 && second.len > 0 && first != second {
+        for x in [first, if v.bool("created") { "" } else { second }] {
+            if x.len == 0 { continue }
+            let ask = t3.js("{}")
+            ask.sets("attachmentId", x)
+            let _ = try there(m.who, m.env, "t3_attachment_discard", ask)
+        }
+    }
+    done
+}
+
+/// Agents outlive their turn and still change the checkout a move would pack.
+priv fn still_work(t: t3.V) -> bool needs { t3.World } {
+    let runs = t3.orch.all("runs", t.str("id")) catch { t3.sqlite.SqlError { .. } => return false }
+    let list = t3.background.tasks(t, runs) catch { t3.sqlite.SqlError { .. } => return false }
+    for x in list { if x.str("kind") == "subagent" { return true } }
+    false
+}
+
+// Requests
+
+/// The thread's cards that ask to move it, oldest first; with `id` only that one.
+priv fn cards(thread: str, id: str = "") -> Vec<t3.V> needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let all = t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') = 'handoff_request' order by ordinal", [.Text(thread.clone())]) catch { t3.sqlite.SqlError { .. } => fail say("not_found", "The thread was not found.") }
+    let out: Vec<t3.V> = []
+    for c in all { if c.has("runId") && c.has("nodeId") && (id.len == 0 || c.str("id") == id) { out.push(c.clone()) } }
+    out
+}
+
+priv fn record(card: t3.V, status: str) needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let c = t3.js("{\"type\":\"handoff_request.record\"}")
+    c.sets("commandId", "handoff-request:${card.str("id")}:$status")
+    c.set("turnItemId", card.get("id"))
+    for k in ["threadId", "runId", "nodeId", "environmentId", "label", "projectId", "continuationPrompt"] { if card.has(k) { c.set(k, card.get(k)) } }
+    c.sets("handoffStatus", status)
+    send(c)?
+}
+
+/// The original's `ThreadHandoffError`.
+pub fn reply(e: t3.handoff_scratch.Refused) -> t3.rpc.Reply { .Fail(t3.json.bytes("{\"_tag\":\"ThreadHandoffError\",\"reason\":${std.json.encode(e.reason)},\"message\":${std.json.encode(e.message)}}")) }
+
+/// Ends requests still open, which a newer request or a move by other means replaces.
+priv fn close_open(thread: str) needs { t3.World } fails { t3.handoff_scratch.Refused } { for c in move cards(thread)? { if c.str("handoffStatus") == "pending" { record(c, "cancelled")? } } }
+
+/// What keeps a thread from being moved at all.
+priv fn movable(t: t3.V) fails { t3.handoff_scratch.Refused } {
+    if t.has("archivedAt") { fail refused("Unarchive the thread to move it.") }
+    // Moving on over a broader link would shed the limit this thread arrived with.
+    if fenced(t) { fail refused(FENCED) }
+    let s = t.str("handoff.state")
+    if s == "pending" || s == "departing" || s == "departed" { fail refused("This thread's move is already $s.") }
+}
+
+/// `t3_thread_handoff`: a card in the calling agent's thread asks its user to move it. Nothing moves until a client answers.
+pub fn propose(who: t3.tools.Caller, i: t3.V) -> t3.V needs { t3.World } fails { t3.peers_client.Refused } {
+    let shown = ask(who, i) catch { t3.handoff_scratch.Refused { reason, message } => fail t3.peers_client.no(match reason { "not_found" => "thread_not_found", "refused" => "invalid_request", _ => "orchestration_error" }, message) }
+    let v = t3.js("{\"state\":\"proposed\"}")
+    for k in ["environmentId", "label"] { v.setq(k, shown.str(k)) }
+    v.sets("message", "The user was asked to confirm the move${if shown.has("label") { " to ${shown.str("label")}" } else { "" }} in a card. End your turn: the thread moves if they accept and stays here if they decline. Do not ask again.")
+    v
+}
+
+priv fn ask(who: t3.tools.Caller, i: t3.V) -> t3.V needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    if who.thread.len == 0 { fail refused("Only an agent running in a T3 thread can ask to move it.") }
+    let t = thread(who.thread)?
+    movable(t)?
+    // The card belongs to the turn that asks.
+    let run = t3.js_null()
+    let runs = t3.orch.all("runs", who.thread) catch { t3.sqlite.SqlError { .. } => fail say("not_found", "The thread was not found.") }
+    for r in runs { if t3.orch.active(r.str("status")) { run = r.clone() } }
+    if !run.has("rootNodeId") || run.str("providerInstanceId") != who.instance { fail refused("Asking to move a thread requires an active run of that thread's own agent.") }
+    let c = t3.js("{}")
+    if i.has("environmentId") {
+        c.set("environmentId", i.get("environmentId"))
+        let l = t3.peers_links.get(i.str("environmentId")) catch { t3.peers_links.Failed { .. } => t3.js_null() }
+        if !l.is_null() { c.set("label", l.get("label")) }
+        if i.has("projectId") { c.set("projectId", i.get("projectId")) }
+    }
+    close_open(who.thread)?
+    c.sets("id", "turn-item:handoff-request:${t3.core.uuid().replace("-", "")}")
+    c.sets("threadId", who.thread)
+    c.set("runId", run.get("id"))
+    c.set("nodeId", run.get("rootNodeId"))
+    if i.has("continuationPrompt") { c.set("continuationPrompt", i.get("continuationPrompt")) }
+    record(c, "pending")?
+    c
+}
+
+/// Moves a thread for its user, and with `turnItemId` accepts that request. While the asking turn
+/// still runs the thread moves once it ends. The state the move is in.
+pub fn start(i: t3.V) -> t3.V needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let (id, env, card) = (i.str("threadId"), i.str("environmentId"), i.str("turnItemId"))
+    let t = thread(id)?
+    movable(t)?
+    let request = t3.js_null()
+    if card.len > 0 {
+        let c = cards(id, card)?
+        if c.len() == 0 || c[0].str("handoffStatus") != "pending" { fail refused(ANSWERED) }
+        request = c[0].clone()
+    }
+    let label = ""
+    let all = t3.peers_links.list() catch { t3.peers_links.Failed { .. } => t3.js("[]") }
+    let linked = false
+    for n in 0..all.len() { if all.item(n).str("environmentId") == env { linked = true; label = all.item(n).str("label") } }
+    if !linked { fail refused("That environment is not linked.") }
+    // The project the agent named holds only for the machine it suggested. Found once and kept, so a restart mid-move lands in the same one.
+    let hint = if i.has("projectId") { i.str("projectId") } else if request.str("environmentId") == env { request.str("projectId") } else { "" }
+    let project = landing(agent(t), env, t, hint)?
+    let busy = false
+    let runs = t3.orch.all("runs", id) catch { t3.sqlite.SqlError { .. } => fail say("not_found", "The thread was not found.") }
+    for r in runs { if r.str("status") == "queued" || t3.orch.active(r.str("status")) { busy = true } }
+    let h = t3.js("{}")
+    h.sets("state", if busy { "pending" } else { "departing" })
+    h.sets("handoffId", t3.core.uuid().replace("-", ""))
+    h.sets("environmentId", env)
+    h.sets("label", label)
+    if project.len > 0 { h.sets("projectId", project) }
+    if request.has("continuationPrompt") { h.set("continuationPrompt", request.get("continuationPrompt")) }
+    let now = t.str("handoff.state")
+    if busy {
+        // The agent that asked is still in its turn; anything else the user stops first.
+        if request.is_null() { fail refused("The thread is running a turn. Stop it, then move it.") }
+        h.sets("acceptedAt", t3.core.now_iso())
+        put(id, now, h, "pending", "", card)?
+        // The turn may have ended while the other machine was asked about its projects.
+        settle(id)
+        let after = thread(id)?
+        if !after.has("handoff") { fail refused("A message sent in the meantime keeps this thread here.") }
+        return after.get("handoff")
+    }
+    if still_work(t) { fail refused(STILL_WORK) }
+    put(id, now, h, "departing", "", card)?
+    if request.is_null() { let _ = try close_open(id) }
+    let v = depart(id)?
+    if v.is_null() { h } else { v }
+}
+
+/// Declines the request `turnItemId`, ends a move still waiting for its turn, or clears a failed one.
+pub fn cancel(i: t3.V) needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let id = i.str("threadId")
+    if i.has("turnItemId") {
+        let c = cards(id, i.str("turnItemId"))?
+        if c.len() == 0 || c[0].str("handoffStatus") != "pending" { fail refused(ANSWERED) }
+        record(c[0].clone(), "declined")?
+        return
+    }
+    let h = thread(id)?.get("handoff")
+    let s = h.str("state")
+    if (s != "pending" && s != "failed") || (i.has("handoffId") && i.str("handoffId") != h.str("handoffId")) { fail refused("This thread has no move to cancel.") }
+    put(id, s, t3.js_null(), if s == "failed" { "dismiss" } else { "cancel" }, h.str("handoffId"))?
+}
+
+/// Makes a thread that was moved here an ordinary one, for a user here. It came fenced when its link is
+/// below full access, since this environment cannot tell that a person accepted the move there.
+pub fn adopt(id: str) needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let t = thread(id)?
+    if !id.starts_with("thread:import:") || !t.has("linkOrigin") { fail refused("This thread was not moved here from a linked environment.") }
+    let c = t3.js("{\"type\":\"thread.link-origin.adopt\"}")
+    c.sets("commandId", "command:handoff:$id:adopt")
+    c.sets("threadId", id)
+    send(c)?
+}
+
+/// A pending move whose turn ended departs; one a restart cut short goes on.
+pub fn settle(id: str) needs { t3.World } {
+    let done: Result<(), t3.handoff_scratch.Refused> = try settled(id)
+    if done is .Err(e) { std.sys.Stdio.eprintln("thread handoff: ${e.message}") }
+}
+priv fn settled(id: str) needs { t3.World } fails { t3.handoff_scratch.Refused } {
+    let t = thread(id)?
+    let h = t.get("handoff")
+    if h.str("state") == "pending" {
+        let runs = t3.orch.all("runs", id) catch { t3.sqlite.SqlError { .. } => return }
+        let queued = false
+        for r in runs {
+            if t3.orch.active(r.str("status")) { return }
+            if r.str("status") == "queued" { queued = true }
+        }
+        // Somebody wrote after the user accepted: new instructions win.
+        let since = if h.has("acceptedAt") { h.str("acceptedAt") } else { t3.orch.latest_run(runs).str("requestedAt") }
+        let newer = t3.store.text(t3.store.Store.reader(), "select max(created_at) from orchestration_v2_projection_messages where thread_id = ? and role = 'user'", [.Text(id.clone())]) catch { t3.sqlite.SqlError { .. } => return }
+        if queued || (since.len > 0 && t3.core.parse_iso(newer ?? "") > t3.core.parse_iso(since)) {
+            put(id, "pending", t3.js_null(), "cancel-by-user", h.str("handoffId"))?
+            return
+        }
+        if still_work(t) { give_up(id, h, STILL_WORK)?; return }
+        let go = h.clone()
+        go.del("acceptedAt")
+        go.sets("state", "departing")
+        put(id, "pending", go, "departing")?
+    } else if h.str("state") != "departing" { return }
+    let _ = depart(id)?
+}
+
+/// Looks for moves whose turn ended or that a restart cut short, and every 30 seconds for those whose answer was lost.
+/// ponytail: asks the database each second instead of following events; its condition is written as `orchestration_v2_projection_threads_pending_handoff_idx` has it, so only such threads are read.
+pub fn sweep(now: i64) needs { t3.World } {
+    let all = t3.orch.rows("select json_object('id', t.thread_id, 'state', json_extract(t.payload_json,'$.handoff.state'), 'handoffId', json_extract(t.payload_json,'$.handoff.handoffId')) from orchestration_v2_projection_threads t where t.deleted_at is null and t.archived_at is null and (case when json_valid(t.payload_json) then json_extract(t.payload_json, '$.handoff.state') end) in ('pending', 'departing') and not exists (select 1 from orchestration_v2_projection_runs r where r.thread_id = t.thread_id and r.status in ('running','starting','waiting','preparing')) order by t.updated_at, t.thread_id", []) catch { t3.sqlite.SqlError { .. } => return }
+    for x in all {
+        let id = x.str("id")
+        let key = "handoff:seen:$id"
+        let mine = "${x.str("handoffId")} ${x.str("state")}"
+        let last = if t3.memory.Memory.get(key) is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+        let at = std.text.parse_i64(last[0..t3.cut.at(last, last.find(" ") ?? 0)].clone()) catch { _ => 0 }
+        if last.ends_with(" $mine") && now - at < 30_000 { continue }
+        t3.memory.Memory.put(key, std.bytes.of_str("$now $mine"))
+        t3.jobs.Jobs.start("peers:handoff", id)
+    }
+}
+
+test "a subagent's branch gets a name of its own there" {
+    assert moved("0123456789abcdef", 0, "feature/x y--z") == "t3code/moved/01234567/1-feature-x-y--z"
+    assert moved("0123456789abcdef", 1, "a-/ß") == "t3code/moved/01234567/2-a"
+    assert moved("0123456789abcdef", 1, "a-/b") == "t3code/moved/01234567/2-a--b"
+    assert moved("0123456789abcdef", 2, "//") == "t3code/moved/01234567/3-subagent"
+}
+
+test "an argument the other server does not know is recognised" {
+    let e = t3.peers_client.no("invalid_request", "Invalid parameters for tool 't3_thread_import': Unknown arguments \"group\", \"scratch\". Accepted arguments: \"title\"")
+    assert unknown(e, "group") && unknown(e, "scratch") && !unknown(e, "title")
+}
+
+test "reports are split between sections once they get long" {
+    assert reports([], 0, t3.js("[]")).len() == 0
+    let a = t3.js("{\"title\":\"One\",\"status\":\"completed\",\"prompt\":\"do it\"}")
+    a.sets("result", "x".repeat(7_000))
+    let c = Child { s: a, title: "", branch: "", path: "/w", last: "" }
+    let r = reports([c.clone(), c], 1, t3.js("[{\"branch\":\"b\",\"cwd\":\"/w\",\"commit\":\"c\",\"left\":\"\",\"pushed\":\"\",\"uncommitted\":true}]"))
+    assert r.len() == 2
+    assert r[0].contains("Branches carried by this move: b.") && r[0].contains("1 earlier subagents are not listed.") && r[1].contains("whose last commit holds what was uncommitted")
+}

@@ -1,0 +1,346 @@
+/// Every WebSocket's outbound queue and open streams. A subscription is an entry here, not a thread.
+namespace t3.hub
+
+/// Open sockets and in-process readers together. A waiting one costs no thread.
+pub const SLOTS: u64 = 1024
+
+/// Chunks one stream may have on the wire without an Ack. Twice the largest Ack window, so a client that acks once
+/// per window never stalls.
+priv const FLIGHT: u32 = 8
+
+/// What one stream may hold back for a client that does not keep up: bytes, and events of a thread. The original's limits.
+priv const HELD_BYTES: u64 = 8 * 1024 * 1024
+priv const HELD_ITEMS: u32 = 1000
+
+/// What may wait for one socket. A client that asks on and never reads is let go beyond it.
+priv const QUEUED: u64 = 256 * 1024 * 1024
+
+/// Requests given up that a socket remembers: more than it may have unanswered (`t3.server`). Most were answered already.
+priv const GIVEN: u64 = 2048
+
+/// Where a slot's things are kept. A slot number also says how often its place was used, so what is
+/// meant for a client that left never reaches the next one.
+pub fn place(slot: u64) -> u64 { slot % SLOTS }
+
+/// One open stream on one socket. `pending` holds comma-joined JSON values that wait for an Ack.
+/// While `held`, published values wait in `early` for the first value to go out before them.
+priv struct Stream {
+    rid: str,
+    topic: str,
+    inflight: u32 = 0,
+    pending: std.bytes.Bytes,
+    /// Values in `pending` or `early`, and the bytes in `early`.
+    waiting: u32 = 0,
+    kept: u64 = 0,
+    held: bool = false,
+    /// The client fell too far behind; the stream ends as soon as it is not held.
+    lost: bool = false,
+    early: Vec<Early>,
+}
+
+priv struct Early {
+    seq: i64,
+    value: std.bytes.Bytes,
+}
+
+/// An open stream, for publishers that encode differently per subscriber.
+pub struct Sub {
+    slot: u64,
+    rid: str,
+    topic: str,
+}
+
+priv struct Slot {
+    id: u64,
+    live: bool = false,
+    /// A socket's: whoever queues something tells its writer, once.
+    wired: bool = false,
+    told: bool = false,
+    ending: bool = false,
+    window: u32 = 1,
+    queued: u64 = 0,
+    streams: Vec<Stream>,
+    /// The last requests given up that had no stream (yet).
+    given: Vec<str> = [],
+}
+
+pub shareable service Hub {
+    /// Claims a free socket slot, or `None` when all are taken. The client sends one Ack per `window` chunks.
+    fn open(window: u32) -> Option<u64>;
+    fn close(slot: u64);
+    /// Has every message of `slot` announced through `due`.
+    fn wire(slot: u64);
+    /// Announces the slot even without a new message.
+    fn nudge(slot: u64);
+    /// Blocks until a wired slot has something to send; `None` once `over`.
+    fn due() -> Option<u64>;
+    fn over();
+    /// Queues one whole JSON message. An empty one tells the writer to stop.
+    fn send(slot: u64, move message: std.bytes.Bytes);
+    /// Whether the empty message has been queued.
+    fn ending(slot: u64) -> bool;
+    /// Blocks until a message is queued.
+    fn next(slot: u64) -> std.bytes.Bytes;
+    /// The same, but `None` once `ms` pass without one.
+    fn next_within(slot: u64, ms: u64) -> Option<std.bytes.Bytes>;
+    /// The next queued message if there already is one.
+    fn try_next(slot: u64) -> Option<std.bytes.Bytes>;
+    /// Opens a stream that holds published values back until `release`.
+    fn hold(slot: u64, rid: str, topic: str);
+    /// Sends `first` (nothing when empty), then the held values numbered above `after`.
+    fn release(slot: u64, rid: str, first: [u8], after: i64);
+    /// Ends a stream; `false` when it was not open.
+    fn unsubscribe(slot: u64, rid: str) -> bool;
+    /// The same for the client, which is told. When its request still waits for a worker, the stream ends as it opens.
+    fn give_up(slot: u64, rid: str) -> bool;
+    /// Sends one JSON value to one stream, or holds it until the client catches up.
+    fn push(slot: u64, rid: str, value: [u8]);
+    /// Sends one JSON value to every stream open on `topic`. `seq` orders it against a snapshot; 0 when it has none.
+    fn publish(topic: str, seq: i64, value: [u8]);
+    /// The bytes one stream still holds back for its client.
+    fn backlog(slot: u64, rid: str) -> u64;
+    /// The open streams whose topic starts with `prefix`.
+    fn subs(prefix: str) -> Vec<Sub>;
+    /// The client received another window of chunks.
+    fn ack(slot: u64, rid: str);
+}
+
+priv fn chunk(rid: str, values: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(values.len + 64)
+    b.push_str("{\"_tag\":\"Chunk\",\"requestId\":")
+    b.push_str(rid)
+    b.push_str(",\"values\":[")
+    b.push_bytes(values)
+    b.push_str("]}")
+    b
+}
+
+/// The frame to send now for `value`, or `None` when it was held back.
+priv fn offer(mut s: Stream, seq: i64, value: [u8]) -> Option<std.bytes.Bytes> {
+    if s.lost { return .None }
+    if !s.held && s.inflight < FLIGHT {
+        s.inflight += 1
+        return .Some(chunk(s.rid, value))
+    }
+    s.waiting += 1
+    // A terminal watches its own backlog and starts over with a snapshot.
+    if !s.topic.starts_with("terminal:") && (s.pending.len() + s.kept + value.len > HELD_BYTES || (s.waiting > HELD_ITEMS && s.topic.starts_with("thread:"))) {
+        // A single snapshot always fits.
+        if s.waiting > 1 { s.lost = true; s.pending = std.bytes.Bytes.new(); s.early = []; return .None }
+    }
+    if s.held {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(value)
+        s.kept += value.len
+        s.early.push(Early { seq, value: b })
+        return .None
+    }
+    if s.pending.len() > 0 { s.pending.push_byte(44) }
+    s.pending.push_bytes(value)
+    .None
+}
+
+/// How a stream ends whose client fell behind, `None` where the original has no such answer.
+priv fn farewell(s: Stream) -> Option<std.bytes.Bytes> {
+    let cause = "\"cause\":{\"name\":\"LiveStreamBufferError\",\"message\":\"The live event buffer is full. Resume from the last received sequence.\"}"
+    let error = if s.topic.starts_with("thread:") {
+        let id = std.json.encode(s.topic[t3.cut.at(s.topic, "thread:".len)..s.topic.len])
+        "{\"_tag\":\"OrchestrationV2GetThreadProjectionError\",\"threadId\":$id,\"message\":\"Failed while streaming orchestration V2 thread ${id[t3.cut.from(id, 1, t3.cut.less(id.len, 1))..t3.cut.at(id, t3.cut.less(id.len, 1))]}\",$cause}"
+    } else if s.topic == "shell" {
+        "{\"_tag\":\"OrchestrationV2GetShellSnapshotError\",\"message\":\"Failed while streaming the application shell\",$cause}"
+    } else { return .None }
+    .Some(t3.json.bytes("{\"_tag\":\"Exit\",\"requestId\":${s.rid},\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":$error}]}}"))
+}
+
+priv fn interrupted(rid: str) -> std.bytes.Bytes { t3.json.bytes("{\"_tag\":\"Exit\",\"requestId\":$rid,\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Interrupt\",\"fiberId\":0}]}}") }
+
+/// The entry of `slot`, `None` when it was closed since.
+priv fn find(v: Vec<Slot>, slot: u64) -> Option<u64> {
+    let k = place(slot)
+    if k < v.len() && v[k].live && v[k].id == slot { .Some(k) } else { .None }
+}
+
+priv fn stream_of(s: Slot, rid: str) -> Option<u64> {
+    for i in 0..s.streams.len() { if s.streams[i].rid == rid { return .Some(i) } }
+    .None
+}
+
+/// Queues a message and tells the socket's writer.
+priv fn queue(mut s: Slot, out: std.sync.Channel<std.bytes.Bytes>, bell: std.sync.Channel<u64>, move message: std.bytes.Bytes) {
+    s.queued += message.len()
+    if s.queued > QUEUED { if s.ending { return }; s.ending = true; message = std.bytes.Bytes.new() }
+    let _ = out.send(move message)
+    if s.wired && !s.told { s.told = true; let _ = bell.send(s.id) }
+}
+
+/// Passes `value` to stream `i`, and ends the stream when that was too much.
+priv fn give(mut s: Slot, i: u64, seq: i64, value: [u8], out: std.sync.Channel<std.bytes.Bytes>, bell: std.sync.Channel<u64>) {
+    if move offer(mut s.streams[i], seq, value) is .Some(frame) { queue(mut s, out, bell, move frame) }
+    if s.streams[i].lost && !s.streams[i].held { drop_lost(mut s, i, out, bell) }
+}
+
+priv fn drop_lost(mut s: Slot, i: u64, out: std.sync.Channel<std.bytes.Bytes>, bell: std.sync.Channel<u64>) {
+    // Without an answer of its own the whole socket ends; the client comes back and asks again.
+    let last = farewell(s.streams[i]) ?? { s.ending = true; std.bytes.Bytes.new() }
+    let _ = try s.streams.swap_remove(i)
+    queue(mut s, out, bell, move last)
+}
+
+pub layer Hub.Live: Hub {
+    let outs: Vec<std.sync.Channel<std.bytes.Bytes>> = new_outs()
+    defer drop_outs(move outs)
+    let bell: std.sync.Channel<u64> = std.sync.Channel.unbounded<u64>()
+    defer drop_bell(move bell)
+    let slots: Mutex<Vec<Slot>> = Mutex.new(no_slots())
+
+    fn open(window: u32) -> Option<u64> {
+        slots.with { mut v =>
+            let i: u64 = 0
+            while i < v.len() && v[i].live { i += 1 }
+            if i == SLOTS { return .None }
+            if i == v.len() { v.push(Slot { id: i, live: true, window, streams: [] }) } else { v[i] = Slot { id: v[i].id + SLOTS, live: true, window, streams: [] } }
+            while outs[i].try_recv() is .Ok(_) {}
+            .Some(v[i].id)
+        }
+    }
+    fn close(slot: u64) { slots.with { mut v => if find(v, slot) is .Some(k) { v[k] = Slot { id: slot, streams: [] }; while outs[k].try_recv() is .Ok(_) {} } } }
+    fn wire(slot: u64) { slots.with { mut v => if find(v, slot) is .Some(k) { v[k].wired = true } } }
+    fn nudge(slot: u64) { let _ = bell.send(slot) }
+    fn due() -> Option<u64> {
+        let slot = bell.recv() catch { std.sync.ChannelClosed { .. } => return .None }
+        slots.with { mut v => if find(v, slot) is .Some(k) { v[k].told = false } }
+        .Some(slot)
+    }
+    fn over() { bell.close() }
+    fn send(slot: u64, move message: std.bytes.Bytes) {
+        slots.with { mut v =>
+            let k = find(v, slot) ?? return
+            if message.len() == 0 { v[k].ending = true }
+            queue(mut v[k], outs[k], bell, move message)
+        }
+    }
+    fn ending(slot: u64) -> bool { slots.with { mut v => if find(v, slot) is .Some(k) { v[k].ending } else { true } } }
+    fn next(slot: u64) -> std.bytes.Bytes { outs[place(slot)].recv() ?? std.bytes.Bytes.new() }
+    fn next_within(slot: u64, ms: u64) -> Option<std.bytes.Bytes> {
+        let b = match move outs[place(slot)].recv_timeout(ms * 1_000_000) { .Ok(b) => move b, .Err(_) => return .None }
+        slots.with { mut v => if find(v, slot) is .Some(k) { v[k].queued -= std.num.min<u64>(v[k].queued, b.len()) } }
+        .Some(move b)
+    }
+    fn try_next(slot: u64) -> Option<std.bytes.Bytes> {
+        slots.with { mut v =>
+            let k = find(v, slot) ?? return .None
+            match move outs[k].try_recv() { .Ok(b) => { v[k].queued -= std.num.min<u64>(v[k].queued, b.len()); .Some(move b) }, .Err(_) => .None }
+        }
+    }
+    fn hold(slot: u64, rid: str, topic: str) {
+        slots.with { mut v =>
+            let k = find(v, slot) ?? return
+            if v[k].given.contains(rid) { queue(mut v[k], outs[k], bell, interrupted(rid)); return }
+            // Nothing would ever let go of a second one.
+            if stream_of(v[k], rid) is .Some(_) { return }
+            v[k].streams.push(Stream { rid: rid.clone(), topic: topic.clone(), pending: std.bytes.Bytes.new(), held: true, early: [] })
+        }
+    }
+    fn release(slot: u64, rid: str, first: [u8], after: i64) {
+        slots.with { mut v =>
+            let k = find(v, slot) ?? return
+            let i = stream_of(v[k], rid) ?? return
+            if v[k].streams[i].lost { drop_lost(mut v[k], i, outs[k], bell); return }
+            let all = std.bytes.Bytes.new()
+            all.push_bytes(first)
+            for e in v[k].streams[i].early {
+                if e.seq != 0 && e.seq <= after { continue }
+                if all.len() > 0 { all.push_byte(44) }
+                all.push_bytes(e.value.view_of())
+            }
+            v[k].streams[i].early = []
+            v[k].streams[i].held = false
+            v[k].streams[i].waiting = 0
+            v[k].streams[i].kept = 0
+            if all.len() > 0 { give(mut v[k], i, 0, all.view_of(), outs[k], bell) }
+        }
+    }
+    fn backlog(slot: u64, rid: str) -> u64 {
+        slots.with { mut v =>
+            let k = find(v, slot) ?? return 0
+            v[k].streams[stream_of(v[k], rid) ?? return 0].pending.len()
+        }
+    }
+    fn subs(prefix: str) -> Vec<Sub> {
+        slots.with { mut v =>
+            let out: Vec<Sub> = []
+            for s in v {
+                for x in s.streams { if x.topic.starts_with(prefix) { out.push(Sub { slot: s.id, rid: x.rid.clone(), topic: x.topic.clone() }) } }
+            }
+            out
+        }
+    }
+    fn unsubscribe(slot: u64, rid: str) -> bool {
+        slots.with { mut v =>
+            let k = find(v, slot) ?? return false
+            let i = stream_of(v[k], rid) ?? return false
+            let _ = try v[k].streams.swap_remove(i)
+            true
+        }
+    }
+    fn give_up(slot: u64, rid: str) -> bool {
+        slots.with { mut v =>
+            let k = find(v, slot) ?? return false
+            let i = stream_of(v[k], rid) ?? {
+                if v[k].given.len() == GIVEN { let _ = try v[k].given.remove(0) }
+                v[k].given.push(rid.clone())
+                return false
+            }
+            let _ = try v[k].streams.swap_remove(i)
+            queue(mut v[k], outs[k], bell, interrupted(rid))
+            true
+        }
+    }
+    fn push(slot: u64, rid: str, value: [u8]) {
+        slots.with { mut v =>
+            let k = find(v, slot) ?? return
+            give(mut v[k], stream_of(v[k], rid) ?? return, 0, value, outs[k], bell)
+        }
+    }
+    fn publish(topic: str, seq: i64, value: [u8]) {
+        slots.with { mut v =>
+            for k in 0..v.len() {
+                // From the end: a stream that fell behind leaves the list.
+                let i = v[k].streams.len()
+                while i > 0 {
+                    i -= 1
+                    if v[k].streams[i].topic == topic { give(mut v[k], i, seq, value, outs[k], bell) }
+                }
+            }
+        }
+    }
+    fn ack(slot: u64, rid: str) {
+        slots.with { mut v =>
+            let k = find(v, slot) ?? return
+            let i = stream_of(v[k], rid) ?? return
+            // One Ack stands for a whole window, except on a terminal, which acks every chunk.
+            let step = if v[k].streams[i].topic.starts_with("terminal:") { 1 } else { v[k].window }
+            let n = v[k].streams[i].inflight
+            v[k].streams[i].inflight = if n > step { n - step } else { 0 }
+            if v[k].streams[i].pending.len() > 0 {
+                v[k].streams[i].inflight += 1
+                v[k].streams[i].waiting = 0
+                let all = std.mem.replace(mut v[k].streams[i].pending, std.bytes.Bytes.new())
+                queue(mut v[k], outs[k], bell, chunk(rid, all.view_of()))
+            }
+        }
+    }
+}
+
+priv fn new_outs() -> Vec<std.sync.Channel<std.bytes.Bytes>> {
+    let v = Vec.new_linear<std.sync.Channel<std.bytes.Bytes>>()
+    for _ in 0..SLOTS { v.push_linear(std.sync.Channel.unbounded<std.bytes.Bytes>()) }
+    v
+}
+
+priv fn drop_outs(move outs: Vec<std.sync.Channel<std.bytes.Bytes>>) {
+    std.Vec.drain_with(move outs) { move c => std.sync.Channel.release(move c) }
+}
+
+priv fn drop_bell(move c: std.sync.Channel<u64>) { std.sync.Channel.release(move c) }
+priv fn no_slots() -> Vec<Slot> { [] }

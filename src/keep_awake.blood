@@ -1,0 +1,85 @@
+/// Keeps the computer from sleeping while agents work, or while a watched pull request's checks run
+/// (`background/KeepAwake.ts`): one program holds the system awake and ends by itself when this server does.
+// ponytail: looks every five seconds instead of on each event; not for Windows' own sleep under WSL.
+namespace t3.keep_awake
+
+/// Bridges the gaps between runs.
+priv const GRACE: i64 = 60_000
+
+/// The original's query. A run that waits for a person does not count: it can wait for days.
+priv const WORK: str = r#"select (
+exists (select 1 from orchestration_v2_projection_runs indexed by orchestration_v2_projection_runs_recovery_idx
+where status in ('queued', 'preparing', 'starting', 'running', 'waiting') and status in ('preparing', 'starting', 'running'))
+or exists (select 1 from orchestration_v2_projection_provider_threads p indexed by orchestration_v2_projection_provider_threads_pending_tasks_idx
+where (case when json_valid(p.payload_json) then json_array_length(p.payload_json, '$.pendingBackgroundTasks') > 0 else 0 end)
+and not exists (select 1 from orchestration_v2_projection_threads o where o.thread_id = p.thread_id and o.deleted_at is not null)
+and exists (select 1 from json_each(case when json_valid(p.payload_json) then p.payload_json else '{}' end, '$.pendingBackgroundTasks') t
+where json_extract(t.value, '$.awaited') = 1 or json_extract(t.value, '$.kind') in ('subagent', 'background_task')))
+or exists (select 1 from orchestration_v2_projection_threads w indexed by orchestration_v2_projection_threads_pull_request_watch_idx
+where deleted_at IS NULL AND archived_at IS NULL AND (instr(payload_json, '"watch"') > 0 OR instr(payload_json, char(92) || 'u00') > 0)
+and (case when json_valid(w.payload_json) then json_type(w.payload_json, '$.pullRequests[0]') end) is not null
+and exists (select 1 from json_each(case when json_valid(w.payload_json) then w.payload_json else '{}' end, '$.pullRequests') l
+where json_type(l.value, '$.watch') = 'object' and json_extract(l.value, '$.source') is not 'stack-dismissed'
+and ifnull(json_extract(l.value, '$.watch.checksPending'), 1) = 1)))"#
+
+priv fn kept(key: str) -> i64 needs { t3.memory.Memory } { if t3.memory.Memory.get(key) is .Some(b) { std.text.parse_i64(std.text.from_utf8_lossy(b.view_of())) ?? 0 } else { 0 } }
+priv fn keep(key: str, n: i64) needs { t3.memory.Memory } { t3.memory.Memory.put(key, std.bytes.of_str("$n")) }
+
+pub fn tick(now: i64) needs { t3.World } {
+    if now / 1000 % 5 != 0 { return }
+    let on = t3.settings.flag("keepAwakeWhileAgentsWork") && (t3.orch.count(WORK, []) catch { t3.sqlite.SqlError { .. } => return }) > 0
+    if on {
+        keep("awake:wanted", now)
+        if now >= kept("awake:retry") && t3.memory.Memory.claim("awake:held", std.bytes.of_str("0")) { t3.jobs.Jobs.start("awake.hold", "") }
+    } else if kept("awake:held") > 0 && now - kept("awake:wanted") >= GRACE && t3.memory.Memory.claim("awake:done", []) { t3.child.signal(kept("awake:held").to_i32(), t3.child.TERM) }
+}
+
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    let _ = arg
+    if kind != "awake.hold" { return false }
+    let _ = t3.memory.Memory.remove("awake:done")
+    let why = hold()
+    if t3.memory.Memory.take("awake:done") is .None && !t3.jobs.Jobs.stopped() {
+        let n = t3.memory.Memory.add("awake:tries", 1)
+        keep("awake:retry", t3.core.now_ms() + pause(n))
+        t3.cli.log("WARN", "keep-awake sleep inhibitor stopped: $why")
+    }
+    let _ = t3.memory.Memory.remove("awake:held")
+    true
+}
+
+/// How long to wait after the `n`th failure in a row: a computer without such a program is not asked constantly.
+priv fn pause(n: i64) -> i64 { let ms: i64 = 5000; for _ in 1..std.num.min(n, 8) { ms *= 2 }; std.num.min(ms, 600_000) }
+
+/// The program says a line once it holds the system awake, and waits for process `me` to end.
+priv fn program(linux: bool, me: str) -> Vec<str> {
+    if linux { ["systemd-inhibit", "--what=sleep", "--who=T3 Code", "--why=Agents are working", "--mode=block", "sh", "-c", "echo && while kill -0 \"$$0\" 2>/dev/null; do sleep 5; done", me.clone()] }
+    else { ["sh", "-c", "echo && exec caffeinate -i -w \"$$0\"", me.clone()] }
+}
+
+/// Holds until the program ends; says how it did.
+priv fn hold() -> str needs { t3.World } {
+    let c = t3.child.spawn(program(std.os.linux(), "${std.sys.Process.pid()}"), "", t3.child.environment([])) catch { std.os.Errno { code } => return "could not start (error $code)" }
+    t3.child.close(c.stdin)
+    keep("awake:held", c.pid.to_i64())
+    let (out, wrong) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let held = t3.child.read(c.stdout, mut out) > 0
+    if held { t3.cli.log("INFO", "keep-awake holding sleep inhibitor") }
+    let p = std.os.poll_batch(c.stderr, std.os.POLLIN)
+    loop {
+        // The program waits for this server, which would wait for it.
+        if t3.jobs.Jobs.stopped() { t3.child.signal(c.pid, t3.child.KILL); break }
+        if t3.child.ready(mut p, 1, 250) > 0 && t3.child.read(c.stderr, mut wrong) == 0 { break }
+    }
+    let code = t3.child.wait(c.pid)
+    t3.child.close(c.stdout)
+    t3.child.close(c.stderr)
+    if held { let _ = t3.memory.Memory.add("awake:tries", -t3.memory.Memory.add("awake:tries", 0)); t3.cli.log("INFO", "keep-awake released sleep inhibitor") }
+    let text = std.text.from_utf8_lossy(wrong.view_of()).trim().clone()
+    "sleep inhibitor exited with code $code${if text.len > 0 { ": $text" } else { "" }}"
+}
+
+test "the pause between tries doubles up to ten minutes, and the program is told whom to wait for" {
+    assert pause(1) == 5000 && pause(3) == 20_000 && pause(8) == 600_000 && pause(99) == 600_000
+    assert program(false, "7")[2] == "echo && exec caffeinate -i -w \"$$0\"" && program(true, "7")[8] == "7"
+}

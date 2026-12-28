@@ -1,0 +1,446 @@
+/// A computer reached over SSH as a device host. A script this server sends runs the tools there; one `ssh`
+/// process of its own holds the forwards to their ports.
+///
+/// Memory, by host id: `ssh:<id>` the ready host with its ssh's pid, `ssh-sum:` its summary, `ssh-line:` the pid of
+/// the ssh that holds the forwards, `ssh-again:` the pid of the one whose watcher may reconnect, `ssh-on:` whether
+/// anything was started there, `ssh-agent:` whether agents want it. By pid: `ssh-live:`, `ssh-held:`, `ssh-err:`.
+namespace t3.devices
+
+priv const HELD: str = "t3-device-forwards-held"
+priv const NEEDS_NODE: str = "command -v node >/dev/null 2>&1 || { echo \"Node is missing from the non-interactive SSH PATH\" >&2; exit 1; }; exec node"
+
+/// What one `ssh` did. `exit` is below 0 when it took too long or could not start.
+pub struct Reached { out: str, err: str, exit: i64, message: str }
+
+priv fn ssh_args(c: t3.V, alive: str) -> Vec<str> {
+    let a: Vec<str> = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "RemoteCommand=none", "-o", "RequestTTY=no"]
+    if c.has("port") { a.push("-p"); a.push("${c.int("port")}") }
+    if alive.len > 0 { for w in ["-o", "ServerAliveInterval=$alive", "-o", "ServerAliveCountMax=3"] { a.push(w.clone()) } }
+    if c.has("identityFile") { a.push("-i"); a.push(c.str("identityFile")) }
+    a
+}
+/// The script as `sh -c` gets it through the login shell of the other side.
+priv fn far_shell(script: str) -> Vec<str> { ["sh", "-c", quote("$REMOTE_ENV$script")] }
+
+/// Runs one command on the host. `tail`: of a long failed answer the end is kept, not the start.
+priv fn reach(c: t3.V, remote: Vec<str>, stdin: str, ms: i64, tail: bool) -> Reached needs { t3.World } {
+    let argv = ssh_args(c, "15")
+    argv.push("--")
+    argv.push(c.str("target"))
+    for w in remote { argv.push(w.clone()) }
+    let cfg = t3.core.Cfg.get()
+    let r = exec(argv, cfg.cwd, cfg.env, stdin, ms)
+    let target = c.str("target")
+    let err = r.complaint()
+    if r.code == 0 { return Reached { out: r.text(), err, exit: 0, message: "" } }
+    let out = redacted(r.text(), tail)
+    if r.timed_out() { return Reached { out, err, exit: -1, message: "SSH command timed out after ${ms}ms." } }
+    if r.missing { return Reached { out, err: "", exit: -1, message: err } }
+    let plain = if err.trim().len > 0 { err.trim() } else if out.trim().len > 0 { out.trim() } else { "SSH command failed for $target (exit ${r.code})." }
+    Reached { out, err: err.clone(), exit: r.code, message: if err.contains("Host key verification failed") { untrusted(c, err) } else { plain } }
+}
+priv fn untrusted(c: t3.V, err: str) -> str {
+    let target = c.str("target")
+    let command = "ssh${if c.has("port") { " -p ${c.int("port")}" } else { "" }} ${if target.starts_with("-") { "-- " } else { "" }}${if matches("^[\\w@%+=:,./-]+$", target) { target.clone() } else { "'${target.replace("'", "'\\''")}'" }}"
+    let guide = if err.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+        "The host key for $target has changed since it was trusted. Only if you expect this change, remove the old key with the `ssh-keygen -R` command in the output below, run `$command` in a terminal, check that the new host key fingerprint is the one you expect, then try again."
+    } else { "SSH could not verify the host key for $target. Run `$command` in a terminal, check that the host key fingerprint is the one you expect, then try again." }
+    "$guide\n\n${err.trim()}"
+}
+/// A command's answer without the tokens in it, at most 4000 long.
+priv fn redacted(text: str, tail: bool) -> str {
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let g = captures("(?i)(\"(?:access_token|bearerToken|credential|pairingToken|token)\"\\s*:\\s*\")([^\"]+)\"", rest)
+        if g.len() == 0 { break }
+        let at = rest.find(g[0]) ?? break
+        out = "$out${rest[0..t3.cut.at(rest, at)]}${g[1]}[redacted]\""
+        rest = rest[t3.cut.at(rest, at + g[0].len)..rest.len].clone()
+    }
+    out = "$out$rest"
+    let n = t3.shape.units(out)
+    if n <= 4000 { return out }
+    if !tail { return "${t3.wire.head_units(out, 4000)}\n[truncated]" }
+    "[truncated]\n${last_units(out, 4000)}"
+}
+/// The last `n` UTF-16 units of a text.
+priv fn last_units(text: str, n: u64) -> str {
+    let all = t3.shape.units(text)
+    if all <= n { return text.clone() }
+    let head = t3.wire.head_units(text, all - n)
+    text[t3.cut.at(text, head.len)..text.len].clone()
+}
+pub fn Reached.wrap(r: Reached) -> t3.V { caused("SshCommandError", r.message, t3.js_null()) }
+/// ssh ran and the other side answered with a failure of its own.
+pub fn Reached.answered(r: Reached) -> bool { r.exit >= 1 && (r.exit <= 254 || r.exit == 9009) }
+
+/// Runs the script that probes, starts and stops device support there.
+priv fn bootstrap(h: Host, mode: str) -> Reached needs { t3.World } {
+    let owner = short("${t3.core.Cfg.get().environment_id}\0${t3.core.Cfg.get().state}\0${h.id}")
+    reach(h.config, far_shell(NEEDS_NODE), REMOTE.replace("@@OWNER@@", owner).replace("@@MODE@@", mode), if mode.ends_with("start") { 1_300_000 } else { 45_000 }, false)
+}
+
+priv const PLATFORMS: str = "platforms:[(platform:'ios|'android,available:bool,reason?:s)]"
+priv const TOOL: str = "(requiredVersion:s,installedVersions:[s],runningVersion:s|null)"
+
+/// What the host has, as clients see it. Says why it cannot be reached when it cannot.
+priv fn probe(h: Host) -> t3.V needs { t3.World } fails { Unready } {
+    let r = bootstrap(h, "probe")
+    if r.exit != 0 { fail unreached(h, r) }
+    let v = decoded(h, r.out, "(nodePath:s,tools?:(hub:$TOOL,agent:$TOOL),$PLATFORMS)", "reading probe result")?
+    let out = t3.js("{}")
+    out.sets("id", h.id)
+    out.sets("label", h.label)
+    out.set("platforms", v.get("platforms"))
+    if v.has("tools") { out.set("tools", v.get("tools")) }
+    out.setb("hubInstalled", has_version(v.get("tools.hub")))
+    out.setb("agentDeviceInstalled", has_version(v.get("tools.agent")))
+    out.sets("kind", "ssh")
+    out
+}
+priv fn has_version(tool: t3.V) -> bool { includes(tool.get("installedVersions"), t3.js_str(tool.str("requiredVersion"))) }
+priv fn decoded(h: Host, text: str, shape: str, step: str) -> t3.V fails { Unready } {
+    let v: Option<t3.V> = try { shaped(shape, std.json.Value.parse(text.trim())?)? }
+    v ?? fail stuck(h.id, step, caused("SchemaError", "The device host's answer could not be read.", t3.js_null()))
+}
+
+/// A probe that failed, with what a person can do about it.
+priv fn unreached(h: Host, r: Reached) -> Unready needs { t3.World } {
+    let target = h.config.str("target")
+    let here = "the machine running this T3 Code server"
+    if r.exit == 255 {
+        for (reason, pattern) in [
+            ("host_key_changed", "REMOTE HOST IDENTIFICATION HAS CHANGED"),
+            ("host_key_unknown", "^Host key verification failed\\.$"),
+            ("auth", "^\\S+: (?:Permission denied \\(|No supported authentication methods)|: Too many authentication failures$"),
+            ("resolve", "^ssh: Could not resolve hostname "),
+            ("connect", "^ssh: connect to host "),
+        ] {
+            for l in lines_of(r.err) {
+                let line = l.trim()
+                if !matches(pattern, line) { continue }
+                let detail = if line.ends_with(".") { line[0..t3.cut.at(line, t3.cut.less(line.len, 1))].clone() } else { line.clone() }
+                let text = match reason {
+                    "host_key_unknown" => "SSH encountered an untrusted host key while connecting to $target from $here. Connect once with ssh from there to identify the host and verify its key before accepting it."
+                    "host_key_changed" => "SSH encountered a changed host key while connecting to $target from $here. Connect once with ssh from there to identify the affected host. If the change is expected, remove that host's old key with `ssh-keygen -R`, then verify and accept its new key."
+                    "auth" => "SSH login failed while connecting to $target: $detail. SSH from $here must log in without a prompt."
+                    "resolve" => "Could not resolve the host name $target from $here: $detail."
+                    _ => "Could not reach $target from $here: $detail. Check that the host is on, its SSH server is running, and the address and port are right."
+                }
+                return stuck(h.id, "probe", caused("SshConnectError", text, r.wrap())).advise(text)
+            }
+        }
+    }
+    if !r.answered() { return stuck(h.id, "probe", r.wrap()).advise("Could not connect to this host over SSH.") }
+    // cmd expands only %OS% and PowerShell only $env:OS. Git Bash expands neither, but its node says win32.
+    let windows = matches("(?:^|\\s)Windows_NT(?:\\s|$)", reach(h.config, ["echo %OS% $$env:OS"], "", 15_000, false).out)
+    if !windows { let n = reach(h.config, ["node", "-p", "process.platform"], "", 15_000, false); windows = n.exit == 0 && n.out.trim() == "win32" }
+    let text = "Connected over SSH, but this host runs Windows, and SSH device hosts currently need macOS or Linux. To use this machine's devices, run T3 Code on it and connect to that environment."
+    let cause = if windows { caused("SshWindowsHostError", text, r.wrap()) } else { r.wrap() }
+    let advice = if windows { text.clone() } else { "Connected over SSH, but the device host check failed (exit code ${r.exit})." }
+    // Only these lines, printed by the script itself, are safe to show.
+    if r.exit == 1 { for l in lines_of(r.err) {
+        match l.trim() {
+            "Node is missing from the non-interactive SSH PATH" => { advice = "Connected over SSH, but Node is not on this host's PATH for non-interactive SSH commands."; break }
+            "Node 22.12 or newer is required on the device host." => { advice = "Connected over SSH, but this host's Node is older than 22.12. Install Node 22.12 or newer."; break }
+            "npm is missing from the non-interactive SSH PATH." => { advice = "Connected over SSH, but npm is not on this host's PATH for non-interactive SSH commands."; break }
+            _ => {}
+        }
+    } }
+    stuck(h.id, "probe", cause).advise(advice)
+}
+
+/// `device.testHost`: what the host has, or why it cannot be used. Saves nothing.
+priv fn test_host(config: t3.V) -> t3.V needs { t3.World } fails { Failed } {
+    let one = t3.js("{}")
+    one.set("deviceHosts", list_of([config.clone()]))
+    if (t3.V { raw: t3.checks.remote_hosts(one.raw) }).get("deviceHosts").len() == 0 { return local_summary() }
+    let h = Host { id: config.str("id"), label: config.str("label"), kind: "ssh", config: config.clone(), key: "" }
+    let r = try probe(h)
+    match r {
+        .Ok(v) => v
+        .Err(e) => fail if e.step == "probe" { unavailable(h.id, h.label, e.reason, e.wrap()) } else { operation("probe host", "request_failed", -1, e.wrap()) }
+    }
+}
+
+// One host.
+
+priv fn ssh_summary(h: Host) -> t3.V needs { t3.World } {
+    let v = kept("ssh-sum:${h.id}")
+    if !v.is_null() { return v }
+    let out = t3.js("{}")
+    out.sets("id", h.id)
+    out.sets("label", h.label)
+    out.merge(t3.js("{\"platforms\":[],\"hubInstalled\":false,\"agentDeviceInstalled\":false,\"kind\":\"ssh\"}"))
+    out
+}
+priv fn ssh_inspect(h: Host) -> Option<t3.V> needs { t3.World } {
+    let v: Option<t3.V> = try probe(h)
+    if v is .Some(x) { keep("ssh-sum:${h.id}", x) }
+    v
+}
+priv fn platform_in(all: t3.V, platform: str) -> Option<t3.V> {
+    for p in each(all.get("platforms")) { if p.str("platform") == platform { return .Some(p.clone()) } }
+    .None
+}
+priv fn ssh_platform(h: Host, platform: str) -> t3.V needs { t3.World } {
+    let v: Option<t3.V> = try probe(h)
+    if v is .Some(x) {
+        let s = ssh_summary(h)
+        s.set("platforms", x.get("platforms"))
+        keep("ssh-sum:${h.id}", s)
+        if platform_in(x, platform) is .Some(p) { return p }
+    }
+    let out = t3.js("{}")
+    out.sets("platform", platform)
+    out.setb("available", false)
+    out.sets("reason", "Cannot reach device host. Test its SSH connection in Settings.")
+    out
+}
+/// Whether the hub there can have such devices. A platform once found stays; a missing one may have been installed since.
+priv fn platform_can(h: Host, platform: str) -> bool needs { t3.World } {
+    if h.kind == "ssh" { if platform_in(ssh_summary(h), platform) is .Some(p) { if p.bool("available") { return true } } }
+    platform_of(h, platform).bool("available")
+}
+
+priv fn ssh_run(h: Host, argv: Vec<str>, stdin: str, ms: i64) -> Ran needs { t3.World } {
+    let owner = short("${t3.core.Cfg.get().environment_id}\0${t3.core.Cfg.get().state}\0${h.id}")
+    let words: Vec<str> = []
+    for w in argv { words.push(quote(w)) }
+    let r = reach(h.config, far_shell("cd \"$$HOME/.t3/device/hosts/$owner\" && exec ${std.text.join(words, " ")}"), stdin, if ms == 0 { 60_000 } else { ms }, true)
+    Ran { out: t3.json.bytes(r.out), err: t3.json.bytes(if r.exit == 0 { r.err } else { r.message }), code: if r.exit < 0 { 127 } else { r.exit } }
+}
+
+priv fn ssh_ready(h: Host) -> Option<Ready> needs { t3.World } {
+    let v = kept("ssh:${h.id}")
+    if v.is_null() { .None } else { .Some(local_ready(h, v)) }
+}
+
+priv fn ssh_ensure(h: Host, agent: bool) -> Ready needs { t3.World } fails { Unready } {
+    hold("ssh:${h.id}")
+    defer free("ssh:${h.id}")
+    if ssh_ready(h) is .None {
+        let s = probe(h)?
+        keep("ssh-sum:${h.id}", s)
+        if s.bool("hubInstalled") { phase(h, "starting", "") } else { phase(h, "installing", installing("device hub", s.get("tools.hub"))) }
+        connect(h)?
+    }
+    if agent {
+        let s = ssh_summary(h)
+        if s.bool("agentDeviceInstalled") { phase(h, "starting", "") } else { phase(h, "installing", installing("agent tools", s.get("tools.agent"))) }
+        want_agent(h, true)?
+        if kept("ssh:${h.id}").get("agent").is_null() { fail stuck(h.id, "starting agent tools", caused("Error", "Daemon endpoint missing", t3.js_null())) }
+    }
+    ssh_ready(h) ?? fail stuck(h.id, "waiting for SSH forward", t3.js_null())
+}
+
+/// Connects again with or without the agent daemon. The host's lock is held.
+priv fn want_agent(h: Host, on: bool) needs { t3.World } fails { Unready } {
+    if on { keep("ssh-agent:${h.id}", t3.js("true")) } else { drop("ssh-agent:${h.id}") }
+    let has = !kept("ssh:${h.id}").get("agent").is_null()
+    if has == on { return }
+    hang_up_ssh(h)
+    if !on { let r = bootstrap(h, "stop-agent"); if r.exit != 0 { fail stuck(h.id, "stop-agent", r.wrap()) } }
+    let made = try connect(h)
+    if made is .Err(e) {
+        if on { let _ = bootstrap(h, "stop-agent") }
+        fail e.clone()
+    }
+}
+priv fn ssh_stop_agent(h: Host) needs { t3.World } {
+    hold("ssh:${h.id}")
+    defer free("ssh:${h.id}")
+    let _ = try want_agent(h, false)
+}
+priv fn ssh_stop(h: Host) needs { t3.World } {
+    hold("ssh:${h.id}")
+    defer free("ssh:${h.id}")
+    hang_up_ssh(h)
+    if !kept("ssh-on:${h.id}").is_null() { let _ = bootstrap(h, "stop") }
+    for key in ["ssh-on", "ssh-agent", "ssh-sum"] { drop("$key:${h.id}") }
+}
+
+/// Ends the ssh that holds the forwards, on purpose: nothing reconnects.
+priv fn hang_up_ssh(h: Host) needs { t3.World } {
+    drop("ssh:${h.id}")
+    drop("ssh-again:${h.id}")
+    let line = kept("ssh-line:${h.id}")
+    drop("ssh-line:${h.id}")
+    if !line.is_null() { end_ssh(line.raw.as_i64() ?? 0) }
+}
+priv fn end_ssh(pid: i64) needs { t3.World } {
+    if pid <= 0 { return }
+    let _ = std.sys.ProcSys.kill(pid.to_i32(), t3.child.TERM)
+    for i in 0..500 {
+        if t3.memory.Memory.get("devices:ssh-live:$pid") is .None { break }
+        if i == 200 { let _ = std.sys.ProcSys.kill(pid.to_i32(), t3.child.KILL) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    drop("ssh-held:$pid")
+    drop("ssh-err:$pid")
+}
+
+/// Starts device support there and forwards its ports; three tries when only the forwards fail, since another
+/// program may take a port between choosing it and ssh binding it. The host's lock is held.
+priv fn connect(h: Host) needs { t3.World } fails { Unready } {
+    for i in 0..3 {
+        let r = try connect_once(h)
+        if r is .Err(e) {
+            let line = kept("ssh-line:${h.id}")
+            drop("ssh-line:${h.id}")
+            drop("ssh:${h.id}")
+            if !line.is_null() { end_ssh(line.raw.as_i64() ?? 0) }
+            if i == 2 || (e.step != "forwarding ports" && e.step != "waiting for SSH forward") { fail e.clone() }
+        } else { return }
+    }
+}
+priv fn connect_once(h: Host) needs { t3.World } fails { Unready } {
+    keep("ssh-on:${h.id}", t3.js("true"))
+    let agent = !kept("ssh-agent:${h.id}").is_null()
+    let mode = if agent { "agent-start" } else { "start" }
+    let r = bootstrap(h, mode)
+    if r.exit != 0 { fail stuck(h.id, mode, r.wrap()) }
+    set_status(h, t3.js("{\"status\":\"starting\"}"))
+    let v = decoded(h, r.out, "(nodePath:s,tools?:(hub:$TOOL,agent:$TOOL),$PLATFORMS,hubPort:#1..65535,hubToken:s,daemonPort?:#1..65535,token?:s,entryPath?:s,helpers:(serveSimAxSettings:s|null,serveSimCli:s|null))", "reading host endpoints")?
+    let s = ssh_summary(h)
+    s.set("platforms", v.get("platforms"))
+    if v.has("tools") { s.set("tools", v.get("tools")) } else { s.del("tools") }
+    s.setb("hubInstalled", true)
+    if agent { s.setb("agentDeviceInstalled", true) }
+    keep("ssh-sum:${h.id}", s)
+    let hub = free_port() catch { std.sys.IoError { .. } => fail stuck(h.id, "reserving hub port", t3.js_null()) }
+    let daemon = free_port() catch { std.sys.IoError { .. } => fail stuck(h.id, "reserving daemon port", t3.js_null()) }
+    let argv = ssh_args(h.config, "")
+    // A user's own settings may clear the forwards or hand them to a shared connection; this one is ours alone.
+    for o in ["ExitOnForwardFailure=yes", "ClearAllForwardings=no", "ControlMaster=no", "ControlPath=none", "ControlPersist=no", "ServerAliveInterval=10", "ServerAliveCountMax=3"] { argv.push("-o"); argv.push(o.clone()) }
+    for w in ["-T", "-L", "127.0.0.1:$hub:127.0.0.1:${v.int("hubPort")}"] { argv.push(w.clone()) }
+    if v.has("daemonPort") { argv.push("-L"); argv.push("127.0.0.1:$daemon:127.0.0.1:${v.int("daemonPort")}") }
+    // Its input stays open as long as this server lives: then `cat` ends, and ssh with it.
+    for w in [h.config.str("target"), "sh", "-c", quote("echo $HELD; exec cat >/dev/null")] { argv.push(w.clone()) }
+    let cfg = t3.core.Cfg.get()
+    argv[0] = t3.program.located("ssh", cfg.env)
+    let c = t3.child.spawn(argv, cfg.cwd, cfg.env) catch { std.os.Errno { .. } => fail stuck(h.id, "forwarding ports", caused("PlatformError", "Could not start ssh.", t3.js_null())) }
+    let pid = c.pid.to_i64()
+    keep("ssh-live:$pid", t3.js("true"))
+    keep("ssh-line:${h.id}", t3.js("$pid"))
+    let job = t3.js("{\"pid\":$pid,\"in\":${c.stdin},\"out\":${c.stdout},\"err\":${c.stderr}}")
+    job.set("host", h.json())
+    t3.jobs.Jobs.start("devices.ssh", job.json())
+    // ssh binds every forward before it runs the command, so once the mark comes the ports are its own. Until then
+    // another account on this machine could be listening there, so nothing goes to them.
+    let until = t3.core.now_ms() + 15_000
+    while kept("ssh-held:$pid").is_null() && !kept("ssh-live:$pid").is_null() && t3.core.now_ms() < until { std.sys.Clock.sleep(std.time.millis(20)) }
+    if kept("ssh-held:$pid").is_null() { fail stuck(h.id, "forwarding ports", said(pid, "SSH did not confirm its forwarded ports.")) }
+    let made = t3.js("{}")
+    made.seti("pid", pid)
+    made.sets("node", v.str("nodePath"))
+    made.sets("origin", "http://127.0.0.1:$hub")
+    made.sets("token", v.str("hubToken"))
+    made.sets("ax", v.str("helpers.serveSimAxSettings"))
+    made.sets("cli", v.str("helpers.serveSimCli"))
+    made.setn("agent")
+    let asks: Vec<str> = ["http://127.0.0.1:$hub/readyz"]
+    if v.has("daemonPort") && v.has("token") && v.has("entryPath") {
+        let a = t3.js("{}")
+        a.sets("baseUrl", "http://127.0.0.1:$daemon")
+        a.sets("token", v.str("token"))
+        a.sets("entryPath", v.str("entryPath"))
+        made.set("agent", a)
+        asks.push("http://127.0.0.1:$daemon/health")
+    }
+    for url in asks {
+        let end = t3.core.now_ms() + 15_000
+        while !healthy(url, "", 5) {
+            if kept("ssh-live:$pid").is_null() { break }
+            if t3.core.now_ms() >= end { fail stuck(h.id, "waiting for SSH forward", said(pid, "Forwarded endpoint did not answer.")) }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        // The mark vouches for the ports only while ssh holds them.
+        if kept("ssh-live:$pid").is_null() { fail stuck(h.id, "waiting for SSH forward", said(pid, "SSH exited and released its forwarded ports.")) }
+    }
+    if !made.get("agent").is_null() {
+        let w = try write_config(h.id, "", made.get("agent"))
+        if w is .Err(e) { fail stuck(h.id, "configuring agent access", caused(e.tag(), e.message, e.body.get("cause"))) }
+    }
+    keep("ssh:${h.id}", made)
+    keep("ssh-again:${h.id}", t3.js("$pid"))
+    set_status(h, t3.js("{\"status\":\"ready\"}"))
+}
+priv fn said(pid: i64, or_else: str) -> t3.V needs { t3.World } {
+    let err = kept("ssh-err:$pid").text()
+    caused("Error", if err.len > 0 { err } else { or_else.clone() }, t3.js_null())
+}
+
+/// One forwarding ssh's lifetime: reads what it prints, asks both ends every 10 s, and connects again when it is lost.
+priv fn watch_ssh(arg: str) needs { t3.World } {
+    let a = t3.js(arg)
+    let pid = a.int("pid")
+    let v = a.get("host")
+    let h = Host { id: v.str("id"), label: v.str("label"), kind: v.str("kind"), config: v.get("config"), key: v.str("key") }
+    let fds: [i32; 2] = [a.int("out").to_i32(), a.int("err").to_i32()]
+    let open: [bool; 2] = [true, true]
+    let seen = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let misses: u64 = 0
+    let next: i64 = 0
+    // A proxy command may hold its output open after it is gone.
+    let gone = false
+    while open[0] || open[1] {
+        let p = std.os.poll_batch(if open[0] { fds[0] } else { -1 }, std.os.POLLIN)
+        p.items[1] = std.os.PollFd { fd: if open[1] { fds[1] } else { -1 }, events: std.os.POLLIN, revents: 0 }
+        let n = t3.child.ready(mut p, 2, if gone { 0 } else { 500 })
+        if gone { if n == 0 { break } } else { gone = ended(pid.to_i32()) is .Some(_) }
+        if open[0] && p.items[0].revents != 0 {
+            if t3.child.read(fds[0], mut seen) == 0 { open[0] = false }
+            // ponytail: what ssh prints after the mark is kept, up to 64 KB; it prints nothing.
+            if lines_of(std.text.from_utf8_lossy(seen.view_of())).contains(HELD) { keep("ssh-held:$pid", t3.js("true")) }
+            if seen.len() > 65536 { seen = std.bytes.Bytes.new() }
+        }
+        if open[1] && p.items[1].revents != 0 {
+            if t3.child.read(fds[1], mut err) == 0 { open[1] = false }
+            let said = last_units(std.text.from_utf8_lossy(err.view_of()), 2000)
+            keep("ssh-err:$pid", t3.js_str(said))
+            if err.len() > 65536 { err = t3.json.bytes(said) }
+        }
+        let run = kept("ssh:${h.id}")
+        if run.int("pid") != pid { next = 0; continue }
+        let now = t3.core.now_ms()
+        if next == 0 { next = now + 10_000 }
+        if now < next { continue }
+        // A loaded host may miss one; only misses in a row count.
+        let well = healthy("${run.str("origin")}/readyz", "", 5) && (run.get("agent").is_null() || healthy("${run.str("agent.baseUrl")}/health", "", 5))
+        misses = if well { 0 } else { misses + 1 }
+        next = t3.core.now_ms() + 10_000
+        if misses >= 3 { let _ = std.sys.ProcSys.kill(pid.to_i32(), t3.child.TERM); misses = 0 }
+    }
+    if !gone { let _ = t3.child.wait(pid.to_i32()) }
+    for name in ["in", "out", "err"] { t3.child.close(a.int(name).to_i32()) }
+    drop("ssh-live:$pid")
+    if kept("ssh:${h.id}").int("pid") != pid || t3.jobs.Jobs.stopped() { return }
+    drop("ssh:${h.id}")
+    drop("ssh-line:${h.id}")
+    drop("ssh-held:$pid")
+    drop("ssh-err:$pid")
+    set_status(h, t3.js("{\"status\":\"starting\",\"detail\":\"Reconnecting to device host\u{2026}\"}"))
+    let delay: i64 = 1000
+    loop {
+        let until = t3.core.now_ms() + delay
+        while t3.core.now_ms() < until {
+            if t3.jobs.Jobs.stopped() || !mine(h, pid) { return }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        if again(h, pid) { return }
+        delay = if delay * 2 > 30_000 { 30_000 } else { delay * 2 }
+    }
+}
+priv fn mine(h: Host, pid: i64) -> bool needs { t3.World } { kept("ssh-again:${h.id}").same(t3.js("$pid")) && kept("ssh:${h.id}").is_null() }
+/// Tries once to connect again; whether there is nothing left to try.
+priv fn again(h: Host, pid: i64) -> bool needs { t3.World } {
+    hold("ssh:${h.id}")
+    defer free("ssh:${h.id}")
+    if !mine(h, pid) { return true }
+    let r = try connect(h)
+    if r is .Err(e) { failed_status(h, e.message); return false }
+    true
+}

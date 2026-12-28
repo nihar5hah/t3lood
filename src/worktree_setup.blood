@@ -1,0 +1,465 @@
+/// What happens between asking for a thread with a worktree and its agent starting: fetch, checkout,
+/// submodules, the project's setup script. Clients follow it as one snapshot that changes.
+///
+/// The starter of a thread calls `prepare`, records the worktree on the thread, then `script`, then
+/// `started` just before the agent runs. Any of them failing ends the setup by itself; `abandon`
+/// takes the worktree back.
+namespace t3.worktree_setup
+
+pub struct Want {
+    thread: str,
+    /// The project's folder.
+    cwd: str,
+    base: str,
+    /// "" makes up a temporary name, `t3/` and eight hex digits.
+    branch: str = "",
+    /// Start from what the remote has now.
+    from_origin: bool = false,
+    /// When checking the project began, to show as a first stage; "" leaves it out.
+    checked: str = "",
+    /// The project's repositories, when it has several, and who asked.
+    plan: Option<t3.task_layout.Plan> = .None,
+    who: t3.task_layout.Who = t3.task_layout.Who {},
+    /// `false` starts none of the repository's hooks.
+    hooks: bool = true,
+}
+
+fn key(thread: str) -> str { "vcs:setup:$thread" }
+pub fn stop_key(thread: str) -> str { "vcs:setup-stop:$thread" }
+fn live_key(thread: str) -> str { "vcs:setup-live:$thread" }
+
+/// `subscribeWorktreeSetup`: the snapshot, or null, and every change of it.
+pub fn subscribe(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad } {
+    let thread = p.field("threadId")?.as_str()?
+    let all = p.bool_or("includeProjectCheck", false)?
+    let topic = topic(thread, all)
+    t3.hub.Hub.hold(c.slot, c.rid, topic)
+    let now = t3.memory.Memory.get(key(thread))
+    let first = "null"
+    let seq: i64 = 0
+    if now is .Some(b) {
+        first = std.text.from_utf8_lossy(b.view_of())
+        let n: Option<i64> = try std.json.Cursor.new(b.view_of()).i64_or("sequence", 0)
+        seq = n ?? 0
+        if !all { first = without_check(first) }
+    }
+    t3.hub.Hub.release(c.slot, c.rid, std.bytes.of_str(first), seq + 1)
+    .Stream
+}
+
+fn topic(thread: str, all: bool) -> str { if all { "vcs.setup.all/$thread" } else { "vcs.setup/$thread" } }
+
+/// Older clients refuse a snapshot with a stage they do not know.
+fn without_check(text: str) -> str needs { t3.World } {
+    if !text.contains("\"check-project\"") { return text.clone() }
+    let r: Option<str> = t3.store.text(t3.store.Store.reader(), "select json_remove(?1, '$.stages[0]')", [t3.sqlite.Val.Text(text.clone())]) catch { t3.sqlite.SqlError { .. } => .None }
+    r ?? text.clone()
+}
+
+fn publish(thread: str, text: str, seq: i64) needs { t3.World } {
+    t3.hub.Hub.publish(topic(thread, true), seq, std.bytes.of_str(text))
+    if t3.hub.Hub.subs(topic(thread, false)).len() > 0 { t3.hub.Hub.publish(topic(thread, false), seq, std.bytes.of_str(without_check(text))) }
+}
+
+/// Changes the snapshot with an SQLite expression over it, `?1`.
+fn change(thread: str, expr: str, args: Vec<t3.sqlite.Val>) needs { t3.World } {
+    let k = key(thread)
+    t3.git.lock(k)
+    if t3.memory.Memory.get(k) is .Some(b) {
+        let seq = t3.memory.Memory.add("vcs:setup-seq:$thread", 1)
+        let all: Vec<t3.sqlite.Val> = [t3.sqlite.Val.Text(std.text.from_utf8_lossy(b.view_of()))]
+        for a in args { all.push(a.clone()) }
+        let r: Option<str> = t3.store.text(t3.store.Store.reader(), "select json_set($expr, '$.sequence', $seq)", all) catch { t3.sqlite.SqlError { .. } => .None }
+        if r is .Some(text) {
+            t3.memory.Memory.put(k, std.bytes.of_str(text))
+            publish(thread, text, seq + 1)
+        }
+    }
+    t3.git.unlock(k)
+}
+
+fn text(s: str) -> t3.sqlite.Val { t3.sqlite.Val.Text(s.clone()) }
+
+/// The JSON path of stage `?2` in snapshot `?1`.
+priv const AT: str = "(select '$.stages[' || key || ']' from json_each(?1, '$.stages') where json_extract(value, '$.id') = ?2)"
+
+priv fn clamp(s: str, max: u64) -> str { if s.len <= max { s.clone() } else { "${s[0..t3.cut.at(s, s.floor_char_boundary(max - 3))]}…" } }
+
+/// `detail`: `None` leaves it as it is.
+pub fn status(thread: str, stage: str, now: str, detail: Option<str>) needs { t3.World } {
+    let at = t3.core.now_iso()
+    let ends = now != "running" && now != "pending"
+    let expr = "json_set(?1, $AT || '.status', ?3, $AT || '.startedAt', coalesce(json_extract(?1, $AT || '.startedAt'), ${if now == "pending" { "null" } else { "?4" }}), $AT || '.endedAt', ${if ends { "coalesce(json_extract(?1, $AT || '.endedAt'), ?4)" } else { "null" }}${if detail is .Some(_) { ", $AT || '.detail', ?5" } else { "" }})"
+    let args = [text(stage), text(now), text(at)]
+    let more: Vec<t3.sqlite.Val> = []
+    for a in args { more.push(a.clone()) }
+    if detail is .Some(d) { more.push(text(clamp(d, 200))) }
+    change(thread, expr, more)
+}
+
+/// Shows the last four lines of a stage.
+fn tail(thread: str, stage: str, line: str) needs { t3.World } {
+    change(thread, "json_set(?1, $AT || '.tail', (select json_group_array(value) from (select value from (select key, value from json_each(?1, $AT || '.tail') union all select 1000000, ?3 order by key desc limit 4) order by key)))", [text(stage), text(clamp(line, 400))])
+}
+
+fn begin(w: Want, branch: str, stages: Vec<str>) needs { t3.World } {
+    let _ = t3.memory.Memory.remove(stop_key(w.thread))
+    let _ = t3.memory.Memory.remove("vcs:setup-end:${w.thread}")
+    t3.memory.Memory.put(live_key(w.thread), [])
+    let now = t3.core.now_iso()
+    let seq = t3.memory.Memory.add("vcs:setup-seq:${w.thread}", 1)
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "threadId", w.thread)
+    t3.json.kstr(mut b, "phase", "running")
+    t3.json.kstr(mut b, "startedAt", if w.checked.len > 0 { w.checked } else { now })
+    t3.json.key(mut b, "endedAt")
+    t3.json.null(mut b)
+    for (k, v) in [("branch", branch.clone()), ("baseRef", w.base.clone())] { t3.json.key(mut b, k); if v.len > 0 { t3.json.str(mut b, v) } else { t3.json.null(mut b) } }
+    for k in ["worktreePath", "setupScript"] { t3.json.key(mut b, k); t3.json.null(mut b) }
+    t3.json.key(mut b, "stages")
+    t3.json.arr(mut b)
+    if w.checked.len > 0 { t3.json.raw(mut b, std.bytes.of_str("{\"id\":\"check-project\",\"status\":\"done\",\"startedAt\":${std.json.encode(w.checked)},\"endedAt\":\"$now\",\"percent\":null,\"detail\":null,\"tail\":[]}")) }
+    for s in stages { t3.json.raw(mut b, std.bytes.of_str("{\"id\":\"$s\",\"status\":\"pending\",\"startedAt\":null,\"endedAt\":null,\"percent\":null,\"detail\":null,\"tail\":[]}")) }
+    t3.json.end_arr(mut b)
+    t3.json.key(mut b, "error")
+    t3.json.null(mut b)
+    t3.json.kint(mut b, "sequence", seq)
+    t3.json.kstr(mut b, "attemptId", t3.core.uuid())
+    t3.json.end_obj(mut b)
+    let k = key(w.thread)
+    t3.git.lock(k)
+    t3.memory.Memory.put(k, b.view_of())
+    publish(w.thread, std.text.from_utf8_lossy(b.view_of()), seq + 1)
+    t3.git.unlock(k)
+}
+
+/// Ends the setup: `phase` is `done`, `failed` or `cancelled`. The snapshot stays for 30 seconds.
+pub fn finish(thread: str, phase: str, error: str) needs { t3.World } {
+    let _ = t3.memory.Memory.remove(live_key(thread))
+    let left = if phase == "done" { "done" } else if phase == "cancelled" { "skipped" } else { "failed" }
+    change(thread, "json_set(?1, '$.phase', ?2, '$.endedAt', ?3, '$.error', nullif(?4, ''), '$.stages', (select json_group_array(json(case when json_extract(value, '$.status') = 'running' then json_set(value, '$.status', ?5, '$.endedAt', ?3) else value end)) from json_each(?1, '$.stages')))", [text(phase), text(t3.core.now_iso()), text(clamp(error, 1000)), text(left)])
+    t3.memory.Memory.put("vcs:setup-end:$thread", std.bytes.of_str("${t3.core.now_ms() + 30_000}"))
+}
+
+/// Forgets finished setups whose time is over.
+pub fn tick(now: i64) needs { t3.World } {
+    for k in t3.memory.Memory.keys("vcs:setup-end:") {
+        let b = t3.memory.Memory.get(k) ?? continue
+        let at = std.text.parse_u64(std.text.from_utf8_lossy(b.view_of())) ?? 0
+        if at.to_i64() > now { continue }
+        let _ = t3.memory.Memory.remove(k)
+        let thread = k[t3.cut.at(k, 14)..k.len].clone()
+        let _ = t3.memory.Memory.remove(key(thread))
+        publish(thread, "null", 0)
+    }
+}
+
+/// `worktreeSetup.cancel`: `false` when nothing runs that can still be stopped.
+pub fn cancel(thread: str) -> bool needs { t3.World } {
+    if !t3.memory.Memory.remove(live_key(thread)) { return false }
+    t3.memory.Memory.put(stop_key(thread), [])
+    true
+}
+
+/// Somebody called the setup off, or the server ends and takes its worktree back.
+pub fn cancelled(thread: str) -> bool needs { t3.World } { t3.jobs.Jobs.stopped() || t3.memory.Memory.get(stop_key(thread)) is .Some(_) }
+
+fn ended(thread: str, e: t3.git.Failed) needs { t3.World } { if cancelled(thread) { finish(thread, "cancelled", "") } else { finish(thread, "failed", "Workspace preparation failed during ${if e.op == "run-setup-script" { "run setup script: ${e.detail}" } else { "provision worktree: ${t3.git.message(e)}" }}") } }
+
+fn halt(w: Want) needs { t3.World } fails { t3.git.Failed } { if cancelled(w.thread) { fail t3.git.manager("prepareWorktree", w.cwd, "The setup was cancelled.") } }
+
+/// Creates the thread's worktree on a branch of its own. A failure leaves nothing behind.
+pub fn prepare(w: Want) -> t3.worktrees.Tree needs { t3.World } fails { t3.git.Failed } {
+    begin(w, w.branch, ["fetch", "checkout", "submodules", "setup-script", "agent"])
+    let r: Result<t3.worktrees.Tree, t3.git.Failed> = try make(w)
+    if r is .Err(e) { ended(w.thread, e) }
+    r?
+}
+
+/// Shows a setup that failed before it could begin.
+pub fn refuse(w: Want, why: t3.git.Failed) needs { t3.World } {
+    begin(w, w.branch, ["fetch", "checkout", "submodules", "setup-script", "agent"])
+    ended(w.thread, why)
+}
+
+/// Shows the setup of a thread that takes over a worktree that is already there: call `script` next.
+pub fn reuse(w: Want) needs { t3.World } { begin(w, w.branch, ["setup-script", "agent"]) }
+
+fn make(w: Want) -> t3.worktrees.Tree needs { t3.World } fails { t3.git.Failed } {
+    let branch = w.branch.clone()
+    if branch.len == 0 {
+        let hex = t3.core.uuid().replace("-", "")[0..8].clone()
+        let mode = t3.git.setting("$.branchNamingMode")
+        branch = if mode == "static" || mode == "custom" { t3.textgen.branch_name(hex, mode, t3.git.setting("$.branchNamePrefix")) } else { "t3/$hex" }
+    }
+    let start = w.base.clone()
+    let base = w.base.clone()
+    // A plain project folder has no branch of its own to fetch or start from.
+    let plain = false
+    if w.plan is .Some(p) { plain = !p.is_repository }
+    let from = if w.from_origin && !plain { base_remote(w.cwd, w.base) } else { ("", "") }
+    status(w.thread, "fetch", if from.0.len > 0 { "running" } else { "skipped" }, .None)
+    let found = false
+    if from.0.len > 0 {
+        let sha = fetch(w, from.0, from.1)?
+        if sha.len > 0 { start = sha; base = "refs/remotes/${from.0}/${from.1}"; found = true }
+        status(w.thread, "fetch", "done", .None)
+    }
+    halt(w)?
+    // `:/text` searches the commits; it is no ref.
+    if !plain && !found && !start.starts_with(":") && !t3.git.holds(w.cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", "${if start == "-" { "@{-1}" } else { start.clone() }}^{commit}"]) {
+        let (s, b) = fallback(w, from.0)
+        if s.len > 0 {
+            start = s
+            base = b
+            change(w.thread, "json_set(?1, '$.baseRef', ?2)", [text(base)])
+        }
+    }
+    if !plain && branch.starts_with("t3/") && t3.refs.has(w.cwd, "refs/heads/t3") { branch = branch.replace("/", "-") }
+    status(w.thread, "checkout", "running", .None)
+    let tree = if w.plan is .Some(p) {
+        let m = t3.task_layout.create(t3.task_layout.Ask { plan: p.clone(), branch, ref: start, ref_base: base, base: w.base.clone(), from_origin: w.from_origin, who: w.who.clone(), thread: w.thread.clone(), hooks: w.hooks }) catch {
+            t3.task_folders.Refused { detail, .. } => fail t3.git.Failed { tag: "TaskFolderError", op: "create", cwd: w.cwd.clone(), detail },
+            t3.sqlite.SqlError { message, .. } => fail t3.git.Failed { tag: "TaskFolderError", op: "create", cwd: w.cwd.clone(), detail: message },
+        }
+        t3.worktrees.Tree { path: m.folder.project_path.clone(), branch: m.branch.clone(), layout: .Some(m) }
+    } else { follow(w.thread, t3.worktrees.Create { cwd: w.cwd.clone(), ref: start, new: branch, base, stop: stop_key(w.thread) })? }
+    if cancelled(w.thread) { abandon(w.cwd, tree); halt(w)? }
+    change(w.thread, "json_set(?1, '$.worktreePath', ?2, '$.branch', ?3)", [text(tree.path), text(tree.branch)])
+    if t3.git.ask(tree.path, ["ls-tree", "-z", "HEAD", "--", ":/.gitmodules"]).len == 0 { change(w.thread, "json_set(?1, $AT || '.status', 'skipped', $AT || '.detail', 'none')", [text("submodules")]) }
+    let left = ""
+    if tree.layout is .Some(m) { left = m.left_out.clone() }
+    status(w.thread, "checkout", if left.len > 0 { "warning" } else { "done" }, if left.len > 0 { .Some(left) } else { .None })
+    tree
+}
+
+/// `t3.worktrees.create`, shown in the setup of `thread`.
+pub fn follow(thread: str, c: t3.worktrees.Create) -> t3.worktrees.Tree needs { t3.World } fails { t3.git.Failed } {
+    let told: i64 = 0
+    t3.worktrees.create(c) { step, more =>
+        match step {
+            "checkout" => change(thread, "json_set(?1, $AT || '.percent', cast(?3 as integer))", [text("checkout"), text(more)])
+            "submodules" => { status(thread, "checkout", "done", .None); status(thread, "submodules", "running", .None) }
+            "submodules-off" => status(thread, "submodules", "skipped", .Some("disabled in $more"))
+            "submodules-end" => status(thread, "submodules", if more.len == 0 { "done" } else { "warning" }, if more.len == 0 { .None } else { .Some(more.clone()) })
+            "submodule" => {
+                let line = more.clone()
+                let named = false
+                if line.starts_with("Submodule path '") { if (try line.rfind("': ")) is .Ok(i) { line = line[t3.cut.from(line, 16, i)..t3.cut.at(line, i)].clone(); named = true } }
+                // Git redraws its progress on every percent.
+                let now = t3.core.now_ms()
+                if named || (line.contains("%") && now - told >= 1000) {
+                    if !named { told = now }
+                    change(thread, "json_set(?1, $AT || '.detail', ?3)", [text("submodules"), text(clamp(line, 200))])
+                }
+            }
+            _ => ()
+        }
+    }?
+}
+
+/// Removes a worktree `prepare` made, with its branch and whatever was written there.
+pub fn abandon(cwd: str, t: t3.worktrees.Tree) needs { t3.World } {
+    if t.layout is .Some(m) { t3.task_layout.undo(m, t.branch); return }
+    let gone: Option<()> = try t3.worktrees.remove(cwd, t.path, true, true)
+    if gone is .Some(_) { let _ = t3.git.holds(cwd, ["branch", "-D", "--", t.branch.clone()]) }
+}
+
+/// The remote and branch that serve `name`; empty when none can.
+pub fn base_remote(cwd: str, name: str) -> (str, str) needs { t3.World } {
+    let names = t3.refs.remotes(cwd)
+    let remote = "origin"
+    let branch = name.clone()
+    if t3.refs.has(cwd, "refs/heads/$name") {
+        let r = t3.git.config(cwd, "branch.$name.remote")
+        let m = t3.git.config(cwd, "branch.$name.merge")
+        if names.contains(r) && m.starts_with("refs/heads/") { remote = r; branch = m[t3.cut.at(m, 11)..m.len].clone() }
+    } else if t3.refs.split_remote(name, names) is .Some((r, b)) { remote = r; branch = b }
+    if !names.contains(remote) || branch == "HEAD" || branch.starts_with("-") || branch.contains("..") || branch.contains("@{") { return ("", "") }
+    for i in 0..branch.len {
+        let c = branch.byte(i)
+        if c <= 32 || c == 127 || c == 126 || c == 94 || c == 58 || c == 63 || c == 42 || c == 91 || c == 92 { return ("", "") }
+    }
+    (remote, branch)
+}
+
+/// The newest commit of a remote's branch, "" when the remote has no such branch.
+pub fn fetch(w: Want, remote: str, branch: str) -> str needs { t3.World } fails { t3.git.Failed } {
+    let args: Vec<str> = ["fetch", "--quiet", "--no-tags", "--", remote.clone(), "+refs/heads/$branch:refs/remotes/$remote/$branch"]
+    let o = t3.git.run("GitVcsDriver.fetchRemote", w.cwd, args, t3.git.Options { any_exit: true, cut: true, timeout_ms: 300_000, stop: stop_key(w.thread), env: if w.hooks { [] } else { t3.worktrees.hookless() } })?
+    let said = std.text.from_utf8_lossy(o.err.view_of())
+    if o.code != 0 {
+        if std.text.ascii_lower_str(said).contains("couldn't find remote ref") { return "" }
+        fail t3.git.bad("GitVcsDriver.fetchRemote", w.cwd, args.len(), o, t3.checkout.fetch_failure(said))
+    }
+    t3.git.ask(w.cwd, ["rev-parse", "--verify", "--quiet", "refs/remotes/$remote/$branch^{commit}"])
+}
+
+/// Where to start when the recorded base is gone: the default branch, else what is checked out.
+fn fallback(w: Want, asked: str) -> (str, str) needs { t3.World } {
+    let remote = if asked.len > 0 { asked.clone() } else { t3.refs.primary(t3.refs.remotes(w.cwd)) }
+    let main = if remote.len > 0 { t3.refs.default_branch(w.cwd, remote) } else { "" }
+    if main.len > 0 {
+        let far = "refs/remotes/$remote/$main"
+        let r: Option<str> = try fetch(w, remote, main)
+        if r is .Some(sha) { if sha.len > 0 { return (sha.clone(), far) } } else if t3.refs.has(w.cwd, far) { return (far.clone(), far) }
+    }
+    let here = t3.refs.current(w.cwd)
+    if here.len > 0 { return (here.clone(), here) }
+    if t3.git.holds(w.cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]) { ("HEAD", "HEAD") } else { ("", "") }
+}
+
+// The setup script.
+
+struct Script {
+    thread: str,
+    root: str,
+    path: str,
+    id: str,
+    name: str,
+    command: str,
+    wait: bool,
+    /// Settling the thread closes its terminal even while it works.
+    stops: bool,
+    track: bool,
+}
+
+/// The project's script for new worktrees; `None` when there is none, or the thread came through a
+/// link that may not run commands.
+fn find(thread: str, project: str, cwd: str, path: str, track: bool, when: str = "runOnWorktreeCreate") -> Option<Script> needs { t3.World } {
+    let by = if project.len > 0 { "project_id = ?1" } else { "workspace_root = ?1 and deleted_at is null" }
+    let settings = t3.settings.file().encode()
+    let sql = "with s(j) as (select case when json_valid(?2) then ?2 else '{}' end), p as (select project_id id, workspace_root root, scripts_json own from projection_projects where $by limit 1), o as (select id, root, case when json_type(j, '$.projectSettingsOverrides.\"' || id || '\".defaultProjectScripts') is not null then json_extract(j, '$.projectSettingsOverrides.\"' || id || '\".defaultProjectScripts') when json_extract(j, '$.projectSettingsFolded') = 1 or json_type(j, '$.projectScriptOverrides.\"' || id || '\"') = 'null' then json_extract(j, '$.defaultProjectScripts') when json_type(j, '$.projectScriptOverrides.\"' || id || '\"') is not null then json_extract(j, '$.projectScriptOverrides.\"' || id || '\"') when json_array_length(own) > 0 then own else json_extract(j, '$.defaultProjectScripts') end scripts from p, s) select json_array(o.root, json_extract(value, '$.id'), json_extract(value, '$.name'), json_extract(value, '$.command'), json(case when json_extract(value, '$.async') = 0 then 'true' else 'false' end), json(iif(json_extract(value, '$.stopOnSettle') = 1, 'true', 'false'))) from o, json_each(coalesce(scripts, '[]')) where json_extract(value, '$.' || ?4) = 1 and not exists (select 1 from orchestration_v2_projection_threads where thread_id = ?3 and json_extract(payload_json, '$.linkOrigin') is not null and json_extract(payload_json, '$.linkOrigin.access') <> 'full-access' and coalesce(json_extract(payload_json, '$.linkOrigin.adopted'), 0) = 0) order by key limit 1"
+    let r: Option<str> = t3.store.text(t3.store.Store.reader(), sql, [text(if project.len > 0 { project } else { cwd }), text(settings), text(thread), text(when)]) catch { t3.sqlite.SqlError { .. } => .None }
+    let .Some(row) = r else { return .None }
+    let doc = t3.json.bytes(row)
+    try {
+        let c = std.json.Cursor.new(doc.view_of())
+        let f: Vec<str> = []
+        for _ in 0..4 { if c.next_elem()? is .Some(e) { f.push(e.as_str()?) } }
+        let wait = false
+        if c.next_elem()? is .Some(e) { wait = e.as_bool()? }
+        let stops = if c.next_elem()? is .Some(e) { e.as_bool()? } else { false }
+        Script { thread: thread.clone(), root: f[0].clone(), path: path.clone(), id: f[1].clone(), name: f[2].clone(), command: f[3].clone(), wait, stops, track }
+    }
+}
+
+/// Runs the project's setup script in a new worktree. One that is not `async` is waited for, and its
+/// failure is the setup's; any other goes on while the agent starts. `track` shows it as a stage.
+/// `project` may be "" to find the project by its folder `cwd`.
+pub fn script(thread: str, project: str, cwd: str, path: str, track: bool) needs { t3.World } {
+    let r: Result<(), t3.git.Failed> = try run_script(thread, project, cwd, path, track)
+    let _ = r
+}
+
+/// `script`, failing when a script that is waited for does.
+pub fn run_script(thread: str, project: str, cwd: str, path: str, track: bool) needs { t3.World } fails { t3.git.Failed } {
+    let .Some(s) = find(thread, project, cwd, path, track) else {
+        if track { status(thread, "setup-script", "skipped", .None) }
+        return
+    }
+    if track {
+        status(thread, "setup-script", "running", .None)
+        change(thread, "json_set(?1, '$.setupScript', json_object('name', ?2, 'command', ?3, 'terminalId', ?4))", [text(s.name), text(s.command), text("setup-${s.id}")])
+    }
+    if s.wait && track {
+        let code = work(s)
+        if code == 0 || code == t3.worktree_script.SKIPPED { return }
+        let e = t3.git.manager("run-setup-script", path, "Setup script exited with ${if code < 0 { "no exit code" } else { "$code" }}.")
+        ended(thread, e)
+        fail e
+    }
+    later([thread.clone(), project.clone(), cwd.clone(), path.clone(), if track { "stage" } else { "" }])
+}
+
+fn later(words: Vec<str>) needs { t3.World } {
+    let b = std.bytes.Bytes.new()
+    t3.json.arr(mut b)
+    for v in words { t3.json.str(mut b, v) }
+    t3.json.end_arr(mut b)
+    t3.jobs.Jobs.start("vcs.setup-script", std.bytes.Bytes.into_str_lossy(move b))
+}
+
+/// Starts the settle script of a thread that settled at `at`, in a worktree its threads have left.
+/// Returns the Memory key that is there while it runs, "" when the project has none.
+pub fn settle_script(thread: str, project: str, path: str, at: str) -> str needs { t3.World } {
+    if find(thread, project, "", path, false, "runOnSettle") is .None { return "" }
+    let k = "vcs:settling:$thread"
+    if !t3.memory.Memory.claim(k, []) { return k }
+    later([thread.clone(), project.clone(), "", path.clone(), "", k.clone(), at.clone()])
+    k
+}
+
+/// Runs the setup script again in a worktree that was made again; an `async` one goes on by itself.
+/// Returns its exit code, 0 when there is nothing to wait for.
+pub fn again(thread: str, project: str, path: str) -> i64 needs { t3.World } {
+    let .Some(s) = find(thread, project, "", path, false) else { return 0 }
+    if s.wait { return work(s) }
+    later([thread.clone(), project.clone(), "", path.clone(), "watch"])
+    0
+}
+
+/// The background half of `run_script` and `settle_script`.
+pub fn background(arg: str) needs { t3.World } {
+    let doc = t3.json.bytes(arg)
+    let f: Vec<str> = []
+    let _ = try { let c = std.json.Cursor.new(doc.view_of()); while c.next_elem()? is .Some(e) { f.push(e.as_str()?) } }
+    if f.len() < 5 { return }
+    if f.len() > 5 {
+        if find(f[0], f[1], f[2], f[3], false, "runOnSettle") is .Some(s) { let _ = work(s, f[6]) }
+        let _ = t3.memory.Memory.remove(f[5])
+        return
+    }
+    if find(f[0], f[1], f[2], f[3], f[4] == "stage") is .Some(s) { let _ = work(s, "", f[4].len > 0) }
+    if f[4] == "stage" { settle(f[0]) }
+}
+
+/// Runs the script in a terminal and returns its exit code, -1 without one. `settled` is when the
+/// thread settled, for its settle script. Only a launch, a restored worktree and settling wait for the end.
+fn work(s: Script, settled: str = "", watch: bool = true) -> i64 needs { t3.World } {
+    let settle = settled.len > 0
+    let o = t3.worktree_script.Order {
+        thread: s.thread.clone(), terminal: if settle { "settle-${s.id}-${t3.core.uuid()[0..8]}" } else { "setup-${s.id}" },
+        root: s.root.clone(), path: s.path.clone(), command: s.command.clone(), stop_on_settle: s.stops, settle, watch,
+    }
+    let code = t3.worktree_script.run(o) { what, line =>
+        match what {
+            "stop" => s.track && s.wait && cancelled(s.thread)
+            // Moved, settled again or taken in from a link meanwhile.
+            "may" => if settle { t3.settle_scripts.queued(s.thread, settled) } else { find(s.thread, "", s.root, s.path, false) is .Some(_) }
+            "typed" => { if settle { t3.settle_scripts.started(s.thread, settled, s.path) }; true }
+            _ => { if s.track { tail(s.thread, "setup-script", line) }; true }
+        }
+    }
+    // Skills the script linked in: a composer may have read the worktree before it ran.
+    if !settle && code != t3.worktree_script.SKIPPED { for i in t3.instances.all() { t3.jobs.Jobs.start("providers.reread", "${i.id}\n${s.path}") } }
+    if s.track && !cancelled(s.thread) {
+        if code == t3.worktree_script.SKIPPED { status(s.thread, "setup-script", "skipped", .None) }
+        else { status(s.thread, "setup-script", if code == 0 { "done" } else { "failed" }, .Some("exited with ${if code < 0 { "no exit code" } else { "$code" }}")) }
+    }
+    code
+}
+
+/// Call just before the agent starts: from here on a cancel comes too late. Returns `false` when one
+/// came before; then call `abandon`.
+pub fn started(thread: str) -> bool needs { t3.World } {
+    if cancelled(thread) || !t3.memory.Memory.remove(live_key(thread)) {
+        if cancelled(thread) { finish(thread, "cancelled", ""); return false }
+    }
+    status(thread, "agent", "running", .None)
+    status(thread, "agent", "done", .None)
+    settle(thread)
+    true
+}
+
+/// Ends the setup once both the agent has started and the script is over.
+fn settle(thread: str) needs { t3.World } {
+    let k = "${key(thread)}:settle"
+    t3.git.lock(k)
+    if t3.memory.Memory.get(key(thread)) is .Some(b) {
+        let r: Option<str> = t3.store.text(t3.store.Store.reader(), "select 'x' where json_extract(?1, '$.phase') = 'running' and (select json_extract(value, '$.status') from json_each(?1, '$.stages') where json_extract(value, '$.id') = 'agent') = 'done' and (select json_extract(value, '$.status') from json_each(?1, '$.stages') where json_extract(value, '$.id') = 'setup-script') <> 'running'", [text(std.text.from_utf8_lossy(b.view_of()))]) catch { t3.sqlite.SqlError { .. } => .None }
+        if r is .Some(_) { finish(thread, "done", "") }
+    }
+    t3.git.unlock(k)
+}

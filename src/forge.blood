@@ -1,0 +1,535 @@
+/// GitHub over HTTP: one request at a time, with the right account, within its limits, failing in the original's words.
+/// The original's `GitHubRest`, `gitHubGraphQlClient`, `GitHubRequestPolicy`, `GitHubQuota` and `SourceControlRateLimit`.
+/// Whose token goes where is in forge_tokens.blood; other hosts' operations are in forge_provider.blood.
+namespace t3.forge
+
+/// `kind` is the original's reason: `missing-tool`, `unauthenticated`, `rate-limited`, `not-found`, `forbidden` or `failed`.
+pub struct Failed {
+    kind: str = "failed", detail: str = "", status: i64 = 0, retry_at: i64 = 0, host: str = "",
+    /// The name of the original's error, and the JSON of what caused it ("" for nothing).
+    tag: str = "GitHubApiResponseError", cause: str = "",
+    /// The whole message of that error, where it says more than `detail`.
+    message: str = "",
+    /// What GitHub said, and the `type` of each GraphQL error ("" for none).
+    said: Vec<str> = [], types: Vec<str> = [],
+    /// `detail` without the advice about accounts, for something missing inside a repository the credential does see.
+    within: str = "",
+    /// That advice alone, for callers with words of their own.
+    hint: str = "",
+    /// The credential that was used, for a `not-found`.
+    source: str = "", account: str = "",
+    /// The host's kind and the operation that failed, once `perform` ran it.
+    provider: str = "", op: str = "",
+}
+pub fn Failed.message(e: Failed) -> str { if e.message == "" { e.detail.clone() } else { e.message.clone() } }
+
+/// A token and where it came from: `settings`, `app`, `env` or `gh`. Never print, log or store it.
+pub struct Held { token: str, fingerprint: str = "", source: str = "", account: str = "", ruled: bool = false }
+
+/// On whose behalf requests are made. `via` settles the account once for several requests.
+pub struct Via {
+    host: str,
+    /// `owner/name` or an owner, to pick the account; "" for the host's own.
+    repository: str = "",
+    /// Somebody waits for it: may use the reserved quota and ignores pauses that background reads caused.
+    interactive: bool = false,
+    held: Option<Held> = .None,
+    /// `held` was checked to belong to the account the client named, so no other may be tried.
+    pinned: bool = false,
+    /// The checkout the answer is for: hosts reached through a tool of theirs run it here. "" for none.
+    cwd: str = "",
+}
+
+/// A host's answer to an operation it does not have: the service then falls back to another one or refuses in its own words.
+pub fn lacks() -> Failed { Failed { kind: LACKS, detail: "This host cannot do that." } }
+pub const LACKS: str = "unsupported"
+
+pub struct Ask {
+    host: str,
+    /// `owner/name` or an owner, to pick the account; "" for the host's own.
+    repository: str = "",
+    method: http.Method = .Get,
+    /// Below the API root, with the query string.
+    path: str,
+    /// JSON; "" sends none.
+    body: str = "",
+    accept: str = "application/vnd.github+json",
+    if_none_match: str = "",
+    seconds: u64 = 30,
+    /// A longer answer fails with the tag `TooLarge`.
+    max: u64 = 8388608,
+    interactive: bool = false,
+    via: Option<Via> = .None,
+}
+
+/// What a GraphQL request answered: `data` as it came, the errors beside it, and the answer's `Date` in milliseconds (0 without one).
+pub struct Said { data: t3.V, errors: Vec<t3.V>, date: i64, held: Held }
+
+/// The REST and GraphQL addresses of a GitHub host.
+pub fn addresses(host: str) -> (str, str) {
+    if host == "github.com" { return ("https://api.github.com", "https://api.github.com/graphql") }
+    if host.ends_with(".ghe.com") { return ("https://api.$host", "https://api.$host/graphql") }
+    ("https://$host/api/v3", "https://$host/api/graphql")
+}
+
+/// The token for `host`, the one saved in Settings first, then the app's, the environment's and `gh`'s. Never print or store it.
+pub fn token(host: str, repository: str) -> str needs { t3.World } fails { Failed } { choose(Via { host: host.clone(), repository: repository.clone() })?.token }
+
+/// The same `Via` with its account settled, so several requests use one; unchanged when there is none (each request then says why).
+pub fn settled(v: Via) -> Via needs { t3.World } {
+    if v.held is .Some(_) { return v.clone() }
+    let held: Option<Held> = try choose(v)
+    Via { host: v.host.clone(), repository: v.repository.clone(), interactive: v.interactive, held }
+}
+
+/// One REST request. A 304 is an answer when `if_none_match` was given; other failures become `Failed`.
+pub fn rest(a: Ask) -> t3.web.Answer needs { t3.World } fails { Failed } {
+    let via = a.via ?? Via { host: a.host.clone(), repository: a.repository.clone(), interactive: a.interactive }
+    let (root, _) = addresses(via.host)
+    let headers: Vec<(str, str)> = [("Accept", a.accept.clone())]
+    if a.if_none_match.len > 0 { headers.push(("If-None-Match", a.if_none_match.clone())) }
+    if a.body.len > 0 { headers.push(("Content-Type", "application/json")) }
+    let (r, _) = request(via, "core", Sent { method: a.method, url: "$root${a.path}", headers, body: a.body.clone(), seconds: a.seconds, max: a.max, conditional: a.if_none_match.len > 0, unreached: github_down(via.host) })?
+    r
+}
+
+/// The same with a credential the caller holds, and no other.
+pub fn rest_as(a: Ask, who: Held) -> t3.web.Answer needs { t3.World } fails { Failed } {
+    let h = who.clone()
+    h.fingerprint = fingerprint(a.host, h.token)
+    let q = a.clone()
+    q.via = .Some(Via { host: a.host.clone(), repository: a.repository.clone(), interactive: a.interactive, held: .Some(h), pinned: true })
+    rest(q)?
+}
+
+/// The credential for a repository; without `app`, never the app's own.
+pub fn held(host: str, repository: str, app: bool) -> Held needs { t3.World } fails { Failed } { if app { choose(Via { host: host.clone(), repository: repository.clone() })? } else { personal(host, repository)? } }
+
+/// Whether a project has a repository on a host this server can read. A failed look counts as yes: the calls then say what is wrong.
+pub fn serves(project: str) -> Option<bool> needs { t3.World } {
+    let only = t3.js("[]")
+    only.push(t3.js_str(project))
+    let r: Option<Places> = try places(only, "")
+    .Some(if r is .Some(p) { p.places.len() > 0 } else { true })
+}
+
+/// The pull request a URL names, as `{host,repository,number,url}`; `null` for any other URL.
+pub fn target(url: str) -> t3.V { if t3.reviews_target.parse(url) is .Some(t) { t3.js("{${t.fields()}}") } else { t3.js_null() } }
+
+/// One GraphQL request where any error fails.
+pub fn strict(v: Via, query: str, variables: str, max: u64) -> Said needs { t3.World } fails { Failed } {
+    let r = asked(v, query, variables, max)?
+    if r.errors.len() > 0 { fail refused(v.host, r.errors, r.held) }
+    r
+}
+
+/// One GraphQL request; the errors of a 200 answer are the caller's to judge.
+pub fn asked(v: Via, query: str, variables: str, max: u64) -> Said needs { t3.World } fails { Failed } {
+    let (_, at) = addresses(v.host)
+    let text = priced(query)
+    let headers: Vec<(str, str)> = [("Accept", "application/graphql-response+json, application/json"), ("Content-Type", "application/json")]
+    let body = "{\"query\":${std.json.encode(text)}${if variables.len > 0 { ",\"variables\":$variables" } else { "" }}}"
+    let (r, held) = request(v, "graphql", Sent { method: .Post, url: at, headers, body, max, graphql: true, unreached: github_down(v.host) })?
+    let all = t3.js_bytes(r.body.view_of())
+    Said { data: all.get("data"), errors: errors_in(all), date: http_date(r.headers.get("date") ?? ""), held }
+}
+
+/// The failure GraphQL `errors` stand for.
+pub fn refused(host: str, errors: Vec<t3.V>, held: Held) -> Failed {
+    let said: Vec<str> = []
+    let types: Vec<str> = []
+    let missing = true
+    let visible = errors.len() > 0
+    for e in errors {
+        let path = e.get("path")
+        let at = ""
+        let numbers = true
+        for i in 0..path.len() {
+            let step = if i == 0 { t3.js_str(unnumbered(path.item(0).text())) } else { path.item(i) }
+            if i > 0 { at.push(".") }
+            at.push(if step.text().len > 0 { step.text() } else { step.json() })
+            if i > 0 && step.text().len > 0 { numbers = false }
+        }
+        said.push(if at.len > 0 { "${e.str("message")} (at $at)" } else { e.str("message") })
+        types.push(e.str("type"))
+        if e.str("type") != "NOT_FOUND" || !(numbers || at == "repository.issue" || at == "repository.pullRequest" || at == "repository.issueOrPullRequest") { missing = false }
+        if path.len() < 2 || unnumbered(path.item(0).text()) != "repository" { visible = false }
+    }
+    if missing { return not_found(host, said, if visible { .None } else { .Some(held.clone()) }, held) }
+    let closed = types.contains("FORBIDDEN") && types.all({ t => t == "FORBIDDEN" || t == "NOT_FOUND" })
+    Failed { host: host.clone(), status: if closed { 403 } else { 200 }, detail: "GitHub returned an error: ${std.text.join(said, "; ")}", said, types }
+}
+
+/// `_3_repository`, as one field of several in a request is called, without its number.
+priv fn unnumbered(field: str) -> str {
+    let end = if field.starts_with("_") { field.find_from("_", 1) ?? return field.clone() } else { return field.clone() }
+    if end > 1 && t3.schemas.all(field[t3.cut.from(field, 1, end)..t3.cut.at(field, end)], { c => std.text.is_ascii_digit(c) }) { field[t3.cut.at(field, end + 1)..field.len].clone() } else { field.clone() }
+}
+
+priv fn not_found(host: str, said: Vec<str>, advised: Option<Held>, held: Held) -> Failed {
+    let words = if said.len() > 0 { " GitHub said: ${std.text.join(said, "; ")}" } else { "" }
+    let within = "GitHub could not find the requested resource.$words"
+    let hint = if advised is .Some(h) { "${access_hint(host, h.source, h.account)} $STAKES" } else { "" }
+    let detail = if hint.len > 0 { "GitHub could not find the requested resource, or the credential cannot see it.$words $hint" } else { within.clone() }
+    Failed { kind: "not-found", tag: "GitHubApiNotFoundError", host: host.clone(), status: 404, detail, within, hint, said: said.clone(), source: held.source.clone(), account: held.account.clone() }
+}
+
+/// `query Name(...){` also asks what the request cost, as the original does.
+priv fn priced(query: str) -> str {
+    if !query.starts_with("query ") { return query.clone() }
+    let brace = query.find("{") ?? return query.clone()
+    if query[t3.cut.at(query, brace + 1)..query.len].starts_with("rateLimit{") { return query.clone() }
+    "${query[0..t3.cut.at(query, brace + 1)]}rateLimit{cost} ${query[t3.cut.at(query, brace + 1)..query.len]}"
+}
+
+priv fn errors_in(all: t3.V) -> Vec<t3.V> {
+    let out: Vec<t3.V> = []
+    let errors = all.get("errors")
+    for i in 0..errors.len() { out.push(errors.item(i)) }
+    out
+}
+
+/// `Tue, 01 Dec 2026 10:00:00 GMT` in milliseconds, 0 for anything else.
+pub fn http_date(s: str) -> i64 {
+    let p = std.text.split(s.trim(), " ")
+    if p.len() != 6 { return 0 }
+    let month = "JanFebMarAprMayJunJulAugSepOctNovDec".find(p[2]) ?? return 0
+    let m = "${month / 3 + 1}"
+    t3.core.parse_iso("${p[3]}-${if m.len < 2 { "0" } else { "" }}$m-${if p[1].len < 2 { "0" } else { "" }}${p[1]}T${p[4]}Z")
+}
+
+// One request within the limits.
+
+/// One HTTP request to any host. `secrets` are headers that never follow a redirect to another origin.
+pub struct Sent {
+    method: http.Method = .Get, url: str, headers: Vec<(str, str)> = [], secrets: Vec<(str, str)> = [], body: str = "", seconds: u64 = 30, max: u64 = 8388608,
+    conditional: bool = false, graphql: bool = false,
+    /// Redirects are followed to addresses that start so only, at most three, and for a write only where it stays one; any other is the answer.
+    within: str = "",
+    /// The failure when nothing answers; an answer longer than `max` fails with the tag `TooLarge`.
+    unreached: Failed,
+}
+
+const SLOTS: str = "forge:slots"
+
+priv fn github_down(host: str) -> Failed { Failed { host: host.clone(), tag: "GitHubApiRequestError", detail: "Could not reach GitHub at $host." } }
+
+priv fn request(v: Via, resource: str, q: Sent) -> (t3.web.Answer, Held) needs { t3.World } fails { Failed } {
+    let held = choose(v)?
+    while true {
+        // At most 8 requests to GitHub at a time.
+        if t3.jobs.Jobs.open(SLOTS) { for _ in 0..8 { let _ = t3.jobs.Jobs.post(SLOTS, "1") } }
+        if t3.jobs.Jobs.take(SLOTS).len() == 0 { fail github_down(v.host) }
+        let r = try attempt(v, resource, q, held)
+        let _ = t3.jobs.Jobs.post(SLOTS, "1")
+        if r? is .Some(a) { return (a, held) }
+        held = personal(v.host, v.repository)?
+    }
+    fail Failed {}
+}
+
+/// `None` when the app's token was refused something the user's own account may see.
+priv fn attempt(v: Via, resource: str, q: Sent, held: Held) -> Option<t3.web.Answer> needs { t3.World } fails { Failed } {
+    let scope = held.fingerprint
+    admit(v.host, resource, scope, v.interactive)?
+    let lease = check("github", v.host, scope, v.interactive)?
+    let own = q.clone()
+    own.headers.push(("X-GitHub-Api-Version", "2022-11-28"))
+    own.secrets = [("Authorization", "Bearer ${held.token}")]
+    let r = fetch(own)?
+    let s = r.status.to_i64()
+    let text = if s >= 200 && s < 300 && !q.graphql { "" } else { std.text.from_utf8_lossy(r.body.view_of()) }
+    let all = if q.graphql { t3.js(text) } else { t3.js_null() }
+    let errors = errors_in(all)
+    let fine = (s >= 200 && s < 300 && (!q.graphql || errors.len() > 0 || all.defined("data"))) || (s == 304 && q.conditional)
+    let limit = limited(s, r.headers, errors, if q.graphql && fine { "" } else { text })
+    let said: Vec<str> = if fine || q.graphql { [] } else { messages(t3.js(text)) }
+    let refused = limit.len == 0 && if fine { withheld(errors) } else { s == 404 || (s == 403 && said.any({ m => std.text.lower(m).contains("not accessible by integration") })) }
+    if held.source == "app" && !v.pinned && refused {
+        let own: Option<Held> = try personal(v.host, v.repository)
+        if own is .Some(_) {
+            let _ = observe(v.host, scope, r.headers)
+            settle_success("github", v.host, scope, lease)
+            return .None
+        }
+    }
+    let exhausted = observe(v.host, scope, r.headers)
+    if limit.len > 0 {
+        let at = retry_at(r.headers, t3.core.now_ms())
+        if !(limit == "primary" && exhausted == resource) { settle_limit("github", v.host, scope, lease, at) }
+        fail Failed { kind: "rate-limited", tag: "GitHubApiRateLimitError", host: v.host.clone(), status: s, retry_at: at, detail: "GitHub API rate limit exceeded." }
+    }
+    if fine { settle_success("github", v.host, scope, lease); return .Some(r) }
+    if s == 401 {
+        app_refused(v.host, held.token)
+        forget(v.host)
+        fail Failed { kind: "unauthenticated", tag: "GitHubApiAuthenticationError", host: v.host.clone(), status: s, detail: "GitHub refused the credential for ${v.host}. Run `gh auth login --hostname ${v.host}` and retry." }
+    }
+    if s == 404 { fail not_found(v.host, [], .Some(held.clone()), held) }
+    fail Failed { host: v.host.clone(), status: s, detail: if said.len() > 0 { "GitHub returned an error: ${std.text.join(said, "; ")}" } else { "GitHub returned HTTP $s." }, said }
+}
+
+/// Errors that a token able to see more might not get: not a mere missing number in a visible repository.
+priv fn withheld(errors: Vec<t3.V>) -> bool {
+    let inside = errors.len() > 0
+    let closed = false
+    for e in errors {
+        let kind = e.str("type")
+        let root = e.get("path").item(0).text()
+        if kind != "NOT_FOUND" || e.get("path").len() != 2 || !(root == "repository" || (root.starts_with("_") && root.ends_with("_repository"))) { inside = false }
+        if kind == "NOT_FOUND" || kind == "FORBIDDEN" { closed = true }
+    }
+    closed && !inside
+}
+
+/// What a REST failure says: its message and the details below it.
+priv fn messages(v: t3.V) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.defined("message") { out.push(v.str("message")) }
+    let errors = v.get("errors")
+    for i in 0..errors.len() {
+        let e = errors.item(i)
+        if e.text().len > 0 { out.push(e.text()) } else if e.defined("message") { out.push(e.str("message")) } else if e.defined("field") && e.defined("code") { out.push("${e.str("field")} ${e.str("code")}") }
+    }
+    out
+}
+
+/// The answer's body and headers. Redirects are followed as a browser's fetch does: a token never leaves its origin.
+/// Any status is an answer; judging it is the caller's. Storage that a host points to is asked for the start of what is longer than `max`, which it answers with a 206.
+pub fn fetch(q: Sent) -> t3.web.Answer needs { t3.World } fails { Failed } {
+    // Tidied as a browser does: names come from clients, and blanks, letters beyond ASCII and `..` must not go out as they are.
+    let url = tidy("", q.url)
+    let body = q.body.clone()
+    let method = q.method
+    let own = true
+    let start = false
+    for hop in 0..20 {
+        let (to, lab) = t3.web.route(url)
+        let req = http.ClientRequest.new(method, to)
+        req.timeout.total_ms = q.seconds * 1000
+        req.max_response_bytes = q.max
+        let _ = try {
+            if lab.len > 0 { req.headers.append("x-lab-host", lab)? }
+            req.headers.set("User-Agent", "t3code")?
+            for (name, value) in q.headers { req.headers.set(name, value)? }
+            if start { req.headers.set("Range", "bytes=0-${q.max - 1}")? }
+        }
+        if own { for (name, value) in q.secrets { if (try req.headers.append(name, value)) is .Err(_) { fail q.unreached.clone() } } }
+        if body.len > 0 { req.body = .Text { data: body.clone() } }
+        let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        let got = provide { http.DnsLookup, http.ClientFetch(config) } { try http.Client.execute(req) }
+        match move got {
+            .Ok(res) => {
+                let s = res.status
+                let next = res.headers.get("location") ?? ""
+                let to_url = tidy(url, next)
+                let allowed = q.within.len == 0 || (hop < 3 && to_url.starts_with(q.within) && (method is .Get || s == 307 || s == 308))
+                if (s == 301 || s == 302 || s == 303 || s == 307 || s == 308) && next.len > 0 && allowed {
+                    if root_of(to_url) != root_of(url) { own = false }
+                    if s != 307 && s != 308 && !(method is .Get) { method = .Get; body = "" }
+                    url = to_url
+                    continue
+                }
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(res.body.view_of())
+                return t3.web.Answer { status: s, body: b, headers: res.headers.clone() }
+            }
+            .Err(e) => {
+                let large = e is .Response { kind: .BodyTooLarge { .. }, .. }
+                let late = e is .Request { kind: .Timeout { .. }, .. }
+                if large && !own && !start { start = true; continue }
+                if large && !q.graphql { fail Failed { host: q.unreached.host.clone(), tag: "TooLarge", detail: "The answer is longer than ${q.max} bytes." } }
+                let f = q.unreached.clone()
+                f.cause = if late { "{\"name\":\"TimeoutError\",\"message\":\"\"}" } else { unreached(q, e) }
+                fail f
+            }
+        }
+    }
+    fail q.unreached.clone()
+}
+
+/// What a host's command line tool said.
+/// `cut` when `out` is only the first `max` bytes, `odd` when they are not all UTF-8.
+pub struct Ran { code: i32, out: str, err: str, cut: bool = false, odd: bool = false }
+
+/// Runs a host's tool in `cwd`: `argv[0]` is looked for on the server's PATH, `env` is added to the server's own and `stdin` fed to it.
+/// Without the tool the failure is `missing-tool`. Any exit code is an answer; what it means is the caller's to say.
+pub fn cli(argv: Vec<str>, cwd: str, env: Vec<(str, str)> = [], stdin: str = "", seconds: i64 = 30, max: u64 = 8388608) -> Ran needs { t3.World } fails { Failed } {
+    let line = argv.clone()
+    line[0] = t3.instances.which(argv[0], t3.instances.shell_env()) ?? fail Failed { kind: "missing-tool", tag: "VcsProcessSpawnError", detail: "`${argv[0]}` was not found on the server's PATH." }
+    let r = t3.git.exec(line, cwd, t3.git.Options { any_exit: true, timeout_ms: seconds * 1000, max, env: env.clone(), stdin: stdin.clone(), leaves: true }, { _, _ => () }) catch { std.os.Errno { .. } => fail Failed { kind: "missing-tool", tag: "VcsProcessSpawnError", detail: "`${argv[0]}` could not be started." } }
+    if r.late { fail Failed { tag: "VcsProcessTimeoutError", detail: "`${argv[0]}` timed out after ${seconds}s." } }
+    let out = std.text.from_utf8_lossy(r.out.view_of())
+    Ran { code: r.code.to_i32(), odd: out.contains("\u{FFFD}") && (try std.text.from_utf8_slice(r.out.view_of())) is .Err(_), out, err: std.text.from_utf8_lossy(r.err.view_of()), cut: r.cut }
+}
+
+/// A credential of a host's settings (`sourceControlHosts.<kind>.<field>`, below it by `host` where one is kept for each), "" when none is set.
+/// It may come from a secret provider that is locked. Never log or store it.
+pub fn setting_secret(kind: str, field: str, host: str = "") -> str needs { t3.World } fails { Failed } {
+    let s = t3.settings.now()
+    let v = t3.V { raw: t3.shape.at(t3.shape.at(t3.shape.at(s, "sourceControlHosts"), kind), field) }
+    if host.len > 0 { v = v.get_key(host) }
+    if !v.defined("provider") { return v.text().trim().clone() }
+    let label = t3.shape.str_at(t3.shape.at(t3.shape.at(s, "secretProviders"), v.str("provider")), "label").trim().clone()
+    (t3.checks.secret(v.raw, false) ?? fail Failed { tag: "SettingsSecretUnresolvedError", kind: "unauthenticated", host: host.clone(), detail: "Could not read the credential from the secret provider \"${if label.len > 0 { label } else { v.str("provider") }}\". Unlock or fix it in Settings, then try again." }).trim().clone()
+}
+/// Any other field of them.
+pub fn setting(kind: str, field: str) -> t3.V needs { t3.World } { t3.V { raw: t3.shape.at(t3.shape.at(t3.shape.at(t3.settings.now(), "sourceControlHosts"), kind), field) } }
+
+/// `to` as an address without its fragment, seen from `from` when that is given; unchanged when it is none.
+fn tidy(from: str, to: str) -> str {
+    let text = to.clone()
+    let _ = try { text = (if from.len > 0 { std.url.resolve(from, to)? } else { std.url.parse(to)? }).text.clone() }
+    text[0..t3.cut.at(text, text.find("#") ?? text.len)].clone()
+}
+
+/// Why nothing answered, wrapped the way the original's web client does it.
+priv fn unreached(q: Sent, e: http.ClientError) -> str {
+    let (name, message) = match e {
+        .Request { kind: .Dns { host, .. }, .. } => ("Error", "getaddrinfo ENOTFOUND $host")
+        .Request { kind: .Connect { detail }, .. } => ("Error", detail.clone())
+        _ => ("SocketError", "other side closed")
+    }
+    let at = "Transport error (${http.Method.name(q.method)} ${q.url})"
+    let wraps: Vec<(str, str)> = [("TypeError", "fetch failed"), ("HttpClientError", at.clone())]
+    if q.graphql {
+        wraps.push(("effect/graphql/GraphQLClientError/TransportError", at.clone()))
+        let words = std.text.split(q.body.replace("{\"query\":\"", "").replace("(", " ").replace("{", " "), " ")
+        wraps.push(("~effect/graphql/GraphQLClientError", "${if words.len() > 1 { words[1].clone() } else { "" }}: TransportError: $at"))
+    }
+    let out = "{\"name\":\"$name\",\"message\":${t3.q(message)}}"
+    for (n, m) in wraps { out = "{\"name\":\"$n\",\"message\":${t3.q(m)},\"cause\":$out}" }
+    out
+}
+
+priv fn root_of(url: str) -> str {
+    let from = (url.find("://") ?? return "") + 3
+    let end = url[t3.cut.at(url, from)..url.len].find("/") ?? url.len - from
+    std.text.lower(url[0..t3.cut.at(url, from + end)])
+}
+
+// Quota and pauses, per host and credential.
+
+/// "" within the limits, `primary` when the quota is used up, `secondary` for asking too fast.
+priv fn limited(status: i64, h: http.ClientHeaders, errors: Vec<t3.V>, body: str) -> str {
+    let none_left = (h.get("x-ratelimit-remaining") ?? "") == "0"
+    let named = names_limit(body)
+    let fast = names_haste(body)
+    let over = false
+    for e in errors {
+        let m = std.text.lower(e.str("message"))
+        if e.str("type") == "RATE_LIMITED" || m.contains("rate limit exceeded") || m.contains("rate limit already exceeded") { over = true }
+        if names_limit(m) { named = true }
+        if names_haste(m) { fast = true }
+    }
+    if !(status == 429 || (errors.len() > 0 && (none_left || over)) || (status == 403 && (none_left || named))) { return "" }
+    if h.contains("retry-after") || fast { "secondary" } else { "primary" }
+}
+
+priv fn names_limit(s: str) -> bool { let t = std.text.lower(s); t.contains("rate limit") || t.contains("abuse detection mechanism") }
+priv fn names_haste(s: str) -> bool { let t = std.text.lower(s); t.contains("secondary rate limit") || t.contains("abuse detection mechanism") }
+
+/// When to try again by the answer's headers, 0 when they do not say.
+pub fn retry_at(h: http.ClientHeaders, now: i64) -> i64 {
+    let after = (h.get("retry-after") ?? "").trim().clone()
+    if after.len > 0 {
+        let n = std.text.parse_i64(after) ?? 0
+        let at = if n > 0 && n < 1_000_000_000 { now + n * 1000 } else { http_date(after) }
+        if at > now { return at }
+    }
+    let reset = (std.text.parse_i64((h.get("x-ratelimit-reset") ?? "").trim()) ?? 0)
+    if reset > now / 1000 && reset < 1_000_000_000_000 { reset * 1000 } else { 0 }
+}
+
+pub fn retry_hint(at: i64) -> str { if at > 0 { "Retry at ${t3.core.iso(at)}." } else { "Retry later." } }
+
+priv fn paused(kind: str, host: str, at: i64) -> Failed {
+    Failed { kind: "rate-limited", tag: "SourceControlRateLimitPausedError", host: host.clone(), retry_at: at, detail: "$kind requests to $host are paused due to a rate limit. ${retry_hint(at)}" }
+}
+
+/// Background reads stop at the last tenth of the quota; people may use it up.
+priv fn admit(host: str, resource: str, scope: str, interactive: bool) needs { t3.World } fails { Failed } {
+    let now = t3.core.now_ms()
+    let at = now
+    let low = remembered("forge:quota:$host\t$resource\t$scope")
+    for i in 0..low.len() { if !interactive || low.item(i).int("left") == 0 { at = std.num.max(at, low.item(i).int("reset")) } }
+    if at > now { fail paused("github", host, at) }
+}
+
+/// Notes a balance below a tenth; the resource's name when nothing is left of it.
+priv fn observe(host: str, scope: str, h: http.ClientHeaders) -> str needs { t3.World } {
+    let resource = (h.get("x-ratelimit-resource") ?? "").trim().clone()
+    let limit = t3.cut.safe(std.text.parse_i64((h.get("x-ratelimit-limit") ?? "").trim()) ?? 0)
+    let left = std.text.parse_i64((h.get("x-ratelimit-remaining") ?? "").trim()) ?? 0 - 1
+    let reset = (std.text.parse_i64((h.get("x-ratelimit-reset") ?? "").trim()) ?? 0)
+    let now = t3.core.now_ms()
+    if resource.len == 0 || limit <= 0 || left < 0 || reset <= now / 1000 || reset > 1_000_000_000_000 { return "" }
+    let key = "forge:quota:$host\t$resource\t$scope"
+    let low = left < (limit + 9) / 10
+    let before = remembered(key)
+    if low || before.len() > 0 {
+        let kept = t3.js("[]")
+        let keep = false
+        for i in 0..before.len() {
+            let w = before.item(i)
+            if w.int("reset") == reset * 1000 { if !low || w.int("left") == 0 { keep = true } } else if w.int("reset") > now { kept.push(w) }
+        }
+        if !keep {
+            if low { kept.push(t3.js("{\"left\":$left,\"reset\":${reset * 1000}}")) }
+            if kept.len() == 0 { let _ = t3.memory.Memory.remove(key) } else { t3.memory.Memory.put(key, std.bytes.of_str(kept.json())) }
+        }
+    }
+    if left == 0 { resource } else { "" }
+}
+
+// ponytail: a pause is read and written in two steps, so two answers at once may count as one attempt; the pause itself stays right.
+pub fn check(kind: str, host: str, scope: str, interactive: bool) -> i64 needs { t3.World } fails { Failed } {
+    let e = remembered("forge:pause:$kind $host\t$scope")
+    if e.int("until") > t3.core.now_ms() && !interactive { fail paused(kind, host, e.int("until")) }
+    e.int("generation")
+}
+
+pub fn settle_limit(kind: str, host: str, scope: str, lease: i64, at: i64) needs { t3.World } {
+    let key = "forge:pause:$kind $host\t$scope"
+    let now = t3.core.now_ms()
+    let e = remembered(key)
+    let until = e.int("until")
+    if e.int("generation") > lease {
+        if at > until { e.seti("until", at); t3.memory.Memory.put(key, std.bytes.of_str(e.json())) }
+        return
+    }
+    let n = e.int("attempt") + 1
+    let wait: i64 = 30_000
+    for _ in 1..n { wait = std.num.min(wait * 2, 900_000) }
+    let next = std.num.max(if at > now { at } else { now + wait }, if until > now { until } else { 0 })
+    t3.memory.Memory.put(key, std.bytes.of_str("{\"attempt\":$n,\"generation\":${std.num.max(e.int("generation"), lease) + 1},\"until\":$next}"))
+}
+
+pub fn settle_success(kind: str, host: str, scope: str, lease: i64) needs { t3.World } {
+    let key = "forge:pause:$kind $host\t$scope"
+    let e = remembered(key)
+    if e.is_null() || e.int("generation") != lease || e.int("until") > t3.core.now_ms() { return }
+    t3.memory.Memory.put(key, std.bytes.of_str("{\"attempt\":0,\"generation\":$lease,\"until\":0}"))
+}
+
+pub fn remembered(key: str) -> t3.V needs { t3.memory.Memory } { if t3.memory.Memory.get(key) is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js_null() } }
+
+priv fn of(errors: str) -> Failed { refused("github.com", errors_in(t3.js("{\"errors\":$errors}")), Held { token: "", source: "gh", account: "ada" }) }
+
+test "what a refusal comes to" {
+    let a = of(r#"[{"type":"NOT_FOUND","message":"m","path":["repository"]}]"#)
+    assert a.kind == "not-found" && a.hint.starts_with("T3 Code used the gh account ada") && a.detail.ends_with(a.hint)
+    let b = of(r#"[{"type":"NOT_FOUND","message":"m","path":["_3_repository","pullRequest"]}]"#)
+    assert b.kind == "not-found" && b.hint == "" && b.detail == b.within
+    assert of(r#"[{"type":"NOT_FOUND","message":"m","path":["repository","issue","x"]}]"#).kind == "failed"
+    let c = of(r#"[{"type":"FORBIDDEN","message":"m"}]"#)
+    assert c.kind == "failed" && c.status == 403 && c.message() == "GitHub returned an error: m"
+    assert std.text.join(messages(t3.js(r#"{"message":"No","errors":["a",{"message":"b"},{"field":"x","code":"gone"}]}"#)), "; ") == "No; a; b; x gone"
+    assert [unnumbered("_3_repository"), unnumbered("__typename"), unnumbered("_x")] == ["repository", "__typename", "_x"]
+}
+
+test "a token stays with its origin" {
+    let own = "https://api.github.com/repos/a/b"
+    for to in ["/repositories/1", "https://API.github.com/x"] { assert root_of(tidy(own, to)) == root_of(own) }
+    for to in ["https://codeload.github.com/a", "http://api.github.com/a", "https://api.github.com:8443/a", "//elsewhere.invalid/a", "https://api.github.com@evil.invalid/a", "https://api.github.com.evil.invalid/a"] { assert root_of(tidy(own, to)) != root_of(own) }
+}

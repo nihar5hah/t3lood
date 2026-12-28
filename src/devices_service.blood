@@ -1,0 +1,614 @@
+/// What clients and agents ask of devices: getting a host ready, listing, opening, closing, and
+/// keeping the hosts in step with the settings. The original's `DeviceService`.
+///
+/// The lock `life` orders everything that starts, stops or replaces a host or a session.
+namespace t3.devices
+
+priv const OFF: str = "Device support is off. Enable it in the Device panel before installing or starting device tools."
+
+priv fn is_on() -> bool needs { t3.memory.Memory } { t3.settings.flag("enableDeviceSupport") }
+/// The device settings as they are now.
+priv fn wanted() -> t3.V needs { t3.memory.Memory } {
+    let v = t3.js("{}")
+    v.setb("enabled", is_on())
+    v.setb("agentAccessEnabled", t3.settings.flag("enableAgentDeviceAccess"))
+    v.setb("onboardingCompleted", t3.settings.flag("deviceOnboardingCompleted"))
+    v
+}
+
+/// The state before anything happened, with only this computer in it.
+priv fn first_state() needs { t3.World } {
+    let on = wanted()
+    keep("applied", on)
+    let here = Host { id: LOCAL, label: LOCAL_LABEL, kind: "local", config: t3.js_null(), key: LOCAL }
+    keep("hosts", list_of([here.json()]))
+    keep("published", strings([LOCAL]))
+    let s = t3.js("{\"supportsHostRetry\":true,\"supportsToolUpdate\":true,\"supportsToolInspection\":true,\"supportsEasHosts\":true,\"supportsSimlockHosts\":true}")
+    s.set("hosts", summaries())
+    s.sets("hostStatus", if on.bool("enabled") { "idle" } else { "disabled" })
+    for (key, v) in [("hostStatuses", "{}"), ("devices", "[]"), ("sessions", "[]")] { s.set(key, t3.js(v)) }
+    s.setb("onboardingCompleted", on.bool("onboardingCompleted"))
+    s.setb("agentAccessEnabled", on.bool("agentAccessEnabled"))
+    s.sets("hubBasePath", "/api/device-hub")
+    s.seti("revision", 0)
+    keep("state", s)
+}
+
+/// Takes over changed device settings and returns them. `life` is held.
+priv fn apply() -> t3.V needs { t3.World } {
+    let next = wanted()
+    let was = kept("applied")
+    if was.same(next) { return next }
+    let on = next.bool("enabled")
+    if was.bool("enabled") == on {
+        if was.bool("agentAccessEnabled") && !next.bool("agentAccessEnabled") { for h in hosts() { stop_agent(h) } }
+    } else if !on {
+        for_hosts("stop")
+        for key in t3.memory.Memory.keys("devices:") { if key.starts_with("devices:failed:") || key.starts_with("devices:discovery:") { let _ = t3.memory.Memory.remove(key) } }
+    }
+    let s = begin()
+    if was.bool("enabled") != on {
+        s.sets("hostStatus", if on { "idle" } else { "disabled" })
+        s.setn("hostStatusDetail")
+        s.set("hostStatuses", t3.js("{}"))
+        if !on { for key in ["devices", "sessions", "bootingDevices"] { s.set(key, t3.js("[]")) } }
+        else if !s.defined("bootingDevices") { s.setn("bootingDevices") }
+    }
+    s.setb("agentAccessEnabled", next.bool("agentAccessEnabled"))
+    s.setb("onboardingCompleted", next.bool("onboardingCompleted"))
+    commit(s)
+    keep("applied", next)
+    next
+}
+
+/// Whether there is nothing on this computer that could run a device.
+priv fn nothing_here(h: Host) -> bool needs { t3.World } {
+    if h.kind != "local" { return false }
+    for p in each(local_summary().get("platforms")) { if p.bool("available") { return false } }
+    true
+}
+
+/// Gets a host ready. `life` is held.
+priv fn made_ready(h: Host, agent: bool) -> Ready needs { t3.World } fails { Failed } {
+    // Calls that waited while the server was asked to stop start nothing any more.
+    if t3.jobs.Jobs.stopped() { fail unavailable(h.id, h.label, "The server is stopping.", t3.js_null()) }
+    let made = try ensure(h, agent)
+    match made {
+        .Ok(r) => r
+        .Err(e) => {
+            failed_status(h, e.shown)
+            fail unavailable(h.id, h.label, e.reason, e.wrap())
+        }
+    }
+}
+
+priv fn readiness(h: Host) -> Ready needs { t3.World } fails { Failed } {
+    hold("life")
+    defer free("life")
+    if !apply().bool("enabled") { fail unavailable(h.id, h.label, OFF, t3.js_null()) }
+    let r = made_ready(h, false)?
+    if !current(h) { fail changed_host(h) }
+    if state().get("hostStatuses").get_key(h.id).str("status") != "ready" { set_status(h, t3.js("{\"status\":\"ready\"}")) }
+    r
+}
+priv fn readiness_if_supported(h: Host) -> Option<Ready> needs { t3.World } fails { Failed } {
+    if !is_on() || nothing_here(h) { return .None }
+    .Some(readiness(h)?)
+}
+/// Ready with its agent daemon; `None` while agents may not use devices.
+priv fn agent_readiness(h: Host) -> Option<Ready> needs { t3.World } fails { Failed } {
+    hold("life")
+    defer free("life")
+    let on = apply()
+    if !on.bool("enabled") || !on.bool("agentAccessEnabled") || nothing_here(h) { return .None }
+    let r = made_ready(h, true)?
+    let all = summaries()
+    let s = begin()
+    s.set("hosts", all)
+    commit(s)
+    set_status(h, t3.js("{\"status\":\"ready\"}"))
+    .Some(r)
+}
+
+// Listing. `devices:failed:<host>` holds why the last list of a host failed or was incomplete,
+// `devices:listed:<host>` which list is shown.
+
+priv fn revision_of(id: str) -> i64 needs { t3.memory.Memory } { kept("listed:$id").int("revision") }
+priv fn list_failed(h: Host, detail: str, since: i64) needs { t3.World } {
+    hold("life")
+    defer free("life")
+    if !is_on() || !current(h) || revision_of(h.id) != since { return }
+    keep("failed:${h.id}", t3.js("{\"detail\":${t3.q(detail)},\"androidIncomplete\":true}"))
+}
+
+/// Lists a ready host's devices again and returns the state with them.
+priv fn refresh(r: Ready) -> t3.V needs { t3.World } fails { Failed } {
+    let h = r.host.clone()
+    let before = state().get("sessions")
+    let since = revision_of(h.id)
+    let turn = t3.memory.Memory.add("devices:listings", 1)
+    let got = try devices_on(r)
+    let l = match got {
+        .Ok(l) => l
+        .Err(e) => { list_failed(h, e.message, since); fail e }
+    }
+    let all = summaries()
+    hold("life")
+    defer free("life")
+    let listed = kept("listed:${h.id}")
+    // A list that began before the one shown can predate a boot and show the emulator as stopped again.
+    if !is_on() || !current(h) || turn < listed.int("turn") { return state() }
+    keep("listed:${h.id}", t3.js("{\"turn\":$turn,\"revision\":${listed.int("revision") + 1}}"))
+    let part = l.incomplete.len() > 0 || l.android_incomplete
+    if part {
+        let v = t3.js("{}")
+        v.sets("detail", if l.detail.len > 0 { l.detail.clone() } else { "Device listing was incomplete." })
+        v.setb("androidIncomplete", l.android_incomplete || t3.tools.has(l.incomplete, "android"))
+        keep("failed:${h.id}", v)
+    } else { drop("failed:${h.id}") }
+    if part && l.detail.len > 0 { keep("discovery:${h.id}", t3.js_str(l.detail)) } else { drop("discovery:${h.id}") }
+    let s = begin()
+    s.set("hosts", all)
+    if h.id == LOCAL { s.setq("hostStatusDetail", l.detail) }
+    let devices = t3.js("[]")
+    for d in each(s.get("devices")) { if d.str("hostId") != h.id || t3.tools.has(l.incomplete, d.str("platform")) { devices.push(d) } }
+    for d in l.devices { if !t3.tools.has(l.incomplete, d.str("platform")) { devices.push(d) } }
+    s.set("devices", devices)
+    // A session opened while the list was made may be on a device it could not know yet.
+    if ends_devices(h) {
+        let left = t3.js("[]")
+        for x in each(s.get("sessions")) {
+            if x.str("hostId") != h.id || !includes(before, x) || l.devices.any({ d => d.str("id") == x.str("deviceId") }) { left.push(x) }
+        }
+        s.set("sessions", left)
+    }
+    let status = t3.js("{\"status\":\"ready\"}")
+    if l.detail.len > 0 { status.sets("detail", l.detail) }
+    if l.android_incomplete { status.setb("androidDiscoveryIncomplete", true) }
+    if l.incomplete.len() > 0 { status.set("incompletePlatforms", strings(l.incomplete)) }
+    let statuses = s.get("hostStatuses")
+    statuses.set(h.id, status)
+    s.set("hostStatuses", statuses)
+    commit(s)
+    state()
+}
+
+/// Does `what` to every host.
+priv fn for_hosts(what: str) needs { t3.World } {
+    let ids: Vec<str> = []
+    for h in hosts() { ids.push(h.id.clone()) }
+    at_once(what, ids)
+}
+/// Does `what` to every item, four at a time.
+priv fn at_once(what: str, items: Vec<str>) needs { t3.World } {
+    if items.len() == 1 { do_one(what, items[0]); return }
+    let queue = std.sync.Channel.unbounded<str>()
+    for x in items { let _ = queue.send(x.clone()) }
+    queue.close()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..std.num.min<u64>(items.len(), 4) { tasks.push_linear(fork { while (try queue.recv()) is .Ok(x) { do_one(what, x) } }) }
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move queue)
+}
+/// `release` ends what a launcher's session holds; anything else is done to the host of that id.
+priv fn do_one(what: str, x: str) needs { t3.World } {
+    if what == "release" { release_launcher(x); return }
+    let h = host(x) catch { Failed { .. } => return }
+    match what { "list" => list_host(h), "stop" => stop_host(h), _ => inspect_host(h) }
+}
+
+priv fn list_host(h: Host) needs { t3.World } {
+    let since = revision_of(h.id)
+    let r = try { if readiness_if_supported(h)? is .Some(r) { let _ = refresh(r)? } }
+    if r is .Err(e) {
+        if e.tag() == "DeviceHostUnavailableError" { list_failed(h, e.detail(), since) }
+        failed_status(h, e.detail())
+    }
+}
+/// Every host's devices.
+priv fn list() -> t3.V needs { t3.World } {
+    hold("life")
+    let on = apply().bool("enabled")
+    free("life")
+    if on { for_hosts("list") }
+    state()
+}
+
+/// Looks at a host's tools again without starting or installing anything.
+priv fn inspect_host(h: Host) needs { t3.World } {
+    let seen: Option<t3.V> = if h.kind == "ssh" { ssh_inspect(h) } else { .Some(summary_of(h)) }
+    if !current(h) { return }
+    let s = begin()
+    let all = t3.js("[]")
+    for x in each(s.get("hosts")) {
+        if x.str("id") != h.id { all.push(x); continue }
+        if seen is .Some(v) { all.push(v) } else {
+            let v = x.clone()
+            v.sets("toolInspectionError", "Cannot check versions. Reconnect the host and check again. Installed tools have not been changed.")
+            all.push(v)
+        }
+    }
+    s.set("hosts", all)
+    commit(s)
+}
+
+/// Tries a host that failed again.
+priv fn retry_host(id: str) -> t3.V needs { t3.World } fails { Failed } {
+    let h = host(id)?
+    if !is_on() { return state() }
+    let since = revision_of(id)
+    let agent = try agent_readiness(h)
+    let broke: Option<Failed> = .None
+    if agent is .Err(e) { broke = .Some(e.clone()) } else {
+        let r = try {
+            let have: Option<Ready> = if agent is .Ok(.Some(r)) { .Some(r.clone()) } else { readiness_if_supported(h)? }
+            if have is .Some(r) { let _ = refresh(r)? }
+        }
+        if r is .Err(e) {
+            if e.tag() == "DeviceHostUnavailableError" { list_failed(h, e.detail(), since) }
+            broke = .Some(e.clone())
+        }
+    }
+    if broke is .Some(e) { failed_status(h, e.detail()) }
+    state()
+}
+
+/// Installs the version of a tool this server was built with; the running one is replaced later.
+priv fn update_tool(tool: str) -> t3.V needs { t3.World } fails { Failed } {
+    hold("life")
+    defer free("life")
+    let r = try install(if tool == "hub" { hub_tool() } else { agent_tool(AGENT_VERSION) })
+    if r is .Err(e) { fail operation("update device tool", if e.npm { "package_manager_missing" } else { "command_failed" }, e.exit, e.wrap()) }
+    for_hosts("inspect")
+    state()
+}
+
+/// Changes the device settings and starts what they ask for.
+priv fn configure(v: t3.V) -> t3.V needs { t3.World } fails { Failed } {
+    let patch = t3.js("{}")
+    for (from, to) in [("enabled", "enableDeviceSupport"), ("agentAccessEnabled", "enableAgentDeviceAccess"), ("onboardingCompleted", "deviceOnboardingCompleted")] {
+        if v.defined(from) { patch.set(to, v.get(from)) }
+    }
+    let next = {
+        hold("life")
+        defer free("life")
+        let r = try t3.settings.update(patch.raw, .Null)
+        if r is .Err(_) { fail operation("configure", "settings_failed", -1, caused("ServerSettingsError", "Could not save the settings.", t3.js_null())) }
+        t3.config.settings_changed()
+        apply()
+    }
+    if next.bool("enabled") && next.bool("agentAccessEnabled") && v.bool("agentAccessEnabled") { let _ = agent_readiness(host("")?)? }
+    list()
+}
+
+// Opening and closing.
+
+priv fn host_name(s: t3.V, id: str) -> str {
+    for h in each(s.get("hosts")) { if h.str("id") == id { return h.str("label") } }
+    ""
+}
+priv fn find_device(s: t3.V, h: str, device: str) -> Option<t3.V> {
+    for d in each(s.get("devices")) { if at_device(d, h, device) { return .Some(d.clone()) } }
+    .None
+}
+/// Why a platform's list on a host cannot be trusted; "" when it can.
+priv fn doubt(s: t3.V, h: str, platform: str) -> str {
+    let st = s.get("hostStatuses").get_key(h)
+    if !st.get("incompletePlatforms").holds(platform) && !(platform == "android" && st.bool("androidDiscoveryIncomplete")) { return "" }
+    if st.has("detail") { st.str("detail") } else { "Device listing was incomplete." }
+}
+priv fn missing(s: t3.V, h: str, device: str, platform: str) -> Failed {
+    let why = doubt(s, h, platform)
+    if why.len == 0 { return not_found(h, device) }
+    let label = host_name(s, h)
+    operation("list", "request_failed", -1, caused("DeviceListFailedError", unlisted(device, "${if label.len > 0 { label } else { "host $h" }} ($why)"), t3.js_null()))
+}
+/// Running emulators of the AVD called `name`: they are listed by serial, a stopped one by its name.
+priv fn running_avds(s: t3.V, name: str) -> Vec<t3.V> {
+    let out: Vec<t3.V> = []
+    for d in each(s.get("devices")) { if d.str("platform") == "android" && !d.bool("physical") && d.bool("booted") && d.str("name") == name { out.push(d.clone()) } }
+    out
+}
+priv fn find_or_booted(s: t3.V, h: str, device: str, platform: str) -> Option<t3.V> {
+    if find_device(s, h, device) is .Some(d) { return .Some(d) }
+    if platform != "android" || doubt(s, h, "android").len > 0 { return .None }
+    let on: Vec<t3.V> = []
+    for d in running_avds(s, device) { if d.str("hostId") == h { on.push(d.clone()) } }
+    if on.len() == 1 { .Some(on[0].clone()) } else { .None }
+}
+
+/// serve-emu encodes an emulator's picture with ffmpeg, so an emulator is of no use without it.
+priv fn need_encoder(r: Ready) needs { t3.World } fails { Failed } {
+    let got = run(r.host, [r.node.clone(), "-e", ENCODERS], "", 0)
+    let after = "After changing PATH or SERVE_EMU_FFMPEG, turn device support off and on for SSH hosts, or restart the local environment server."
+    if got.code != 0 { fail platform_missing(r.host.id, "android", "Android emulator video needs working ffmpeg with the libx264 encoder. Install it on the device host's PATH or set SERVE_EMU_FFMPEG there, then retry opening the emulator. $after") }
+    if !matches(r"(?m)^\s*V\S*[ \t]+libx264(?:[ \t]|$)", "${got.text()}\n${got.complaint()}") {
+        fail platform_missing(r.host.id, "android", "Android emulator video needs the libx264 encoder. Install an ffmpeg build that includes libx264 on the device host, then retry opening the emulator. $after")
+    }
+}
+
+/// Shows or stops showing that a device is starting for a thread.
+priv fn booting(d: t3.V, on: bool) needs { t3.World } {
+    let s = begin()
+    let all = t3.js("[]")
+    for x in each(s.get("bootingDevices")) { if !at_device(x, d.str("hostId"), d.str("id")) { all.push(x) } }
+    if on { all.push(d) }
+    s.set("bootingDevices", all)
+    commit(s)
+}
+
+/// Opens a device for a thread: `{threadId, hostId?, deviceId, platform, boot?}`. Boots it when needed.
+priv fn open(v: t3.V, folder: str) -> t3.V needs { t3.World } fails { Failed } {
+    let h = host(v.str("hostId"))?
+    let (id, platform) = (v.str("deviceId"), v.str("platform"))
+    let can = platform_of(h, platform)
+    if !can.bool("available") { fail platform_missing(h.id, platform, if can.has("reason") { can.str("reason") } else { "Platform toolchain missing." }) }
+    let r = readiness(h)?
+    let s = refresh(r)?
+    let d = find_or_booted(s, h.id, id, platform) ?? fail missing(s, h.id, id, platform)
+    if d.str("platform") == "android" && !d.bool("physical") && !ends_devices(h) { need_encoder(r)? }
+    if !d.bool("booted") && (!v.defined("boot") || v.bool("boot")) {
+        let shown = d.clone()
+        shown.set("threadId", v.get("threadId"))
+        booting(shown, true)
+        let got = try boot_on(r, d, folder)
+        booting(shown, false)
+        let now = match got { .Ok(x) => x, .Err(e) => fail e }
+        s = refresh(r)?
+        let its = d.str("platform")
+        let st = s.get("hostStatuses").get_key(h.id)
+        // What stayed from an earlier list predates the boot.
+        let found: Option<t3.V> = if st.get("incompletePlatforms").holds(its) { .None } else { find_device(s, h.id, now) }
+        if found is .None && doubt(s, h.id, its).len == 0 { found = find_device(s, h.id, d.str("id")) }
+        d = found ?? fail missing(s, h.id, now, its)
+    } else if d.bool("booted") { attach_on(r, d)? }
+    if !current(h) { fail changed_host(h) }
+    let made = t3.js("{}")
+    made.set("threadId", v.get("threadId"))
+    made.sets("hostId", h.id)
+    made.sets("deviceId", d.str("id"))
+    if d.str("id") != id { made.sets("openedAs", id) }
+    made.sets("platform", d.str("platform"))
+    made.sets("openedAt", t3.core.now_iso())
+    hold("life")
+    defer free("life")
+    if !is_on() { fail unavailable(h.id, h.label, "Device support was turned off while the device was opening.", t3.js_null()) }
+    if !current(h) { fail changed_host(h) }
+    let next = begin()
+    let all = t3.js("[]")
+    let mine = made.clone()
+    for x in each(next.get("sessions")) {
+        if x.str("threadId") != made.str("threadId") || !at_device(x, h.id, made.str("deviceId")) { all.push(x); continue }
+        // Reopening by the id it has now keeps the one it was first opened as.
+        if x.has("openedAs") && !mine.has("openedAs") {
+            mine = t3.js("{}")
+            for key in ["threadId", "hostId", "deviceId", "openedAs", "platform", "openedAt"] { mine.set(key, if key == "openedAs" { x.get(key) } else { made.get(key) }) }
+        }
+    }
+    all.push(mine)
+    next.set("sessions", all)
+    commit(next)
+    made
+}
+
+/// The sessions an id names: by the device's own id, else by the one it was opened as when that names one device.
+priv fn opened_by(sessions: Vec<t3.V>, device: str) -> Vec<t3.V> {
+    let exact: Vec<t3.V> = []
+    let alias: Vec<t3.V> = []
+    for s in sessions {
+        if s.str("deviceId") == device { exact.push(s.clone()) }
+        if s.str("openedAs") == device { alias.push(s.clone()) }
+    }
+    if exact.len() > 0 { return exact }
+    let out: Vec<t3.V> = []
+    for s in alias { if !alias.any({ o => o.str("hostId") == s.str("hostId") && o.str("deviceId") != s.str("deviceId") }) { out.push(s.clone()) } }
+    out
+}
+
+priv fn without(sessions: t3.V, gone: Vec<t3.V>) -> t3.V {
+    let out = t3.js("[]")
+    let list = list_of(gone.clone())
+    for s in each(sessions) { if !includes(list, s) { out.push(s) } }
+    out
+}
+
+/// Turns a device off. The sessions in `ending` close their apps first and go with it.
+priv fn power_off(r: Ready, id: str, platform: str, ending: Vec<t3.V>) needs { t3.World } fails { Failed } {
+    if ending.len() == 0 { shutdown_on(r, id, platform)? } else {
+        hold("launchers")
+        defer free("launchers")
+        let (done, launchers): (Vec<str>, Vec<str>) = ([], [])
+        for s in ending {
+            let name = session_of(s)
+            let launcher = kept("launcher:$name").text()
+            if launcher.len == 0 || t3.memory.Memory.get("devices:shared:$name") is .Some(_) { continue }
+            launchers.push(launcher)
+            done.push(name)
+        }
+        at_once("release", launchers)
+        // They stay bound for a retry when the device does not turn off.
+        shutdown_on(r, id, platform)?
+        for name in done { drop("launcher:$name") }
+    }
+    let s = begin()
+    if ending.len() > 0 { s.set("sessions", without(s.get("sessions"), ending)) }
+    let all = t3.js("[]")
+    for d in each(s.get("devices")) { let x = d.clone(); if at_device(d, r.host.id, id) { x.setb("booted", false) }; all.push(x) }
+    s.set("devices", all)
+    commit(s)
+}
+
+/// Closes a thread's sessions: `{threadId, hostId?, deviceId?, shutdown?}`.
+priv fn close(v: t3.V) needs { t3.World } fails { Failed } {
+    let off = v.bool("shutdown")
+    let again: Vec<Ready> = []
+    {
+        hold("life")
+        defer free("life")
+        let all = each(state().get("sessions"))
+        let mine: Vec<t3.V> = []
+        for s in all { if s.str("threadId") == v.str("threadId") && (!v.defined("hostId") || s.str("hostId") == v.str("hostId")) { mine.push(s.clone()) } }
+        let closing = if v.defined("deviceId") { opened_by(mine, v.str("deviceId")) } else { mine }
+        let ending = closing.clone()
+        if off {
+            ending = []
+            for s in all { if closing.any({ c => at_device(c, s.str("hostId"), s.str("deviceId")) }) { ending.push(s.clone()) } }
+        }
+        let ready: Vec<Option<Ready>> = []
+        for s in ending {
+            let h = host(s.str("hostId"))?
+            let r = ready_now(h)
+            // A lost tunnel does not say that the daemon over there stopped.
+            if r is .None && h.kind == "ssh" { fail unavailable(h.id, h.label, "Device host is reconnecting. Retry close after it reconnects.", t3.js_null()) }
+            if r is .None && off { fail unavailable(h.id, h.label, "Device host is not running. Reconnect before retrying close.", t3.js_null()) }
+            ready.push(r)
+        }
+        for i in 0..ending.len() { if ready[i] is .Some(r) { release_on(r, session_of(ending[i]), ending[i].str("deviceId"))? } }
+        if off {
+            for s in closing {
+                let h = host(s.str("hostId"))?
+                let r = ready_now(h) ?? fail unavailable(h.id, "", "Device host is not running. Reconnect before retrying close.", t3.js_null())
+                let its: Vec<t3.V> = []
+                for e in ending { if at_device(e, h.id, s.str("deviceId")) { its.push(e.clone()) } }
+                power_off(r, s.str("deviceId"), s.str("platform"), its)?
+                again.push(r)
+            }
+        } else {
+            let s = begin()
+            s.set("sessions", without(s.get("sessions"), ending))
+            commit(s)
+        }
+    }
+    for r in again { if ready_now(r.host) is .Some(now) { let _ = try refresh(now) } }
+}
+
+/// Turns a device off, whoever has it open: `{hostId?, deviceId, platform}`.
+priv fn shutdown(v: t3.V) needs { t3.World } fails { Failed } {
+    let h = host(v.str("hostId"))?
+    // Sessions go first, while their agent sessions can still close the app they opened.
+    let s = begin()
+    let left = t3.js("[]")
+    for x in each(s.get("sessions")) { if !at_device(x, h.id, v.str("deviceId")) { left.push(x) } }
+    s.set("sessions", left)
+    commit(s)
+    let r = readiness(h)?
+    power_off(r, v.str("deviceId"), v.str("platform"), [])?
+    let _ = try refresh(r)
+}
+
+/// A device with its ready host, listed again when it is not known.
+priv fn resolve(hid: str, device: str) -> (Ready, t3.V) needs { t3.World } fails { Failed } {
+    let h = host(hid)?
+    let r = readiness(h)?
+    if find_device(state(), h.id, device) is .Some(d) { return (r, d) }
+    let d = find_device(refresh(r)?, h.id, device) ?? fail not_found(h.id, device)
+    (r, d)
+}
+
+/// The first complete PNG in `b`: `screencap` can print warnings around it.
+priv fn png_in(b: [u8]) -> Option<(u64, u64)> {
+    let start: u64 = 0
+    while start + 8 <= b.len && !std.bytes.eq(b[start..start + 8], [137, 80, 78, 71, 13, 10, 26, 10]) { start += 1 }
+    let at = start + 8
+    while at + 12 <= b.len {
+        let end = at + 12 + (b[at].to_u64() << 24 | b[at + 1].to_u64() << 16 | b[at + 2].to_u64() << 8 | b[at + 3].to_u64())
+        if end > b.len { return .None }
+        if std.bytes.eq(b[at + 4..at + 8], [73, 69, 78, 68]) { return .Some((start, end)) }
+        at = end
+    }
+    .None
+}
+/// A PNG of the device's screen, with the device.
+priv fn screenshot(hid: str, device: str) -> (t3.V, std.bytes.Bytes) needs { t3.World } fails { Failed } {
+    let (r, d) = resolve(hid, device)?
+    let b = screenshot_on(r, d)?
+    let (from, to) = png_in(b.view_of()) ?? fail operation("screenshot", "hub_rejected", -1, t3.js_str("The hub returned ${b.len()} bytes without a complete PNG."))
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b.view_of()[from..to])
+    (d, out)
+}
+
+// The hosts in the settings.
+
+/// Publishes the hosts there are now, and forgets what is known of any that changed.
+priv fn show_hosts() needs { t3.World } {
+    let all = summaries()
+    let same = t3.js("[]")
+    let keys: Vec<str> = []
+    let had = kept("published")
+    for h in hosts() { keys.push(h.key.clone()); if had.holds(h.key) { same.push(t3.js_str(h.id)) } }
+    for kind in ["failed", "listed", "discovery"] {
+        for key in t3.memory.Memory.keys("devices:$kind:") { if !same.holds(key[t3.cut.at(key, "devices:$kind:".len)..key.len].clone()) { let _ = t3.memory.Memory.remove(key) } }
+    }
+    let s = begin()
+    s.set("hosts", all)
+    let statuses = s.get("hostStatuses")
+    for id in statuses.keys() { if !same.holds(id) { statuses.del(id) } }
+    s.set("hostStatuses", statuses)
+    for list in ["devices", "sessions"] {
+        let left = t3.js("[]")
+        for x in each(s.get(list)) { if same.holds(x.str("hostId")) { left.push(x) } }
+        s.set(list, left)
+    }
+    commit(s)
+    keep("published", strings(keys))
+}
+
+priv fn same_config(kind: str, a: t3.V, b: t3.V) -> bool {
+    if kind != "ssh" { return a.same(b) }
+    for key in ["label", "target", "port", "identityFile"] { if !a.get(key).same(b.get(key)) { return false } }
+    true
+}
+
+/// A host of the settings with its saved token in place of the mark that stands for it.
+priv fn unmasked(c: t3.V) -> t3.V needs { t3.World } {
+    let out = c.clone()
+    for (field, kind) in [("accessToken", "device-host"), ("agentToken", "simlock-device-host")] {
+        if c.str(field) == t3.settings.MARK { out.sets(field, t3.settings.read_secret("$kind-${std.enc.base64_str(std.bytes.of_str(c.str("id")), .UrlNoPad)}-${std.enc.base64_str(std.bytes.of_str(field), .UrlNoPad)}") ?? "") }
+    }
+    out
+}
+
+/// Brings the hosts in line with the settings: changed and removed ones stop, new ones come in.
+priv fn reconcile() needs { t3.World } {
+    let s = t3.V { raw: t3.checks.remote_hosts(t3.settings.now()) }
+    let next: Vec<Host> = []
+    for (key, kind) in [("deviceHosts", "ssh"), ("easDeviceHosts", "eas"), ("simlockDeviceHosts", "simlock")] {
+        if kind == "simlock" && !s.bool("simlockDeviceHostsEnabled") { continue }
+        for c in each(s.get(key)) {
+            // An id two lists share stays the first one's.
+            if next.any({ h => h.id == c.str("id") }) { continue }
+            next.push(Host { id: c.str("id"), label: c.str("label"), kind: kind.clone(), config: unmasked(c), key: t3.core.uuid() })
+        }
+    }
+    let gone: Vec<Host> = []
+    {
+        hold("life")
+        defer free("life")
+        let left = t3.js("[]")
+        for h in hosts() {
+            if h.kind == "local" || next.any({ n => n.id == h.id && n.kind == h.kind && same_config(h.kind, h.config, n.config) }) { left.push(h.json()) } else { gone.push(h.clone()) }
+        }
+        if gone.len() > 0 { keep("hosts", left); show_hosts() }
+    }
+    // Old writers stop before their files go, without holding up healthy hosts.
+    for h in gone {
+        stop_host(h)
+        let _ = try std.sys.Fs.remove(config_path(h.id, ""))
+    }
+    hold("life")
+    defer free("life")
+    let all = kept("hosts")
+    let added = false
+    for n in next {
+        if (try host(n.id)) is .Ok(_) { continue }
+        added = true
+        all.push(n.json())
+        // The gateway is asked now, so a refused token shows in Settings before anyone opens a device.
+        if n.kind == "simlock" && is_on() { t3.jobs.Jobs.start("devices.ask", n.id) }
+    }
+    if added { keep("hosts", all) }
+    if added || gone.len() > 0 { show_hosts() }
+}

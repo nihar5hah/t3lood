@@ -1,0 +1,1064 @@
+/// Work one thread gives another: starting it, and what happens to results nobody waits for any more.
+namespace t3.delegate
+
+/// Whether nothing is owed any more for a task.
+pub fn settled(task: t3.V) -> bool { let s = task.str("completionDelivery.state"); s == "acknowledged" || s == "delivered" || s == "disposed" }
+
+/// Gives up the results the tasks of `parent` still owe their run. `how` is `stopped` after a Stop, else `disposed`.
+/// With `wake`, the tasks a cut-off wake carried, only those are given up while others are still owed.
+pub fn dispose(mut p: t3.orch.Plan, runs: Vec<t3.V>, parent: str, how: str = "stopped", drop: bool = true, wake: t3.V = t3.js_null()) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = p.latest("run.", parent)
+    if r.is_null() { r = t3.orch.find(runs, parent) }
+    if r.is_null() { return }
+    let was = r.get("delegatedCompletion")
+    let tasks = t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where thread_id = ? and run_id = ? and json_extract(payload_json,'$.origin') = 'app_owned' order by rowid", [.Text(p.thread.clone()), .Text(parent.clone())])?
+    if was.is_null() && tasks.len() == 0 { return }
+    let kept: Vec<str> = []
+    if wake.len() > 0 && was.str("disposition") == "open" {
+        for t in tasks {
+            let s = t.str("completionDelivery.state")
+            if !wake.holds(t.str("id")) { if !settled(t) { kept.push(t.str("id")) }; continue }
+            if s != "claimed" || !t.has("remoteResultRunId") { continue }
+            // Another task that shares this answer passes it on instead.
+            for x in move siblings(p.thread, t.get("remoteChild"), t.str("remoteResultRunId"), true)? {
+                if wake.holds(x.str("id")) || (p.kind == "run.interrupt" && p.cmd.str("runId") == x.str("runId")) { continue }
+                x.set("completionDelivery", state("pending"))
+                x.sets("updatedAt", p.now)
+                if x.str("runId") == parent { p.emit("subagent.updated", x, parent, x.str("id"), x.str("driver")); kept.push(x.str("id")); break }
+                let o = p.latest("run.", x.str("runId"))
+                if o.is_null() { o = t3.orch.one("runs", "run_id", x.str("runId"))? }
+                let _ = tell(mut p, o, mut x)?
+                if x.str("completionDelivery.state") != "disposed" { break }
+            }
+        }
+    }
+    let c = t3.js("{}")
+    c.sets("disposition", if was.str("disposition") == "disposed" { "disposed" } else { how })
+    c.seti("nextGeneration", if was.has("nextGeneration") { was.int("nextGeneration") } else { 1 })
+    c.setn("delivery")
+    r.set("delegatedCompletion", if kept.len() > 0 { was.clone() } else { c })
+    p.run_event("run.updated", r, r, r.str("rootNodeId"))
+    for t in tasks {
+        let keep = settled(t)
+        for k in kept { if k == t.str("id") { keep = true } }
+        if keep { continue }
+        let n = t.clone()
+        n.set("completionDelivery", t3.js(r#"{"state":"disposed","observedByRunId":null}"#))
+        n.sets("updatedAt", p.now)
+        p.emit("subagent.updated", n, n.str("runId"), n.str("id"), n.str("driver"), n.str("providerInstanceId"))
+    }
+    if !drop || kept.len() > 0 { return }
+    for q in runs { if q.str("status") == "queued" && was.has("delivery") && q.str("userMessageId") == was.str("delivery.messageId") { t3.queue.cancel(mut p, q)? } }
+}
+
+/// Gives up every result the thread's runs are still owed, when it is archived or deleted.
+pub fn dispose_all(mut p: t3.orch.Plan, runs: Vec<t3.V>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let parents: Vec<str> = []
+    for r in runs { if r.has("delegatedCompletion") { parents.push(r.str("id")) } }
+    for s in move t3.orch.all("subagents", p.thread)? { if s.str("origin") == "app_owned" && s.has("runId") && !parents.contains(s.str("runId")) { parents.push(s.str("runId")) } }
+    for x in parents { dispose(mut p, runs, x, "disposed", false)? }
+}
+
+/// The first 69 characters of a long title, never half a character.
+priv fn short(s: str) -> str {
+    if s.len <= 72 { return s.clone() }
+    let n: u64 = 69
+    while n > 0 && s.byte(n) & 0xc0 == 0x80 { n -= 1 }
+    "${s[0..t3.cut.at(s, n)]}..."
+}
+
+/// `delegated_task.request`: a child thread, its first turn, and the parent's record of both.
+pub fn request(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let from = c.str("parentThreadId")
+    let t = t3.orch.known(from)?
+    let run = t3.orch.one("runs", "run_id", c.str("parentRunId"))?
+    if run.str("threadId") != from || !t3.orch.active(run.str("status")) { fail p.no("Parent run ${c.str("parentRunId")} is not active.") }
+    if t3.send.stopping(run.str("id"))? { fail p.no("Parent run ${run.str("id")} is stopping.") }
+    let node = t3.orch.one("nodes", "node_id", c.str("parentNodeId"))?
+    if node.str("runId") != run.str("id") || !run.has("rootNodeId") { fail p.no("Parent node ${c.str("parentNodeId")} is not part of active run ${run.str("id")}.") }
+    let model = c.get("modelSelection")
+    let inst = model.str("instanceId")
+    p.provider(inst)?
+    let driver = t3.orch.driver_of(inst)
+    let id = t3.ids.enc(p.id)
+    let task = "node:delegated-task:$id"
+    let child = "thread:delegated-task:$id"
+    let item = "turn-item:delegated-task:$id"
+    let now = p.now.clone()
+    let title = title_of(t, c.str("title"), c.str("task"))?
+    let k = t.clone()
+    for x in ["delegatedFrom", "handoff", "group", "historyOrigin"] { k.del(x) }
+    k.merge(t3.js("""
+        {"id":${t3.q(child)},"title":${t3.q(title)},"titleRegeneration":null,"titleRenamed":false,"linkedPullRequest":null,"pullRequests":[],"issues":[],"providerInstanceId":${t3.q(inst)},"activeProviderThreadId":null,"lineage":{"parentThreadId":${t3.q(from)},"relationshipToParent":"subagent","rootThreadId":${t3.q(t.str("lineage.rootThreadId"))}},"forkedFrom":{"type":"node","nodeId":${t3.q(task)}},"createdAt":${t3.q(now)},"updatedAt":${t3.q(now)},"archivedAt":null,"settledOverride":null,"settledAt":null,"snoozedUntil":null,"snoozedAt":null,"pinnedAt":null,"pinOrderKey":null,"autoSettleDisabledAt":null,"guestShare":null,"lastVisitedAt":null,"deletedAt":null}
+        """))
+    for x in ["createdBy", "creationSource", "modelSelection", "runtimeMode", "interactionMode"] { k.set(x, c.get(x)) }
+    if c.has("workspaceStrategy") { k.setn("branch"); k.setn("worktreePath") }
+
+    let own = p.thread.clone()
+    p.thread = child.clone()
+    p.emit("thread.created", k, "", "", driver, inst)
+    p.thread = from.clone()
+    p.emit("node.updated", node_of(p, task, run, node.str("id"), "running"), run.str("id"), task, driver, inst)
+    let s = t3.js("""
+        {"id":${t3.q(task)},"threadId":${t3.q(from)},"runId":${t3.q(run.str("id"))},"parentNodeId":${t3.q(node.str("id"))},"origin":"app_owned","createdBy":${t3.q(c.str("createdBy"))},"driver":${t3.q(driver)},"providerInstanceId":${t3.q(inst)},"providerThreadId":null,"childThreadId":${t3.q(child)},"nativeTaskRef":null,"prompt":${t3.q(c.str("task"))},"title":${t3.qn(c.str("title"))},"model":${t3.q(model.str("model"))},"modelSelection":${model.json()}}
+        """)
+    if c.has("completionWake") { s.set("completionWake", c.get("completionWake")) }
+    s.merge(t3.js("{\"status\":\"running\",\"result\":null,\"startedAt\":${t3.q(now)},\"completedAt\":null,\"updatedAt\":${t3.q(now)}}"))
+    p.emit("subagent.updated", s, run.str("id"), task, driver, inst)
+    p.emit("turn-item.updated", item_of(p, id, run, s, if c.has("title") { c.str("title") } else { title })?, run.str("id"), task, driver, inst)
+
+    let m = t3.js("{\"type\":\"message.dispatch\",\"attachments\":[]}")
+    for x in ["createdBy", "creationSource", "commandId", "modelSelection"] { m.set(x, c.get(x)) }
+    m.sets("threadId", child)
+    m.sets("senderThreadId", from)
+    m.sets("messageId", "message:delegated-task:$id")
+    m.set("text", c.get("task"))
+    let mode = t3.js(if c.has("workspaceStrategy") { r#"{"type":"defer_start"}"# } else { r#"{"type":"start_immediately"}"# })
+    if c.has("workspaceStrategy") { mode.set("workspaceStrategy", c.get("workspaceStrategy")) }
+    m.set("dispatchMode", mode)
+    p.thread = child.clone()
+    p.cmd = m
+    t3.send.message(mut p)?
+    let first = t3.js("""
+        {"id":${t3.q(t3.handoff.transfer_id("subagent_spawn", from, child))},"type":"subagent_spawn","sourceThreadId":${t3.q(from)},"targetThreadId":${t3.q(child)},"sourcePoint":${t3.handoff.point(from, run)?.json()},"basePoint":null,"sourceProviderInstanceId":${t3.q(run.str("providerInstanceId"))},"targetProviderInstanceId":${t3.q(inst)},"targetRunId":${t3.q(t3.ids.run(child, 1))},"status":"consumed","resolution":null,"createdBy":${t3.q(c.str("createdBy"))},"error":null,"createdAt":${t3.q(now)},"updatedAt":${t3.q(now)},"consumedAt":${t3.q(now)}}
+        """)
+    let at = first.get("sourcePoint")
+    at.sets("turnItemId", item)
+    first.set("sourcePoint", at)
+    p.emit("context-transfer.created", first, t3.ids.run(child, 1), "", "", inst)
+    p.cmd = c
+    p.thread = own
+}
+
+// Results of delegated tasks
+
+priv fn terminal(s: str) -> bool { s == "completed" || s == "failed" || s == "interrupted" || s == "cancelled" || s == "rolled_back" }
+/// How a run ended, for whoever asked for it: one cut off from work it waited for did not complete.
+pub fn outcome(r: t3.V) -> str {
+    let l = r.get("restartCancelledBackgroundWork")
+    if r.str("status") == "completed" || r.str("status") == "cancelled" { for i in 0..l.len() { let w = l.item(i); if w.bool("awaited") || (w.str("kind") != "shell" && w.str("kind") != "monitor") { return "interrupted" } } }
+    if r.str("status") == "rolled_back" { "cancelled" } else { r.str("status") }
+}
+
+/// A run of `child` ended, or work it left did: the thread that asked for it gets the result
+/// once nothing is left to wait for (`finalizeAppOwnedSubagent`).
+pub fn child_ended(child: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let c = t3.orch.thread(child)?
+    let parent = c.str("lineage.parentThreadId")
+    if c.str("lineage.relationshipToParent") != "subagent" || parent.len == 0 || c.str("forkedFrom.type") != "node" { return }
+    let held = t3.orch.hold([parent.clone()])
+    let wake: Vec<str> = []
+    let freed = ""
+    {
+        defer t3.orch.release(held)
+        for a in move t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where thread_id = ? and json_extract(payload_json,'$.childThreadId') = ? and json_extract(payload_json,'$.origin') = 'app_owned' order by rowid", [.Text(parent.clone()), .Text(child.clone())])? { let w = result(c, a, mut freed)?; if w.len > 0 { wake.push(w) } }
+    }
+    if freed.len > 0 { free(child, freed)?; drop_questions(child, freed)? }
+    for w in wake { offer(parent, w, 0)? }
+    // The parent may be a task too, one that waited only for this result.
+    if freed.len > 0 { child_ended(parent)? }
+}
+
+/// A finished task's agent goes at once when it serves that task alone and runs nothing more.
+priv fn free(child: str, run: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for r in t3.orch.all("runs", child)? { if r.str("status") == "queued" || t3.orch.active(r.str("status")) { return } }
+    for s in t3.orch.sessions(child)? {
+        let id = s.str("id")
+        if s.str("status") == "stopped" || s.str("status") == "error" || s.bool("capabilities.sessions.supportsMultipleProviderThreadsPerSession") || t3.background.session_busy(id)? || t3.compaction.holds(id) { continue }
+        let c = t3.js(r#"{"type":"provider-session.detach","reason":"Delegated task finished."}"#)
+        c.sets("commandId", "command:system:delegated-task-release:$run:$id")
+        c.sets("threadId", child)
+        c.sets("providerSessionId", id)
+        if t3.commands.dispatch(c)? is .Err(e) { std.sys.Stdio.eprintln("releasing a finished task's agent: ${e.text()}") }
+    }
+}
+
+/// Nobody waits for the answers a task that was cut off still asked for.
+priv fn drop_questions(child: str, run: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = t3.orch.one("runs", "run_id", run)?
+    let end = outcome(r)
+    if end != "interrupted" && end != "cancelled" { return }
+    for x in t3.orch.all("runs", child)? { if x.str("status") == "queued" || t3.orch.active(x.str("status")) { return } }
+    let runs: Vec<str> = []
+    while !r.is_null() { runs.push(r.str("id")); r = t3.orch.one("runs", "run_id", r.str("restartContinuationOfRunId"))? }
+    for q in questions(child)? {
+        if q.str("status") != "pending" || q.str("responseCapability.type") != "message" { continue }
+        let from = t3.orch.one("nodes", "node_id", q.str("nodeId"))?.str("runId")
+        for id in runs {
+            if id != from { continue }
+            let v = t3.js(r#"{"type":"thread.user-input.dismiss"}"#)
+            v.sets("commandId", "command:system:delegated-task-question:${q.str("id")}")
+            v.sets("threadId", child)
+            v.set("requestId", q.get("id"))
+            if t3.commands.dispatch(v)? is .Err(e) { std.sys.Stdio.eprintln("dismissing a task's question: ${e.text()}") }
+        }
+    }
+}
+
+/// Writes one task's result into the parent; the parent run to wake, or "". `freed` becomes the run whose result was written.
+priv fn result(c: t3.V, task: t3.V, mut freed: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let child = c.str("id")
+    let parent = c.str("lineage.parentThreadId")
+    let first = task.str("id") == c.str("forkedFrom.nodeId")
+    let runs: Vec<t3.V> = []
+    let all = t3.orch.all("runs", child)?
+    let tagged = false
+    for r in all { if r.str("delegatedTaskId") == task.str("id") { runs.push(r.clone()); tagged = true } }
+    if !tagged { if !first { return "" }; for r in all { runs.push(r.clone()) } }
+    // The run that ended last says how the task went.
+    let r = t3.js_null()
+    for x in runs {
+        let s = x.str("status")
+        let m = t3.orch.one("messages", "message_id", x.str("userMessageId"))?
+        if m.str("notification.source.kind") == "monitor" && m.str("notification.outcome") == "updated" && (s == "queued" || s == "completed") { continue }
+        if s == "queued" && x.bool("queueHeld") && (task.has("cancelledRunId") || !(m.str("createdBy") == "user" && !m.has("notification"))) { continue }
+        if s == "rolled_back" { continue }
+        if !terminal(s) { return "" }
+        if !x.has("startedAt") && x.int("ordinal") != 1 { continue }
+        if r.is_null() || t3.queue.after(x, r) { r = x.clone() }
+    }
+    if r.is_null() { return "" }
+    let id = r.str("id")
+    if task.has("result") && t3.orch.count("select count(*) from orchestration_v2_projection_context_transfers where json_extract(payload_json,'$.type') = 'subagent_result' and json_extract(payload_json,'$.sourceThreadId') = ?", [.Text(child.clone())])? > 0 { return "" }
+    // Its own tasks and background work may still have something to say.
+    for a in move t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where thread_id = ?", [.Text(child.clone())])? {
+        let d = a.str("completionDelivery.state")
+        if t3.orch.unfinished(a.str("status")) || (a.str("status") != "idle" && (d == "pending" || d == "claimed")) { return "" }
+    }
+    let gone = task.has("cancelledRunId")
+    if !gone { for h in move t3.orch.all("provider_threads", child)? { let l = h.get("pendingBackgroundTasks"); let v: Vec<t3.V> = []; for i in 0..l.len() { v.push(l.item(i)) }; if t3.background.waits(v) { return "" } } }
+    if t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where run_id = ? and status = 'pending' and json_extract(payload_json,'$.type') = 'user_message' and json_extract(payload_json,'$.inputIntent') in ('steer','promoted_queued_to_steer')", [.Text(id.clone())])? > 0 || t3.recover.pending(id)? { return "" }
+    if t3.orch.count("select count(*) from orchestration_v2_projection_context_transfers where json_extract(payload_json,'$.type') = 'subagent_result' and json_extract(payload_json,'$.sourceThreadId') = ? and json_extract(payload_json,'$.sourcePoint.runId') = ?", [.Text(child.clone()), .Text(id.clone())])? > 0 && (first || task.has("completedAt")) { return "" }
+    let end = outcome(r)
+    let cut = gone && (task.str("cancelledRunId") == id || !t3.queue.after(r, t3.orch.find(all, task.str("cancelledRunId"))))
+    let stopped = task.str("completionDelivery.state") == "disposed" && t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$.type') = 'run_interrupt_request' and json_extract(payload_json,'$.providerTurnId') is not null", [.Text(id.clone())])? > 0
+    if (cut || stopped) && end == "completed" { end = "interrupted" }
+    let (text, item) = says(r, end)?
+    let p = t3.orch.system(parent)
+    let now = p.now.clone()
+    let run = t3.orch.one("runs", "run_id", task.str("runId"))?
+    let u = task.clone()
+    u.set("providerThreadId", r.get("providerThreadId"))
+    u.sets("status", end)
+    u.sets("result", text)
+    u.sets("completedAt", now)
+    u.sets("updatedAt", now)
+    if cut { u.sets("cancelledRunId", id); u.set("completionDelivery", state("disposed")) }
+    let wake = tell(mut p, run, mut u)?
+    let n = t3.orch.one("nodes", "node_id", task.str("id"))?
+    if !n.is_null() { n.sets("status", end); n.set("providerThreadId", r.get("providerThreadId")); n.sets("completedAt", now); p.emit("node.updated", n, n.str("runId"), n.str("id"), task.str("driver")) }
+    let i = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') = 'subagent' and json_extract(payload_json,'$.subagentId') = ? limit 1", [.Text(parent.clone()), .Text(task.str("id"))])?
+    if !i.is_null() { i.sets("status", end); i.sets("result", text); i.sets("completedAt", now); i.sets("updatedAt", now); p.emit("turn-item.updated", i, i.str("runId"), i.str("nodeId"), task.str("driver")) }
+    let at = t3.handoff.point(child, r)?
+    if item.len > 0 { at.sets("turnItemId", item) }
+    let x = t3.js("""
+        {"id":${t3.q(t3.handoff.transfer_id("subagent_result", child, parent))},"type":"subagent_result","sourceThreadId":${t3.q(child)},"targetThreadId":${t3.q(parent)},"sourcePoint":${at.json()},"basePoint":null,"sourceProviderInstanceId":${t3.q(r.str("providerInstanceId"))},"targetProviderInstanceId":${t3.q(if run.is_null() { t3.orch.thread(parent)?.str("providerInstanceId") } else { run.str("providerInstanceId") })},"targetRunId":${t3.qn(run.str("id"))},"status":"consumed","resolution":null,"createdBy":"system","error":null,"createdAt":${t3.q(now)},"updatedAt":${t3.q(now)},"consumedAt":${t3.q(now)}}
+        """)
+    p.emit("context-transfer.created", x, run.str("id"), "", "", r.str("providerInstanceId"))
+    p.settle()?
+    freed = id.clone()
+    if wake { run.str("id") } else { "" }
+}
+priv fn state(s: str) -> t3.V { t3.js("{\"state\":${t3.q(s)},\"observedByRunId\":null}") }
+
+/// A result, led by a note when the provider reported running another model than the one asked for.
+pub fn noted(text: str, asked: str, ran: str) -> str {
+    let near = ran.len == 0 || ran == asked
+    for k in ["minimal", "low", "medium", "high", "xhigh", "max"] { if ran == "$asked-$k" { near = true } }
+    if near { text.clone() } else { "Requested model $asked; the provider reported running $ran.\n\n$text" }
+}
+
+/// What a task's result says, and the item that says it (`subagentResultForRun`).
+pub fn says(r: t3.V, end: str) -> (str, str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = r.str("id")
+    let said = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$.type') = 'assistant_message' and trim(json_extract(payload_json,'$.text')) <> '' order by ordinal desc limit 1", [.Text(id.clone())])?
+    let m = t3.orch.one("messages", "message_id", said.str("messageId"))?
+    let last = if m.str("text").len > 0 { m.str("text") } else { said.str("text") }
+    let bad = if end == "failed" { t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$.type') = 'error' order by ordinal desc limit 1", [.Text(id.clone())])? } else { t3.js_null() }
+    let text = ""
+    if !bad.is_null() { text = if last.len > 0 && said.int("ordinal") < bad.int("ordinal") { "${bad.str("failure.message")}\n\nLast assistant message before the run failed:\n\n$last" } else { bad.str("failure.message") } } else {
+        text = if last.len > 0 { last } else if end == "completed" { "Child task completed without an assistant result." } else { "Child task ended with status $end." }
+        for k in ["provider-stop-reason", "interrupt-result"] {
+            let n = t3.orch.one("turn_items", "turn_item_id", t3.ids.signal_item(id, k))?
+            if n.has("message") && n.str("status") != "cancelled" { text = "$text\n\n${n.str("message")}"; break }
+        }
+    }
+    let ran = t3.orch.row("select payload_json from orchestration_v2_projection_provider_turns where run_attempt_id = ? order by ordinal desc limit 1", [.Text(r.str("activeAttemptId"))])?.str("model")
+    let asked = r.str("modelSelection.model")
+    (noted(text, asked, ran), if !bad.is_null() { bad.str("id") } else { said.str("id") })
+}
+
+/// Decides how the parent hears of a result: with the wake that waits, with a new one, or not at all
+/// (`planDelegatedCompletionDelivery`). `true` when a wake has to be sent.
+priv fn plan(mut p: t3.orch.Plan, run: t3.V, mut u: t3.V, task: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    if settled(u) { return false }
+    let t = t3.orch.thread(p.thread)?
+    let c = run.get("delegatedCompletion")
+    if run.is_null() || t.has("archivedAt") || t.has("deletedAt") || (!c.is_null() && c.str("disposition") != "open") { u.set("completionDelivery", state("disposed")); return false }
+    if task.str("completionWake") != "always" && live(run) { return false }
+    let d = c.get("delivery")
+    let r = run.clone()
+    if d.is_null() {
+        let n = if c.has("nextGeneration") { c.int("nextGeneration") } else { 1 }
+        let next = c.clone()
+        if next.is_null() { next = t3.js("{}") }
+        next.sets("disposition", "open")
+        next.seti("nextGeneration", n + 1)
+        next.set("delivery", t3.js("{\"generation\":$n,\"messageId\":${t3.q(fresh(p.thread)?)},\"taskIds\":[${t3.q(task.str("id"))}]}"))
+        r.set("delegatedCompletion", next)
+        u.set("completionDelivery", state("claimed"))
+        p.run_event("run.updated", r, r, r.str("rootNodeId"))
+        return true
+    }
+    let m = t3.orch.one("messages", "message_id", d.str("messageId"))?
+    let w = t3.orch.one("runs", "run_id", m.str("runId"))?
+    if !w.is_null() && !(w.str("status") == "queued" && w.str("userMessageId") == m.str("id")) { u.set("completionDelivery", state("pending")); return false }
+    let ids = d.get("taskIds")
+    if !ids.holds(task.str("id")) { ids.push(t3.js_str(task.str("id"))) }
+    d.set("taskIds", ids)
+    c.set("delivery", d)
+    r.set("delegatedCompletion", c)
+    u.set("completionDelivery", state("claimed"))
+    p.run_event("run.updated", r, r, r.str("rootNodeId"))
+    if !w.is_null() {
+        m.sets("text", t3.background.wake_text(ids, u)?)
+        m.set("delegatedCompletion", t3.js("{\"parentRunId\":${t3.q(run.str("id"))},\"generation\":${d.int("generation")},\"taskIds\":${ids.json()}}"))
+        m.sets("updatedAt", p.now)
+        p.emit("message.updated", m, m.str("runId"), m.str("nodeId"), "", run.str("providerInstanceId"))
+        return false
+    }
+    true
+}
+priv fn fresh(thread: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } { "message:thread:${t3.ids.enc(thread)}:ordinal:${t3.orch.count("select count(*) from orchestration_v2_projection_messages where thread_id = ?", [.Text(thread.clone())])? + 1}:${t3.core.uuid()}" }
+
+/// Wakes a run's thread with the results its cohort has ready, `delay` milliseconds from now.
+pub fn offer(thread: str, parent: str, delay: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let key = "wake:later:$thread $parent"
+    if delay > 0 { let _ = t3.memory.Memory.claim(key, t3.json.bytes("${t3.core.now_ms() + delay}").view_of()); return }
+    let t = t3.orch.thread(thread)?
+    let r = t3.orch.one("runs", "run_id", parent)?
+    let d = r.get("delegatedCompletion.delivery")
+    if r.str("delegatedCompletion.disposition") != "open" || d.get("taskIds").len() == 0 || t.has("archivedAt") || t.has("deletedAt") { return }
+    if !sendable(d.str("messageId"))? { return }
+    let ids = d.get("taskIds")
+    let v = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"queue_after_active"},"createdBy":"agent","creationSource":"server"}"#)
+    v.sets("commandId", "command:fixture:delegated-completion:dispatch:${t3.core.uuid()}")
+    v.sets("threadId", thread)
+    v.set("messageId", d.get("messageId"))
+    v.sets("text", if ids.len() == 1 { "Delegated task finished. Read the result with task_status {\"taskId\":${t3.q(ids.item(0).text())}}" } else { "Delegated tasks finished. Call task_status once per taskId in ${ids.json()}" })
+    v.set("delegatedCompletion", t3.js("{\"parentRunId\":${t3.q(parent)},\"generation\":${d.int("generation")},\"taskIds\":${ids.json()}}"))
+    if t3.commands.dispatch(v)? is .Err(e) {
+        if e.name != "ThreadManagementProviderInstanceDisabledError" { std.sys.Stdio.eprintln("a delegated result was not delivered: ${e.text()}"); return }
+        for i in 0..ids.len() {
+            let x = t3.js(r#"{"type":"delegated_task.completion-delivery.dispose"}"#)
+            x.sets("commandId", "command:fixture:delegated-completion:dispose-disabled:${t3.core.uuid()}")
+            x.sets("parentThreadId", thread)
+            x.set("taskId", ids.item(i))
+            let _ = t3.commands.dispatch(x)?
+        }
+    }
+}
+/// Sends the wakes whose wait is over.
+pub fn due(now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for k in t3.memory.Memory.keys("wake:later:") {
+        let at = if t3.memory.Memory.get(k) is .Some(b) { t3.js_bytes(b.view_of()).raw.as_i64() ?? 0 } else { continue }
+        if at > now || !t3.memory.Memory.remove(k) { continue }
+        let rest = k[t3.cut.at(k, "wake:later:".len)..k.len].clone()
+        let cut = rest.find(" ") ?? 0
+        offer(rest[0..t3.cut.at(rest, cut)], rest[t3.cut.at(rest, cut + 1)..rest.len], 0)?
+    }
+}
+
+/// A wake's own run ended: its results count as delivered, or go again when no agent took them, and
+/// results that came meanwhile get the next wake (`finalizeDelegatedCompletionDelivery`).
+pub fn delivered(thread: str, run: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let m = t3.orch.one("messages", "message_id", run.str("userMessageId"))?
+    if !m.has("delegatedCompletion") { return }
+    let parent = m.str("delegatedCompletion.parentRunId")
+    let wait: i64 = -1
+    {
+        let held = t3.orch.hold([thread.clone()])
+        defer t3.orch.release(held)
+        let r = t3.orch.one("runs", "run_id", parent)?
+        let c = r.get("delegatedCompletion")
+        let d = c.get("delivery")
+        if d.is_null() || d.str("messageId") != m.str("id") || d.int("generation") != m.int("delegatedCompletion.generation") { return }
+        let t = t3.orch.thread(thread)?
+        let open = c.str("disposition") == "open" && !t.has("archivedAt") && !t.has("deletedAt")
+        let s = run.str("status")
+        let took = t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns where run_attempt_id = ? and coalesce(json_extract(payload_json,'$.promptDropped'),0) = 0", [.Text(run.str("activeAttemptId"))])? > 0
+        let class = t3.queue.failure(run)?.str("class")
+        let retry = open && !took && (s == "failed" || (s == "interrupted" && t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns where run_attempt_id = ? and json_extract(payload_json,'$.promptDropped') = 1", [.Text(run.str("activeAttemptId"))])? > 0)) && class != "usage_limit" && class != "permission_error" && class != "validation_error" && !t3.send.stopping(run.str("id"))?
+        let p = t3.orch.system(thread)
+        let ready = t3.js("[]")
+        let changed: Vec<t3.V> = []
+        let ids = d.get("taskIds")
+        for a in move t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where thread_id = ? and run_id = ? and json_extract(payload_json,'$.origin') = 'app_owned' order by rowid", [.Text(thread.clone()), .Text(parent.clone())])? {
+            let st = a.str("completionDelivery.state")
+            let next = ""
+            if ids.holds(a.str("id")) && st == "claimed" {
+                let fails = t3.orch.count("select count(*) from orchestration_v2_projection_runs r join orchestration_v2_projection_messages m on m.message_id = json_extract(r.payload_json,'$.userMessageId') where r.thread_id = ? and r.status in ('failed','interrupted') and json_extract(m.payload_json,'$.delegatedCompletion.parentRunId') = ? and exists (select 1 from json_each(m.payload_json,'$.delegatedCompletion.taskIds') where value = ?)", [.Text(thread.clone()), .Text(parent.clone()), .Text(a.str("id"))])?
+                let once = retry && fails <= 2
+                if once { let ms = if fails <= 1 { 5000 } else { 30000 }; if ms > wait { wait = ms } }
+                next = if s == "cancelled" || once { "pending" } else { "delivered" }
+            }
+            if (next == "pending" || (next.len == 0 && st == "pending")) && terminal(a.str("status")) && open { ready.push(a.get("id")); next = "claimed" }
+            if next.len > 0 { a.set("completionDelivery", state(next)); a.sets("updatedAt", p.now); changed.push(a) }
+        }
+        c.setn("delivery")
+        let again = reserve(mut p, r, c, ready, changed)?
+        wait = if !again { -1 } else if wait < 0 { 0 } else { wait }
+        p.settle()?
+    }
+    if wait >= 0 { offer(thread, parent, wait)? }
+}
+
+/// Stores the changed tasks of run `r`, and with `ready` tasks the wake that brings them; `true`: offer it.
+priv fn reserve(mut p: t3.orch.Plan, r0: t3.V, c0: t3.V, ready: t3.V, changed: Vec<t3.V>) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = r0.clone()
+    let c = c0.clone()
+    if ready.len() > 0 {
+        let n = c.int("nextGeneration")
+        c.seti("nextGeneration", n + 1)
+        c.set("delivery", t3.js("{\"generation\":$n,\"messageId\":${t3.q(fresh(p.thread)?)},\"taskIds\":${ready.json()}}"))
+    }
+    for a in changed { p.emit("subagent.updated", a, a.str("runId"), a.str("id"), a.str("driver"), a.str("providerInstanceId")) }
+    r.set("delegatedCompletion", c)
+    p.run_event("run.updated", r, r, r.str("rootNodeId"))
+    ready.len() > 0
+}
+
+/// Results steered into a turn whose agent quit before reading them are owed again
+/// (`reopenUnreadDelegatedSteers`). After a Stop nothing starts by itself.
+pub fn reopen(thread: str, run: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let unread: Vec<t3.V> = []
+    for m in move t3.orch.rows("select payload_json from orchestration_v2_projection_messages where run_id = ? and role = 'user' and json_type(payload_json,'$.delegatedCompletion') = 'object'", [.Text(run.clone())])? {
+        let i = t3.orch.one("turn_items", "turn_item_id", t3.ids.message_item(m.str("id")))?
+        if i.str("type") != "notification" || (i.str("status") != "pending" && i.str("status") != "cancelled") { continue }
+        let u = t3.js("{}")
+        u.set("item", i)
+        u.set("id", m.get("id"))
+        u.set("wake", m.get("delegatedCompletion"))
+        unread.push(u)
+    }
+    if unread.len() == 0 || t3.send.stopping(run)? { return }
+    let parents: Vec<str> = []
+    for u in unread { if !parents.contains(u.str("wake.parentRunId")) { parents.push(u.str("wake.parentRunId")) } }
+    for parent in parents {
+        let send = false
+        {
+            let held = t3.orch.hold([thread.clone()])
+            defer t3.orch.release(held)
+            let r = t3.orch.one("runs", "run_id", parent)?
+            let c = r.get("delegatedCompletion")
+            if c.str("disposition") != "open" { continue }
+            let t = t3.orch.thread(thread)?
+            let p = t3.orch.system(thread)
+            let ids = t3.js("[]")
+            for u in unread {
+                if u.str("wake.parentRunId") != parent { continue }
+                // A wake nobody took yet is offered again as it is.
+                if u.str("id") == c.str("delivery.messageId") { send = true; continue }
+                let list = u.get("wake.taskIds")
+                for i in 0..list.len() { ids.push(list.item(i)) }
+                let i = u.get("item")
+                i.sets("status", "interrupted")
+                i.sets("completedAt", p.now)
+                i.sets("updatedAt", p.now)
+                p.run_event("turn-item.updated", i, t3.js("{\"id\":${t3.q(run)},\"providerInstanceId\":${t3.q(r.str("providerInstanceId"))}}"), i.str("nodeId"))
+            }
+            let free = !c.has("delivery") && !t.has("archivedAt") && !t.has("deletedAt")
+            let hit = false
+            let ready = t3.js("[]")
+            let changed: Vec<t3.V> = []
+            for a in move t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where thread_id = ? and run_id = ? and json_extract(payload_json,'$.origin') = 'app_owned' order by rowid", [.Text(thread.clone()), .Text(parent.clone())])? {
+                let st = a.str("completionDelivery.state")
+                let back = ids.holds(a.str("id")) && st == "delivered"
+                if back { hit = true }
+                let take = free && (back || st == "pending") && terminal(a.str("status"))
+                if !back && !take { continue }
+                if take { ready.push(a.get("id")) }
+                a.set("completionDelivery", state(if take { "claimed" } else { "pending" }))
+                a.sets("updatedAt", p.now)
+                changed.push(a)
+            }
+            if hit { if reserve(mut p, r, c, ready, changed)? { send = true } }
+            if p.events.len() > 0 { p.settle()? }
+        }
+        if send { offer(thread, parent, 0)? }
+    }
+}
+
+/// After a restart: results and wakes the last server had not passed on.
+pub fn recover() needs { t3.World } fails { t3.sqlite.SqlError } {
+    for t in move t3.orch.rows("select distinct json_quote(json_extract(payload_json,'$.childThreadId')) from orchestration_v2_projection_subagents where json_extract(payload_json,'$.origin') = 'app_owned' and json_extract(payload_json,'$.result') is null and json_extract(payload_json,'$.childThreadId') is not null", [])? { child_ended(t.text())? }
+    for r in move t3.orch.rows("select payload_json from orchestration_v2_projection_runs where json_type(payload_json,'$.delegatedCompletion.delivery') = 'object'", [])? {
+        let w = t3.orch.one("runs", "run_id", t3.orch.one("messages", "message_id", r.str("delegatedCompletion.delivery.messageId"))?.str("runId"))?
+        if terminal(w.str("status")) { delivered(r.str("threadId"), w)? } else { offer(r.str("threadId"), r.str("id"), 0)? }
+    }
+}
+
+/// A notice as it is stored and sent: older clients know a command and a subagent by these names.
+priv fn stored_note(n: t3.V) -> t3.V {
+    let kind = n.str("source.kind")
+    if kind != "command" && kind != "subagent" { return n.clone() }
+    let source = n.get("source").clone()
+    source.sets("kind", if kind == "command" { "background_command" } else { "background_task" })
+    if kind == "subagent" { source.sets("work", "subagent") }
+    let out = n.clone()
+    out.set("source", source)
+    out
+}
+
+/// An agent has something to say on its own, such as background work that ended: a turn is queued for it.
+pub fn wake(v: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let thread = v.str("threadId")
+    let t = t3.orch.thread(thread)?
+    if t.is_null() || t.has("archivedAt") || t.has("deletedAt") { return }
+    let id = if v.has("messageId") { v.str("messageId") } else { "message:thread:${t3.ids.enc(thread)}:ordinal:1:${t3.core.uuid()}" }
+    let m = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"queue_after_active"},"createdBy":"agent"}"#)
+    m.sets("commandId", "provider-continuation:$id")
+    m.sets("threadId", thread)
+    m.sets("messageId", id)
+    m.sets("text", if v.has("detail") { v.str("detail") } else { "Background task completed." })
+    m.set("notification", if v.has("notification") { stored_note(v.get("notification")) } else { t3.js(r#"{"source":{"kind":"background_task"},"outcome":"updated","summary":"Background activity updated"}"#) })
+    m.sets("creationSource", if v.str("delivery") == "message_text" { "server" } else { "provider" })
+    if t3.commands.dispatch(m)? is .Err(e) { std.sys.Stdio.eprintln("a wake was not delivered: ${e.text()}") }
+}
+
+// Commands about a delegated task
+
+/// The commands about delegated tasks other than the request itself; `false` for any other command.
+pub fn decide(mut p: t3.orch.Plan) -> bool needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    match p.kind {
+        "delegated_task.wake-policy" => policy(mut p)?
+        "delegated_task.completion-delivery.acknowledge" | "delegated_task.completion-delivery.dispose" => resolve(mut p)?
+        "notification.delivery.accept" => accepted(mut p)?
+        "delegated_task.remote.request" => remote_request(mut p)?
+        "delegated_task.remote.start" => remote_start(mut p)?
+        "delegated_task.remote.complete" => remote_complete(mut p)?
+        "delegated_task.remote.stop" => {
+            let a = own(p)?
+            if !a.has("remoteChild") || !a.has("result") { fail p.no("Delegated task ${p.cmd.str("taskId")} is not a finished remote task of thread ${p.thread}.") }
+            owe_stop(mut p, a)
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The app's own task a command names, or `null`.
+priv fn own(p: t3.orch.Plan) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let a = t3.orch.one("subagents", "subagent_id", p.cmd.str("taskId"))?
+    if a.str("threadId") == p.thread && a.str("origin") == "app_owned" { a } else { t3.js_null() }
+}
+priv fn live(r: t3.V) -> bool { let s = r.str("status"); s == "preparing" || s == "starting" || s == "running" }
+
+/// Emits a finished task and, after it, what telling its parent run takes. `true` when a wake has to be sent.
+priv fn tell(mut p: t3.orch.Plan, run: t3.V, mut u: t3.V, inst: str = "") -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let n = p.events.len()
+    let was = u.clone()
+    let wake = plan(mut p, run, mut u, was)?
+    let ups: Vec<t3.events.Event> = []
+    for i in n..p.events.len() { ups.push(p.events[i].clone()) }
+    p.events.truncate(n)
+    p.emit("subagent.updated", u, u.str("runId"), u.str("id"), u.str("driver"), inst)
+    for e in move ups { p.events.push(e) }
+    wake
+}
+
+priv fn policy(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let a = own(p)?
+    let (id, how) = (p.cmd.str("taskId"), p.cmd.str("completionWake"))
+    if a.is_null() { fail p.no("Delegated task $id is not an app-owned task of thread ${p.thread}.") }
+    if a.str("completionWake") == how { fail p.no("Delegated task $id already wakes the parent with completionWake $how.") }
+    a.sets("completionWake", how)
+    a.sets("updatedAt", p.now)
+    let run = t3.orch.one("runs", "run_id", a.str("runId"))?
+    // A parent run that ended was already offered the result.
+    if how == "always" && terminal(a.str("status")) && live(run) { let _ = tell(mut p, run, mut a, a.str("providerInstanceId"))?; return }
+    p.emit("subagent.updated", a, a.str("runId"), id, a.str("driver"), a.str("providerInstanceId"))
+}
+
+/// The parent has read a result, or gives it up: the wake that was to bring it no longer names it.
+priv fn resolve(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let a = own(p)?
+    let id = p.cmd.str("taskId")
+    if a.is_null() { fail p.no("Delegated task $id is not an app-owned task of thread ${p.thread}.") }
+    let (now, inst) = (p.now.clone(), a.str("providerInstanceId"))
+    let ack = p.kind == "delegated_task.completion-delivery.acknowledge"
+    let run = t3.orch.one("runs", "run_id", a.str("runId"))?
+    let st = a.str("completionDelivery.state")
+    if ack && !p.cmd.has("observedByRunId") {
+        // A wait nobody read the answer of: the result still held for its run goes out as a wake.
+        if !terminal(a.str("status")) || st != "pending" || live(run) { return }
+        let n = p.events.len()
+        let _ = tell(mut p, run, mut a, inst)?
+        if a.str("completionDelivery.state") == "pending" { p.events.truncate(n) }
+        return
+    }
+    let next = state(if ack && st != "disposed" { "acknowledged" } else { "disposed" })
+    if next.str("state") == "acknowledged" { next.set("observedByRunId", p.cmd.get("observedByRunId")) }
+    let same = st == next.str("state") && !a.bool("completionDelivery.sharedRemoteResult")
+    if !same { a.set("completionDelivery", next); a.sets("updatedAt", now) }
+    p.emit("subagent.updated", a, a.str("runId"), id, a.str("driver"), inst)
+    let c = run.get("delegatedCompletion")
+    let d = c.get("delivery")
+    if same || d.is_null() || !d.get("taskIds").holds(id) { return }
+    let m = t3.orch.one("messages", "message_id", d.str("messageId"))?
+    let w = t3.orch.one("runs", "run_id", m.str("runId"))?
+    let ids = d.get("taskIds")
+    let left = t3.js("[]")
+    for i in 0..ids.len() { if ids.item(i).text() != id { left.push(ids.item(i)) } }
+    if left.len() == 0 && (w.is_null() || w.str("status") == "queued") { c.setn("delivery") } else { d.set("taskIds", left); c.set("delivery", d) }
+    run.set("delegatedCompletion", c)
+    p.run_event("run.updated", run, run, run.str("rootNodeId"))
+    if w.str("status") != "queued" { return }
+    if left.len() == 0 { t3.queue.cancel(mut p, w)?; return }
+    m.sets("text", t3.background.wake_text(left)?)
+    m.set("delegatedCompletion", t3.js("{\"parentRunId\":${t3.q(run.str("id"))},\"generation\":${d.int("generation")},\"taskIds\":${left.json()}}"))
+    m.sets("updatedAt", now)
+    p.run_event("message.updated", m, w, w.str("rootNodeId"))
+}
+
+/// An agent took a wake into the turn it was in: its results are delivered, and results that came meanwhile get the next wake.
+priv fn accepted(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let t = p.known()?
+    let id = p.cmd.str("messageId")
+    let m = t3.orch.one("messages", "message_id", id)?
+    if m.str("threadId") != p.thread { m = t3.js_null() }
+    // A wake whose run ended before it was read stays undelivered, so it is offered again.
+    let unread = m.has("runId") && terminal(t3.orch.one("runs", "run_id", m.str("runId"))?.str("status")) && t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where turn_item_id = ? and status in ('pending','cancelled') and json_extract(payload_json,'$.type') = 'notification'", [.Text(t3.ids.message_item(id))])? > 0
+    let run = t3.orch.one("runs", "run_id", m.str("delegatedCompletion.parentRunId"))?
+    let c = run.get("delegatedCompletion")
+    let d = c.get("delivery")
+    if unread || c.str("disposition") != "open" || d.str("messageId") != id || d.int("generation") != m.int("delegatedCompletion.generation") {
+        p.emit("thread.metadata-updated", t)
+        return
+    }
+    let ready = t3.js("[]")
+    let ids = d.get("taskIds")
+    for a in move t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where thread_id = ? and run_id = ? order by rowid", [.Text(p.thread.clone()), .Text(run.str("id"))])? {
+        let st = a.str("completionDelivery.state")
+        let next = ""
+        if st == "pending" && a.str("origin") == "app_owned" && terminal(a.str("status")) && (!live(run) || a.str("completionWake") == "always") && !t.has("archivedAt") && !t.has("deletedAt") { ready.push(a.get("id")); next = "claimed" }
+        else if st == "claimed" && ids.holds(a.str("id")) { next = "delivered" }
+        if next.len == 0 { continue }
+        a.set("completionDelivery", state(next))
+        a.sets("updatedAt", p.now)
+        p.emit("subagent.updated", a, run.str("id"), a.str("id"), a.str("driver"), a.str("providerInstanceId"))
+    }
+    c.setn("delivery")
+    if ready.len() > 0 {
+        let n = c.int("nextGeneration")
+        c.seti("nextGeneration", n + 1)
+        c.set("delivery", t3.js("{\"generation\":$n,\"messageId\":${t3.q(fresh(p.thread)?)},\"taskIds\":${ready.json()}}"))
+    }
+    run.set("delegatedCompletion", c)
+    p.run_event("run.updated", run, run)
+}
+
+/// The run a follow-up to a finished task belongs to: the newest one under way, else the last that ran.
+pub fn owner(thread: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let runs = t3.orch.all("runs", thread)?
+    let r = t3.js_null()
+    for x in runs { if t3.orch.active(x.str("status")) && (r.is_null() || x.int("ordinal") > r.int("ordinal")) { r = x.clone() } }
+    if r.is_null() { t3.queue.latest_executed(runs) } else { r }
+}
+/// The node of a new task's record in its parent.
+priv fn node_of(p: t3.orch.Plan, id: str, run: t3.V, parent: str, status: str) -> t3.V {
+    t3.js("""
+        {"id":${t3.q(id)},"threadId":${t3.q(run.str("threadId"))},"runId":${t3.q(run.str("id"))},"parentNodeId":${t3.q(parent)},"rootNodeId":${t3.q(run.str("rootNodeId"))},"kind":"subagent","status":${t3.q(status)},"countsForRun":false,"providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"runtimeRequestId":null,"checkpointScopeId":null,"startedAt":${t3.q(p.now)},"completedAt":null}
+        """)
+}
+/// The line in the parent's conversation for task `a`.
+priv fn item_of(p: t3.orch.Plan, id: str, run: t3.V, a: t3.V, title: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let turn = t3.store.text(t3.store.Store.reader(), "select provider_turn_id from orchestration_v2_projection_provider_turns where run_attempt_id = ? order by ordinal desc limit 1", [.Text(run.str("activeAttemptId"))])? ?? ""
+    t3.js("""
+        {"id":${t3.q("turn-item:delegated-task:$id")},"threadId":${t3.q(run.str("threadId"))},"runId":${t3.q(run.str("id"))},"nodeId":${t3.q(a.str("id"))},"providerThreadId":${t3.qn(run.str("providerThreadId"))},"providerTurnId":${t3.qn(turn)},"nativeItemRef":null,"parentItemId":null,"ordinal":${t3.orch.next_item(run.str("threadId"))?},"status":${t3.q(a.str("status"))},"title":${t3.q(title)},"startedAt":${t3.q(p.now)},"completedAt":null,"updatedAt":${t3.q(p.now)},"type":"subagent","subagentId":${t3.q(a.str("id"))},"origin":"app_owned","driver":${t3.q(a.str("driver"))},"providerInstanceId":${t3.q(a.str("providerInstanceId"))},"childThreadId":${t3.qn(a.str("childThreadId"))},"prompt":${t3.q(a.str("prompt"))},"result":null}
+        """)
+}
+
+/// More work for a task's thread after its result came in is a task of its own, so the parent hears of
+/// that result too. Runs after `t3.send.message`; needs the parent thread's lock (`recordSubagentFollowup`).
+pub fn follow(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let note = c.has("notification")
+    let who = c.str("createdBy") == "user" || c.has("usageLimitContinuationOfRunId")
+    if c.has("scheduledTaskId") || c.has("restartContinuationOfRunId") { return }
+    if std.text.ascii_lower_str(c.str("text").trim()) == "/compact" && c.get("attachments").len() == 0 { return }
+    if note { if c.str("notification.source.kind") == "monitor" && c.str("notification.outcome") == "updated" { return } }
+    else if !who && c.str("creationSource") != "mcp" { return }
+    let m = p.latest("message.updated", c.str("messageId"))
+    let id = m.str("runId")
+    if id.len == 0 { return }
+    // A steer joins a turn whose task is already known.
+    let starts = false
+    for e in p.events { if e.kind == "run.created" || e.kind == "run-attempt.created" { let v = t3.js_bytes(e.payload.view_of()); if v.str(if e.kind == "run.created" { "id" } else { "runId" }) == id { starts = true } } }
+    if !starts { return }
+    let child = t3.orch.thread(p.thread)?
+    let parent = child.str("lineage.parentThreadId")
+    if child.str("lineage.relationshipToParent") != "subagent" || parent.len == 0 || child.str("forkedFrom.type") != "node" || (!note && !who && c.str("senderThreadId") == p.thread) { return }
+    let run = p.latest("run.", id)
+    if run.is_null() { run = t3.orch.one("runs", "run_id", id)? }
+    if run.is_null() || run.has("delegatedTaskId") { return }
+    let first = t3.orch.one("subagents", "subagent_id", child.str("forkedFrom.nodeId"))?
+    if first.str("threadId") != parent || first.str("origin") != "app_owned" || first.str("childThreadId") != p.thread || !first.has("result") { return }
+    if note {
+        // A wake goes on with the follow-up whose work it reports, else with the newest one.
+        let last = t3.js_null()
+        let works = false
+        for r in t3.orch.all("runs", p.thread)? {
+            if r.str("id") == id || !r.has("delegatedTaskId") { continue }
+            let w = false
+            for h in t3.orch.all("provider_threads", p.thread)? { let l = h.get("pendingBackgroundTasks"); for i in 0..l.len() { if l.item(i).str("runId") == r.str("id") && t3.background.waits([l.item(i)]) { w = true } } }
+            if last.is_null() || (w && !works) || (w == works && r.int("ordinal") > last.int("ordinal")) { last = r.clone(); works = w }
+        }
+        let a = t3.orch.one("subagents", "subagent_id", last.str("delegatedTaskId"))?
+        if a.str("threadId") == parent && a.str("origin") == "app_owned" && a.str("childThreadId") == p.thread && !a.has("cancelledRunId") && !a.has("result") {
+            run.set("delegatedTaskId", a.get("id"))
+            p.emit("run.updated", run, id)
+            return
+        }
+    }
+    let from = owner(parent)?
+    if !from.has("rootNodeId") { return }
+    let root = from.str("rootNodeId")
+    let key = t3.ids.enc(p.id)
+    let model = run.get("modelSelection")
+    let a = first.clone()
+    for k in ["progress", "cancelledRunId"] { a.del(k) }
+    a.merge(t3.js("""
+        {"id":${t3.q("node:delegated-task:$key")},"createdBy":${t3.q(c.str("createdBy"))},"driver":${t3.q(t3.orch.driver_of(run.str("providerInstanceId")))},"runId":${t3.q(from.str("id"))},"parentNodeId":${t3.q(root)},"providerInstanceId":${t3.q(run.str("providerInstanceId"))},"providerThreadId":${t3.qn(run.str("providerThreadId"))},"model":${t3.q(model.str("model"))},"modelSelection":${model.json()},"prompt":${t3.q(c.str("text"))},"title":${t3.q(child.str("title"))},"completionWake":"always","completionDelivery":{"state":"pending","observedByRunId":null},"status":${t3.q(if run.str("status") != "queued" { "running" } else if run.bool("queueHeld") { "idle" } else { "pending" })},"result":null,"startedAt":${t3.q(p.now)},"completedAt":null,"updatedAt":${t3.q(p.now)}}
+        """))
+    let task = a.str("id")
+    let here = p.thread.clone()
+    if from.str("delegatedCompletion.disposition") == "stopped" {
+        // What Stop gave up stays given up; this new work is owed a wake again.
+        let d = from.get("delegatedCompletion")
+        if !d.has("delivery") { d.setn("delivery") }
+        d.sets("disposition", "open")
+        d.setb("reopenedAfterStop", true)
+        let r = from.clone()
+        r.set("delegatedCompletion", d)
+        p.thread = parent.clone()
+        p.run_event("run.updated", r, r, root)
+        p.thread = here.clone()
+    }
+    run.sets("delegatedTaskId", task)
+    p.emit("run.updated", run, id)
+    p.thread = parent.clone()
+    let n = node_of(p, task, from, root, a.str("status"))
+    n.set("providerThreadId", run.get("providerThreadId"))
+    p.emit("node.updated", n, from.str("id"), task)
+    p.emit("subagent.updated", a, from.str("id"), task)
+    p.emit("turn-item.updated", item_of(p, key, from, a, child.str("title"))?, from.str("id"), task)
+    p.thread = here
+}
+
+// Tasks in a linked environment
+
+/// `delegated_task.remote.request`: a task that runs elsewhere, recorded as a local one but without a thread here.
+priv fn remote_request(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let t = p.known()?
+    let id = c.str("parentRunId")
+    let run = t3.orch.one("runs", "run_id", id)?
+    let (env, there) = (c.str("remoteChild.environmentId"), c.str("remoteChild.threadId"))
+    // More work for a finished task there binds as it does for one here.
+    let more = t3.orch.count("select count(*) from orchestration_v2_projection_subagents where thread_id = ? and json_extract(payload_json,'$.result') is not null and json_extract(payload_json,'$.remoteChild.environmentId') = ? and json_extract(payload_json,'$.remoteChild.threadId') = ?", [.Text(p.thread.clone()), .Text(env), .Text(there)])? > 0
+    let ok = if more { owner(p.thread)?.str("id") == id } else { t3.orch.active(run.str("status")) }
+    if run.str("threadId") != p.thread || !ok || !run.has("rootNodeId") { fail p.no("Parent run $id is not active.") }
+    if t3.send.stopping(id)? { fail p.no("Parent run $id is stopping.") }
+    let (driver, inst, model) = (c.str("driver"), c.str("modelSelection.instanceId"), c.get("modelSelection"))
+    let key = t3.ids.enc(p.id)
+    let task = "node:delegated-task:$key"
+    let status = if c.bool("queued") { "pending" } else { "running" }
+    p.emit("node.updated", node_of(p, task, run, c.str("parentNodeId"), status), id, task, driver, inst)
+    let a = t3.js("""
+        {"id":${t3.q(task)},"threadId":${t3.q(p.thread)},"runId":${t3.q(id)},"parentNodeId":${t3.q(c.str("parentNodeId"))},"origin":"app_owned","createdBy":"agent","driver":${t3.q(driver)},"providerInstanceId":${t3.q(inst)},"providerThreadId":null,"childThreadId":null,"remoteChild":${c.get("remoteChild").json()},"nativeTaskRef":null,"prompt":${t3.q(c.str("task"))},"title":${t3.qn(c.str("title"))},"model":${t3.q(model.str("model"))},"modelSelection":${model.json()}}
+        """)
+    if c.has("completionWake") { a.set("completionWake", c.get("completionWake")) }
+    a.merge(t3.js("{\"status\":${t3.q(status)},\"result\":null,\"startedAt\":${t3.q(p.now)},\"completedAt\":null,\"updatedAt\":${t3.q(p.now)}}"))
+    p.emit("subagent.updated", a, id, task, driver, inst)
+    let i = item_of(p, key, run, a, if c.has("title") { c.str("title") } else { title_of(t, "", c.str("task"))? })?
+    i.set("remoteChild", c.get("remoteChild"))
+    p.emit("turn-item.updated", i, id, task, driver, inst)
+}
+
+/// What a delegated task is called in lists.
+priv fn title_of(parent: t3.V, title: str, task: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    if title.trim().len > 0 { return short(title.trim()) }
+    if task.trim().len > 0 { return short(task.trim()) }
+    "${parent.str("title")} subagent ${t3.orch.count("select count(*) from orchestration_v2_projection_subagents where thread_id = ?", [.Text(parent.str("id"))])? + 1}"
+}
+
+/// Brings the node and the conversation line of task `a` to its new state.
+priv fn mirror(mut p: t3.orch.Plan, a: t3.V, change: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let n = t3.orch.one("nodes", "node_id", a.str("id"))?
+    if !n.is_null() { n.set("status", change.get("status")); if change.has("completedAt") { n.set("completedAt", change.get("completedAt")) }; p.emit("node.updated", n, n.str("runId"), n.str("id"), a.str("driver")) }
+    let i = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') = 'subagent' and json_extract(payload_json,'$.subagentId') = ? limit 1", [.Text(p.thread.clone()), .Text(a.str("id"))])?
+    if !i.is_null() { i.merge(change); i.sets("updatedAt", p.now); p.emit("turn-item.updated", i, i.str("runId"), i.str("nodeId"), a.str("driver")) }
+}
+
+/// `delegated_task.remote.start`: the queued run there that carries the task began.
+priv fn remote_start(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let a = own(p)?
+    if !a.has("remoteChild") || a.str("status") != "pending" || a.has("result") { fail p.no("Delegated task ${p.cmd.str("taskId")} is not a pending remote task of thread ${p.thread}.") }
+    a.sets("status", "running")
+    a.sets("updatedAt", p.now)
+    p.emit("subagent.updated", a, a.str("runId"), a.str("id"), a.str("driver"))
+    mirror(mut p, a, t3.js(r#"{"status":"running"}"#))?
+}
+
+/// The thread there of a task that has its result still has to be stopped; whoever follows it sends the stop.
+priv fn owe_stop(mut p: t3.orch.Plan, task: t3.V) {
+    let a = task.clone()
+    let r = a.get("remoteChild")
+    r.setb("stoppedThere", false)
+    r.seti("stopCount", r.int("stopCount") + 1)
+    a.set("remoteChild", r)
+    a.sets("updatedAt", p.now)
+    p.emit("subagent.updated", a, a.str("runId"), a.str("id"), a.str("driver"))
+}
+
+/// `delegated_task.remote.complete`: the result a task's thread in a linked environment ended with.
+priv fn remote_complete(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let a = own(p)?
+    if !a.has("remoteChild") { fail p.no("Delegated task ${c.str("taskId")} is not a remote task of thread ${p.thread}.") }
+    let r = a.get("remoteChild")
+    let there = c.str("stoppedThere")
+    if there == "stopped" && c.int("stopCount") != r.int("stopCount") { return }
+    // The first result stands. A stop there is still recorded, but a run that ended by itself does not
+    // settle a stop that is still owed.
+    if a.has("result") {
+        if there.len == 0 { owe_stop(mut p, a); return }
+        let owes = a.str("status") == "cancelled" || a.str("status") == "interrupted" || (r.has("stoppedThere") && !r.bool("stoppedThere"))
+        if r.bool("stoppedThere") || (owes && there != "stopped") { return }
+        r.setb("stoppedThere", true)
+        a.set("remoteChild", r)
+        a.sets("updatedAt", p.now)
+        p.emit("subagent.updated", a, a.str("runId"), a.str("id"), a.str("driver"))
+        return
+    }
+    if there.len > 0 { r.setb("stoppedThere", true); a.set("remoteChild", r) }
+    let shared = c.has("remoteResultRunId") && siblings(p.thread, r, c.str("remoteResultRunId"), false)?.len() > 0
+    let end = t3.js("{\"status\":${t3.q(c.str("status"))},\"result\":${c.get("result").json()},\"completedAt\":${t3.q(p.now)}}")
+    a.merge(end)
+    for k in ["remoteResultRunId", "executedModel"] { if c.has(k) { a.set(k, c.get(k)) } }
+    if shared && !a.has("completionDelivery") { let d = state("disposed"); d.setb("sharedRemoteResult", true); a.set("completionDelivery", d) }
+    a.sets("updatedAt", p.now)
+    let _ = tell(mut p, t3.orch.one("runs", "run_id", a.str("runId"))?, mut a)?
+    mirror(mut p, a, end)?
+    // Questions from there that still wait in this thread's queue have nobody left to answer.
+    let ask = "message:remote-question:${t3.ids.enc(a.str("id"))}:"
+    for q in t3.orch.all("runs", p.thread)? { if q.str("status") == "queued" && q.str("userMessageId").starts_with(ask) { t3.queue.cancel(mut p, q)? } }
+}
+/// The tasks of a thread that got the answer of one run in a linked environment: the one that passes it on, or those that share it.
+priv fn siblings(thread: str, remote: t3.V, run: str, shared: bool) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.V> = []
+    for a in move t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where thread_id = ? and json_extract(payload_json,'$.remoteChild.environmentId') = ? and json_extract(payload_json,'$.remoteChild.threadId') = ? and json_extract(payload_json,'$.remoteResultRunId') = ? order by rowid", [.Text(thread.clone()), .Text(remote.str("environmentId")), .Text(remote.str("threadId")), .Text(run.clone())])? {
+        let s = a.bool("completionDelivery.sharedRemoteResult")
+        if if shared { s } else { !s && a.str("completionDelivery.state") != "disposed" } { out.push(a) }
+    }
+    out
+}
+
+/// Sends every wake a thread's runs have ready.
+pub fn offers(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for r in move t3.orch.rows("select payload_json from orchestration_v2_projection_runs where thread_id = ? and json_type(payload_json,'$.delegatedCompletion.delivery') = 'object'", [.Text(thread.clone())])? { offer(thread, r.str("id"), 0)? }
+}
+
+/// Whether a wake can be sent under this message id: nobody used it yet, or it was to join a turn that ended without it.
+pub fn sendable(message: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let m = t3.orch.one("messages", "message_id", message)?
+    if m.is_null() { return true }
+    let r = t3.orch.one("runs", "run_id", m.str("runId"))?
+    if !m.has("delegatedCompletion") || r.is_null() || r.str("userMessageId") == message { return false }
+    terminal(r.str("status")) || (t3.store.text(t3.store.Store.reader(), "select status from orchestration_v2_projection_provider_turns where run_attempt_id = ? order by ordinal desc limit 1", [.Text(r.str("activeAttemptId"))])? ?? "") == "completed"
+}
+
+/// The first line of a name, at most 80 characters of it.
+pub fn label(s: str) -> str {
+    let line = s.trim()
+    line = line[0..t3.cut.at(line, line.find("\n") ?? line.len)].trim().clone()
+    if line.char_count() <= 80 { return line.clone() }
+    let out = ""
+    let n: i64 = 0
+    for c in line.chars() { if n == 79 { break }; std.text.push_char(mut out, c); n += 1 }
+    "$out…"
+}
+priv fn list(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() { out = if i == 0 { names[0].clone() } else if i + 1 == names.len() { "$out and ${names[i]}" } else { "$out, ${names[i]}" } }
+    out
+}
+priv fn fate(s: str) -> str { if s == "failed" { "failed" } else if s == "cancelled" || s == "interrupted" { "cancelled" } else if s == "completed" { "completed" } else { "unknown" } }
+
+/// What a wake with results says in the conversation (`delegatedCompletionNotification`): `{source, outcome, summary}`.
+pub fn notice(done: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let ids = done.get("taskIds")
+    let n = ids.len()
+    let tasks: Vec<t3.V> = []
+    for i in 0..n { tasks.push(t3.orch.one("subagents", "subagent_id", ids.item(i).text())?) }
+    let source = t3.js(r#"{"kind":"delegated_task"}"#)
+    source.set("taskIds", ids)
+    let whole = t3.orch.count("select count(*) from orchestration_v2_projection_subagents where run_id = ? and json_extract(payload_json,'$.origin') = 'app_owned'", [.Text(done.str("parentRunId"))])?.to_u64()
+    if n == 1 && tasks[0].has("childThreadId") { source.set("childThreadId", tasks[0].get("childThreadId")) }
+    let (outcome, summary) = tally(tasks, whole)
+    let v = t3.js("{}")
+    v.set("source", source)
+    v.sets("outcome", outcome)
+    v.sets("summary", summary)
+    v
+}
+/// How `tasks` ended together, and a line about them. `whole` is how many their run gave out.
+priv fn tally(tasks: Vec<t3.V>, whole: u64) -> (str, str) {
+    let all = true
+    let outcome = "unknown"
+    let groups: Vec<str> = []
+    let n = tasks.len()
+    let names: Vec<str> = []
+    for want in ["failed", "cancelled", "completed"] {
+        let labels: Vec<str> = []
+        let k: i64 = 0
+        for t in tasks {
+            let f = fate(t.str("status"))
+            if f == "unknown" { all = false }
+            if f != want && !(want == "completed" && f == "unknown") { continue }
+            k += 1
+            let l = label(if t.str("title").trim().len > 0 { t.str("title") } else { t.str("prompt") })
+            if l.len > 0 { labels.push(l) }
+        }
+        if k == 0 { continue }
+        if outcome == "unknown" { outcome = want.clone() }
+        if groups.len() == 0 { names = labels.clone() }
+        let verb = if want == "failed" { "failed" } else if want == "completed" { "finished" } else if k == 1 { "was stopped" } else { "were stopped" }
+        let of = if groups.len() == 0 && whole <= n { if k == 1 { " delegated task" } else { " delegated tasks" } } else { "" }
+        groups.push("$k$of $verb${if labels.len() > 0 { " (${std.text.join(labels, ", ")})" } else { "" }}")
+    }
+    if outcome == "completed" && !all { outcome = "unknown" }
+    let verb = if outcome == "failed" { "failed" } else if outcome == "cancelled" { "stopped" } else { "finished" }
+    if n == 1 { return (outcome, "Delegated task${if names.len() > 0 { " \"${names[0]}\"" } else { "" }} $verb") }
+    let count = if whole > n { "$n of $whole" } else { "$n" }
+    if groups.len() > 1 { return (outcome, "${if whole > n { "$count delegated tasks: " } else { "" }}${list(groups)}") }
+    (outcome, "$count delegated tasks $verb${if names.len() > 0 { ": ${std.text.join(names, ", ")}" } else { "" }}")
+}
+
+// Questions a task's agent asks (`DelegatedTaskQuestionReactor`)
+
+priv fn question_id(parent: str, request: str) -> str { "message:delegated-task-question:$parent:$request" }
+
+/// Looks through committed events for ones that may bring a task's question to its parent, or take it back.
+pub fn watch(events: Vec<t3.events.Event>) needs { t3.World } {
+    for e in events {
+        if e.kind != "runtime-request.updated" && e.kind != "subagent.updated" && e.kind != "run.updated" { continue }
+        let v = t3.js_bytes(e.payload.view_of())
+        let s = v.str("status")
+        let go = if e.kind == "runtime-request.updated" { v.str("kind") == "user_input" } else if e.kind == "run.updated" { s == "completed" || s == "failed" || s == "waiting" } else { v.str("origin") == "app_owned" && v.has("childThreadId") && terminal(s) && s != "rolled_back" }
+        if !go { continue }
+        let a = t3.js("{}")
+        a.sets("kind", e.kind)
+        a.sets("thread", e.thread)
+        a.set("id", v.get("id"))
+        a.sets("run", e.run ?? "")
+        t3.jobs.Jobs.start("runs.question", a.json())
+    }
+}
+
+pub fn question(v: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let (thread, id) = (v.str("thread"), v.str("id"))
+    if v.str("kind") == "run.updated" {
+        // A parent that waited for its tasks itself stopped waiting: it hears of the questions still open.
+        let t = t3.orch.thread(thread)?
+        if t.has("archivedAt") || t.has("deletedAt") { return }
+        for a in move t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where thread_id = ? and run_id = ? and status in ('idle','pending','running','waiting') and json_extract(payload_json,'$.origin') = 'app_owned' and json_extract(payload_json,'$.completionWake') = 'settled_only' and json_extract(payload_json,'$.childThreadId') is not null", [.Text(thread.clone()), .Text(id)])? {
+            if a.str("completionDelivery.state") == "disposed" { continue }
+            for q in questions(a.str("childThreadId"))? { if q.str("status") == "pending" && q.str("responseCapability.type") == "live" { ask(a, q)? } }
+        }
+        return
+    }
+    if v.str("kind") == "subagent.updated" {
+        // A task that ended has no use for an answer any more.
+        let a = t3.orch.one("subagents", "subagent_id", id)?
+        let child = a.str("childThreadId")
+        let list = questions(child)?
+        if list.len() == 0 { return }
+        let first = t3.orch.thread(child)?.str("forkedFrom.nodeId") == id
+        for q in list {
+            let r = t3.orch.one("runs", "run_id", t3.orch.one("nodes", "node_id", q.str("nodeId"))?.str("runId"))?
+            if r.str("delegatedTaskId") == id || (first && !r.is_null() && !r.has("delegatedTaskId")) { withdraw(a.str("threadId"), q.str("id"))? }
+        }
+        return
+    }
+    let child = t3.orch.thread(thread)?
+    let parent = child.str("lineage.parentThreadId")
+    if parent.len == 0 { return }
+    let q = t3.orch.one("runtime_requests", "runtime_request_id", id)?
+    if q.str("status") != "pending" { return withdraw(parent, id)? }
+    let r = t3.orch.one("runs", "run_id", v.str("run"))?
+    if r.is_null() { for x in move t3.orch.all("runs", thread)? { if r.is_null() || x.int("ordinal") > r.int("ordinal") { r = x } } }
+    let a = t3.orch.one("subagents", "subagent_id", if r.has("delegatedTaskId") { r.str("delegatedTaskId") } else { child.str("forkedFrom.nodeId") })?
+    let t = t3.orch.thread(parent)?
+    if a.str("threadId") != parent || a.str("origin") != "app_owned" || t.has("archivedAt") || t.has("deletedAt") { return }
+    // A parent that waits for the task in its own turn gets the question there.
+    if a.str("completionWake") == "settled_only" && q.str("responseCapability.type") == "live" && live(t3.orch.one("runs", "run_id", a.str("runId"))?) { return }
+    ask(a, q)?
+}
+priv fn questions(child: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.V> = []
+    for q in move t3.orch.all("runtime_requests", child)? { if q.str("kind") == "user_input" { out.push(q) } }
+    out
+}
+
+priv fn ask(a: t3.V, q: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let child = a.str("childThreadId")
+    if child.len == 0 { return }
+    let (parent, task, id) = (a.str("threadId"), a.str("id"), q.str("id"))
+    let name = label(if a.str("title").trim().len > 0 { a.str("title") } else { a.str("prompt") })
+    let how = if q.str("responseCapability.type") == "message" { "Delegated task $task asked a question and is still working." } else { "Delegated task $task is blocked on a question and cannot continue until it is answered." }
+    let v = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"queue_after_active"},"createdBy":"agent","creationSource":"server"}"#)
+    v.sets("commandId", "server:delegated-task-question:$parent:$id")
+    v.sets("threadId", parent)
+    v.sets("messageId", question_id(parent, id))
+    v.sets("text", "$how Read it with t3_pending_request action read, threadId $child, and requestId $id. Answer it with action respond when the answer follows from the task or the user's instructions; otherwise ask the user, then answer it. If it is no longer pending, it was answered or dismissed.")
+    v.set("notification", t3.js("{\"source\":{\"kind\":\"delegated_task\",\"taskIds\":[${t3.q(task)}],\"childThreadId\":${t3.q(child)}},\"outcome\":\"updated\",\"summary\":${t3.q("Delegated task${if name.len > 0 { " \"$name\"" } else { "" }} has a question")}}"))
+    if t3.commands.dispatch(v)? is .Err(e) { std.sys.Stdio.eprintln("a delegated task's question was not passed on: ${e.text()}") }
+}
+/// Takes back the message about a question while it still waits in the parent's queue.
+priv fn withdraw(parent: str, request: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = question_id(parent, request)
+    for r in t3.orch.all("runs", parent)? {
+        if r.str("status") != "queued" || r.str("userMessageId") != id { continue }
+        let v = t3.js(r#"{"type":"queued-run.cancel"}"#)
+        v.sets("commandId", "server:delegated-task-question-cancel:$parent:$request")
+        v.sets("threadId", parent)
+        v.set("runId", r.get("id"))
+        if t3.commands.dispatch(v)? is .Err(e) { std.sys.Stdio.eprintln("a delegated task's question was not taken back: ${e.text()}") }
+    }
+}
+/// Whether a message about a task's question came too late: it was answered, or its task ended.
+pub fn settled_question(parent: str, message: str, note: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    if note.str("source.kind") != "delegated_task" || note.str("outcome") != "updated" { return false }
+    let ids = note.get("source.taskIds")
+    let a = t3.js_null()
+    for i in 0..ids.len() { if a.is_null() { a = t3.orch.one("subagents", "subagent_id", ids.item(i).text())? } }
+    if a.is_null() || a.str("threadId") != parent { return false }
+    if terminal(a.str("status")) { return true }
+    if !a.has("childThreadId") { return !a.has("remoteChild") }
+    for q in questions(a.str("childThreadId"))? { if q.str("status") == "pending" && question_id(parent, q.str("id")) == message { return false } }
+    true
+}
+
+test "delegate: a wake says how its tasks ended" {
+    let a = t3.js(r#"{"status":"completed","title":" One ","prompt":"p"}"#)
+    let b = t3.js(r#"{"status":"failed","title":null,"prompt":"Two\nmore"}"#)
+    let c = t3.js(r#"{"status":"interrupted","title":"Three"}"#)
+    assert(tally([a.clone()], 1) == ("completed", "Delegated task \"One\" finished"))
+    assert(tally([c.clone()], 3) == ("cancelled", "Delegated task \"Three\" stopped"))
+    assert(tally([a.clone(), a.clone()], 2) == ("completed", "2 delegated tasks finished: One, One"))
+    assert(tally([a.clone(), b.clone()], 3) == ("failed", "2 of 3 delegated tasks: 1 failed (Two) and 1 finished (One)"))
+    assert(tally([a.clone(), b.clone(), c.clone()], 3) == ("failed", "1 delegated task failed (Two), 1 was stopped (Three) and 1 finished (One)"))
+}

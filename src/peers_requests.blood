@@ -1,0 +1,206 @@
+/// Links an agent asks the user to make (`peer/PeerLinkRequests.ts`). The user picks the machine and
+/// access in a card, and their client answers with its addresses and a pairing code that goes straight
+/// to the link, never into the transcript. Asking does not wait: the answer reaches the agent as a message.
+namespace t3.peers_requests
+
+/// A `PeerLinkRequestError`; its words are the client's own.
+priv fn reply(reason: str) -> t3.rpc.Reply { .Fail(t3.json.bytes("{\"_tag\":\"PeerLinkRequestError\",\"reason\":\"$reason\"}")) }
+
+/// The thread's link card, `null` when there is none. A deleted thread's cards went with it.
+priv fn card(thread: str, id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let i = t3.orch.one("turn_items", "turn_item_id", id)?
+    if i.str("threadId") != thread || i.str("type") != "link_request" || t3.orch.thread(thread)?.has("deletedAt") { return t3.js_null() }
+    i
+}
+
+/// The stored link, `null` once it has expired: that needs a new pairing code, which only the card asks for.
+priv fn usable(id: str) -> t3.V needs { t3.World } fails { t3.peers_links.Failed } {
+    let l = t3.peers_links.get(id)?
+    if l.is_null() || t3.peers_links.expired(l) { t3.js_null() } else { l }
+}
+
+priv fn linked(l: t3.V) -> t3.V {
+    let o = t3.js("{\"linkStatus\":\"linked\"}")
+    o.set("linkedEnvironmentId", l.get("environmentId"))
+    o.set("linkedLabel", l.get("label"))
+    o.set("linkedAccess", l.get("access"))
+    o
+}
+
+// One answer to a card at a time. The thread's lock is held only to read or write a card, never while
+// linking: a link ends older cards for the same machine, but not one already being answered.
+
+priv fn lock(key: str) needs { t3.World } { while !t3.memory.Memory.claim(key, []) { std.time.sleep(std.time.millis(10)) } }
+priv fn unlock(key: str) needs { t3.World } { let _ = t3.memory.Memory.remove(key) }
+
+/// Writes a card down: as it was asked, with `outcome`, and what wakes the agent when there is something to say.
+priv fn record(ask: t3.V, outcome: t3.V, command: str, wake: t3.V) -> Result<t3.commands.Done, t3.orch.Refused> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let c = t3.js("{\"type\":\"link_request.record\"}")
+    c.sets("commandId", command)
+    c.set("turnItemId", ask.get("id"))
+    for k in ["threadId", "runId", "nodeId", "url", "reason", "environmentId", "hint", "requestedAccess"] { if ask.has(k) { c.set(k, ask.get(k)) } }
+    c.merge(outcome)
+    if !wake.is_null() { c.set("wake", wake) }
+    if outcome.str("linkStatus") != "pending" {
+        let busy = t3.js("[]")
+        for k in t3.memory.Memory.keys("peers:answer:") { busy.push(t3.js_str(k[t3.cut.at(k, "peers:answer:".len)..k.len].clone())) }
+        c.set("answeringTurnItemIds", busy)
+    }
+    t3.commands.dispatch(c)?
+}
+
+/// Closes a card still waiting when its agent asks again for a machine linked meanwhile. The answer itself says so.
+priv fn close(thread: str, id: str, l: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    lock("peers:answer:$id")
+    lock("peers:cards:$thread")
+    let got: Result<str, t3.sqlite.SqlError> = try {
+        let c = card(thread, id)?
+        if c.str("linkStatus") == "pending" && c.has("runId") && c.has("nodeId") {
+            match record(c, linked(l), "link-request:$id:linked-on-retry", t3.js_null())? { .Ok(_) => "", .Err(e) => t3.commands.said(e) }
+        } else { "" }
+    }
+    unlock("peers:cards:$thread")
+    unlock("peers:answer:$id")
+    got?
+}
+
+/// What a card's `url`, id or the user's pick is called.
+priv fn target(c: t3.V) -> str { if c.has("url") { c.str("url") } else if c.has("environmentId") { c.str("environmentId") } else { "a machine" } }
+
+priv fn pending(id: str) -> t3.V {
+    let v = t3.js("{\"status\":\"pending\"}")
+    v.sets("turnItemId", id)
+    v
+}
+
+/// `t3_environment_link`: shows a link card in the calling thread and returns at once. The same
+/// `clientRequestId` again returns how that card stands.
+pub fn ask(who: t3.tools.Caller, i: t3.V) -> t3.V needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    if who.thread.len == 0 { fail t3.peers_client.no("thread_credential_required", "t3_environment_link acts as the calling T3 thread, so it needs an agent running inside T3 Code. This MCP client signed in from outside a thread.") }
+    let off = t3.peers_links.disabled()
+    if off.len > 0 { fail t3.peers_client.no("capability_denied", off) }
+    if i.has("url") && i.has("environmentId") { fail t3.peers_client.no("invalid_request", "Pass either environmentId or url, not both. Pass neither to let the user pick the machine.") }
+    let again = i.has("clientRequestId")
+    let key = if again { i.str("clientRequestId") } else { t3.core.uuid() }
+    // Scoped to this thread and session, since a later session may use the key again.
+    let id = "turn-item:link-request:${t3.ids.enc(who.thread)}:${t3.ids.enc(who.session)}:${t3.ids.enc(key)}"
+    if i.has("environmentId") {
+        let l = usable(i.str("environmentId")) catch { t3.peers_links.Failed { message, .. } => fail t3.peers_client.no("orchestration_error", message) }
+        if !l.is_null() {
+            if again {
+                let why = close(who.thread, id, l)?
+                if why.len > 0 { fail t3.peers_client.no("orchestration_error", "Could not close the link request: $why") }
+            }
+            let v = t3.js("{\"status\":\"linked\"}")
+            for k in ["environmentId", "label", "access"] { v.set(k, l.get(k)) }
+            return v
+        }
+    }
+    if again {
+        let c = card(who.thread, id)?
+        if !c.is_null() {
+            let v = t3.js("{}")
+            let state = c.str("linkStatus")
+            if state == "pending" { return pending(id) }
+            v.sets("status", state)
+            if state == "linked" {
+                v.set("environmentId", c.get("linkedEnvironmentId"))
+                v.sets("label", if c.has("linkedLabel") { c.str("linkedLabel") } else { target(c) })
+                v.set("access", c.get("linkedAccess"))
+            }
+            if state == "failed" { v.sets("message", if c.has("failure") { c.str("failure") } else { "The link could not be made." }) }
+            return v
+        }
+    }
+    let run = t3.js_null()
+    for r in t3.orch.all("runs", who.thread)? { if t3.orch.active(r.str("status")) && (run.is_null() || r.int("ordinal") > run.int("ordinal")) { run = r.clone() } }
+    if !run.has("rootNodeId") || run.str("providerInstanceId") != who.instance { fail t3.peers_client.no("parent_not_active", "Asking to link an environment requires an active run owned by this MCP provider session.") }
+    let c = i.clone()
+    c.sets("id", id)
+    c.sets("threadId", who.thread)
+    c.set("runId", run.get("id"))
+    c.set("nodeId", run.get("rootNodeId"))
+    c.sets("reason", i.str("reason"))
+    let outcome = t3.js("{\"linkStatus\":\"pending\"}")
+    if record(c, outcome, "command:mcp:${t3.ids.enc(who.session)}:link-pending:${t3.ids.enc(key)}", t3.js_null())? is .Err(e) { fail t3.peers_client.no("orchestration_error", "Could not record the link request: ${t3.commands.said(e)}") }
+    pending(id)
+}
+
+/// How the user's answer ended: a link the other environment refused closes the card as failed, with its reason.
+priv fn outcome(c: t3.V, a: t3.V) -> t3.V needs { t3.World } {
+    if a.str("type") == "decline" { return t3.js("{\"linkStatus\":\"declined\"}") }
+    let failed = t3.js("{\"linkStatus\":\"failed\"}")
+    // An id beside an address is what answered there, kept by an older server: linking that machine could send its code to the address.
+    if a.str("type") == "link" && a.has("environmentId") && c.has("url") && c.has("environmentId") {
+        failed.sets("failure", "This request is from before an update. Ask for the link again.")
+        return failed
+    }
+    let got = try {
+        if a.str("type") == "link" {
+            let urls = a.get("urls")
+            let i = t3.js("{}")
+            i.set("url", urls.item(0))
+            let more = t3.js("[]")
+            for n in 1..urls.len() { more.push(urls.item(n)) }
+            i.set("alternateUrls", more)
+            for (from, to) in [("pairingCode", "pairingCode"), ("access", "access"), ("environmentId", "expectedEnvironmentId"), ("label", "expectedLabel")] { if a.has(from) { i.set(to, a.get(from)) } }
+            t3.peers_links.link(i, false)?.0
+        } else {
+            let l = usable(a.str("environmentId"))?
+            if l.is_null() { fail t3.peers_links.Failed { reason: "unknown_link", message: "That environment is no longer linked here, or its link expired. Link it again." } }
+            l
+        }
+    }
+    match got {
+        .Ok(l) => linked(l)
+        .Err(f) => { failed.sets("failure", f.message); failed }
+    }
+}
+
+/// The message that tells the agent how its card ended. It carries the outcome only, never the pairing code.
+priv fn notice(c: t3.V, o: t3.V) -> t3.V {
+    let to = target(c)
+    let (text, ended, summary) = match o.str("linkStatus") {
+        "linked" => {
+            let (label, id) = (o.str("linkedLabel"), o.str("linkedEnvironmentId"))
+            ("The user linked $label with ${o.str("linkedAccess")} access. Pass environmentId $id to act there: to run a task there and report back in this conversation, use delegate_task with target.environmentId $id. Use t3_thread_handoff only when the user asks to move this conversation there.", "completed", "Linked $label")
+        }
+        "failed" => ("Linking $to failed: ${o.str("failure")}. Call t3_environment_link again if the user still wants it.", "failed", "Could not link $to")
+        _ => ("The user declined to link $to.", "cancelled", "Declined to link $to")
+    }
+    let n = t3.js("{\"source\":{\"kind\":\"background_task\"}}")
+    n.sets("outcome", ended)
+    n.sets("summary", summary)
+    let w = t3.js("{}")
+    w.sets("messageId", "message:link-request:${c.str("id")}")
+    w.sets("text", text)
+    w.set("notification", n)
+    w
+}
+
+/// `peerLinks.answerRequest`: answers a waiting card and tells the agent.
+pub fn answer(v: t3.V) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = v.str("turnItemId")
+    let thread = v.str("threadId")
+    lock("peers:answer:$id")
+    let got: Result<str, t3.sqlite.SqlError> = try {
+        lock("peers:cards:$thread")
+        let read = try card(thread, id)
+        unlock("peers:cards:$thread")
+        let c = read?
+        // Any time while the card is open: the agent hears it as a message, whether or not its run is still going.
+        if !c.has("runId") || !c.has("nodeId") { "not_found" }
+        else if c.str("linkStatus") != "pending" { "already_answered" }
+        else {
+            let o = outcome(c, v.get("answer"))
+            // If Stop closed the card meanwhile, it stays closed; the link itself stands and Settings lists it.
+            lock("peers:cards:$thread")
+            let done = try record(c, o, "link-request:$id:${o.str("linkStatus")}", notice(c, o))
+            unlock("peers:cards:$thread")
+            if done? is .Err(_) { "record_failed" } else { "" }
+        }
+    }
+    unlock("peers:answer:$id")
+    let why = match got { .Ok(w) => w, .Err(_) => "load_failed" }
+    if why.len > 0 { reply(why) } else { .Done }
+}

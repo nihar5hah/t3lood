@@ -1,0 +1,164 @@
+/// What sets Copilot, Devin, Kimi and Vibe apart while they run: their own notifications, and updates that belong to a subagent.
+namespace t3.acp
+
+priv const COPILOT_META: str = "{\"github.com/copilot\":{\"events\":[\"subagent.started\",\"subagent.completed\",\"subagent.failed\",\"assistant.message_delta\",\"assistant.reasoning_delta\",\"session.compaction_complete\",\"assistant.turn_start\",\"assistant.idle\",\"tool.execution_start\"]}}"
+priv const DEVIN_META: str = "{\"cognition.ai/subagentSupport\":true,\"cognition.ai/messageGrouping\":true}"
+
+/// A notification outside the protocol.
+priv fn noted(mut s: Session, method: str, p: str) needs { t3.World } {
+    if s.flavor == "copilot" && method == "github.com/copilot/sessionEvent" { copilot_event(mut s, p) }
+    if s.flavor == "vibe" && method == "_session/retrying" {
+        let class = match peek(p, "category") { "rate_limited" => "usage_limit", "unknown" => "provider_error", "server_error" | "timed_out" | "connection" => "transport_error", _ => return }
+        if s.on && !s.t.interrupted && s.t.session == peek(p, "sessionId") && is_string(peek_raw(p, "detail")) { retrying(mut s, t3.wire.failure(peek(p, "detail"), .None, class, "true", "")) }
+    }
+}
+
+/// The agent tries again after a failure of its provider.
+priv fn retrying(mut s: Session, failure: str) needs { t3.World } {
+    let tries = int_of(peek_raw(s.t.retry, "retry"), "attempt") ?? 0
+    let since = peek_raw(s.t.retry, "startedAt")
+    s.t.retry = t3.wire.ob([("failure", failure.clone()), ("retry", "{\"attempt\":${tries + 1},\"maxAttempts\":null,\"retryDelayMs\":null}"), ("startedAt", if since.len > 0 { since } else { t3.wire.q(t3.core.now_iso()) })])
+    retry_item(mut s, "running")
+}
+
+/// Shows how the agent fares with its provider's failure; anything but `running` ends that.
+priv fn retry_item(mut s: Session, status: str) needs { t3.World } {
+    let r = s.t.retry.clone()
+    if r.len == 0 { return }
+    let p = t3.wire.Place { thread: s.t.input.thread.clone(), run: t3.wire.q(s.t.input.run), node: t3.wire.q(s.t.input.root), provider_thread: s.t.input.provider.clone(), provider_turn: s.t.id.clone() }
+    emit_item(s, t3.wire.failure_item(p, s.driver, ordinal(mut s, "terminal-failure:${s.t.id}"), peek_raw(r, "failure"), peek_raw(r, "retry"), status, peek(r, "startedAt"), t3.core.now_iso()))
+    if status != "running" { s.t.retry = "" }
+}
+
+priv fn drop_pair(v: Vec<(str, str)>, k: str) -> Vec<(str, str)> { let out = v.clone(); cut(mut out, k); out }
+
+/// Copilot tells in events of its own which subagent the next update belongs to, and what a tool really is.
+priv fn copilot_event(mut s: Session, p: str) needs { t3.World } {
+    if peek(p, "sessionId") != s.active { return }
+    let d = peek_raw(p, "data")
+    let agent = peek(p, "agentId")
+    let call = peek(d, "toolCallId")
+    let kind = peek(p, "type")
+    if (kind == "assistant.turn_start" || kind == "assistant.idle") && agent.len == 0 && !flag_of(d, "aborted") && !s.quiet { s.foreground = if kind == "assistant.idle" { "idle" } else { "running" } }
+    match kind {
+        "assistant.message_delta" | "assistant.reasoning_delta" => {
+            if !is_string(peek_raw(d, "deltaContent")) { return }
+            let parent = peek_raw(d, "parentToolCallId")
+            s.delta = [kind.clone(), peek(d, "deltaContent"), if is_string(parent) { peek(d, "parentToolCallId") } else { get(s.workers, agent) ?? "" }]
+        }
+        "subagent.started" => if agent.len > 0 && call.len > 0 { let v = s.workers.clone(); put(mut v, agent, call); s.workers = v }
+        "tool.execution_start" => {
+            let server = peek(d, "mcpServerName").trim().clone()
+            let tool = peek(d, "mcpToolName").trim().clone()
+            let what = if server.len > 0 && tool.len > 0 { t3.wire.ob([("serverId", t3.wire.q(server)), ("toolName", t3.wire.q(tool))]) } else if has(["glob", "grep", "rg"], peek(d, "toolName")) { "search" } else { "" }
+            if what.len > 0 && call.len > 0 { let v = s.named.clone(); put(mut v, call, what); s.named = v }
+        }
+        "subagent.completed" | "subagent.failed" => {
+            if agent.len > 0 { s.workers = drop_pair(s.workers, agent) }
+            if call.len == 0 { return }
+            let e = peek_raw(d, "error")
+            if sub_at(s, "", "copilot-task:$call") is .Some(i) { sub_state(mut s, i, if kind == "subagent.failed" { "failed" } else { "completed" }, if is_string(e) { e } else { "" }) }
+        }
+        "session.compaction_complete" => {
+            let outcome = peek_raw(d, "outcome")
+            if agent.len == 0 && flag_of(d, "success") && (outcome.len == 0 || outcome == "\"applied\"") { mark_compacted(mut s, s.active.clone(), "") }
+        }
+        "assistant.turn_start" => if agent.len == 0 && !flag_of(d, "aborted") && s.on && !s.t.interrupted { s.t.accepted = true }
+        "assistant.idle" => if agent.len == 0 && !flag_of(d, "aborted") && s.on && !s.t.interrupted && s.t.accepted { finalize(mut s, "completed", "") }
+        _ => {}
+    }
+}
+
+/// The session an update belongs to and the update itself, once an agent's own notes are read.
+priv fn routed(mut s: Session, native: str, u: str) -> (str, str) {
+    let kind = peek(u, "sessionUpdate")
+    let text = kind == "agent_message_chunk" || kind == "agent_thought_chunk"
+    let tool = kind == "tool_call" || kind == "tool_call_update"
+    let meta = peek_raw(u, "_meta")
+    if s.flavor == "devin" {
+        let to = peek(peek_raw(meta, "cognition.ai/subagent_context"), "parentAgentId")
+        let id = peek_raw(meta, "cognition.ai/streamingMessageId")
+        return (if to.len > 0 && to != "root" { to } else { native.clone() }, if text && is_string(id) { t3.wire.with(u, [("messageId", id)]) } else { u.clone() })
+    }
+    if s.flavor != "copilot" || native != s.active { return (native.clone(), u.clone()) }
+    let task = ""
+    let out = u.clone()
+    if text && s.delta.len() == 3 {
+        let c = peek_raw(u, "content")
+        if s.delta[0] == (if kind == "agent_message_chunk" { "assistant.message_delta" } else { "assistant.reasoning_delta" }) && peek(c, "type") == "text" && peek(c, "text") == s.delta[1] { task = s.delta[2].clone() }
+        s.delta = []
+    }
+    if tool {
+        let agent = peek(peek_raw(meta, "github.com/copilot"), "agentId")
+        if agent.len > 0 { task = get(s.workers, agent) ?? "" }
+        let call = peek(u, "toolCallId")
+        if get(s.named, call) is .Some(what) {
+            let status = peek(u, "status")
+            if status == "completed" || status == "failed" { s.named = drop_pair(s.named, call) }
+            out = if what == "search" { t3.wire.with(u, [("kind", "\"search\"")]) } else { t3.wire.with(u, [("_meta", t3.wire.with(if is_object(meta) { meta } else { "{}" }, [("serverId", peek_raw(what, "serverId")), ("toolName", peek_raw(what, "toolName"))]))]) }
+        }
+    }
+    (if task.len > 0 { "copilot-task:$task" } else { native.clone() }, out)
+}
+
+/// Whether Copilot lost the session and must be started again.
+priv fn copilot_lost(cause: str) -> bool {
+    if int_of(cause, "code") != .Some(-32603) || peek(cause, "method") != "session/prompt" { return false }
+    for t in [peek(cause, "errorMessage"), peek(peek_raw(cause, "data"), "details")] {
+        for m in ["session event delivery failed: session not found: ", "session lock unavailable during is_session_generation_current: acquisition timed out"] { if t.contains(m) { return true } }
+    }
+    false
+}
+
+/// The skills of this agent as its message mentions them: `$name` becomes `/name` for those it has.
+priv fn devin_words(s: Session, text: str) -> str needs { t3.World } {
+    let names: Vec<str> = []
+    if s.flavor != "devin" { return text.clone() }
+    if t3.memory.Memory.get("acp:skills:${s.instance}") is .Some(b) { for n in array_of(std.text.from_utf8_lossy(b.view_of())) { names.push(t3.wire.plain(n) ?? "") } }
+    t3.agents.cu_rewrite(text, names)
+}
+
+// ---- Kimi
+
+/// Where Kimi records this session, "" when it has not begun to.
+priv fn kimi_record(s: Session) -> str needs { t3.World } {
+    if !matches("^[\\w-]+$$", s.active) { return "" }
+    let home = t3.program.env_of(s.env, "KIMI_CODE_HOME")
+    let at = "${if home.len > 0 { home } else { "${t3.core.Cfg.get().home}/.kimi-code" }}/sessions"
+    let spaces: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(at)
+    for d in spaces ?? [] { let f = "$at/${d.name}/${s.active}/agents/main/wire.jsonl"; if std.sys.Fs.exists(f) ?? false { return f } }
+    ""
+}
+
+/// Kimi ends a prompt it could not finish as if nothing happened; its own record tells. The failure, "" for none.
+priv fn kimi_outcome(s: Session) -> str needs { t3.World } {
+    let file = if s.t.record.len > 0 { s.t.record.clone() } else { kimi_record(s) }
+    if file.len == 0 { return "" }
+    for tries in 0..41 {
+        if tries > 0 { std.sys.Clock.sleep(std.time.millis(50)) }
+        let text = (try std.sys.Fs.read_text(file)).ok() ?? ""
+        if s.t.record_from > text.len { continue }
+        let ended = ""
+        let added = text[t3.cut.at(text, s.t.record_from)..text.len].clone()
+        let lines = std.text.split(added, "\n")
+        // The last one may still be written.
+        if lines.len() > 0 { lines[lines.len() - 1] = "" }
+        for l in lines { if peek(l, "type") == "turn.ended" && peek(l, "agentId") == "main" && is_string(peek_raw(l, "reason")) { ended = "$l" } }
+        if ended.len == 0 { continue }
+        if peek(ended, "reason") != "failed" { return "" }
+        let e = peek_raw(ended, "error")
+        let code = peek(e, "code")
+        let said = peek(e, "message")
+        return t3.wire.failure(if said.len > 0 { said } else { "Kimi stopped this turn because of an error." }, if code.len > 0 { .Some(code.clone()) } else { .None }, match code { "provider.rate_limit" => "usage_limit", "provider.connection_error" => "transport_error", _ => "provider_error" }, peek_raw(e, "retryable"), "")
+    }
+    ""
+}
+
+/// Devin leaves a tool's name in its notes when it has no title for it.
+priv fn devin_named(s: Session, t: Tool) -> Tool {
+    if s.flavor != "devin" || (t.title.len > 0 && t.title != "Tool") { return t.clone() }
+    let name = peek(peek_raw(t.data, "meta"), "cognition.ai/inferenceToolName")
+    let out = t.clone()
+    if name.len > 0 { out.title = name }
+    out
+}

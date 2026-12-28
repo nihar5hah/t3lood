@@ -1,0 +1,410 @@
+/// The running shells, all on one task: it starts them, reads what they print and writes what is typed. It tells
+/// `t3.terminal` what happens in messages whose first byte names them:
+/// `s` started, `f` failed, `o` output, `x` exited; each then has the shell's number.
+namespace t3.pty_job
+
+pub const MANAGER: str = "terminal"
+
+pub struct Launch {
+    id: i64,
+    thread: str,
+    terminal: str,
+    cwd: str,
+    cols: u16,
+    rows: u16,
+    env: Vec<(str, str)>,
+    /// Inherited names the shell must not see.
+    unset: Vec<str>,
+}
+
+priv fn encode(l: Launch) -> str {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kint(mut b, "id", l.id)
+    t3.json.kstr(mut b, "thread", l.thread)
+    t3.json.kstr(mut b, "terminal", l.terminal)
+    t3.json.kstr(mut b, "cwd", l.cwd)
+    t3.json.kint(mut b, "cols", l.cols.to_i64())
+    t3.json.kint(mut b, "rows", l.rows.to_i64())
+    t3.json.key(mut b, "env")
+    t3.json.obj(mut b)
+    for (k, v) in l.env { t3.json.kstr(mut b, k, v) }
+    t3.json.end_obj(mut b)
+    t3.json.key(mut b, "unset")
+    t3.json.arr(mut b)
+    for k in l.unset { t3.json.str(mut b, k) }
+    t3.json.end_arr(mut b)
+    t3.json.end_obj(mut b)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn decode(arg: str) -> Launch fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(arg))
+    let env: Vec<(str, str)> = []
+    let e = c.field("env")?
+    while e.next_field()? is .Some(f) { env.push((f.key_str()?, f.value.as_str()?)) }
+    let unset: Vec<str> = []
+    let u = c.field("unset")?
+    while u.next_elem()? is .Some(v) { unset.push(v.as_str()?) }
+    Launch {
+        id: c.field("id")?.as_i64()?, thread: c.field("thread")?.as_str()?, terminal: c.field("terminal")?.as_str()?, cwd: c.field("cwd")?.as_str()?,
+        cols: c.field("cols")?.as_i64()?.to_u16(), rows: c.field("rows")?.as_i64()?.to_u16(), env, unset,
+    }
+}
+
+priv struct Shell {
+    path: str,
+    args: Vec<str>,
+}
+
+priv fn shell(command: str) -> Shell {
+    // macOS terminals start login shells so ~/.zprofile and ~/.bash_profile load; on Linux the session read them.
+    let name = std.text.lower(t3.paths.base(command))
+    let args: Vec<str> = if name == "zsh" { if std.os.linux() { ["-o", "nopromptsp"] } else { ["-l", "-o", "nopromptsp"] } } else if name == "bash" && !std.os.linux() { ["-l"] } else { [] }
+    Shell { path: command.clone(), args }
+}
+
+/// `SHELL` can hold a quoted path, a path with spaces, or flags after it.
+priv fn command(value: str) -> str needs { t3.World } {
+    let s = value.trim().clone()
+    if s.len == 0 { return "" }
+    let q = s.byte(0)
+    if q == 34 || q == 39 {
+        let end = s.find_from(s[0..t3.cut.at(s, 1)], 1) ?? s.len
+        if end < s.len && (end + 1 == s.len || std.bytes.is_space(s.byte(end + 1))) { return s[t3.cut.from(s, 1, end)..t3.cut.at(s, end)].clone() }
+    }
+    if q == 47 {
+        let end = s.len
+        while end > 0 {
+            if t3.paths.is_file(s[0..t3.cut.at(s, end)]) { return s[0..t3.cut.at(s, end)].clone() }
+            end -= 1
+            while end > 0 && !std.bytes.is_space(s.byte(end)) { end -= 1 }
+            while end > 0 && std.bytes.is_space(s.byte(end - 1)) { end -= 1 }
+        }
+    }
+    s[0..t3.cut.at(s, (s.find_from(" -", 0) ?? s.len))].clone()
+}
+
+priv fn value(env: Vec<(str, str)>, name: str) -> Option<str> {
+    for (k, v) in env { if k == name { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn put(mut env: Vec<(str, str)>, name: str, value: str) {
+    for i in 0..env.len() { if env[i].0 == name { env[i] = (name.clone(), value.clone()); return } }
+    env.push((name.clone(), value.clone()))
+}
+
+/// Names that belong to the server or to the terminal multiplexer that started it.
+priv fn hidden(name: str) -> bool {
+    let n = std.text.upper(name)
+    n.starts_with("T3CODE_") || n.starts_with("VITE_") || match n {
+        "PORT" | "ELECTRON_RENDERER_PORT" | "ELECTRON_RUN_AS_NODE" | "TMUX" | "TMUX_PANE" | "STY" | "WINDOW" | "ZELLIJ" | "ZELLIJ_SESSION_NAME" | "ZELLIJ_PANE_ID" => true
+        _ => false
+    }
+}
+
+/// The shell's environment: the server's own without what must not leak, then what was asked for.
+pub fn environment(l: Launch, inherited: Vec<str>, home: str, browser: str = "") -> Vec<(str, str)> {
+    let env: Vec<(str, str)> = []
+    for e in inherited {
+        let at = e.find_from("=", 0) ?? continue
+        let name = e[0..t3.cut.at(e, at)].clone()
+        if at > 0 && !hidden(name) && !l.unset.contains(name) { put(mut env, name, e[t3.cut.at(e, at + 1)..e.len].clone()) }
+    }
+    put(mut env, "TERM_PROGRAM", "t3code")
+    put(mut env, "TERM_PROGRAM_VERSION", t3.core.VERSION)
+    for (k, v) in l.env {
+        let path = k == "CODEX_HOME" || k == "CLAUDE_CONFIG_DIR" || k == "GROK_HOME"
+        put(mut env, k, if path && (v == "~" || v.starts_with("~/")) { t3.paths.resolve(home, "./${v[t3.cut.at(v, 1)..v.len]}") } else { v.clone() })
+    }
+    put(mut env, "T3CODE_THREAD_ID", l.thread)
+    // One that the person or an agent's account set wins, even an empty one, and so does taking it away.
+    if browser.len > 0 && !l.unset.contains("BROWSER") && value(env, "BROWSER") is .None { put(mut env, "BROWSER", browser) }
+    if !std.os.linux() && (value(env, "LC_ALL") ?? "") == "" && (value(env, "LC_CTYPE") ?? "") == "" && (value(env, "LANG") ?? "") == "" { put(mut env, "LC_CTYPE", "en_US.UTF-8") }
+    if (value(env, "COLORTERM") ?? "") == "" && value(l.env, "COLORTERM") is .None { put(mut env, "COLORTERM", "truecolor") }
+    // fish waits for a terminal reply at startup before any viewer can give one.
+    let fish = value(env, "fish_features") ?? ""
+    if !fish.contains("query-term") { put(mut env, "fish_features", if fish.len > 0 { "$fish,no-query-term" } else { "no-query-term" }) }
+    put(mut env, "TERM", "xterm-256color")
+    env
+}
+
+priv fn quoted(s: str) -> str { "'${std.text.replace(s, "'", "'\"'\"'")}'" }
+
+/// Writes the script that terminals on Linux get as BROWSER, which opens pages in T3 Code; "" when its path would not survive
+/// how tools split it. macOS takes BROWSER for the name of an app.
+priv fn browser() -> str needs { t3.World } {
+    let cfg = t3.core.Cfg.get()
+    let at = "${cfg.state}/bin/t3-browser"
+    if !std.os.linux() || [" ", "\t", "\n", "'", "\"", "\\", "`", "$$"].any({ c => at.contains(c) }) { return "" }
+    let text = "#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec ${quoted(t3.cli.own_path())} 'browser' 'open' '--base-dir' ${quoted(cfg.base)} \"$$@\"\n"
+    if (std.sys.Fs.read_text(at) ?? "") != text {
+        let _ = try std.sys.Fs.make_dir_all("${cfg.state}/bin")
+        if (try t3.settings.replace_file(at, text, 0o755)) is .Err(_) { return "" }
+    }
+    at
+}
+
+priv fn runnable(p: str) -> bool needs { t3.World } {
+    let st: Option<std.sys.Stat> = try t3.paths.stat(p)
+    if st is .Some(s) { s.kind is .File && s.mode & 0o111 != 0 } else { false }
+}
+
+/// The program a shell name runs, looked up from the child's own folder.
+pub fn find(name: str, path: str, cwd: str) -> Option<str> needs { t3.World } {
+    if name.contains("/") { let p = t3.paths.resolve(cwd, name); return if runnable(p) { .Some(p) } else { .None } }
+    for d in std.text.split(path, ":") { let p = "${t3.paths.resolve(cwd, d)}/$name"; if runnable(p) { return .Some(p) } }
+    .None
+}
+
+/// Starts a shell; what becomes of it is told to `t3.terminal`.
+pub fn start(l: Launch) needs { t3.World } { tell(l.id, std.bytes.of_str("n${encode(l)}")) }
+
+/// Passes a shell a message: `w<socket> <request>\n<bytes>` to write, `z<cols> <rows>`, and `a` once its last output was taken in.
+pub fn tell(id: i64, message: [u8]) needs { t3.World } {
+    let b = t3.json.bytes("$id ")
+    b.push_bytes(message)
+    let _ = t3.jobs.Jobs.post(BOX, b.view_of())
+    // The task waits on the shells, so a pipe wakes it.
+    if t3.memory.Memory.get("terminal:bell") is .Some(fd) { let _ = try std.os.Libc.write((std.text.parse_i64(std.text.from_utf8_lossy(fd.view_of())) ?? return).to_i32(), b"!") }
+}
+
+priv fn spawn(arg: str, mut runs: Vec<Run>, mut ptys: Vec<pty.Pty>) needs { t3.World } {
+    let l = decode(arg) catch { std.json.Bad { .. } => return }
+    let cfg = t3.core.Cfg.get()
+    let env = environment(l, cfg.env, cfg.home, browser())
+    // Agents T3 installed are found too, after the person's own tools.
+    let path = value(env, "PATH") ?? "/bin:/usr/bin"
+    for d in t3.acp_registry.bin_directories() { if !std.text.split(path, ":").contains(d) { path = "$path:$d" } }
+    put(mut env, "PATH", path)
+    let server: Vec<(str, str)> = []
+    for e in cfg.env { let at = e.find_from("=", 0) ?? continue; server.push((e[0..t3.cut.at(e, at)].clone(), e[t3.cut.at(e, at + 1)..e.len].clone())) }
+    let tries: Vec<Shell> = []
+    let own = command(value(server, "SHELL") ?? "bash")
+    for c in [(value(l.env, "T3CODE_TERMINAL_SHELL") ?? value(server, "T3CODE_TERMINAL_SHELL") ?? "").trim().clone(), own, "/bin/zsh", "/bin/bash", "/bin/sh", "zsh", "bash", "sh"] {
+        let known = false
+        for t in tries { if t.path == c { known = true } }
+        if c.len > 0 && !known { tries.push(shell(c)) }
+    }
+    let tried: Vec<str> = []
+    for t in tries {
+        tried.push(if t.args.len() > 0 { "${t.path} ${std.text.join(t.args, " ")}" } else { t.path.clone() })
+        let program = find(t.path, value(env, "PATH") ?? "/bin:/usr/bin", l.cwd) ?? continue
+        let options = pty.SpawnOptions { cwd: l.cwd.clone(), env: .Clear(env.clone()), size: pty.WinSize.new(l.rows, l.cols) }
+        let words: Vec<str> = [program.clone()]
+        for a in t.args { words.push(a.clone()) }
+        let (full, _) = t3.agent_scopes.wrap("terminal", words, [], "", false, true)
+        let p = pty.Pty.spawn(full[0], full[1..full.len()], options) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { continue }
+                return report("f${l.id}\nFailed to spawn PTY process '$program' with node-pty.")
+            }
+        }
+        let fd = p.wait_handle().as_raw_fd() ?? -1
+        // What it does not take yet waits here, without holding up the others.
+        let _ = try std.os.Libc.fcntl(fd, 4, std.os.O_NONBLOCK)
+        let pid = p.process_id().raw().to_i64()
+        runs.push(Run { id: l.id, fd, pid, thread: l.thread.clone(), terminal: l.terminal.clone(), out: std.bytes.Bytes.new(), writes: [] })
+        ptys.push_linear(move p)
+        return report("s${l.id} $pid\n${t.path}")
+    }
+    report("f${l.id}\nFailed to spawn PTY process with terminal-manager. Tried shells: ${std.text.join(tried, ", ")}.")
+}
+
+priv fn report(message: str) needs { t3.World } { let _ = t3.jobs.Jobs.post(MANAGER, std.bytes.of_str(message)) }
+
+pub const BOX: str = "terminal:shells"
+/// Output that arrives within this long of the last message goes out in one.
+priv const WINDOW_MS: i64 = 10
+priv const PIECE: u64 = 64 * 1024
+/// A terminal nobody reads raw yet keeps this much of an input line and drops the rest.
+priv const LINE_MAX: u64 = if std.os.linux() { 4095 } else { 1023 }
+priv const RAW_WAIT_MS: i64 = 60_000
+
+priv struct Run {
+    id: i64,
+    fd: i32,
+    pid: i64,
+    thread: str,
+    terminal: str,
+    /// Output not told yet, and the earliest time for it.
+    out: std.bytes.Bytes,
+    due: i64 = 0,
+    /// The manager still works on the last output: one message at a time, so a program that prints without end waits.
+    told: bool = false,
+    open: bool = true,
+    /// When to stop waiting for a program that closed its terminal, 0 while it is open.
+    over: i64 = 0,
+    writes: Vec<Write>,
+    /// The program reads single keys, and until when a long line waits for that.
+    raw: bool = false,
+    until: i64 = 0,
+    /// It takes no more for now.
+    full: bool = false,
+}
+
+priv struct Write { who: Vec<str>, data: std.bytes.Bytes, at: u64 = 0 }
+
+/// The body of the `terminal:shells` job.
+// ponytail: every shell is registered again for each wait; a poller that lives on pays off with hundreds of them.
+pub fn run() needs { t3.World } {
+    let bell = t3.child.pipe() catch { std.os.Errno { .. } => return }
+    let _ = try std.os.Libc.fcntl(bell.write, 4, std.os.O_NONBLOCK)
+    let _ = try std.os.Libc.fcntl(bell.read, 4, std.os.O_NONBLOCK)
+    t3.memory.Memory.put("terminal:bell", std.bytes.of_str("${bell.write}"))
+    let runs: Vec<Run> = []
+    let ptys = Vec.new_linear<pty.Pty>()
+    let end: i64 = 0
+    while !(t3.jobs.Jobs.stopped() && runs.len() == 0) {
+        while t3.jobs.Jobs.try_take(BOX) is .Some(m) { message(m.view_of(), mut runs, mut ptys) }
+        let now = t3.core.now_ms()
+        // The manager ends the shells it knows within a second; one that only just started is ended below.
+        if t3.jobs.Jobs.stopped() { if end == 0 { end = now + 1500 } else if now > end { break } }
+        // Nobody rings the bell any more once the server ends.
+        let wait: i64 = if t3.jobs.Jobs.stopped() { 20 } else { 1000 }
+        for i in 0..runs.len() {
+            type_in(mut runs[i], ptys.view_linear()[i], now, mut wait)
+            print_out(mut runs[i], now, mut wait)
+        }
+        let i = runs.len()
+        while i > 0 {
+            i -= 1
+            if runs[i].open || runs[i].out.len() > 0 || runs[i].told { continue }
+            let p = ptys.swap_remove(i) catch { std.NotFound { .. } => break }
+            let r = runs.swap_remove(i) catch { std.NotFound { .. } => { let _ = p.close(); break } }
+            if r.over == 0 { r.over = now + 2000 }
+            if p.try_wait() is .None && now < r.over && !t3.jobs.Jobs.stopped() { wait = if wait < 5 { wait } else { 5 }; runs.push(r); ptys.push_linear(move p); continue }
+            match p.close() {
+                .Exited(code) => report("x${r.id} $code 0")
+                .Signaled(signal) => report("x${r.id} 0 $signal")
+                .Unknown => report("x${r.id} - -")
+            }
+            for w in r.writes { answer(r, w, "") }
+        }
+        listen(bell.read, mut runs, wait)
+    }
+    t3.memory.Memory.remove("terminal:bell")
+    t3.child.close(bell.read)
+    t3.child.close(bell.write)
+    std.Vec.drain_with(move ptys) { move p => { let _ = p.kill_and_close() } }
+    t3.jobs.Jobs.close(BOX)
+}
+
+/// Waits until something happens or `ms` have passed, and reads what the shells print.
+priv fn listen(bell: i32, mut runs: Vec<Run>, ms: i64) needs { t3.World } {
+    let events: Vec<std.sys.PollEvent> = []
+    try {
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        std.sys.Poll.register(mut p, bell, std.sys.Token { raw: runs.len() }, std.sys.Interest.of(.Readable))?
+        for i in 0..runs.len() {
+            let r = runs[i]
+            let reads = r.open && r.out.len() < PIECE
+            if !reads && !r.full { continue }
+            let what = std.sys.Interest.of(if reads { .Readable } else { .Writable })
+            if reads && r.full { what = what.with(.Writable) }
+            std.sys.Poll.register(mut p, r.fd, std.sys.Token { raw: i }, what)?
+        }
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(ms.to_u64() * 1_000_000))?
+    } catch { std.sys.IoError { .. } => std.sys.Clock.sleep(std.time.millis(5)) }
+    let buf: [u8; 65536] = [0; 65536]
+    for e in events {
+        let i = e.token.raw
+        if i == runs.len() { let _ = try std.os.Libc.read(bell, mut buf[0..65536]); continue }
+        if e.writable || e.hangup { runs[i].full = false }
+        while (e.readable || e.hangup || e.error) && runs[i].open && runs[i].out.len() < PIECE {
+            let n = std.os.Libc.read(runs[i].fd, mut buf[0..65536]) catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == 4 { break } else { 0 } }
+            if n <= 0 { runs[i].open = false; break }
+            runs[i].out.push_bytes(buf[0..n.to_u64()])
+        }
+    }
+}
+
+priv fn message(v: [u8], mut runs: Vec<Run>, mut ptys: Vec<pty.Pty>) needs { t3.World } {
+    let at = std.bytes.find(v, 0, v.len, b" ") + 1
+    if at >= v.len { return }
+    let id = std.text.parse_i64(std.text.from_utf8_lossy(v[0..at - 1])) ?? 0
+    let rest = v[at + 1..v.len]
+    if v[at] == 110 { return spawn(std.text.from_utf8_lossy(rest), mut runs, mut ptys) }
+    let known: Option<u64> = .None
+    for i in 0..runs.len() { if runs[i].id == id { known = .Some(i) } }
+    match v[at] {
+        97 => if known is .Some(i) { runs[i].told = false }
+        122 => {
+            let f = std.text.split(std.text.from_utf8_lossy(rest), " ")
+            if known is .Some(i) { let _ = try ptys.view_linear()[i].resize(pty.WinSize.new((std.text.parse_u64(f[1]) ?? 30).to_u16(), (std.text.parse_u64(f[0]) ?? 120).to_u16())) }
+        }
+        119 => {
+            let n = std.bytes.find(rest, 0, rest.len, b"\n")
+            let data = std.bytes.Bytes.new()
+            if n < rest.len { data.push_bytes(rest[n + 1..rest.len]) }
+            let w = Write { who: std.text.split(std.text.from_utf8_lossy(rest[0..n]), " "), data }
+            // It ended before the manager knew.
+            if known is .Some(i) { runs[i].writes.push(w) } else if w.who.len() == 2 { t3.rpc.answer(std.text.parse_u64(w.who[0]) ?? return, w.who[1], .Done) }
+        }
+        _ => {}
+    }
+}
+
+priv fn long_line(d: [u8]) -> bool {
+    let n: u64 = 0
+    for c in d { if c == 10 || c == 13 { n = 0 } else { n += 1; if n > LINE_MAX { return true } } }
+    false
+}
+
+priv fn answer(r: Run, w: Write, why: str) needs { t3.World } {
+    if w.who.len() < 2 { return }
+    t3.rpc.answer(std.text.parse_u64(w.who[0]) ?? return, w.who[1], if why.len == 0 { .Done } else { .Fail(write_error(r.thread, r.terminal, r.pid, why)) })
+}
+
+/// Writes what is typed, as far as the program takes it.
+priv fn type_in(mut r: Run, p: pty.Pty, now: i64, mut wait: i64) needs { t3.World } {
+    while r.writes.len() > 0 && !r.full {
+        let why = ""
+        if !r.raw && r.writes[0].at == 0 && long_line(r.writes[0].data.view_of()) {
+            // A command can reach a new shell before its line editor reads raw, and would be cut.
+            let mode = p.line_mode()
+            r.raw = !(mode is .CanonicalEcho || mode is .CanonicalNoEcho)
+            if !r.raw {
+                if r.until == 0 { r.until = now + RAW_WAIT_MS }
+                if !r.open { why = "The terminal ended" } else if now > r.until { why = "The shell reads whole lines and would cut this input" }
+                for k in 1..r.writes.len() { for c in r.writes[k].data.view_of() { if c == 3 || c == 4 { why = "Input cancelled before the shell was ready" } } }
+                if why.len == 0 { if wait > 250 { wait = 250 }; return }
+            }
+            r.until = 0
+        }
+        while why.len == 0 && r.writes[0].at < r.writes[0].data.len() {
+            let n = std.os.Libc.write(r.fd, r.writes[0].data.view_range(r.writes[0].at, r.writes[0].data.len())) catch { std.os.Errno { code } => {
+                if code == 4 { continue }
+                if code == std.os.EAGAIN { r.full = true; return }
+                why = t3.paths.node_error(std.sys.io_of(code, "").kind, "write", "pty")
+                break
+            } }
+            r.writes[0].at += n.to_u64()
+        }
+        let w = r.writes.remove(0) catch { std.NotFound { .. } => return }
+        answer(r, w, why)
+    }
+}
+
+/// Tells the manager what the shell printed.
+priv fn print_out(mut r: Run, now: i64, mut wait: i64) needs { t3.World } {
+    if r.told && t3.jobs.Jobs.stopped() { r.told = false }
+    if r.out.len() == 0 || r.told { return }
+    let left = r.due - now
+    if r.open && r.out.len() < PIECE && left > 0 && left <= WINDOW_MS { if left < wait { wait = left }; return }
+    // A character cut in two waits for its other half.
+    let whole = if r.open { std.bytes.utf8_safe_prefix_len(r.out.view_of(), r.out.len()) } else { r.out.len() }
+    if whole == 0 { return }
+    let b = t3.json.bytes("o${r.id}\n")
+    b.push_bytes(r.out.view_range(0, whole))
+    r.out.consume(whole)
+    r.told = true
+    r.due = now + WINDOW_MS
+    let _ = t3.jobs.Jobs.post(MANAGER, b.view_of())
+}
+
+pub fn write_error(thread: str, terminal: str, pid: i64, why: str) -> std.bytes.Bytes {
+    t3.json.bytes("{\"_tag\":\"TerminalWriteError\",\"threadId\":${std.json.encode(thread)},\"terminalId\":${std.json.encode(terminal)},\"terminalPid\":$pid,\"cause\":${std.json.encode(why)}}")
+}

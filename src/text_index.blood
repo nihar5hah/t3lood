@@ -1,0 +1,200 @@
+/// Which letter pairs each file holds, so a text search only opens files that can match. Built
+/// behind the first search of a workspace; until then `t3.grep` opens every file.
+namespace t3.text_index
+
+priv const FILE_MAX: u64 = 10 * 1024 * 1024
+priv const KEPT_MAX: i64 = 128 * 1024 * 1024
+/// 64 symbols; pairs of neighbours, then pairs with one letter between.
+priv const ROWS: u64 = 128
+
+priv fn symbol(c: u8) -> u64 {
+    if c >= 97 && c <= 122 { return (c - 97).to_u64() }
+    if c >= 65 && c <= 90 { return (c - 65).to_u64() }
+    if c >= 48 && c <= 57 { return (c - 48).to_u64() + 26 }
+    if c == 95 { return 36 }
+    37 + (c % 27).to_u64()
+}
+
+// `files:texts:ROOT`: when it was built, then per file its time i64, size u64, 1 for one that is
+// never opened (binary or too big) u8, length u16 and path. Each of the rows starts with the same time.
+
+/// What the index knows of each path.
+pub struct Known {
+    built: u64,
+    files: Map<str, (u32, i64, u64)>,
+}
+
+pub fn known(root: str) -> Known needs { t3.World } {
+    let out = Known { built: 0, files: Map.new() }
+    let list = t3.memory.Memory.get("files:texts:$root") ?? return out
+    let v = list.view_of()
+    out.built = std.bytes.load_u64_le(v, 0)
+    let at: u64 = 8
+    let i: u32 = 0
+    while at < v.len {
+        let n = v[at + 17].to_u64() | (v[at + 18].to_u64() << 8)
+        out.files.insert(std.text.from_utf8_lossy(v[at + 19..at + 19 + n]), (if v[at + 16] == 1 { t3.file_index.SKIP } else { i }, std.bytes.load_u64_le(v, at).to_i64(), std.bytes.load_u64_le(v, at + 8)))
+        at += 19 + n
+        i += 1
+    }
+    out
+}
+
+/// The file's number, if it is still as it was indexed.
+pub fn Known.number(k: Known, path: str, mtime: i64, size: u64) -> u32 {
+    let have = k.files.get_view(path)
+    if have is .Some(f) { if f.1 == mtime && f.2 == size { return f.0 } }
+    t3.file_index.OPEN
+}
+
+/// Reads every file of the workspace once and stores the pairs.
+pub fn build(root: str) needs { t3.World } {
+    let names = t3.file_index.index(root)
+    let count = t3.file_index.count(names)
+    let width = count / 8 + 1
+    let built = t3.core.now_ms().to_u64()
+    let rows: Vec<std.bytes.Bytes> = []
+    for _ in 0..ROWS { rows.push(std.bytes.Bytes.zeroed(8 + width * 64)) }
+    let list = std.bytes.Bytes.new()
+    list.push_u64_le(built)
+    let now: Set<str> = Set.new()
+    let symbols: Vec<u64> = []
+    for c in 0..256u64 { symbols.push(symbol(c.to_u8())) }
+    let seen: Vec<u64> = []
+    for _ in 0..ROWS { seen.push(0) }
+    for i in 0..count {
+        if i % 64 == 0 && t3.jobs.Jobs.stopped() { return }
+        let doc = t3.file_index.doc(names.view_of(), i)
+        let body = read(root, doc)
+        // An empty file stays usable; it holds nothing to find.
+        let usable = doc.size <= FILE_MAX && (body.len() > 0 || doc.size == 0)
+        now.insert("${doc.mtime}:${doc.size}:${doc.path}")
+        list.push_u64_le(doc.mtime.to_u64())
+        list.push_u64_le(doc.size)
+        list.push_byte(if usable { 0 } else { 1 })
+        list.push_u16_le(doc.path.len.to_u16())
+        list.push_str(doc.path)
+        if !usable { continue }
+        let v = body.view_of()
+        for r in 0..ROWS { seen[r] = 0 }
+        let a: u64 = 64
+        let b: u64 = 64
+        for c in v {
+            let s = symbols[c.to_u64()]
+            if b < 64 { seen[b] = seen[b] | (1u64 << s) }
+            if a < 64 { seen[64 + a] = seen[64 + a] | (1u64 << s) }
+            a = b
+            b = s
+        }
+        let bit: u8 = 1u8 << (i % 8).to_u8()
+        for r in 0..ROWS {
+            let set = seen[r]
+            while set != 0 {
+                let s = set.trailing_zeros()
+                set = set & (set - 1)
+                let at = 8 + s * width + i / 8
+                rows[r].set(at, rows[r].byte(at) | bit)
+            }
+        }
+    }
+    drop_texts(root, .Some(now))
+    for r in 0..ROWS { rows[r].put_u64_le(0, built); t3.memory.Memory.put("files:pairs:$r:$root", rows[r].view_of()) }
+    t3.memory.Memory.put("files:texts:$root", list.view_of())
+}
+
+/// The background half of [[start]].
+pub fn rebuild(root: str) needs { t3.World } {
+    build(root)
+    // The names carry the numbers of the texts.
+    t3.file_index.build(root)
+    let _ = t3.memory.Memory.remove("files:reading:$root")
+}
+
+pub fn forget(root: str) needs { t3.World } {
+    for r in 0..ROWS { let _ = t3.memory.Memory.remove("files:pairs:$r:$root") }
+    let _ = t3.memory.Memory.remove("files:texts:$root")
+    drop_texts(root, .None)
+}
+
+/// The text of a file that has not changed since it was listed, or nothing when it is binary, as git
+/// judges it, or gone. Opening a file takes longer than searching it, so the newest texts stay in
+/// memory, [[KEPT_MAX]] of them for all workspaces together.
+pub fn read(root: str, doc: t3.file_index.Doc) -> std.bytes.Bytes needs { t3.World } {
+    let key = "files:text:$root:${doc.mtime}:${doc.size}:${doc.path}"
+    if t3.memory.Memory.get(key) is .Some(b) { return b }
+    let body = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open("$root/${doc.path}", .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return body }
+    let got: Option<std.sys.Stat> = try whole(fd, mut body)
+    std.sys.Fs.close_quiet(move fd)
+    let st = got ?? return std.bytes.Bytes.new()
+    if std.bytes.find_byte(body.view_of(), 0, std.num.min(body.len(), 8000), 0) < std.num.min(body.len(), 8000) { return std.bytes.Bytes.new() }
+    // ponytail: first come, first kept; what falls out of use first would matter with several big workspaces open.
+    if st.modified.ns == doc.mtime && st.len == doc.size {
+        let size = body.len().to_i64()
+        if t3.memory.Memory.add("files:kept", size) > KEPT_MAX || !t3.memory.Memory.claim(key, body.view_of()) { let _ = t3.memory.Memory.add("files:kept", 0 - size) }
+    }
+    body
+}
+
+priv fn whole(fd: std.os.Fd, mut body: std.bytes.Bytes) -> std.sys.Stat needs { t3.World } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.len > FILE_MAX { return st }
+    while body.len() < st.len { if std.sys.Fs.read_at(fd, body.len(), st.len - body.len(), mut body)? == 0 { break } }
+    st
+}
+
+/// Lets go of texts whose files changed or are gone; `None` for all of a workspace.
+priv fn drop_texts(root: str, now: Option<Set<str>>) needs { t3.World } {
+    let from = "files:text:$root:"
+    for key in t3.memory.Memory.keys(from) {
+        if now is .Some(n) { if n.contains(key[t3.cut.at(key, from.len)..key.len]) { continue } }
+        let had = t3.memory.Memory.get(key) ?? continue
+        if t3.memory.Memory.remove(key) { let _ = t3.memory.Memory.add("files:kept", 0 - had.len().to_i64()) }
+    }
+}
+
+/// A bit per file number: whether it can hold one text of every group. `None` when the index is
+/// not the one the caller's numbers belong to.
+pub fn fit(root: str, built: u64, groups: Vec<Vec<str>>) -> Option<std.bytes.Bytes> needs { t3.World } {
+    let all = std.bytes.Bytes.new()
+    for group in groups {
+        let any = std.bytes.Bytes.new()
+        for i in 0..group.len() {
+            let one = holding(root, built, group[i]) ?? return .None
+            // A text of one letter says nothing, and with it the group: any file may hold it.
+            if one.len() == 0 { any = one; break }
+            if i == 0 { any = one; continue }
+            for k in 0..any.len() { any.set(k, any.byte(k) | one.byte(k)) }
+        }
+        if any.len() == 0 { continue }
+        if all.len() == 0 { all = any; continue }
+        for k in 0..all.len() { all.set(k, all.byte(k) & any.byte(k)) }
+    }
+    .Some(all)
+}
+
+priv fn holding(root: str, built: u64, text: str) -> Option<std.bytes.Bytes> needs { t3.World } {
+    let out = std.bytes.Bytes.new()
+    let done: Set<u64> = Set.new()
+    for gap in 1..3u64 {
+        for i in 0..text.len {
+            if i + gap >= text.len { break }
+            let r = symbol(text.byte(i)) + (gap - 1) * 64
+            let to = symbol(text.byte(i + gap))
+            if !done.insert(r * 64 + to) { continue }
+            let row = t3.memory.Memory.get("files:pairs:$r:$root") ?? return .None
+            let v = row.view_of()
+            if std.bytes.load_u64_le(v, 0) != built { return .None }
+            let width = (v.len - 8) / 64
+            let from = 8 + to * width
+            if out.len() == 0 { out.push_bytes(v[from..from + width]); continue }
+            for k in 0..width { out.set(k, out.byte(k) & v[from + k]) }
+        }
+    }
+    .Some(out)
+}
+
+/// Builds the index behind the request, unless that is happening already.
+pub fn start(root: str) needs { t3.World } {
+    if t3.memory.Memory.claim("files:reading:$root", "1") { t3.jobs.Jobs.start("files:texts", root) }
+}

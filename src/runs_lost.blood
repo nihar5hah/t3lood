@@ -1,0 +1,87 @@
+/// A run whose events the database refuses (`RunExecutionService`, "ingestion failed"): what the agent says from
+/// then on cannot be kept, so it is stopped and the run is written as failed as soon as the database takes it.
+namespace t3.runs_lost
+
+const ANY: str = "runs:lost"
+priv fn key(run: str) -> str { "runs:lost:$run" }
+
+/// `event` of `session` was not stored.
+pub fn begin(session: str, event: t3.V, code: i32) needs { t3.World } {
+    let v = t3.js("{}")
+    v.sets("session", session)
+    v.set("event", event)
+    v.seti("code", code.to_i64())
+    // From here on nothing else may settle the run: what follows the gap would hide it.
+    let id = (try t3.ingest.run_of(session, event)).ok() ?? ""
+    if id.len > 0 {
+        if !t3.memory.Memory.claim(key(id), []) { return }
+        t3.memory.Memory.put(ANY, [])
+        v.sets("run", id)
+    }
+    t3.jobs.Jobs.start("runs.lost", v.json())
+}
+
+/// Whether an event belongs to a run that is already given up.
+pub fn late(session: str, event: t3.V) -> bool needs { t3.World } {
+    if t3.memory.Memory.get(ANY) is .None { return false }
+    let id = (try t3.ingest.run_of(session, event)).ok() ?? return false
+    id.len > 0 && t3.memory.Memory.get(key(id)) is .Some(_)
+}
+
+pub fn job(arg: str) needs { t3.World } {
+    let v = t3.js(arg)
+    let asked = false
+    let wait: i64 = 1000
+    let told: i64 = 0
+    while !t3.jobs.Jobs.stopped() {
+        try { if settle(v, mut asked)? { break } } catch { t3.sqlite.SqlError { code, message } => {
+            if code & 255 == 19 { std.sys.Stdio.eprintln("a failed run cannot be stored: $message"); break }
+            // A full disk must not be filled with this.
+            if t3.core.now_ms() - told > 600_000 { told = t3.core.now_ms(); std.sys.Stdio.eprintln("a failed run is not stored yet: $message") }
+        } }
+        let until = t3.core.now_ms() + wait
+        while t3.core.now_ms() < until && !t3.jobs.Jobs.stopped() { std.sys.Clock.sleep(std.time.millis(100)) }
+        wait = std.num.min(wait * 2, 30_000)
+    }
+    let _ = t3.memory.Memory.remove(key(v.str("run")))
+}
+
+/// Stops the agent's turn, once, and writes the run's end. `true` when there is nothing left to do.
+priv fn settle(v: t3.V, mut asked: bool) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let session = v.str("session")
+    let e = v.get("event")
+    let id = if v.has("run") { v.str("run") } else { t3.ingest.run_of(session, e)? }
+    let run = t3.orch.one("runs", "run_id", id)?
+    // Its end may be stored and only what follows it not.
+    if run.str("status") != "running" { if !run.is_null() { t3.finish.after(run.str("threadId"), id)? }; return true }
+    let home = t3.orch.one("provider_threads", "provider_thread_id", run.str("providerThreadId"))?
+    let turn = t3.handoff.last_turn(run)?.str("id")
+    if turn.len == 0 { turn = e.str("providerTurnId") }
+    if !asked {
+        asked = true
+        if e.str("type") != "turn.terminal" && turn.len > 0 && t3.send.alive(session) {
+            let i = t3.js("{}")
+            i.set("providerThread", home)
+            i.sets("providerTurnId", turn)
+            i.setb("requestRuntimeRestart", true)
+            try { let _ = t3.turns.ask(session, "interrupt", i)? } catch { t3.effects.Failed { message, .. } => std.sys.Stdio.eprintln("a turn whose events are lost was not interrupted: $message") }
+        }
+    }
+    if turn.len == 0 { turn = t3.ids.provider_turn(home.str("driver"), "failed:${run.str("activeAttemptId")}") }
+    let end = t3.js(r#"{"type":"turn.terminal","status":"failed","threadDisposition":"reusable"}"#)
+    end.set("driver", home.get("driver"))
+    end.set("providerThreadId", home.get("id"))
+    end.sets("providerTurnId", turn)
+    end.set("failure", t3.finish.failure("unknown", t3.sqlite.advice(v.int("code").to_i32())))
+    // What a rule of the database refuses it refuses for ever: the run then ends without the turn's own record.
+    t3.ingest.take(session, end) catch { t3.sqlite.SqlError { code, message } => if code & 255 != 19 { fail t3.sqlite.SqlError { code, message } } }
+    // A session that is gone takes nothing any more; its run is settled all the same.
+    if t3.orch.one("runs", "run_id", id)?.str("status") != "running" { return true }
+    {
+        let held = t3.orch.hold([run.str("threadId")])
+        defer t3.orch.release(held)
+        let _ = t3.finish.terminal(run.str("threadId"), run, end, false)?
+    }
+    t3.finish.after(run.str("threadId"), id)?
+    true
+}

@@ -1,0 +1,794 @@
+/// Asks OpenCode how it is, through the web server it brings along: both generations of it, started
+/// here for the question or one the user runs elsewhere.
+namespace t3.opencode
+
+priv const NO_USAGE: str = "OpenCode could not read workspace usage."
+
+/// A server that answers. `lent` names the shared one started here, "" for one the user runs.
+pub struct Server { url: str, password: str, version: str = "", lent: str = "" }
+
+priv fn text(s: str) -> Option<std.json.Value> { .Some(t3.dom.of_str(s)) }
+
+pub fn external(i: t3.instances.Instance) -> str { t3.dom.text(i.config, "serverUrl").trim().clone() }
+
+pub fn password(i: t3.instances.Instance) -> str { t3.dom.text(i.config, "serverPassword") }
+
+priv fn limit(i: t3.instances.Instance, own: i64) -> i64 { t3.provider_status.limit_ms("OPENCODE", own, i.env) }
+
+/// Whether this version speaks the second generation's API.
+pub fn second(version: str) -> bool { if t3.semver.parse(version) is .Some((n, _)) { n[0] >= 2 } else { false } }
+
+/// 1 or 2, as the last check found; 0 when it could not tell.
+pub fn generation(i: t3.instances.Instance) -> u8 needs { t3.World } {
+    let kept = t3.memory.Memory.get("providers:opencode:${i.id}") ?? return 0
+    if kept.view_of()[0] == 50 { 2 } else { 1 }
+}
+
+/// The generation a thread of this instance talks to: that of the server someone else runs, where one is set. 0 when none answers.
+pub fn speaks(i: t3.instances.Instance) -> u8 needs { t3.World } {
+    let key = if external(i).len > 0 { "providers:opencode:server:${i.id}" } else { "providers:opencode:${i.id}" }
+    if t3.memory.Memory.get(key) is .Some(v) { return if v.view_of()[0] == 50 { 2 } else { 1 } }
+    let r = probe(i)
+    match r { .Ok(v) => { t3.memory.Memory.put(key, if second(v) { "2" } else { "1" }); if second(v) { 2 } else { 1 } }, .Err(_) => 0 }
+}
+
+/// Remembers the generation for updates, which are of the program installed here when the server runs here too.
+priv fn remember(i: t3.instances.Instance, version: Option<str>) needs { t3.World } {
+    let key = "providers:opencode:${i.id}"
+    if version is .Some(v) { t3.memory.Memory.put(key, if second(v) { "2" } else { "1" }) } else { let _ = t3.memory.Memory.remove(key) }
+}
+
+// Talking to the server
+
+pub fn headers(password: str) -> Vec<(str, str)> {
+    if password.len == 0 { return [] }
+    [("authorization", "Basic ${std.enc.base64_str(std.bytes.of_str("opencode:$password"), .Standard)}")]
+}
+
+priv fn ask(s: Server, path: str, ms: i64) -> Option<t3.web.Answer> needs { t3.World } {
+    t3.web.ask(.Get, "${s.url}$path", headers(s.password), "", std.num.max(1i64, ms / 1000).to_u64(), 33_554_432)
+}
+
+priv fn body(a: t3.web.Answer) -> std.json.Value { t3.dom.parse(std.text.from_utf8_lossy(a.body.view_of())) }
+
+/// The answer to `path`, `Err` with what the server said instead.
+pub fn read(s: Server, path: str, ms: i64) -> Result<std.json.Value, str> needs { t3.World } {
+    let a = ask(s, path, ms) ?? return .Err("fetch failed")
+    if a.status < 200u16 || a.status >= 300u16 { return .Err(refusal("${s.url}$path", a)) }
+    .Ok(body(a))
+}
+
+/// A failed answer in the words of OpenCode's own client.
+priv fn refusal(url: str, a: t3.web.Answer) -> str {
+    let raw = std.text.from_utf8_lossy(a.body.view_of())
+    let v = body(a)
+    if v.is_object() && t3.dom.text(v, "_tag") == "ServiceUnavailableError" { return raw }
+    for said in [t3.dom.text(t3.dom.get(v, "data"), "message"), t3.dom.text(v, "message"), t3.dom.text(v, "name")] { if said.len > 0 { return said.clone() } }
+    if raw.trim().len > 0 && !v.is_object() { return raw }
+    "opencode server GET $url → ${a.status}: (empty response body)"
+}
+
+/// What a second-generation server tells everybody who listens; take it with `event`, end it with `t3.talk.close`.
+/// `None` when it does not answer. Nothing from before the call is repeated.
+pub fn events(s: Server) -> Option<t3.talk.Talk> needs { t3.World } {
+    let (to, host) = t3.web.route("${s.url}/api/event")
+    let t = t3.talk.open(["/usr/bin/curl", "-q", "-N", "-K", "-"], "/", t3.trust.curl(t3.child.environment([]))) ?? return .None
+    let given = "url = \"$to\"\nheader = \"accept: text/event-stream\"\nsilent\nfail\ngloboff\nnoproxy = \"*\"\ninclude\n"
+    if host.len > 0 { given.push("header = \"x-lab-host: $host\"\n") }
+    for (k, v) in headers(s.password) { given.push("header = \"$k: $v\"\n") }
+    let _ = t3.child.write(t.child.stdin, std.bytes.of_str(given))
+    t3.child.close(t.child.stdin)
+    t.child.stdin = -1
+    // The answer's head says that the server listens.
+    let until = t3.core.now_ms() + 10_000
+    while t3.talk.line(mut t, until) is .Some(l) { if l.trim().len == 0 { return .Some(move t) } }
+    let _ = t3.talk.close(move t)
+    .None
+}
+
+/// The next event, `None` when `until` passed or the stream ended (`t.over`), also after 45 seconds without a word.
+pub fn event(mut t: t3.talk.Talk, until: i64) -> Option<std.json.Value> needs { t3.World } {
+    let quiet = t3.core.now_ms() + 45_000
+    loop {
+        let l = t3.talk.line(mut t, std.num.min(until, quiet)) ?? { if !t.over && t3.core.now_ms() < until { t.over = true }; return .None }
+        quiet = t3.core.now_ms() + 45_000
+        if !l.starts_with("data:") { continue }
+        let v = t3.dom.parse(l[t3.cut.at(l, "data:".len)..l.len].trim())
+        if v.is_object() { return .Some(v) }
+    }
+}
+
+pub fn in_directory(path: str, name: str, cwd: str) -> str { if cwd.len == 0 { path.clone() } else { "$path?${t3.mcp_oauth.escaped(name)}=${t3.mcp_oauth.escaped(cwd)}" } }
+
+priv fn json_type(a: t3.web.Answer) -> bool {
+    let t = std.text.ascii_lower_str(a.headers.get("content-type") ?? "")
+    t[0..t3.cut.at(t, t.find(";") ?? t.len)].trim() == "application/json"
+}
+
+/// The version behind a server address, `Err` with the reason when there is none.
+priv fn probe_server(i: t3.instances.Instance) -> Result<str, str> needs { t3.World } {
+    let url = external(i)
+    if (try http.parse_url(url)) is .Err(_) { return .Err("The OpenCode server URL is not a valid http:// or https:// URL.") }
+    let s = Server { url: trimmed(url), password: password(i) }
+    for (path, first) in [("/api/info", true), ("/global/health", false)] {
+        let ms = limit(i, 5000)
+        let began = t3.core.now_ms()
+        let a = ask(s, path, ms) ?? return .Err(if t3.core.now_ms() - began >= ms { "Timed out while checking the OpenCode server version." } else { "Couldn't reach the OpenCode server." })
+        if a.status == 401u16 { return .Err("401 Unauthorized: the OpenCode server rejected the password.") }
+        if a.status != 200u16 || !json_type(a) { continue }
+        let v = body(a)
+        let version = t3.dom.text(v, "version")
+        let fits = if first { t3.dom.num(v, "pid") is .Some(_) } else { t3.dom.flag(v, "healthy") }
+        if fits && t3.semver.parse(version) is .Some(_) { return .Ok(version) }
+    }
+    .Err("The server did not identify itself as OpenCode.")
+}
+
+priv fn trimmed(url: str) -> str { let s = url.clone(); while s.ends_with("/") { s = s[0..t3.cut.at(s, t3.cut.less(s.len, 1))].clone() }; s }
+
+/// The version of the installed program.
+pub fn probe_program(i: t3.instances.Instance) -> Result<str, str> needs { t3.World } {
+    let ms = limit(i, 10_000)
+    match t3.instances.run([i.binary.clone(), "--version"], t3.core.Cfg.get().cwd, t3.provider_status.probe_env(i), (ms / 1000).to_u64()) {
+        .Missing => .Err("NotFound")
+        .Failed => .Err("Failed to execute '${i.binary} --version': PermissionDenied: ChildProcess.spawn (${i.binary} --version)")
+        .TimedOut => .Err("OpenCode CLI version probe timed out after ${ms / 1000} seconds.")
+        .Done { out, .. } => if t3.semver.find(out) is .Some(v) { .Ok(v) } else { .Err("Unable to determine OpenCode version from `opencode --version` output.") }
+    }
+}
+
+priv fn probe(i: t3.instances.Instance) -> Result<str, str> needs { t3.World } { if external(i).len > 0 { probe_server(i) } else { probe_program(i) } }
+
+/// Whether `url` is a server on this machine, so the program installed here is the one behind it.
+priv fn is_local(url: str) -> bool {
+    let u = (try http.parse_url(url)).ok() ?? return false
+    u.host == "localhost" || u.host == "::1" || u.host == "[::1]" || (u.host.starts_with("127.") && std.text.split(u.host, ".").len() == 4)
+}
+
+/// Connects to the user's server, or borrows the one everything on this machine shares; it is started when
+/// needed and stays half a minute after the last `leave`. `probed` is the installed version, "" to ask for it.
+pub fn enter(i: t3.instances.Instance, probed: str) -> Result<Server, str> needs { t3.World } {
+    let have = if probed.len > 0 { probed.clone() } else { probe(i)? }
+    let url = external(i)
+    if url.len > 0 { let s = verified(i, Server { url: trimmed(url), password: password(i) }, have)?; followed(i.id, s); return .Ok(s) }
+    let key = "opencode:server:${i.id}"
+    loop {
+        if t3.memory.Memory.claim(key, std.bytes.of_str("{}")) { t3.jobs.Jobs.start("providers.opencode", "${i.id}\n$have") }
+        let v = kept(key)
+        let lent = t3.dom.text(v, "lent")
+        if lent.len > 0 {
+            let _ = t3.memory.Memory.add("opencode:using:$lent", 1)
+            // It may have stopped in between.
+            if t3.dom.text(kept(key), "lent") == lent { return .Ok(Server { url: t3.dom.text(v, "url"), password: t3.dom.text(v, "password"), version: t3.dom.text(v, "version"), lent }) }
+            let _ = t3.memory.Memory.add("opencode:using:$lent", -1)
+        } else if t3.dom.has(v, "failed") { return .Err(t3.dom.text(v, "failed")) }
+        if t3.jobs.Jobs.stopped() { return .Err("The OpenCode server owner has already shut down.") }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+pub fn leave(s: Server) needs { t3.World } { if s.lent.len > 0 { let _ = t3.memory.Memory.add("opencode:using:${s.lent}", -1) } }
+
+/// Watches a second-generation server as long as it runs, once however often it is asked for.
+priv fn followed(id: str, s: Server) needs { t3.World } {
+    if second(s.version) && t3.memory.Memory.claim("opencode:watch:$id:${s.url}", []) { t3.jobs.Jobs.start("providers.opencode-watch", "$id\n${s.url}") }
+}
+
+/// The shared server of an instance while it runs, or the user's own.
+pub fn current(id: str) -> Option<Server> needs { t3.World } {
+    let i = t3.instances.find(id) ?? return .None
+    if external(i).len > 0 { return .Some(Server { url: trimmed(external(i)), password: password(i) }) }
+    let v = kept("opencode:server:$id")
+    if t3.dom.text(v, "url").len > 0 { .Some(Server { url: t3.dom.text(v, "url"), password: t3.dom.text(v, "password"), version: t3.dom.text(v, "version"), lent: t3.dom.text(v, "lent") }) } else { .None }
+}
+
+/// Whether the shared server is up, so asking it something starts nothing.
+pub fn running(id: str) -> bool needs { t3.World } { t3.dom.text(kept("opencode:server:$id"), "lent").len > 0 }
+
+/// Ends the shared server once nobody uses it: its program is about to be replaced or its settings changed.
+pub fn retire(id: str) needs { t3.World } { if running(id) { t3.memory.Memory.put("opencode:retire:$id", []) } }
+
+priv fn kept(key: str) -> std.json.Value needs { t3.World } { t3.dom.parse(std.text.from_utf8_lossy((t3.memory.Memory.get(key) ?? std.bytes.Bytes.new()).view_of())) }
+
+/// Runs an instance's shared server until nobody used it for half a minute.
+pub fn host(id: str, probed: str) needs { t3.World } {
+    let key = "opencode:server:$id"
+    let _ = t3.memory.Memory.remove("opencode:retire:$id")
+    let i = t3.instances.find(id) ?? { let _ = t3.memory.Memory.remove(key); return }
+    let why = ""
+    for n in 0..4 {
+        if n > 0 { std.sys.Clock.sleep(std.time.millis(250)) }
+        let (at, t) = match serve(i, probed) { .Ok(x) => x, .Err(e) => {
+            why = e
+            let low = std.text.ascii_lower_str(why)
+            if !low.contains("sqlite_busy") && !low.contains("database is locked") { break }
+            continue
+        } }
+        let pid = t.child.pid
+        defer t3.agents.oc_forget(pid)
+        match verified(i, at, probed) {
+            .Err(e) => { why = e; let _ = t3.talk.close(move t); break }
+            .Ok(s) => { followed(id, s); lend(id, key, s, mut t); let _ = t3.talk.close(move t); return }
+        }
+    }
+    // Whoever waits hears why, and the next one tries again.
+    t3.memory.Memory.put(key, t3.dom.bytes(t3.dom.of([("failed", text(why))])).view_of())
+    std.sys.Clock.sleep(std.time.millis(200))
+    let _ = t3.memory.Memory.remove(key)
+}
+
+priv fn lend(id: str, key: str, s: Server, mut t: t3.talk.Talk) needs { t3.World } {
+    let lent = t3.core.uuid()
+    let using = "opencode:using:$lent"
+    let record = t3.dom.bytes(t3.dom.of([("lent", text(lent)), ("url", text(s.url)), ("password", text(s.password)), ("version", text(s.version))]))
+    t3.memory.Memory.put(key, record.view_of())
+    let last = t3.core.now_ms()
+    let ending = false
+    while !t.over && !t3.jobs.Jobs.stopped() {
+        // Reading what it prints keeps it from blocking.
+        let _ = t3.talk.line(mut t, t3.core.now_ms() + 250)
+        if t3.memory.Memory.add(using, 0) > 0 { last = t3.core.now_ms(); if !ending { ending = retired(id, key) }; continue }
+        if !ending && !retired(id, key) && t3.core.now_ms() - last < 30_000 { continue }
+        let _ = t3.memory.Memory.remove(key)
+        if t3.memory.Memory.add(using, 0) == 0 { return }
+        // Somebody came in the last moment; keep it for them when no other took its place.
+        ending = !t3.memory.Memory.claim(key, record.view_of())
+    }
+    if t3.dom.text(kept(key), "lent") == lent { let _ = t3.memory.Memory.remove(key) }
+}
+
+/// Takes a retired server out of the shared place, so the next one to ask starts a new one.
+priv fn retired(id: str, key: str) -> bool needs { t3.World } {
+    if !t3.memory.Memory.remove("opencode:retire:$id") { return false }
+    let _ = t3.memory.Memory.remove(key)
+    true
+}
+
+/// Asks a server for its version; the second generation's own word replaces what `probed` said.
+priv fn verified(i: t3.instances.Instance, s: Server, probed: str) -> Result<Server, str> needs { t3.World } {
+    let two = second(probed)
+    let ms = limit(i, 5000)
+    let v = match read(s, if two { "/api/info" } else { "/global/health" }, ms) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let version = t3.dom.text(v, "version")
+    if t3.semver.parse(version) is .None || (!two && !t3.dom.flag(v, "healthy")) {
+        return .Err(if t3.dom.flag(v, "healthy") { "OpenCode server returned an invalid version." } else { "OpenCode server returned an invalid health response." })
+    }
+    .Ok(Server { url: s.url.clone(), password: s.password.clone(), version, lent: s.lent.clone() })
+}
+
+pub fn free_port() -> u16 needs { t3.World } {
+    for _ in 0..20 {
+        let b = (try std.sys.Random.bytes(2)).ok() ?? break
+        let port = 20_000u16 + ((b[0].to_u16() << 8u16) | b[1].to_u16()) % 29_000u16
+        if (try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), std.sys.ListenOptions { backlog: 1 })) is .Ok(l) { std.sys.Net.close_quiet(move l); return port }
+    }
+    4096u16
+}
+
+priv fn serve(i: t3.instances.Instance, probed: str) -> Result<(Server, t3.talk.Talk), str> needs { t3.World } {
+    let two = second(probed)
+    let env = i.env.clone()
+    let own = std.enc.base64_str((try std.sys.Random.bytes(32)).ok() ?? [], .UrlNoPad)
+    let key = own.clone()
+    if two {
+        for name in ["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"] { t3.instances.put(mut env, name, key) }
+        // OpenCode prepares summaries ahead of need by itself; the user's switch decides here.
+        if t3.semver.compare(probed, "2.3.1") >= 0 && !t3.dom.flag(t3.settings.now(), "backgroundCompactionEnabled") {
+            let c = t3.shape.lenient(t3.instances.get(env, "OPENCODE_CONFIG_CONTENT") ?? "{}") ?? .Null
+            let own = t3.dom.get(c, "compaction")
+            if c.is_object() && (own.is_object() || !t3.dom.has(c, "compaction")) {
+                if !own.is_object() { own = t3.dom.parse("{}") }
+                t3.dom.set(mut own, "background", t3.dom.of_bool(false))
+                t3.dom.set(mut c, "compaction", own)
+                t3.instances.put(mut env, "OPENCODE_CONFIG_CONTENT", c.encode())
+            }
+        }
+    } else {
+        let given = password(i)
+        if given.len == 0 { given = t3.instances.get(env, "OPENCODE_SERVER_PASSWORD") ?? "" }
+        if given.len > 0 { key = given }
+        t3.instances.put(mut env, "OPENCODE_SERVER_PASSWORD", key)
+        if t3.instances.get(env, "OPENCODE_CONFIG_CONTENT") is .None { t3.instances.put(mut env, "OPENCODE_CONFIG_CONTENT", "{}") }
+    }
+    let ms = limit(i, 30_000)
+    let until = t3.core.now_ms() + ms
+    let port = "${free_port()}"
+    let t = t3.talk.open([i.binary.clone(), "serve", "--hostname=127.0.0.1", "--port=$port"], t3.core.Cfg.get().cwd, env) ?? return .Err("NotFound")
+    let pid = t.child.pid
+    t3.agents.oc_track(pid, port)
+    let out = ""
+    while t3.talk.line(mut t, until) is .Some(l) {
+        if listening(l) is .Some(url) { return .Ok((Server { url: trimmed(url), password: key }, move t)) }
+        out = t3.talk.tail("$out$l\n", 65_536)
+    }
+    if !t.over { let _ = t3.talk.close(move t); t3.agents.oc_forget(pid); return .Err("Timed out waiting for OpenCode server start after ${ms}ms.") }
+    let code = t3.talk.finish(mut t)
+    t3.agents.oc_forget(pid)
+    let why = "OpenCode server exited before startup completed (code: $code)."
+    if out.trim().len > 0 { why = "$why\n\nstdout:\n${out.trim()}" }
+    if t.err.trim().len > 0 { why = "$why\n\nstderr:\n${t.err.trim()}" }
+    .Err(why)
+}
+
+/// The address in the line a server prints once it is up.
+priv fn listening(line: str) -> Option<str> {
+    let mark = "server listening on"
+    let at = std.text.ascii_lower_str(line).find(mark) ?? return .None
+    let rest = line[t3.cut.at(line, at + mark.len)..line.len].trim().clone()
+    if !rest.starts_with("http://") && !rest.starts_with("https://") { return .None }
+    .Some(rest[0..t3.cut.at(rest, rest.find(" ") ?? rest.len)].clone())
+}
+
+// The check
+
+/// What a failure means for the user; `true` when the program is there, `true` when a password was refused.
+priv fn worded(i: t3.instances.Instance, why: str, phase: str) -> (str, bool, bool) {
+    let low = std.text.ascii_lower_str(why)
+    if external(i).len > 0 {
+        for w in ["unauthorized", "forbidden", "status=401", "status=403", "status 401", "status 403", "http 401", "http 403"] { if low.contains(w) { return ("OpenCode server rejected authentication. Check the server URL and password.", true, true) } }
+        for w in ["econnrefused", "enotfound", "fetch failed", "networkerror", "timed out", "timeout", "socket hang up"] {
+            if low.contains(w) { return ("Couldn't reach the configured OpenCode server at ${t3.dom.text(i.config, "serverUrl")}. Check that the server is running and the URL is correct.", true, false) }
+        }
+        return (if why.len > 0 { why.clone() } else { "Failed to connect to the configured OpenCode server." }, true, false)
+    }
+    if low.contains("enoent") || low.contains("notfound") { return ("OpenCode CLI (`opencode`) is not installed or not on PATH.", false, false) }
+    if low.contains("quarantine") { return ("macOS is blocking the OpenCode binary (quarantine). Run `xattr -d com.apple.quarantine $(which opencode)` to fix this.", true, false) }
+    if low.contains("invalid code signature") || low.contains("corrupted") { return ("macOS killed the OpenCode process due to an invalid code signature. The binary may be corrupted. Try reinstalling OpenCode.", true, false) }
+    let what = if phase == "inventory" { "Failed to load OpenCode provider inventory" } else { "Failed to execute OpenCode CLI health check" }
+    (if why.trim().len > 0 { "$what: ${why.trim()}" } else { "$what." }, true, false)
+}
+
+priv fn failed(i: t3.instances.Instance, mut d: t3.provider_status.Draft, why: str, phase: str) {
+    let (message, installed, refused) = worded(i, why, phase)
+    d.status = "error"
+    d.installed = installed
+    d.message = message
+    if refused { d.auth = t3.provider_status.auth("unauthenticated") }
+}
+
+pub fn check(i: t3.instances.Instance, at: str) -> t3.provider_status.Draft needs { t3.World } {
+    let d = t3.provider_status.Draft { models: t3.provider_status.resting_models(i), usage: t3.usage_limits.unavailable(at, "probeFailed", .Some(NO_USAGE)) }
+    let away = external(i).len > 0
+    let asked = probe(i)
+    remember(i, if asked is .Ok(v) { .Some(v.clone()) } else { .None })
+    if away && asked is .Ok(v) { t3.memory.Memory.put("providers:opencode:server:${i.id}", if second(v) { "2" } else { "1" }) }
+    if away && is_local(external(i)) { if probe_program(i) is .Ok(v) { d.extra = t3.dom.of([("installedVersion", text(v))]); remember(i, .Some(v)) } }
+    let found = match asked { .Ok(v) => v.clone(), .Err(why) => { failed(i, mut d, why, "version"); return d } }
+    d.version = found.clone()
+    if second(found) { second_check(i, mut d, at); return d }
+    d.usage = go_usage(i, at)
+    if t3.provider_status.broken("opencode", "OpenCode", found) is .Some(why) { d.installed = true; d.status = "error"; d.message = why; return d }
+    if !away { d.extra = t3.dom.of([("installedVersion", text(found))]) }
+    let s = match enter(i, found) { .Ok(x) => x, .Err(why) => { failed(i, mut d, why, "inventory"); return d } }
+    defer { leave(s) }
+    d.version = s.version.clone()
+    if s.version != found && t3.provider_status.broken("opencode", "OpenCode", s.version) is .Some(why) { d.installed = true; d.status = "error"; d.message = why; return d }
+    let cwd = t3.core.Cfg.get().cwd
+    let providers = match read(s, in_directory("/provider", "directory", cwd), 60_000) { .Ok(v) => v, .Err(why) => { failed(i, mut d, why, "inventory"); return d } }
+    if !providers.is_object() { failed(i, mut d, "OpenCode provider list was empty.", "inventory"); return d }
+    let models = models(providers, listed(s, "/agent", cwd, 60_000) ?? [])
+    let connected = t3.dom.items(providers, "connected").len()
+    d.installed = true
+    d.commands = commands(listed(s, "/command", cwd, 60_000) ?? [])
+    d.skills = skills(listed(s, "/skill", cwd, 60_000) ?? [])
+    let ready = connected > 0 && models.len() > 0
+    if models.len() > 0 { d.models = t3.models.with_custom(models, i.config, t3.agent_checks.fallback("opencode")) }
+    d.status = if ready { "ready" } else { "warning" }
+    d.auth = t3.dom.of([("status", text(if ready { "authenticated" } else { "unknown" })), ("type", text("opencode"))])
+    d.message = if ready { "$connected upstream provider${if connected == 1 { "" } else { "s" }} connected through ${if away { "the configured OpenCode server" } else { "OpenCode" }}." }
+        else if connected > 0 { "OpenCode upstream providers are connected, but it did not list any models yet." }
+        else if away { "Connected to the configured OpenCode server, but it did not report any connected upstream providers." }
+        else { "OpenCode is available, but it did not report any connected upstream providers." }
+    d
+}
+
+priv fn listed(s: Server, path: str, cwd: str, ms: i64) -> Option<Vec<std.json.Value>> needs { t3.World } {
+    if read(s, in_directory(path, "directory", cwd), ms) is .Ok(v) { if v.is_array() { return .Some(t3.dom.list(v)) } }
+    .None
+}
+
+/// A list's rows by the text under `key`, in the order the original's `localeCompare` gives.
+priv fn by(rows: Vec<std.json.Value>, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for r in rows {
+        let at = out.len()
+        while at > 0 && t3.mcp_servers.before(t3.dom.text(r, key), t3.dom.text(out[at - 1], key)) { at -= 1 }
+        let _ = try out.insert(at, r.clone())
+    }
+    out
+}
+
+priv fn skills(rows: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for r in rows {
+        let (name, path, about) = (t3.dom.text(r, "name").trim(), t3.dom.text(r, "location").trim(), t3.dom.text(r, "description").trim())
+        if name.len == 0 || path.len == 0 { continue }
+        let told: Option<std.json.Value> = if about.len > 0 { text(about) } else { .None }
+        out.push(t3.dom.of([("name", text(name)), ("description", told.clone()), ("path", text(path)), ("enabled", .Some(t3.dom.of_bool(true))), ("shortDescription", told)]))
+    }
+    by(out, "name")
+}
+
+priv fn commands(rows: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = [t3.provider_status.compact()]
+    let seen: Vec<str> = ["compact"]
+    for r in rows {
+        let name = t3.dom.text(r, "name").trim().clone()
+        if name.len == 0 || seen.contains(name) || t3.dom.text(r, "source") == "skill" { continue }
+        seen.push(name.clone())
+        let hint: str = ""
+        for h in t3.maintenance.texts(r, "hints") { hint = if hint.len > 0 { "$hint $h" } else { h.clone() } }
+        out.push(t3.provider_status.command(name, t3.dom.text(r, "description").trim(), hint.trim()))
+    }
+    out
+}
+
+// Models
+
+/// A model with what tells whether a newer one replaced it.
+priv struct Release { model: std.json.Value, id: str, provider: str, family: str, day: i64, old: bool, price: str }
+
+/// Words of a name such as `extra-high_mode`, each with a capital.
+priv fn titled(s: str) -> str {
+    let out: str = ""
+    for w in std.text.split(s.replace("_", "-").replace("/", "-"), "-") {
+        if w.len == 0 { continue }
+        if out.len > 0 { out.push(" ") }
+        out.push(std.text.ascii_upper_str(w[0..t3.cut.at(w, 1)].clone()))
+        out.push(w[t3.cut.at(w, 1)..w.len].clone())
+    }
+    out
+}
+
+priv fn yes(b: bool) -> Option<std.json.Value> { if b { .Some(t3.dom.of_bool(true)) } else { .None } }
+
+priv fn variants(provider: str, ids: Vec<str>) -> Vec<std.json.Value> {
+    if ids.len() == 0 { return [] }
+    let best = if ids.len() == 1 { ids[0].clone() }
+        else if (provider == "anthropic" || provider.starts_with("google")) && ids.contains("high") { "high" }
+        else if (provider == "openai" || provider == "opencode" || provider == "opencode-go") && (ids.contains("medium") || ids.contains("high")) { if ids.contains("medium") { "medium" } else { "high" } }
+        else { "" }
+    let options: Vec<std.json.Value> = [t3.dom.of([("id", text("t3:default")), ("label", text("Default"))])]
+    for v in ids { options.push(t3.dom.of([("id", text(v)), ("label", text(if v == "xhigh" { "Extra High" } else { titled(v) })), ("isDefault", yes(v == best))])) }
+    [t3.models.select("variant", "Reasoning", options, .Some("t3:default"))]
+}
+
+/// The models of the providers the user connected.
+priv fn models(list: std.json.Value, agents: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let names: Vec<str> = []
+    for a in agents { let mode = t3.dom.text(a, "mode"); if !t3.dom.flag(a, "hidden") && (mode == "primary" || mode == "all") { names.push(t3.dom.text(a, "name")) } }
+    let agent: Vec<std.json.Value> = []
+    if names.len() > 0 {
+        let first = if names.contains("build") { "build" } else { names[0].clone() }
+        let options: Vec<std.json.Value> = []
+        for n in names { options.push(t3.dom.of([("id", text(n)), ("label", text(titled(n))), ("isDefault", yes(n == first))])) }
+        agent.push(t3.models.select("agent", "Agent", options, .Some(first)))
+    }
+    let connected = t3.maintenance.texts(list, "connected")
+    let out: Vec<Release> = []
+    for p in t3.dom.items(list, "all") {
+        let provider = t3.dom.text(p, "id")
+        if !connected.contains(provider) { continue }
+        let sub = t3.dom.text(p, "name").trim().clone()
+        let all = t3.dom.get(p, "models")
+        for key in t3.dom.keys(all) {
+            let m = t3.dom.get(all, key)
+            let name = t3.dom.text(m, "name").trim().clone()
+            if name.len == 0 { continue }
+            let d = variants(provider, t3.dom.keys(t3.dom.get(m, "variants")))
+            for a in agent { d.push(a.clone()) }
+            let id = t3.dom.text(m, "id")
+            let day = t3.dom.text(m, "release_date").replace("-", "")
+            if day.len == 6 { day = "${day}01" }
+            let cost = t3.dom.get(m, "cost")
+            out.push(Release {
+                model: t3.dom.of([("slug", text("$provider/$id")), ("name", text(name)), ("subProvider", if sub.len > 0 { text(sub) } else { .None }), ("isCustom", .Some(t3.dom.of_bool(false))), ("capabilities", .Some(t3.models.with_descriptors(d)))]),
+                id, provider: provider.clone(), family: t3.dom.text(m, "family"), day: (try std.text.parse_i64(day)).ok() ?? -1, old: t3.dom.text(m, "status") == "deprecated", price: price(cost),
+            })
+        }
+    }
+    by(with_legacy(out), "name")
+}
+
+priv fn price(cost: std.json.Value) -> str { if cost.is_object() { "${t3.dom.get(cost, "input").encode()}/${t3.dom.get(cost, "output").encode()}" } else { "" } }
+
+/// A model's name without its version: `glm-4.6` and `glm-5` are one line, `qwen-70b` and `qwen-7b` two.
+priv fn line(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for t in std.text.split(std.text.ascii_lower_str(id).replace("_", "-"), "-") {
+        let end = if t.len > 0 { t.byte(t.len - 1) } else { 0u8 }
+        let size = t.len > 1 && (end == 98 || end == 109) && (try std.num.parse_f64(t[0..t3.cut.at(t, t3.cut.less(t.len, 1))])) is .Ok(_)
+        for k in 0..t.len { if size || !(std.text.is_ascii_digit(t.byte(k)) || t.byte(k) == 46) { out.push_byte(t.byte(k)) } }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Marks what is withdrawn or has a newer sibling of the same line or price.
+priv fn with_legacy(list: Vec<Release>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for r in list {
+        let old = r.old
+        if !old && r.family.len > 0 && r.day >= 0 {
+            for o in list {
+                if o.provider == r.provider && o.family == r.family && !o.old && o.day > r.day && (line(o.id) == line(r.id) || (r.price.len > 0 && o.price == r.price)) { old = true; break }
+            }
+        }
+        let m = r.model.clone()
+        if old { t3.dom.set(mut m, "isLegacy", t3.dom.of_bool(true)) }
+        out.push(m)
+    }
+    out
+}
+
+// The second generation
+
+priv fn there(path: str, cwd: str) -> str { in_directory(path, "location[directory]", cwd) }
+
+/// Where a server started here looks; the user's own server decides for itself.
+priv fn machine(s: Server) -> str needs { t3.World } { if s.lent.len > 0 { t3.core.Cfg.get().cwd } else { "" } }
+
+priv fn second_check(i: t3.instances.Instance, mut d: t3.provider_status.Draft, at: str) needs { t3.World } {
+    d.installed = true
+    d.status = "error"
+    d.message = "OpenCode could not load its model list."
+    d.commands = [t3.provider_status.compact()]
+    d.modes = ["approval-required", "auto-accept-edits", "auto", "full-access"]
+    d.extra = t3.dom.merge(t3.dom.of([("showInteractionModeToggle", .Some(t3.dom.of_bool(true)))]), d.extra)
+    let s = match enter(i, d.version) { .Ok(x) => x, .Err(_) => return }
+    defer { leave(s) }
+    d.usage = second_usage(i, s, at)
+    let rows = settled(s, machine(s), limit(i, 5000)) ?? return
+    let found = by(with_legacy(rows), "name")
+    if found.len() == 0 {
+        // A catalog that is still loading does not undo the one read before.
+        let shown = t3.provider_store.one(i.id)
+        if t3.dom.text(shown, "status") == "ready" && second(t3.dom.text(shown, "version")) { for m in t3.dom.items(shown, "models") { if !t3.dom.flag(m, "isCustom") { found.push(m.clone()) } } }
+    }
+    if found.len() == 0 { d.status = "warning"; d.message = "OpenCode 2 is running, but it did not list any models yet."; return }
+    d.status = "ready"
+    d.auth = t3.provider_status.auth("authenticated")
+    d.message = counted(d.version, found.len())
+    d.models = t3.models.with_custom(found, i.config, t3.agent_checks.fallback("opencode"))
+}
+
+priv fn counted(version: str, n: u64) -> str { "OpenCode $version lists $n model${if n == 1 { "" } else { "s" }}." }
+
+/// Reads the models again and shows them when they are not `last` any more: what they are now.
+/// An empty list is one still loading.
+pub fn reread(i: t3.instances.Instance, s: Server, last: str) -> str needs { t3.World } {
+    let rows = match catalog(s, machine(s)) { .Ok(r) => r, .Err(_) => return last.clone() }
+    let found = by(with_legacy(rows), "name")
+    let now = t3.dom.of_list(found).encode()
+    if found.len() == 0 || now == last { return last.clone() }
+    let all = t3.dom.of_list(t3.models.with_custom(found, i.config, t3.agent_checks.fallback("opencode")))
+    t3.provider_store.change(i.id) { p =>
+        let (state, version) = (t3.dom.text(p, "status"), t3.dom.text(p, "version"))
+        if version.len > 0 && state != "error" && state != "disabled" {
+            let who = t3.dom.get(p, "auth")
+            t3.dom.set(mut who, "status", t3.dom.of_str("authenticated"))
+            for (k, v) in [("status", t3.dom.of_str("ready")), ("auth", who), ("message", t3.dom.of_str(counted(version, found.len()))), ("models", all.clone())] { t3.dom.set(mut p, k, v) }
+        }
+    }
+    now
+}
+
+/// The catalog once two reads agree, since it grows while plugins load. `None` when it cannot be read.
+priv fn settled(s: Server, cwd: str, ms: i64) -> Option<Vec<Release>> needs { t3.World } {
+    let last: Option<Vec<Release>> = .None
+    let patience = t3.core.now_ms() + 120_000
+    loop {
+        match catalog(s, cwd) {
+            .Ok(rows) => { last = .Some(rows); break }
+            .Err(why) => {
+                let v = t3.dom.parse(why)
+                if t3.dom.text(v, "_tag") != "ServiceUnavailableError" || t3.dom.text(v, "service") != "plugin" || t3.core.now_ms() > patience { return .None }
+                std.sys.Clock.sleep(std.time.seconds(1))
+            }
+        }
+    }
+    let until = t3.core.now_ms() + ms
+    while t3.core.now_ms() < until {
+        std.sys.Clock.sleep(std.time.millis(250))
+        let rows = match catalog(s, cwd) { .Ok(r) => r, .Err(_) => break }
+        if rows.len() == 0 { continue }
+        let same = same_rows(rows, last ?? [])
+        last = .Some(rows)
+        if same { break }
+    }
+    last
+}
+
+priv fn same_rows(a: Vec<Release>, b: Vec<Release>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in 0..a.len() { if a[k].model.encode() != b[k].model.encode() { return false } }
+    true
+}
+
+priv fn catalog(s: Server, cwd: str) -> Result<Vec<Release>, str> needs { t3.World } {
+    let v = match read(s, there("/api/model", cwd), 30_000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if !t3.dom.get(v, "data").is_array() { return .Err("") }
+    let providers = if read(s, there("/api/provider", cwd), 3000) is .Ok(p) { t3.dom.items(p, "data") } else { [] }
+    let first = if read(s, there("/api/model/default", cwd), 1000) is .Ok(m) { t3.dom.get(m, "data") } else { std.json.Value.Null }
+    let rows = t3.dom.items(v, "data")
+    let chosen: u64 = 0
+    for k in 0..rows.len() { if t3.dom.text(rows[k], "id") == t3.dom.text(first, "id") && t3.dom.text(rows[k], "providerID") == t3.dom.text(first, "providerID") { chosen = k; break } }
+    let out: Vec<Release> = []
+    for k in 0..rows.len() {
+        let m = rows[k].clone()
+        let (id, provider) = (t3.dom.text(m, "id"), t3.dom.text(m, "providerID"))
+        let sub = provider.clone()
+        for p in providers { if t3.dom.text(p, "id") == provider && t3.dom.text(p, "name").trim().len > 0 { sub = t3.dom.text(p, "name").trim().clone() } }
+        let ids: Vec<str> = []
+        for x in t3.dom.items(m, "variants") { ids.push(t3.dom.text(x, "id")) }
+        let cost: std.json.Value = .Null
+        for c in t3.dom.items(m, "cost") { if !t3.dom.has(c, "tier") { cost = c.clone(); break } }
+        out.push(Release {
+            model: t3.dom.of([
+                ("slug", text("$provider/$id")), ("name", .Some(t3.dom.get(m, "name"))), ("subProvider", if std.text.ascii_lower_str(sub) == "opencode" { .None } else { text(sub) }),
+                ("isCustom", .Some(t3.dom.of_bool(false))), ("isDefault", yes(k == chosen)), ("capabilities", .Some(t3.models.with_descriptors(variants(provider, ids)))),
+            ]),
+            id, provider: provider.clone(), family: t3.dom.text(m, "family"), day: (t3.dom.num(t3.dom.get(m, "time"), "released") ?? -1.0).to_i64(), old: t3.dom.text(m, "status") == "deprecated", price: price(cost),
+        })
+    }
+    .Ok(out)
+}
+
+priv fn second_skills(rows: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for r in rows {
+        let (id, name, path, about) = (t3.dom.text(r, "id"), t3.dom.text(r, "name"), t3.dom.text(r, "path"), t3.dom.text(r, "description").trim())
+        let told: Option<std.json.Value> = if about.len > 0 { text(about) } else { .None }
+        out.push(t3.dom.of([
+            ("name", text(id)), ("description", told.clone()), ("path", text(if path == "/builtin/$id.md" { "skill://$id" } else { path })), ("enabled", .Some(t3.dom.of_bool(true))),
+            ("displayName", if name == id { .None } else { text(name) }), ("shortDescription", told),
+        ]))
+    }
+    by(out, "name")
+}
+
+// One directory
+
+/// The commands, skills and models of `cwd`: members of a workspace snapshot. Null when OpenCode did not answer.
+pub fn directory(i: t3.instances.Instance, shown: std.json.Value, cwd: str) -> std.json.Value needs { t3.World } {
+    let found = match probe(i) { .Ok(v) => v, .Err(_) => return .Null }
+    let s = match enter(i, found) { .Ok(x) => x, .Err(_) => return .Null }
+    defer { leave(s) }
+    let own: Option<Vec<std.json.Value>> = .None
+    let (told, known) = if second(found) {
+        if settled(s, cwd, limit(i, 5000)) is .Some(rows) { if rows.len() > 0 { own = .Some(t3.models.with_custom(by(with_legacy(rows), "name"), i.config, t3.agent_checks.fallback("opencode"))) } }
+        // ponytail: the scan of a directory counts as done when two reads half a second apart agree; follow `/api/event` if slow disks need more.
+        let last = ""
+        let (c, k): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+        for _ in 0..20 {
+            let a = match read(s, there("/api/command", cwd), 10_000) { .Ok(v) => t3.dom.items(v, "data"), .Err(_) => return .Null }
+            let b = match read(s, there("/api/skill", cwd), 10_000) { .Ok(v) => t3.dom.items(v, "data"), .Err(_) => return .Null }
+            let now = "${t3.dom.of_list(a).encode()}${t3.dom.of_list(b).encode()}"
+            c = a
+            k = b
+            if now == last { break }
+            last = now
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+        (commands(c), second_skills(k))
+    } else {
+        let k = listed(s, "/skill", cwd, 20_000) ?? return .Null
+        let c = listed(s, "/command", cwd, limit(i, 10_000)) ?? []
+        if read(s, in_directory("/provider", "directory", cwd), 10_000) is .Ok(v) {
+            let m = models(v, listed(s, "/agent", cwd, 10_000) ?? [])
+            if m.len() > 0 { own = .Some(t3.models.with_custom(m, i.config, t3.agent_checks.fallback("opencode"))) }
+        }
+        (commands(c), skills(k))
+    }
+    let out = t3.dom.of([("slashCommands", .Some(t3.dom.of_list(told))), ("skills", .Some(t3.dom.of_list(known)))])
+    match own {
+        .None => t3.dom.set(mut out, "modelsPending", t3.dom.of_bool(true))
+        .Some(m) => if t3.dom.of_list(m).encode() != t3.dom.get(shown, "models").encode() { t3.dom.set(mut out, "models", t3.dom.of_list(m)) }
+    }
+    out
+}
+
+// Plan usage
+
+/// Plan usage alone, Null when it would take starting a server.
+pub fn usage(i: t3.instances.Instance, at: str) -> std.json.Value needs { t3.World } {
+    let found = match probe(i) { .Ok(v) => v, .Err(_) => return t3.usage_limits.unavailable(at, "probeFailed", .Some(NO_USAGE)) }
+    if !second(found) { return go_usage(i, at) }
+    if external(i).len == 0 { return .Null }
+    match enter(i, found) {
+        .Err(_) => t3.usage_limits.unavailable(at, "probeFailed", .Some(NO_USAGE))
+        .Ok(s) => { let u = second_usage(i, s, at); leave(s); u }
+    }
+}
+
+priv fn reason(u: std.json.Value) -> str { t3.dom.text(t3.dom.get(u, "unavailable"), "reason") }
+
+priv fn second_usage(i: t3.instances.Instance, s: Server, at: str) -> std.json.Value needs { t3.World } {
+    let own = server_usage(s, at)
+    if own.is_object() && reason(own) != "unsupported" { return own }
+    let go = go_usage(i, at)
+    if own.is_object() && t3.dom.has(own, "credentialFingerprint") && t3.dom.flag(go, "needsUsageAccess") { t3.dom.set(mut go, "credentialFingerprint", t3.dom.get(own, "credentialFingerprint")); return go }
+    if own.is_object() && reason(go) == "unsupported" { own } else { go }
+}
+
+/// The server's own report, Null when this version has none.
+priv fn server_usage(s: Server, at: str) -> std.json.Value needs { t3.World } {
+    let cwd = machine(s)
+    let failed = t3.usage_limits.unavailable(at, "probeFailed", .Some(NO_USAGE))
+    let a = ask(s, there("/api/experimental/usage/limits", cwd), 5000) ?? return failed
+    if a.status == 404u16 || a.status == 405u16 { return .Null }
+    let v = body(a)
+    if a.status < 200u16 || a.status >= 300u16 { let m = t3.dom.text(v, "message").trim().clone(); return if m.len > 0 { t3.usage_limits.unavailable(at, "probeFailed", .Some(m)) } else { failed } }
+    if a.status == 200u16 && (a.headers.get("content-type") ?? "").starts_with("text/html") { return .Null }
+    if !t3.dom.has(v, "data") { return failed }
+    let console: Vec<str> = []
+    if t3.usage_limits.opencode_shared(v) && read(s, there("/api/provider", cwd), 5000) is .Ok(p) {
+        for x in t3.dom.items(p, "data") { if t3.dom.text(x, "integrationID") == "opencode" && t3.dom.text(x, "id") != "opencode-go" { console.push(t3.dom.text(x, "id")) } }
+    }
+    t3.usage_limits.opencode(v, console, at) ?? failed
+}
+
+/// OpenCode Go's plan, read with the key OpenCode keeps. Only when the user allowed reading it.
+priv fn go_usage(i: t3.instances.Instance, at: str) -> std.json.Value needs { t3.World } {
+    if !i.usage_access { return t3.usage_limits.needs_access(at) }
+    let unsupported = t3.usage_limits.unavailable(at, "unsupported", .None)
+    if external(i).len > 0 { return unsupported }
+    let given = t3.instances.get(i.env, "OPENCODE_AUTH_CONTENT") ?? ""
+    let data = "${or(t3.instances.get(i.env, "XDG_DATA_HOME") ?? "", "${or(t3.instances.get(i.env, "HOME") ?? "", t3.core.Cfg.get().home)}/.local/share")}/opencode"
+    let auth = t3.dom.parse(if given.len > 0 { given } else if (try std.sys.Fs.exists("$data/auth.json")).ok() ?? true { (try std.sys.Fs.read_text("$data/auth.json")).ok() ?? "" } else { "{}" })
+    if !auth.is_object() { return t3.usage_limits.unavailable(at, "probeFailed", .Some("Could not read OpenCode credentials (${if given.len > 0 { "OPENCODE_AUTH_CONTENT" } else { "auth.json" }}).")) }
+    let keys: Vec<str> = []
+    let db = or(t3.instances.get(i.env, "OPENCODE_DB") ?? "", "opencode.db")
+    if given.len == 0 && db != ":memory:" { for name in ["opencode", "opencode-go"] { keys.push(stored(if db.starts_with("/") { db } else { "$data/$db" }, name)) } }
+    let go = t3.dom.get(auth, "opencode-go")
+    keys.push(if t3.dom.text(go, "type") == "api" { t3.dom.text(go, "key").trim().clone() } else { (t3.instances.get(i.env, "OPENCODE_API_KEY") ?? "").trim().clone() })
+    let tried: Vec<str> = []
+    let answer = unsupported
+    for k in keys {
+        if k.len == 0 || tried.contains(k) { continue }
+        tried.push(k.clone())
+        let began = t3.core.now_ms()
+        let a = t3.web.send(.Get, "https://opencode.ai/zen/go/v1/usage", [("authorization", "Bearer $k")], "", 5, 1_048_576) ?? {
+            return t3.usage_limits.unavailable(at, "probeFailed", .Some(if t3.core.now_ms() - began >= 5000 { "The OpenCode Go usage check timed out after 5 seconds." } else { "Could not reach OpenCode Go to read usage." }))
+        }
+        answer = t3.usage_limits.opencode_go(a.status, body(a), k, at)
+        if a.status != 401u16 && a.status != 403u16 { break }
+    }
+    answer
+}
+
+priv fn or(a: str, b: str) -> str { if a.len > 0 { a.clone() } else { b.clone() } }
+
+/// The key OpenCode's own database holds for one service, "" when none fits.
+priv fn stored(path: str, name: str) -> str needs { t3.World } {
+    let found = try stored_text(path, name)
+    let v = t3.dom.parse(found.ok() ?? "")
+    if t3.dom.text(v, "type") != "key" { return "" }
+    if t3.dom.opt(t3.dom.get(v, "metadata"), "server") is .Some(at) { if trimmed(at) != "https://opencode.ai/console" { return "" } }
+    t3.dom.text(v, "key").trim().clone()
+}
+
+priv fn stored_text(path: str, name: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) { return "" }
+    let db = t3.sqlite.Db.open(path, true)?
+    defer t3.sqlite.Db.close(db)
+    let st = db.prepare("SELECT value FROM credential WHERE integration_id = ? AND active IS NOT 0 ORDER BY active DESC, time_created DESC, id DESC LIMIT 1")?
+    defer st.finish()
+    st.bind_all([t3.sqlite.Val.Text(name.clone())])?
+    if st.step()? { st.text(0) } else { "" }
+}
+
+test "a newer model of the same line makes the older one legacy" {
+    let list = t3.dom.parse(r###"{"connected":["zai"],"all":[{"id":"zai","name":"Z.AI","models":{
+        "glm-4.6":{"id":"glm-4.6","name":"GLM 4.6","family":"glm","release_date":"2025-09-30","variants":{}},
+        "glm-5":{"id":"glm-5","name":"GLM 5","family":"glm","release_date":"2026-02","variants":{"low":{},"xhigh":{}}},
+        "glm-5-70b":{"id":"glm-5-70b","name":"GLM 5 70B","family":"glm","release_date":"2025-01-01"}}},
+        {"id":"off","name":"Off","models":{"x":{"id":"x","name":"X"}}}]}"###)
+    let m = models(list, [])
+    assert m.len() == 3
+    assert t3.dom.text(m[0], "name") == "GLM 4.6" && t3.dom.flag(m[0], "isLegacy")
+    assert t3.dom.text(m[1], "slug") == "zai/glm-5" && !t3.dom.flag(m[1], "isLegacy")
+    assert !t3.dom.flag(m[2], "isLegacy")
+    assert m[1].encode().contains("\"label\":\"Extra High\"")
+    assert listening("opencode server listening on http://127.0.0.1:4096") == .Some("http://127.0.0.1:4096")
+    assert second("2.0.1") && !second("1.19.6")
+}

@@ -1,0 +1,500 @@
+/// Sends traces, metrics and logs to an OpenTelemetry collector, when the environment or the settings name one
+/// (`otelEnvironment.ts`). What is decided at the start holds until the server stops.
+namespace t3.otlp
+
+pub const SIGNALS: [str; 3] = ["traces", "metrics", "logs"]
+
+pub struct Endpoint {
+    url: str,
+    headers: Vec<(str, str)>,
+    protobuf: bool = false,
+    /// `environment` or `settings`.
+    source: str,
+    /// The variable that named it.
+    variable: str = "",
+}
+
+/// A setting, and what is wrong with it. Set wrongly still counts as set.
+priv struct Given { value: str = "", wrong: str = "" }
+
+const YES: str = " true yes on 1 y "
+const NO: str = " false no off 0 n "
+
+priv fn env(name: str) -> str needs { t3.core.Cfg } { (t3.core.env(name) ?? "").trim().clone() }
+
+/// `Some` for a yes or a no.
+priv fn flag(name: str) -> Option<bool> needs { t3.core.Cfg } {
+    let v = std.text.lower(env(name))
+    if v.len == 0 { .None } else if YES.contains(" $v ") { .Some(true) } else if NO.contains(" $v ") { .Some(false) } else { .None }
+}
+
+/// Whether nothing at all may be sent.
+priv fn disabled() -> bool needs { t3.core.Cfg } { flag("T3CODE_OTEL_SDK_DISABLED") ?? (std.text.lower(env("OTEL_SDK_DISABLED")) == "true") }
+
+const CI: [str; 13] = ["CI", "GITHUB_ACTIONS", "GITLAB_CI", "CIRCLECI", "TRAVIS", "BUILDKITE", "JENKINS_URL", "TEAMCITY_VERSION", "TF_BUILD", "BITBUCKET_BUILD_NUMBER", "CODEBUILD_BUILD_ID", "DRONE", "APPVEYOR"]
+
+/// Whether figures about use may leave this machine: not on a build machine unless asked for, not when told not to track, and
+/// never against the managed policy.
+pub fn may_report() -> bool needs { t3.World } {
+    let ci = false
+    for n in CI { let v = std.text.lower(env(n)); if v != "" && v != "false" && v != "0" { ci = true } }
+    (flag("T3CODE_TELEMETRY_ENABLED") ?? !ci) && !YES.contains(" ${std.text.lower(env("DO_NOT_TRACK"))} ") && !t3.policy.denied("telemetry")
+}
+
+/// `key=value,..` with percent-encoded values; `None` when it is not that.
+pub fn headers_of(text: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    for pair in std.text.split(text, ",") {
+        if pair.trim().len == 0 { continue }
+        let eq = pair.find("=") ?? return .None
+        let key = pair[0..t3.cut.at(pair, eq)].trim()
+        if key.len == 0 { return .None }
+        let v = std.enc.percent_decode_bytes(pair[t3.cut.at(pair, eq + 1)..pair.len].trim()) catch { std.Malformed { .. } => return .None }
+        out.push((key.clone(), std.text.from_utf8_lossy(v)))
+    }
+    .Some(out)
+}
+
+const SKIPPED: str = "so the signals it configures are not exported"
+
+/// The address, protocol and headers under one prefix, each as set.
+priv fn group(prefix: str) -> (Given, Given, Given) needs { t3.core.Cfg } {
+    let url = env("${prefix}ENDPOINT")
+    let kind = std.text.lower(env("${prefix}PROTOCOL"))
+    let heads = env("${prefix}HEADERS")
+    let web = url.starts_with("http://") || url.starts_with("https://")
+    let a = if url.len > 0 && !(web && (try http.parse_url(url)) is .Ok(_)) { "${prefix}ENDPOINT is not an http or https URL, $SKIPPED" } else { "" }
+    let b = if kind.len > 0 && kind != "http/json" && kind != "http/protobuf" { "${prefix}PROTOCOL is not http/protobuf or http/json, $SKIPPED" } else { "" }
+    let c = if headers_of(heads) is .None { "${prefix}HEADERS is not a list of key=value pairs with percent-encoded values, $SKIPPED" } else { "" }
+    (Given { value: url, wrong: a }, Given { value: kind, wrong: b }, Given { value: heads, wrong: c })
+}
+
+/// What the original's own variable asks for; JSON otherwise.
+pub fn protobuf() -> bool needs { t3.core.Cfg } { std.text.lower(env("T3CODE_OTLP_PROTOCOL")) == "http/protobuf" }
+
+priv fn or(own: Given, common: Given) -> Given { if own.value.len > 0 { own.clone() } else { common.clone() } }
+
+/// Where `signal` goes, `None` for nowhere, and what the log should say about it.
+priv fn resolve(signal: str) -> (Option<Endpoint>, Vec<str>) needs { t3.World } {
+    if disabled() { return (.None, []) }
+    let up = std.text.upper(signal)
+    let given = env("T3CODE_OTLP_${up}_URL")
+    if given.len > 0 { return (.Some(Endpoint { url: given, headers: headers_of(env("T3CODE_OTLP_HEADERS")) ?? [], protobuf: protobuf(), source: "environment", variable: "T3CODE_OTLP_${up}_URL" }), []) }
+    let wrong: Vec<str> = []
+    let sorts = std.text.split(std.text.lower(env("OTEL_${up}_EXPORTER")), ",")
+    let chosen = ""
+    let other: Vec<str> = []
+    for x in sorts {
+        let k = x.trim()
+        if k == "otlp" || (k == "none" && chosen != "otlp") { chosen = k.clone() } else if k.len > 0 && k != "none" && !other.contains(k.clone()) { other.push(k.clone()) }
+    }
+    if other.len() > 0 { wrong.push("OTEL_${up}_EXPORTER names ${std.text.join(other, ", ")}, which T3 Code does not export to, so ${if other.len() == 1 { "it was" } else { "they were" }} ignored") }
+    if chosen == "none" { return (.None, wrong) }
+    let own = group("OTEL_EXPORTER_OTLP_${up}_")
+    let common = group("OTEL_EXPORTER_OTLP_")
+    let to = or(own.0, common.0)
+    if to.value.len > 0 {
+        if to.wrong.len > 0 { wrong.push(to.wrong); return (.None, wrong) }
+        let kind = or(own.1, common.1)
+        let heads = or(own.2, common.2)
+        for w in [kind.wrong.clone(), heads.wrong.clone()] { if w.len > 0 { wrong.push(w.clone()) } }
+        if kind.wrong.len > 0 || heads.wrong.len > 0 { return (.None, wrong) }
+        let url = to.value.clone()
+        let mine = own.0.value.len > 0
+        let cut = url.find("?") ?? url.len
+        let path = if (url.find_from("/", (url.find("://") ?? 0) + 3) ?? cut) >= cut { "${url[0..t3.cut.at(url, cut)]}/" } else { url[0..t3.cut.at(url, cut)].clone() }
+        let whole = if mine { "$path${url[t3.cut.at(url, cut)..url.len]}" } else { "$path${if path.ends_with("/") { "" } else { "/" }}v1/$signal${url[t3.cut.at(url, cut)..url.len]}" }
+        return (.Some(Endpoint { url: whole, headers: headers_of(heads.value) ?? [], protobuf: kind.value != "http/json", source: "environment", variable: if mine { "OTEL_EXPORTER_OTLP_${up}_ENDPOINT" } else { "OTEL_EXPORTER_OTLP_ENDPOINT" } }), wrong)
+    }
+    let saved = t3.shape.str_at(t3.shape.at(t3.settings.now(), "observability"), "otlp${std.text.upper(signal[0..t3.cut.at(signal, 1)])}${signal[t3.cut.at(signal, 1)..signal.len]}Url").trim().clone()
+    if saved.len == 0 { return (.None, wrong) }
+    // An address from the settings is not the operator's, so it does not get their headers.
+    (.Some(Endpoint { url: saved, headers: [], protobuf: protobuf(), source: "settings" }), wrong)
+}
+
+priv fn store(signal: str, e: Endpoint) needs { t3.memory.Memory } {
+    let heads: Vec<std.json.Value> = []
+    for (k, v) in e.headers { heads.push(t3.shape.list_of([.Str(k.clone()), .Str(v.clone())])) }
+    let o = std.json.object()
+    o.push("url", .Str(e.url.clone()))
+    o.push("headers", t3.shape.list_of(heads))
+    o.push("protobuf", .Bool(e.protobuf))
+    o.push("source", .Str(e.source.clone()))
+    o.push("variable", .Str(e.variable.clone()))
+    t3.memory.Memory.put("otlp:$signal", std.bytes.of_str(o.finish().encode()))
+}
+
+/// Where `signal` is being sent.
+pub fn running(signal: str) -> Option<Endpoint> needs { t3.memory.Memory } {
+    let v = std.json.Value.parse_bytes((t3.memory.Memory.get("otlp:$signal") ?? return .None).view_of()) ?? return .None
+    let heads: Vec<(str, str)> = []
+    for h in t3.shape.elements(t3.shape.at(v, "headers")) ?? [] {
+        let p = t3.shape.elements(h) ?? []
+        if p.len() == 2 { if p[0].as_str() is .Some(k) { if p[1].as_str() is .Some(x) { heads.push((k.clone(), x.clone())) } } }
+    }
+    .Some(Endpoint { url: t3.shape.str_at(v, "url"), headers: heads, protobuf: t3.shape.bool_at(v, "protobuf"), source: t3.shape.str_at(v, "source"), variable: t3.shape.str_at(v, "variable") })
+}
+
+/// The config's `observability`, for clients.
+pub fn describe() -> std.json.Value needs { t3.World } {
+    let o = std.json.object()
+    o.push("logsDirectoryPath", .Str("${t3.core.Cfg.get().state}/logs"))
+    o.push("localTracingEnabled", .Bool(true))
+    for s in SIGNALS {
+        let name = "otlp${std.text.upper(s[0..t3.cut.at(s, 1)])}${s[t3.cut.at(s, 1)..s.len]}"
+        let e = running(s)
+        if e is .Some(x) {
+            o.push("${name}Url", .Str(t3.settings.redacted_url(x.url)))
+            o.push("${name}Source", .Str(x.source.clone()))
+            if x.variable.len > 0 { o.push("${name}Variable", .Str(x.variable.clone())) }
+        }
+        o.push("${name}Enabled", .Bool(e is .Some(_)))
+    }
+    let up = std.json.object()
+    up.push("gzip", .Bool(true))
+    up.push("sampleRoutineSpans", .Bool(running("traces") is .None && samples()))
+    o.push("browserTraceUpload", up.finish())
+    o.push("relayTracingAllowed", .Bool(may_report() && !disabled()))
+    o.finish()
+}
+
+/// Whether browsers may leave out most of their routine spans, and this server drops them.
+pub fn samples() -> bool needs { t3.core.Cfg } { flag("T3CODE_TRACE_TIMING_ENABLED") ?? true && !" all trace debug ".contains(" ${std.text.lower(env("T3CODE_TRACE_MIN_LEVEL"))} ") }
+
+pub fn start() needs { t3.World } {
+    let said: Vec<str> = []
+    let on: i64 = 0
+    let bit: i64 = 1
+    for s in SIGNALS {
+        let (e, wrong) = resolve(s)
+        for w in wrong { if !said.contains(w.clone()) { said.push(w.clone()); t3.spans.say("otel.environment", "Warn", w) } }
+        if e is .Some(x) { store(s, x); on += bit; t3.jobs.Jobs.start("otlp.export", s) }
+        bit *= 2
+    }
+    if disabled() { t3.spans.say("otel.environment", "Warn", if flag("T3CODE_OTEL_SDK_DISABLED") ?? false { "T3CODE_OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it" } else { "OTEL_SDK_DISABLED is set, so no telemetry is exported, whatever configured it; set T3CODE_OTEL_SDK_DISABLED=false to export anyway" }) }
+    let _ = t3.memory.Memory.add("spans:sent", on)
+    t3.memory.Memory.put("otlp:instance", std.bytes.of_str(t3.core.uuid()))
+}
+
+// What is sent, in the JSON form of the protocol.
+
+/// One attribute's value.
+pub fn any(v: std.json.Value) -> str {
+    match v {
+        .Str(s) => "{\"stringValue\":${std.json.encode(s)}}"
+        .Bool(b) => "{\"boolValue\":$b}"
+        .Number(_) => { let n = v.encode(); if n.contains(".") || n.contains("e") || n.contains("E") { "{\"doubleValue\":$n}" } else { "{\"intValue\":$n}" } }
+        _ => {
+            if t3.shape.elements(v) is .Some(list) {
+                let out: Vec<str> = []
+                for x in list { out.push(any(x)) }
+                return "{\"arrayValue\":{\"values\":[${std.text.join(out, ",")}]}}"
+            }
+            "{\"stringValue\":${std.json.encode(v.encode())}}"
+        }
+    }
+}
+
+/// An object as a list of attributes.
+pub fn pairs(v: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for k in t3.shape.keys(v) { out.push("{\"key\":${std.json.encode(k)},\"value\":${any(t3.shape.at(v, k))}}") }
+    std.text.join(out, ",")
+}
+
+priv fn own(given: std.json.Value, key: str, value: str) -> str { let g = t3.shape.str_at(given, key); if g.len > 0 { g } else { value.clone() } }
+
+/// What this process is, for a collector (`otlpResource`).
+priv fn resource() -> str needs { t3.World } {
+    let given = std.json.object()
+    for (k, v) in [("telemetry.sdk.name", "t3b"), ("telemetry.sdk.language", "blood"), ("telemetry.sdk.version", t3.core.VERSION)] { given.push(k.clone(), .Str(v.clone())) }
+    for (k, v) in headers_of(env("OTEL_RESOURCE_ATTRIBUTES")) ?? [] { if k != "service.name" && k != "service.version" { given.push(std.text.from_utf8_lossy(std.enc.percent_decode_bytes(k) ?? std.bytes.of_str(k)), .Str(v.clone())) } }
+    let operator = given.finish()
+    let release = if t3.core.VERSION.contains("nightly") { "nightly" } else { "latest" }
+    let o = std.json.object()
+    for (k, v) in [
+        ("service.namespace", "t3code"), ("service.runtime", "t3-server"), ("t3code.server.managed_by", "standalone"),
+        ("service.instance.id", own(operator, "service.instance.id", std.text.from_utf8_lossy((t3.memory.Memory.get("otlp:instance") ?? std.bytes.Bytes.new()).view_of()))),
+        ("t3code.release.channel", own(operator, "t3code.release.channel", release)), ("deployment.environment.name", own(operator, "deployment.environment.name", "production")),
+        ("host.name", own(operator, "host.name", t3.pressure.hostname())), ("process.runtime.name", "blood"), ("process.runtime.version", t3.core.VERSION), ("process.runtime.description", "Blood"),
+    ] { o.push(k.clone(), .Str(v.clone())) }
+    let all = t3.shape.spread(operator, o.finish())
+    "{\"attributes\":[${pairs(all)},{\"key\":\"service.name\",\"value\":{\"stringValue\":\"t3code-server\"}},{\"key\":\"service.version\",\"value\":{\"stringValue\":\"${t3.core.VERSION}\"}}],\"droppedAttributesCount\":0}"
+}
+
+/// A line of the trace file as the protocol has it.
+pub fn span(line: str) -> str {
+    let v = t3.shape.parse(line)
+    let attributes = pairs(t3.shape.at(v, "attributes"))
+    let events: Vec<str> = []
+    for e in t3.shape.elements(t3.shape.at(v, "events")) ?? [] { events.push("{\"name\":${std.json.encode(t3.shape.str_at(e, "name"))},\"timeUnixNano\":\"${t3.shape.str_at(e, "timeUnixNano")}\",\"attributes\":[${pairs(t3.shape.at(e, "attributes"))}],\"droppedAttributesCount\":0}") }
+    let links: Vec<str> = []
+    for l in t3.shape.elements(t3.shape.at(v, "links")) ?? [] { links.push("{\"traceId\":\"${t3.shape.str_at(l, "traceId")}\",\"spanId\":\"${t3.shape.str_at(l, "spanId")}\",\"attributes\":[],\"droppedAttributesCount\":0}") }
+    let exit = t3.shape.at(v, "exit")
+    let status = "{\"code\":0}"
+    match t3.shape.str_at(exit, "_tag") {
+        "Interrupted" => attributes = "$attributes${if attributes.len > 0 { "," } else { "" }}{\"key\":\"effect.fiber.interrupted\",\"value\":{\"boolValue\":true}}"
+        "Failure" => {
+            let why = t3.shape.str_at(exit, "cause")
+            let mark = why.find(": ") ?? why.len
+            let kind = why[0..t3.cut.at(why, mark)]
+            let what = if mark < why.len { why[t3.cut.at(why, mark + 2)..why.len].clone() } else { "" }
+            status = "{\"code\":2,\"message\":${std.json.encode(what)}}"
+            events.push("{\"name\":\"exception\",\"timeUnixNano\":\"${t3.shape.str_at(v, "endTimeUnixNano")}\",\"droppedAttributesCount\":0,\"attributes\":[{\"key\":\"exception.type\",\"value\":{\"stringValue\":${std.json.encode(kind)}}},{\"key\":\"exception.message\",\"value\":{\"stringValue\":${std.json.encode(what)}}},{\"key\":\"exception.stacktrace\",\"value\":{\"stringValue\":${std.json.encode(why)}}}]}")
+        }
+        _ => {}
+    }
+    let kind: i64 = match t3.shape.str_at(v, "kind") { "server" => 2, "client" => 3, "producer" => 4, "consumer" => 5, _ => 1 }
+    let parent = t3.shape.str_at(v, "parentSpanId")
+    "{\"traceId\":\"${t3.shape.str_at(v, "traceId")}\",\"spanId\":\"${t3.shape.str_at(v, "spanId")}\"${if parent.len > 0 { ",\"parentSpanId\":\"$parent\"" } else { "" }},\"name\":${std.json.encode(t3.shape.str_at(v, "name"))},\"kind\":$kind,\"startTimeUnixNano\":\"${t3.shape.str_at(v, "startTimeUnixNano")}\",\"endTimeUnixNano\":\"${t3.shape.str_at(v, "endTimeUnixNano")}\",\"attributes\":[$attributes],\"droppedAttributesCount\":0,\"events\":[${std.text.join(events, ",")}],\"droppedEventsCount\":0,\"status\":$status,\"links\":[${std.text.join(links, ",")}],\"droppedLinksCount\":0}"
+}
+
+/// What the original says of each metric it has.
+const ABOUT: [(str, str); 24] = [
+    ("t3_rpc_requests_total", "Total RPC requests handled by the websocket RPC server."),
+    ("t3_rpc_request_duration", "RPC request handling duration."),
+    ("t3_orchestration_commands_total", "Total orchestration commands dispatched, by outcome."),
+    ("t3_orchestration_command_duration", "Orchestration command handling duration, excluding thread dispatch lock wait."),
+    ("t3_orchestration_effect_claims_total", "Total completed orchestration effect outbox claim attempts by result."),
+    ("t3_orchestration_effect_queue_wait", "Time from an orchestration effect's temporal availability until claim, including same-thread blocking."),
+    ("t3_otlp_export_attempt_failures_total", "Failed OTLP export attempts by signal and reason. Retries count too, so a dropped batch counts up to four."),
+    ("t3_provider_sessions_total", "Total provider session lifecycle operations."),
+    ("t3_provider_turns_total", "Total provider turn lifecycle operations."),
+    ("t3_provider_turn_duration", "Time for the provider adapter to start a turn, not how long the turn runs."),
+    ("t3_server_resident_bytes", "Resident memory of the server process."),
+    ("t3_server_cpu_utilization", "CPU time the server used per second over the last sample; 1 is one full core."),
+    ("t3_server_event_loop_delay_max", "Longest event loop delay over the last sample."),
+    ("t3_runs_total", "Runs that finished, by outcome. A later rollback does not count again."),
+    ("t3_run_duration", "Wall time of a run, from when it started to its terminal status."),
+    ("t3_run_queue_wait", "Time a run waited between being requested and starting."),
+    ("t3_git_commands_total", "Total git commands executed by the server runtime."),
+    ("t3_git_command_duration", "Git command execution duration."),
+    ("t3_terminal_sessions_total", "Total terminal sessions started."),
+    ("t3_webhook_deliveries_total", "Webhook requests handled, by outcome and source."),
+    ("t3_webhook_delivery_duration", "Time to verify, log, and enqueue one webhook request."),
+    ("t3_webhook_held_delay", "Time between the relay receiving a webhook request and the environment handling it."),
+    ("t3_webhook_runs_total", "Runs started from webhook deliveries, by outcome."),
+    ("t3_secret_requests_total", "Secrets agents asked users for, by how each request ended."),
+]
+priv fn about(name: str) -> str { for (n, text) in ABOUT { if n == name { return text.clone() } }; "" }
+
+priv fn ms(key: str, k: str) -> f64 needs { t3.memory.Memory } { t3.memory.Memory.add("$key$k", 0).to_f64() / 1000.0 }
+
+/// `series` are `NAME\0LABELS` in the order they first counted.
+priv fn metrics(series: Vec<str>, began: str) -> str needs { t3.World } {
+    let at = t3.spans.now()
+    let names: Vec<str> = []
+    let points: Vec<Vec<str>> = []
+    let timed: Vec<bool> = []
+    for s in series {
+        let cut = s.find("\0") ?? continue
+        let name = s[0..t3.cut.at(s, cut)].clone()
+        let key = "metric:$s\0"
+        let n = t3.memory.Memory.add("${key}n", 0)
+        let labels = pairs(t3.shape.parse(s[t3.cut.at(s, cut + 1)..s.len]))
+        // A plain count has no bucket.
+        let counts: Vec<str> = []
+        let some = false
+        for i in 0..t3.spans.BUCKETS + 1 { let c = t3.memory.Memory.add("$key$i", 0); if c > 0 { some = true }; counts.push("$c") }
+        let head = "{\"attributes\":[$labels],\"startTimeUnixNano\":\"$began\",\"timeUnixNano\":\"$at\","
+        let point = if some {
+            let bounds: Vec<str> = []
+            let b: f64 = 0.5
+            for _ in 0..t3.spans.BUCKETS { bounds.push("$b"); b *= 2.0 }
+            "$head\"count\":$n,\"min\":${ms(key, "min")},\"max\":${ms(key, "max")},\"sum\":${ms(key, "sum")},\"bucketCounts\":[${std.text.join(counts, ",")}],\"explicitBounds\":[${std.text.join(bounds, ",")}]}"
+        } else { "$head\"asDouble\":$n}" }
+        let i: u64 = 0
+        while i < names.len() && names[i] != name { i += 1 }
+        if i == names.len() { names.push(name); points.push([]); timed.push(some) }
+        points[i].push(point)
+    }
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        let all = "\"dataPoints\":[${std.text.join(points[i], ",")}]"
+        let body = if timed[i] { "\"unit\":\"ms\",\"histogram\":{\"aggregationTemporality\":2,$all}" } else { "\"unit\":\"\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,$all}" }
+        out.push("{\"name\":\"${names[i]}\",\"description\":${std.json.encode(about(names[i]))},$body}")
+    }
+    for (name, unit, value) in gauges() { out.push("{\"name\":\"$name\",\"description\":${std.json.encode(about(name))},\"unit\":\"$unit\",\"gauge\":{\"dataPoints\":[{\"attributes\":[${if unit.len > 0 { "{\"key\":\"unit\",\"value\":{\"stringValue\":\"$unit\"}}" } else { "" }}],\"startTimeUnixNano\":\"$began\",\"timeUnixNano\":\"$at\",\"asDouble\":$value}]}}") }
+    "{\"resourceMetrics\":[{\"resource\":${resource()},\"scopeMetrics\":[{\"scope\":{\"name\":\"t3code-server\"},\"metrics\":[${std.text.join(out, ",")}]}]}]}"
+}
+
+/// Memory, processor and the longest wait since the last time.
+priv fn gauges() -> Vec<(str, str, f64)> needs { t3.World } {
+    let u = t3.procs.usage(std.sys.Process.pid().to_i32()) ?? return []
+    let at = t3.core.now_ms()
+    let before = t3.memory.Memory.add("otlp:cpu", 0)
+    let since = t3.memory.Memory.add("otlp:cpu-at", 0)
+    let _ = t3.memory.Memory.add("otlp:cpu", u.cpu_ms - before)
+    let _ = t3.memory.Memory.add("otlp:cpu-at", at - since)
+    let late = t3.memory.Memory.add("spans:late", 0)
+    let _ = t3.memory.Memory.add("spans:late", -late)
+    let out: Vec<(str, str, f64)> = [("t3_server_resident_bytes", "By", u.resident.to_f64()), ("t3_server_event_loop_delay_max", "ms", late.to_f64())]
+    if since > 0 && at > since { out.push(("t3_server_cpu_utilization", "", (u.cpu_ms - before).to_f64() / (at - since).to_f64())) }
+    out
+}
+
+// Sending.
+
+// ponytail: the client names itself `blood`, not the original's exporter; no collector looks at it.
+/// `None` when nothing answered.
+priv fn post(e: Endpoint, json: str, signal: str, seconds: u64) -> Option<(u16, u64)> needs { t3.World } {
+    let (to, host) = t3.web.route(e.url)
+    let req = http.ClientRequest.new(.Post, to)
+    req.timeout.total_ms = seconds * 1000
+    if host.len > 0 { let _ = try req.headers.append("x-lab-host", host) }
+    for (k, v) in e.headers { if (try req.headers.set(k, v)) is .Err(_) { return .None } }
+    let _ = try req.headers.set("Content-Type", if e.protobuf { "application/x-protobuf" } else { "application/json" })
+    req.body = if e.protobuf { .Bytes { data: t3.protobuf.encode(signal, t3.shape.parse(json)).view_of().to_vec() } } else { .Text { data: json.clone() } }
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    match move (provide { http.DnsLookup, http.ClientFetch(config) } { try http.Client.execute(req) }) {
+        .Ok(res) => .Some((res.status, std.text.parse_u64(res.headers.get("retry-after") ?? "") ?? 5))
+        .Err(_) => .None
+    }
+}
+
+/// An empty export: what the address answers and after how many milliseconds; 0 when nothing did.
+pub fn probe(signal: str, e: Endpoint) -> (u16, i64) needs { t3.World } {
+    let began = t3.core.now_ms()
+    let field = match signal { "traces" => "resourceSpans", "metrics" => "resourceMetrics", _ => "resourceLogs" }
+    match post(e, "{\"$field\":[]}", signal, 5) { .Some((status, _)) => (status, t3.core.now_ms() - began), .None => (0, t3.core.now_ms() - began) }
+}
+
+/// Sends one export, a few times if need be; `false` once it is given up.
+priv fn deliver(signal: str, e: Endpoint, json: str, last: bool) -> bool needs { t3.World } {
+    for turn in 0..4 {
+        let a = post(e, json, signal, if last { 3 } else { 30 })
+        if a is .Some((status, _)) { if status >= 200 && status < 300 { return true } }
+        t3.spans.counted("t3_otlp_export_attempt_failures_total", "{\"signal\":\"$signal\",\"reason\":\"${if a is .Some((status, _)) { "status_$status" } else { "transport" }}\"}")
+        let wait: u64 = if a is .Some((status, after)) { if status == 429 { after } else if status == 408 || (status >= 500 && status <= 504 && status != 501) { 1 } else { return false } } else { 1 }
+        if last || turn == 3 { return false }
+        rest(std.num.min(wait, 86_400) * 1000)
+    }
+    false
+}
+
+/// Sleeps, but not past the end of the server.
+priv fn rest(ms: u64) needs { t3.World } {
+    let left = ms
+    while left > 0 && !t3.jobs.Jobs.stopped() { let n: u64 = if left < 200 { left } else { 200 }; std.sys.Clock.sleep(std.time.millis(n.to_i64())); left -= n }
+}
+
+/// The job that sends one signal for as long as the server runs.
+pub fn export(signal: str) needs { t3.World } {
+    let e = running(signal) ?? return
+    let every = std.text.parse_u64(env("T3CODE_OTLP_EXPORT_INTERVAL_MS")) ?? 10_000
+    if every < 100 { every = 100 }
+    let began = "${t3.spans.now()}"
+    let series: Vec<str> = []
+    let off: i64 = 0
+    let ending = false
+    while !ending {
+        rest(every)
+        ending = t3.jobs.Jobs.stopped()
+        // After a failure the original stays quiet for a minute and forgets what comes in meanwhile.
+        let quiet = t3.core.now_ms() < off
+        let sent = true
+        if signal == "metrics" {
+            for s in lines("metrics") { series.push(s.clone()) }
+            if !quiet { sent = deliver(signal, e, metrics(series, began), ending) }
+        } else {
+            let all = lines(if signal == "traces" { "spans:out" } else { "spans:logs" })
+            let i: u64 = 0
+            while i < all.len() && !quiet && sent {
+                let batch: Vec<str> = []
+                while i < all.len() && batch.len() < 1000 { batch.push(if signal == "traces" { span(all[i]) } else { all[i].clone() }); i += 1 }
+                let scope = "\"scope\":{\"name\":\"effect\",\"version\":\"${t3.core.VERSION}\"}"
+                let items = std.text.join(batch, ",")
+                sent = deliver(signal, e, if signal == "traces" { "{\"resourceSpans\":[{\"resource\":${resource()},\"scopeSpans\":[{$scope,\"spans\":[$items]}]}]}" } else { "{\"resourceLogs\":[{\"resource\":${resource()},\"scopeLogs\":[{$scope,\"logRecords\":[$items]}]}]}" }, ending)
+            }
+        }
+        if !sent { off = t3.core.now_ms() + 60_000 }
+    }
+}
+
+priv fn lines(log: str) -> Vec<str> needs { t3.memory.Memory } {
+    let out: Vec<str> = []
+    for l in std.text.split(std.text.from_utf8_lossy(t3.memory.Memory.drain(log).view_of()), "\n") { if l.len > 0 { out.push(l.clone()) } }
+    out
+}
+
+// Traces of browsers.
+
+/// Writes what a browser traced into the trace file and passes it on; `false` when `body` is not JSON.
+pub fn received(body: [u8]) -> bool needs { t3.World } {
+    if body.len == 0 { return true }
+    let v = std.json.Value.parse_bytes(body) ?? return false
+    let few = samples()
+    for r in list(v, "resourceSpans") {
+        let resource = values(at(at(r, "resource"), "attributes"))
+        for s in list(r, "scopeSpans") {
+            let scope = at(s, "scope")
+            let o = std.json.object()
+            for k in ["name", "version"] { let x = t3.shape.str_at(scope, k); if x.len > 0 { o.push(k, .Str(x)) } }
+            o.push("attributes", values(at(scope, "attributes")))
+            let about = o.finish()
+            for x in list(s, "spans") { if record(x, resource, about, few) is .Some(line) { t3.memory.Memory.append("spans", std.bytes.of_str(line), t3.spans.HELD) } }
+        }
+    }
+    if running("traces") is .Some(e) { let _ = post(e, v.encode(), "traces", 30) }
+    true
+}
+
+priv fn at(v: std.json.Value, k: str) -> std.json.Value { t3.shape.at(v, k) }
+priv fn list(v: std.json.Value, k: str) -> Vec<std.json.Value> { t3.shape.elements(at(v, k)) ?? [] }
+
+priv fn plain(v: std.json.Value) -> std.json.Value {
+    for k in ["stringValue", "boolValue", "intValue", "doubleValue", "bytesValue"] { if t3.shape.has(v, k) { return at(v, k) } }
+    if t3.shape.has(v, "arrayValue") { return t3.shape.list_of(list(at(v, "arrayValue"), "values").map({ x => plain(x) })) }
+    if t3.shape.has(v, "kvlistValue") { return values(at(at(v, "kvlistValue"), "values")) }
+    .Null
+}
+
+priv fn values(v: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    for a in t3.shape.elements(v) ?? [] {
+        let x = plain(at(a, "value"))
+        o.push(t3.shape.str_at(a, "key"), if x is .Str(s) { .Str(t3.spans.cut(s)) } else { x.clone() })
+    }
+    o.finish()
+}
+
+/// A span of the protocol as a line of the trace file; `None` for a routine one that is left out.
+pub fn record(x: std.json.Value, resource: std.json.Value, scope: std.json.Value, few: bool) -> Option<str> {
+    let started = std.text.parse_i64(t3.shape.str_at(x, "startTimeUnixNano")) ?? 0
+    let ended = std.text.parse_i64(t3.shape.str_at(x, "endTimeUnixNano")) ?? 0
+    // A browser may send any number.
+    let ms = (ended.checked_sub(started) ?? 0).to_f64() / 1_000_000.0
+    let id = t3.shape.str_at(x, "spanId")
+    let attributes = values(at(x, "attributes"))
+    let code = at(at(x, "status"), "code")
+    let status = if code is .Null { "0" } else if code is .Str(s) { s.clone() } else { code.encode() }
+    // One in 256 of the fast and successful is enough to see that they run.
+    if few && t3.shape.bool_at(attributes, "t3.trace.routine") && status == "0" && !t3.shape.bool_at(attributes, "effect.fiber.interrupted") && list(x, "events").len() == 0 && ms < 10.0 && !id.ends_with("00") { return .None }
+    let o = std.json.object()
+    o.push("type", .Str("otlp-span"))
+    for k in ["name", "traceId", "spanId"] { o.push(k, at(x, k)) }
+    if t3.shape.str_at(x, "parentSpanId").len > 0 { o.push("parentSpanId", at(x, "parentSpanId")) }
+    o.push("sampled", .Bool(true))
+    o.push("kind", .Str(match at(x, "kind").encode() { "2" => "server", "3" => "client", "4" => "producer", "5" => "consumer", _ => "internal" }))
+    o.push("startTimeUnixNano", at(x, "startTimeUnixNano"))
+    o.push("endTimeUnixNano", at(x, "endTimeUnixNano"))
+    o.push("durationMs", if ms == ms.to_i64().to_f64() { .from_i64(ms.to_i64()) } else { .from_f64(ms) })
+    o.push("attributes", attributes)
+    o.push("resourceAttributes", resource)
+    o.push("scope", scope)
+    o.push("events", t3.shape.list_of(list(x, "events").map({ e => named(e, ["name", "timeUnixNano"]) })))
+    o.push("links", t3.shape.list_of(list(x, "links").map({ e => named(e, ["traceId", "spanId"]) })))
+    let s = std.json.object()
+    s.push("code", .Str(status))
+    let message = t3.shape.str_at(at(x, "status"), "message")
+    if message.len > 0 { s.push("message", .Str(message)) }
+    o.push("status", s.finish())
+    .Some(t3.spans.hidden(o.finish().encode()))
+}
+
+priv fn named(e: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let o = std.json.object()
+    for k in keys { o.push(k, at(e, k)) }
+    o.push("attributes", values(at(e, "attributes")))
+    o.finish()
+}

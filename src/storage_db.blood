@@ -1,0 +1,223 @@
+/// The size of the database file, giving free space back to the disk, and forgetting old history.
+namespace t3.storage_db
+
+const MINUTE: i64 = 60_000
+const HOURS: i64 = 21_600_000
+const TOPIC: str = "storage"
+/// When each kind of work is due, in milliseconds; a key is missing while its work runs.
+const RECLAIM: str = "storage.reclaim"
+const COMPACT: str = "storage.compact"
+
+struct Refused { reason: str }
+
+pub fn rpc(c: t3.rpc.Call) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    if c.tag == "server.reclaimDatabaseSpace" {
+        return request() catch { Refused { reason } => {
+            let v = t3.js(r#"{"_tag":"DatabaseReclaimError"}"#)
+            v.sets("reason", reason)
+            .Fail(v.bytes())
+        }, _ => ? }
+    }
+    t3.hub.Hub.hold(c.slot, c.rid, TOPIC)
+    let n = t3.memory.Memory.add(TOPIC, 0)
+    let none = std.bytes.Bytes.new()
+    none.push_str("null")
+    let now = t3.memory.Memory.get(TOPIC) ?? none
+    t3.hub.Hub.release(c.slot, c.rid, now.view_of(), n)
+    .Stream
+}
+
+pub fn start() needs { t3.World } {
+    publish()
+    let now = t3.core.now_ms()
+    due(RECLAIM, now + MINUTE)
+    // A restart must not start another pass over the whole history before six hours are over.
+    let last = std.text.parse_i64((std.sys.Fs.read_text(stamp()) ?? "").trim()) ?? 0
+    let wait = last + HOURS - now
+    due(COMPACT, now + std.num.clamp(wait, MINUTE, HOURS))
+}
+priv fn stamp() -> str needs { t3.World } { "${t3.core.Cfg.get().state}/compacted-at-v2" }
+priv fn due(kind: str, at: i64) needs { t3.World } { t3.memory.Memory.put(kind, std.bytes.of_str("$at").view_of()) }
+
+pub fn tick(now: i64) needs { t3.World } {
+    for kind in [RECLAIM, COMPACT] {
+        let at = t3.memory.Memory.get(kind) ?? continue
+        if now < (std.text.parse_i64(std.bytes.Bytes.into_str_lossy(move at)) ?? now) { continue }
+        let _ = t3.memory.Memory.remove(kind)
+        t3.jobs.Jobs.start(kind, "")
+    }
+}
+
+pub fn background(kind: str) -> bool needs { t3.World } {
+    match kind {
+        "storage.reclaim" => { let _ = try reclaim(); publish(); due(kind, t3.core.now_ms() + MINUTE) }
+        "storage.compact" => {
+            let gone: Result<t3.storage_db_prune.Gone, t3.sqlite.SqlError> = try t3.storage_db_prune.prune(t3.core.now_ms(), false)
+            if t3.jobs.Jobs.stopped() { return true }
+            if gone is .Ok(_) { let _ = try std.sys.Fs.write_atomic(stamp(), std.bytes.of_str("${t3.core.now_ms()}")) }
+            publish()
+            due(kind, t3.core.now_ms() + HOURS)
+        }
+        // The client gets its answer before the server goes.
+        "storage.restart" => { std.sys.Clock.sleep(std.time.millis(500)); let _ = std.sys.ProcSys.kill(std.sys.Process.pid().to_i32(), t3.child.TERM) }
+        _ => return false
+    }
+    true
+}
+
+/// Gives at most a minute's worth of free pages back, a few at a time so that others can write.
+priv fn reclaim() needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    if t3.store.int(db, "pragma auto_vacuum", [])? != 2 { return }
+    let left = std.num.min(t3.store.int(db, "pragma freelist_count", [])?, 1024)
+    while left > 0 && !t3.jobs.Jobs.stopped() {
+        let want = std.num.min(left, 4)
+        // A write in between can use free pages.
+        if shrink(want)? < want { return }
+        left -= want
+        if left > 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+/// Gives up to `pages` free pages back; how many it was.
+priv fn shrink(pages: i64) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.Store.lock()
+    defer t3.store.Store.unlock()
+    let st = t3.store.Store.writer().prepare("pragma incremental_vacuum($pages)")?
+    defer st.finish()
+    let n: i64 = 0
+    while st.step()? { n += 1 }
+    n
+}
+
+/// Tells every client how large the database is, when that changed.
+priv fn publish() needs { t3.World } {
+    let v = (try status()).ok() ?? return
+    let b = v.bytes()
+    if t3.memory.Memory.get(TOPIC) is .Some(old) && std.bytes.eq(old.view_of(), b.view_of()) { return }
+    t3.memory.Memory.put(TOPIC, b.view_of())
+    t3.hub.Hub.publish(TOPIC, t3.memory.Memory.add(TOPIC, 1), b.view_of())
+}
+
+priv fn status() -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    let page = t3.store.int(db, "pragma page_size", [])?
+    let v = t3.js("{}")
+    v.seti("databaseBytes", t3.store.int(db, "pragma page_count", [])? * page)
+    v.seti("reclaimableBytes", t3.store.int(db, "pragma freelist_count", [])? * page)
+    v.setb("incrementalVacuumEnabled", t3.store.int(db, "pragma auto_vacuum", [])? == 2)
+    v.sets("compactCommand", command())
+    v.setb("canReclaim", supervised())
+    let why: Option<str> = try std.sys.Fs.read_text(failure())
+    if why is .Some(why) { v.sets("reclaimFailure", why) }
+    v
+}
+priv fn failure() -> str needs { t3.World } { "${t3.core.Cfg.get().state}/reclaim-failed" }
+
+/// Whether something starts this server again after it ends: the desktop app or the background
+/// service. Whoever runs under one puts "supervised" in the memory when the server starts.
+priv fn supervised() -> bool needs { t3.World } { t3.memory.Memory.get("supervised") is .Some(_) }
+
+/// What to type on this machine to repair the database while the server is stopped.
+pub fn command() -> str needs { t3.World } { typed("doctor", false) }
+/// `t3 SUB` as it works in a terminal here, for this server's folder; `whole` never relies on `PATH`.
+pub fn typed(sub: str, whole: bool) -> str needs { t3.World } {
+    let cfg = t3.core.Cfg.get()
+    let shim = (t3.core.env("T3CODE_CLI_PATH") ?? "").trim().clone()
+    let own = if shim.len > 0 { shim.clone() } else { t3.procs.program(std.sys.Process.pid().to_i32()) }
+    let found = t3.program.located("t3", cfg.env)
+    let name = "t3".clone()
+    if !whole && found.len > 0 && real(found) == real(own) {
+        // With a relative PATH entry, `t3` depends on where it is typed.
+        for dir in std.text.split(t3.core.env("PATH") ?? "/", ":") { if !dir.starts_with("/") { name = word(found) } }
+    } else if own.len > 0 && (std.sys.Fs.exists(own) ?? false) { name = word(own) }
+    "$name $sub --base-dir ${word(cfg.base)}"
+}
+/// Quotes a word for the shell when it needs it.
+priv fn word(w: str) -> str {
+    for i in 0..w.len { if !std.text.is_ascii_alnum(w.byte(i)) && !t3.core.among(w.byte(i), "_@%+=:,./-") { return "'${std.text.replace(w, "'", "'\"'\"'")}'" } }
+    w.clone()
+}
+priv fn real(path: str) -> str needs { t3.World } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+/// Checks that a repair can work, then ends the server; `at_exit` does it before the next start.
+priv fn request() -> t3.rpc.Reply needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    if !supervised() { fail Refused { reason: "Stop T3 Code on this machine, then run: ${command()}" } }
+    if t3.store.int(t3.store.Store.reader(), "pragma auto_vacuum", [])? != 0 { fail Refused { reason: "This database already shrinks on its own. Nothing to reclaim." } }
+    if room()? is .Some(r) { fail Refused { reason: "Reclaiming needs ${gib(r.need)} of free disk space on this machine. ${gib(r.free)} is free." } }
+    let _ = try std.sys.Fs.remove(failure())
+    publish()
+    t3.memory.Memory.put("storage:repair", [])
+    t3.jobs.Jobs.start("storage.restart", "")
+    .Done
+}
+
+/// Repairs the database when a client asked for it. Call it once every job and agent has ended.
+pub fn at_exit() needs { t3.World } {
+    if !t3.memory.Memory.remove("storage:repair") { return }
+    let why = "Database compaction failed. Check that no other process has the database open and enough disk space is available.".clone()
+    let short = (try room()).ok() ?? .None
+    if short is .Some(r) { why = "Reclaiming needs ${size(r.need)} of free disk space in ${r.dir}. ${size(r.free)} is free." } else {
+        let done: Result<t3.storage_db_prune.Gone, t3.sqlite.SqlError> = try repair { step => let _ = step }
+        if done is .Ok(_) { return }
+        if done is .Err(e) && e.code == 5 { why = "Another program kept the database open. Close other T3 Code apps and t3 commands on this machine, then try again.".clone() }
+    }
+    let _ = try std.sys.Fs.write_atomic(failure(), std.bytes.of_str(why))
+}
+
+/// Forgets old history, rewrites the file so that it shrinks on its own from now on, and fills the
+/// search tables again. Nothing else may use the database meanwhile. `said` hears each step as it starts.
+pub fn repair(said: |str|) -> t3.storage_db_prune.Gone needs { t3.World } fails { t3.sqlite.SqlError } {
+    said("Removing superseded events")
+    let gone = t3.storage_db_prune.prune(t3.core.now_ms(), true)?
+    said("Rewriting the database file")
+    t3.store.Store.lock()
+    let r: Result<u8, t3.sqlite.SqlError> = try { let db = t3.store.Store.writer(); db.script("pragma auto_vacuum = incremental; vacuum")?; 0 }
+    t3.store.Store.unlock()
+    let _ = r?
+    said("Rebuilding the search index")
+    // Rows may have new numbers, and those are what the search tables go by.
+    let _: u8 = t3.store.tx { db =>
+        for t in [("orchestration_v2_message_search", "replace(replace(coalesce(messages.search_text, json_extract(messages.payload_json, '$.text')), '’', ''''), '‘', '''')"), ("orchestration_v2_message_cjk_search", "messages.cjk_bigrams")] {
+            // Which messages they hold is what their triggers say.
+            let sql = t3.store.text(db, "select sql from sqlite_master where type = 'trigger' and name = ?", [.Text("${t.0}_insert")])? ?? continue
+            let from = (sql.find("WHEN") ?? 0) + 4
+            let to = sql.find("BEGIN") ?? sql.len
+            db.script("insert into ${t.0} (${t.0}) values ('delete-all'); insert into ${t.0} (rowid, text) select messages.rowid, ${t.1} from orchestration_v2_projection_messages as messages where (${std.text.replace(sql[t3.cut.from(sql, from, to)..t3.cut.at(sql, to)].clone(), "new.", "messages.")}) and ${t.1} is not null")?
+        }
+        0
+    }?
+    while shrink(4096)? > 0 {}
+    said("Flushing the write-ahead log")
+    t3.store.Store.lock()
+    defer t3.store.Store.unlock()
+    t3.store.Store.writer().script("pragma wal_checkpoint(truncate)")?
+    gone
+}
+
+pub struct Short { dir: str, need: i64, free: i64 }
+
+/// What is missing: a repair copies the live pages to a temporary file and then to the log beside the database.
+pub fn room() -> Option<Short> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    let live = (t3.store.int(db, "pragma page_count", [])? - t3.store.int(db, "pragma freelist_count", [])?) * t3.store.int(db, "pragma page_size", [])?
+    let copy = (live * 11 + 9) / 10
+    let home = t3.core.Cfg.get().state.clone()
+    let temp = ".".clone()
+    for d in [t3.core.env("SQLITE_TMPDIR") ?? "", t3.core.env("TMPDIR") ?? "", "/var/tmp", "/usr/tmp", "/tmp"] { if d.len > 0 && t3.projects.is_dir(d) { temp = d.clone(); break } }
+    let same = volume(home) == volume(temp)
+    let need = if same { copy * 2 } else { copy }
+    if t3.procs.space(home) is .Some(s) && s.0 < need { return .Some(Short { dir: home, need, free: s.0 }) }
+    if !same && t3.procs.space(temp) is .Some(s) && s.0 < copy { return .Some(Short { dir: temp, need: copy, free: s.0 }) }
+    .None
+}
+priv fn volume(dir: str) -> u64 needs { t3.World } { if (try std.sys.Fs.stat(dir)) is .Ok(s) { s.dev } else { 0 } }
+
+priv fn gib(n: i64) -> str { "${std.text.fmt_f64_fixed(n.to_f64() / 1_073_741_824.0, 1)} GiB" }
+/// The unit is picked after rounding, so a size just under one GiB reads "1.00 GiB".
+pub fn size(n: i64) -> str {
+    let mib = std.text.fmt_f64_fixed(n.to_f64() / 1_048_576.0, 1)
+    if (std.num.parse_f64(mib) ?? 0.0) >= 1024.0 { return "${std.text.fmt_f64_fixed(n.to_f64() / 1_073_741_824.0, 2)} GiB" }
+    let kib = (n + 1023) / 1024
+    if kib >= 1024 { "$mib MiB" } else { "$kib KiB" }
+}

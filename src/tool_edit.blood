@@ -1,0 +1,403 @@
+/// The tools that look something up in one thread or change it: `t3_thread_update`, `t3_thread_search`,
+/// `t3_thread_transfer`, `t3_thread_configure`, `t3_thread_organize`, `t3_thread_group`, `t3_pending_request`,
+/// `t3_queue`, `t3_submit_output` and `t3_background_wait` (`toolkits/thread/handlers.ts`, `ThreadMetadataMcpService.ts`).
+namespace t3.tool_edit
+
+priv fn no(code: str, message: str) -> t3.tools.Answer { t3.tools.failed(code, message) }
+
+/// The thread a call names or, when it names none, the calling one (`readThread`).
+pub fn thread_of(who: t3.tools.Caller, id: str) -> Result<t3.V, t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let want = if id.len > 0 { id.clone() } else { who.thread.clone() }
+    if want == "" { return .Err(no("target_required", "Pass threadId: this MCP client is not running inside a T3 thread.")) }
+    let t = t3.orch.thread(want)?
+    if t.is_null() || t.has("deletedAt") { .Err(t3.tool_threads.not_found(who, want, "The thread was not found.")?) } else { .Ok(t) }
+}
+/// Refuses a call without a field its action needs; `null` counts as given.
+priv fn missing(i: t3.V, name: str) -> Option<t3.tools.Answer> { if i.defined(name) { .None } else { .Some(no("invalid_request", "This action needs `$name`.")) } }
+
+priv fn new_id() -> str needs { t3.World } { "mcp:${t3.core.uuid()}" }
+priv fn made(kind: str, thread: str) -> t3.V needs { t3.World } {
+    let c = t3.js("{}")
+    c.sets("type", kind)
+    c.sets("commandId", new_id())
+    c.sets("threadId", thread)
+    c
+}
+/// Sends a command; its place in the log is the answer.
+priv fn send(who: t3.tools.Caller, c: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    match t3.tool_shared.dispatch(who, c)? { .Ok(d) => .Ok(t3.json.bytes("{\"sequence\":${d.sequence}}")), .Err(e) => t3.tool_shared.refused(e) }
+}
+
+// Threads
+
+pub fn update(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = if i.has("threadId") { i.str("threadId") } else { who.thread.clone() }
+    if id == "" { return no("target_required", "Pass threadId: this MCP client is not running inside a T3 thread.") }
+    if t3.tool_threads.target(who, id)? is .Err(a) { return a }
+    let action = i.str("action")
+    let c = t3.js(r#"{"type":"thread.metadata.update"}"#)
+    let command = "command:mcp:${t3.ids.enc(who.session)}:thread-update:${t3.ids.enc(id)}:$action:${t3.ids.enc(t3.tool_shared.key(i))}"
+    c.sets("commandId", command)
+    c.sets("threadId", id)
+    if action == "rename" { c.sets("title", t3.tool_shared.one_line(i.str("title"))) } else { c.setb("regenerateTitle", true) }
+    let d = match t3.tool_shared.dispatch(who, c)? { .Ok(d) => d, .Err(e) => return no("orchestration_error", "Unable to $action for thread $id: ${t3.tool_shared.why(e)}") }
+    let t = t3.orch.row("select payload_json from orchestration_events where command_id = ? and event_type = 'thread.metadata-updated' order by sequence limit 1", [.Text(command.clone())])?
+    if t.is_null() { t = t3.orch.thread(id)? }
+    let o = t3.js("{}")
+    o.sets("threadId", id)
+    o.sets("action", action)
+    o.sets("commandId", command)
+    o.seti("sequence", d.sequence)
+    o.set("title", t.get("title"))
+    let g = t3.js_null()
+    if t.has("titleRegeneration") { g = t3.js("{}"); for k in ["requestId", "startedAt"] { g.set(k, t.get("titleRegeneration.$k")) } }
+    o.set("titleRegeneration", g)
+    o.set("linkedPullRequest", t.get("linkedPullRequest"))
+    o.set("updatedAt", t.get("updatedAt"))
+    .Ok(o.bytes())
+}
+
+pub fn search(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let g = match t3.mcp_access.ground(who)? { .Ok(g) => g, .Err(a) => return a }
+    let found = t3.search.for_agents(i.str("query"), if i.defined("limit") { i.int("limit").to_u64() } else { 50 }, if i.has("projectId") { i.str("projectId") } else { g.thread.str("projectId") })?
+    let out = t3.js("[]")
+    for n in 0..found.len() { let m = found.item(n); m.sets("link", t3.tool_shared.link_for(who, m.str("threadId"), m.str("title"))); out.push(m) }
+    let o = t3.js("{}")
+    o.setq("currentThreadId", who.thread)
+    o.set("matches", out)
+    .Ok(o.bytes())
+}
+
+pub fn transfer(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = match thread_of(who, i.str("threadId"))? { .Ok(t) => t, .Err(a) => return a }
+    let id = t.str("id")
+    if i.str("action") == "status" {
+        let out = t3.js("[]")
+        for x in move t3.orch.rows("select payload_json from orchestration_v2_projection_context_transfers where source_thread_id = ?1 or target_thread_id = ?1 order by rowid", [.Text(id.clone())])? { let o = t3.js("{}"); for k in ["id", "sourceThreadId", "targetThreadId", "status"] { o.set(k, x.get(k)) }; out.push(o) }
+        return .Ok(t3.json.bytes("{\"transfers\":${out.json()}}"))
+    }
+    let fork = i.str("action") == "fork"
+    let c = t3.js(r#"{"createdBy":"agent","creationSource":"mcp"}"#)
+    let command = new_id()
+    let to = if fork { "$command:fork" } else { i.str("targetThreadId") }
+    if fork {
+        let title = t3.tool_shared.one_line(i.str("title"))
+        if title.len > 0 { c.sets("title", title) }
+    } else {
+        if missing(i, "targetThreadId") is .Some(a) { return a }
+        if thread_of(who, to)? is .Err(a) { return a }
+    }
+    c.sets("type", if fork { "thread.fork" } else { "thread.merge_back" })
+    c.sets("commandId", command)
+    c.sets("sourceThreadId", id)
+    c.sets("targetThreadId", to)
+    c.set("sourcePoint", if i.has("sourcePoint") { i.get("sourcePoint") } else { t3.js(r#"{"type":"latest_stable"}"#) })
+    match t3.tool_shared.dispatch(who, c)? { .Ok(d) => .Ok(t3.json.bytes("{\"sequence\":${d.sequence},\"targetThreadId\":${t3.q(to)}}")), .Err(e) => t3.tool_shared.refused(e) }
+}
+
+pub fn configure(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = match thread_of(who, i.str("threadId"))? { .Ok(t) => t, .Err(a) => return a }
+    let to = i.get("modelSelection")
+    if to.is_null() {
+        let o = t3.js("{}")
+        o.set("threadId", t.get("id"))
+        for k in ["modelSelection", "runtimeMode", "interactionMode"] { o.set(k, t.get(k)) }
+        return .Ok(o.bytes())
+    }
+    let g = match t3.mcp_access.ground(who)? { .Ok(g) => g, .Err(a) => return a }
+    let offered = t3.js("[]")
+    let models = t3.tool_models.provider_of(t3.tool_models.providers(""), to.str("instanceId")).get("models")
+    for n in 0..models.len() { let d = t3.tool_models.descriptors(models.item(n)); for k in 0..d.len() { offered.push(d.item(k)) } }
+    if t3.tool_models.own_mode(g.runtime, to.get("options"), offered, if t.str("modelSelection.instanceId") == to.str("instanceId") { t.get("modelSelection.options") } else { t3.js_null() }) is .Some(a) { return a }
+    let c = made(if t.str("providerInstanceId") == to.str("instanceId") { "thread.model-selection.set" } else { "provider.switch" }, t.str("id"))
+    c.set("modelSelection", to)
+    send(who, c)?
+}
+
+pub fn organize(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = match thread_of(who, i.str("threadId"))? { .Ok(t) => t, .Err(a) => return a }
+    let id = t.str("id")
+    let action = i.str("action")
+    if action == "settle" && id == who.thread {
+        let run = t3.mcp_access.active_run(id)?
+        if run.len > 0 {
+            // One job however often an agent asks; the newest wish counts.
+            let key = "mcp-settle:$run"
+            let wish = std.bytes.of_str("{\"thread\":${t3.q(id)},\"run\":${t3.q(run)},\"at\":${t3.q(t3.core.now_iso())},\"sequence\":${t3.tool_shared.sequence()?}}")
+            if t3.memory.Memory.claim(key, wish) { t3.jobs.Jobs.start("mcp.settle", key) } else { t3.memory.Memory.put(key, wish) }
+            return .Ok(t3.json.bytes("{\"settlesWhenTurnEnds\":true}"))
+        }
+    }
+    let c = made(if action == "mark_unread" { "thread.mark-unread" } else { "thread.$action" }, id)
+    match action {
+        "snooze" => c.sets("snoozedUntil", if i.has("snoozedUntil") { i.str("snoozedUntil") } else { "9999-12-31T23:59:59.000Z" })
+        "unsnooze" | "unsettle" => c.sets("reason", "user")
+        "pin" => {
+            // Without a key the pin would sort below every pin that has one.
+            let first = t3.store.text(t3.store.Store.reader(), "select min(json_extract(payload_json,'$.pinOrderKey')) from orchestration_v2_projection_threads where deleted_at is null and archived_at is null and json_extract(payload_json,'$.pinnedAt') is not null", [])? ?? ""
+            let k = above(first)
+            if k.len > 0 { c.sets("orderKey", k) }
+        }
+        _ => {}
+    }
+    send(who, c)?
+}
+
+/// A key that sorts just before `first`, the smallest of the pins; "" when that one is damaged (`topOfPinnedRunOrderKey`).
+fn above(first: str) -> str {
+    let tier = first.starts_with("0")
+    let k = if tier { first[t3.cut.at(first, 1)..first.len].clone() } else { first.clone() }
+    if first.len > 0 && (k.len == 0 || k.byte(k.len - 1) == 'a') { return "" }
+    for c in std.bytes.of_str(k) { if c < 'a' || c > 'z' { return "" } }
+    let out = if tier { "0" } else { "" }
+    let at: u64 = 0
+    while at < k.len && k.byte(at) == 'a' { out.push("a"); at += 1 }
+    let b: i64 = if at < k.len { k.byte(at).to_i64() - 97 } else { 26 }
+    if b > 1 { let m = ((b + 1) / 2).to_u64(); out.push("abcdefghijklmnopqrstuvwxyz"[m..m + 1]) } else if k.len > at + 1 { out.push("b") } else { out.push("an") }
+    out
+}
+
+/// Settles a thread once the turn that asked for it is over, unless someone wrote to it since (`settleAfterRun`).
+/// ponytail: kept in memory as in the original, so a restart forgets it; asks the database twice a second.
+pub fn settle_later(key: str) needs { t3.World } {
+    defer { let _ = t3.memory.Memory.remove(key) }
+    let until = t3.core.now_ms() + 86_400_000
+    let done = false
+    while !done && t3.core.now_ms() < until && !t3.jobs.Jobs.stopped() {
+        done = if t3.memory.Memory.get(key) is .Some(v) { (try settled(t3.js_bytes(v.view_of()))).ok() ?? true } else { true }
+        if !done { std.sys.Clock.sleep(std.time.millis(500)) }
+    }
+}
+priv fn settled(v: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = v.str("thread")
+    let t = t3.orch.thread(id)?
+    if t.is_null() || t.has("deletedAt") { return true }
+    let runs = t3.orch.all("runs", id)?
+    let run = t3.orch.find(runs, v.str("run"))
+    for r in runs { if r.str("restartContinuationOfRunId") == run.str("id") { run = r.clone() } }
+    if run.is_null() { return true }
+    if !t3.tool_tasks.over(run.str("status")) && run.str("status") != "rolled_back" { return false }
+    if t3.recover.pending(run.str("id"))? { return false }
+    if run.str("status") != "completed" { return true }
+    if t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$.type') = 'user_message' and json_extract(payload_json,'$.inputIntent') in ('steer','promoted_queued_to_steer') and json_extract(payload_json,'$.completedAt') >= ?", [.Text(run.str("id")), .Text(v.str("at"))])? > 0 { return true }
+    if t3.orch.count("select count(*) from orchestration_events where stream_id = ? and sequence > ? and event_type = 'thread.unsettled' and json_extract(payload_json,'$.settledOverride') = 'active'", [.Text(id.clone()), .Int(v.int("sequence"))])? > 0 { return true }
+    let pulls = t.get("pullRequests")
+    for n in 0..pulls.len() { if pulls.item(n).has("watch") && pulls.item(n).str("watch.startedAt") >= v.str("at") { return true } }
+    let busy = false
+    for r in runs {
+        if r.int("ordinal") <= run.int("ordinal") { continue }
+        let m = t3.orch.one("messages", "message_id", r.str("userMessageId"))?
+        let s = r.str("status")
+        if s == "cancelled" && m.str("runId") == run.str("id") { continue }
+        if !m.has("notification") && !m.has("delegatedCompletion") { return true }
+        if s != "queued" && s != "completed" { if t3.tool_tasks.over(s) || s == "rolled_back" { if s != "cancelled" || r.has("startedAt") { return true } } else { busy = true } }
+    }
+    if busy { return false }
+    let c = t3.js(r#"{"type":"thread.settle"}"#)
+    c.sets("commandId", "server:settle-after-run:${v.str("run")}:${t3.tool_shared.sequence()?}")
+    c.sets("threadId", id)
+    c.set("expectedLatestRunId", t3.orch.latest_run(runs).get("id"))
+    t3.commands.dispatch(c)? is .Ok(_)
+}
+
+pub fn group(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = match thread_of(who, i.str("threadId"))? { .Ok(t) => t, .Err(a) => return a }
+    let now = t.get("group")
+    let c = made("thread.group.set", t.str("id"))
+    if i.str("action") == "group" {
+        let g = i.get("group")
+        if g.is_null() { return no("invalid_request", "group requires `group` with an id and name.") }
+        // Moving to another group is the user's call; renaming its own is safe.
+        if !now.is_null() && now.str("id") != g.str("id") { return no("invalid_request", "Thread is already in the group \"${now.str("name")}\" (${now.str("id")}). Use ungroup first to move it.") }
+        if !g.has("icon") { if now.has("icon") { g.set("icon", now.get("icon")) } else { g.del("icon") } }
+        c.set("group", g)
+        c.set("expectedGroup", now)
+    } else { c.setn("group") }
+    send(who, c)?
+}
+
+// Questions
+
+/// A question that still waits, and what it asks.
+priv fn question(thread: str, request: str) -> Result<t3.V, t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = t3.orch.row("select payload_json from orchestration_v2_projection_runtime_requests where thread_id = ? and runtime_request_id = ? and kind = 'user_input'", [.Text(thread.clone()), .Text(request.clone())])?
+    let item = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') = 'user_input_request' and json_extract(payload_json,'$.requestId') = ? order by ordinal limit 1", [.Text(thread.clone()), .Text(request.clone())])?
+    if r.is_null() || item.is_null() { return .Err(no("invalid_request", "The pending user-input request was not found.")) }
+    match r.str("status") {
+        "pending" => .Ok(item.get("questions"))
+        "resolved" => .Err(no("invalid_request", "The user-input request was already answered."))
+        s => .Err(no("invalid_request", "The user-input request is no longer pending ($s)."))
+    }
+}
+
+pub fn pending(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let action = i.str("action")
+    if action != "list" { if missing(i, "requestId") is .Some(a) { return a } }
+    if action == "respond" { if missing(i, "answers") is .Some(a) { return a } }
+    let t = match thread_of(who, i.str("threadId"))? { .Ok(t) => t, .Err(a) => return a }
+    let id = t.str("id")
+    if action == "list" { return .Ok(t3.json.bytes("{\"requestIds\":${t3.shell_rows.list_of(t3.shell_rows.column(t3.store.Store.reader(), "select runtime_request_id from orchestration_v2_projection_runtime_requests where thread_id = ? and kind = 'user_input' and status = 'pending' order by created_at, runtime_request_id", [.Text(id.clone())])?)}}")) }
+    let q = match question(id, i.str("requestId"))? { .Ok(q) => q, .Err(a) => return a }
+    if action == "read" { return .Ok(t3.json.bytes("{\"requestId\":${t3.q(i.str("requestId"))},\"questions\":${q.json()}}")) }
+    let c = made("runtime-request.respond", id)
+    c.set("requestId", i.get("requestId"))
+    c.set("answers", unwrapped(i.get("answers"), q))
+    c.sets("createdBy", "agent")
+    c.sets("creationSource", "mcp")
+    send(who, c)?
+}
+
+/// Answers whose keys some agents wrap in quotes, under the questions' own ids (`normalizeAnswerKeys`).
+fn unwrapped(answers: t3.V, questions: t3.V) -> t3.V {
+    let ids: Vec<str> = []
+    for n in 0..questions.len() { ids.push(questions.item(n).str("id")) }
+    let keys = answers.keys()
+    let to: Vec<str> = []
+    for k in keys {
+        let found = ""
+        if !ids.any({ x => x == k }) && k.len >= 2 && k.starts_with("\"") && k.ends_with("\"") {
+            let read = t3.js(k)
+            let bare = k[t3.cut.from(k, 1, t3.cut.less(k.len, 1))..t3.cut.at(k, t3.cut.less(k.len, 1))].clone()
+            if read.raw is .Str(_) && ids.any({ x => x == read.text() }) { found = read.text() } else if ids.any({ x => x == bare }) { found = bare }
+            if keys.any({ x => x == found }) { found = "" }
+        }
+        to.push(found)
+    }
+    let out = t3.js("{}")
+    for n in 0..keys.len() {
+        let same: u64 = 0
+        for x in to { if x == to[n] { same += 1 } }
+        out.set(if to[n].len > 0 && same == 1 { to[n].clone() } else { keys[n].clone() }, answers.get_key(keys[n]))
+    }
+    out
+}
+
+// The queue
+
+priv fn entry(run: t3.V, limit: u64) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let m = t3.orch.one("messages", "message_id", run.str("userMessageId"))?
+    if m.is_null() { return m }
+    let text = m.str("text")
+    let kept = cut(text, limit)
+    let o = t3.js("{}")
+    o.set("queuedRunId", run.get("id"))
+    o.sets("text", kept)
+    o.setb("truncated", kept.len < text.len)
+    o
+}
+/// The start of a text within `limit` code points, cut between whole characters.
+fn cut(s: str, limit: u64) -> str {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < s.len {
+        let next = std.text.next_grapheme(s, at)
+        for b in std.bytes.of_str(s[t3.cut.from(s, at, next)..t3.cut.at(s, next)]) { if b & 0xc0 != 0x80 { n += 1 } }
+        if n > limit { break }
+        at = next
+    }
+    s[0..t3.cut.at(s, at)].clone()
+}
+
+pub fn queue(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let action = i.str("action")
+    let id = i.str("queuedRunId")
+    let looks = action == "list" || action == "read"
+    if !looks {
+        for k in ["queuedRunId", match action { "edit" => "text", "reorder" => "beforeRunId", "promote_to_steer" => "targetRunId", _ => "queuedRunId" }] { if missing(i, k) is .Some(a) { return a } }
+    }
+    let t = match thread_of(who, i.str("threadId"))? { .Ok(t) => t, .Err(a) => return a }
+    if looks {
+        let runs = t3.queue.order(t3.orch.rows("select payload_json from orchestration_v2_projection_runs where thread_id = ? and status = 'queued' order by ordinal", [.Text(t.str("id"))])?)?
+        if action == "read" {
+            if missing(i, "queuedRunId") is .Some(a) { return a }
+            let r = t3.orch.find(runs, id)
+            let e = if r.is_null() { r } else { entry(r, 16000)? }
+            return if e.is_null() { no("invalid_request", "The queued message was not found.") } else { .Ok(e.bytes()) }
+        }
+        let from = i.int("cursor").to_u64()
+        let end = from + if i.defined("limit") { i.int("limit").to_u64() } else { 20 }
+        let out = t3.js("[]")
+        for n in from..std.num.min(end.to_i64(), runs.len().to_i64()).to_u64() { let e = entry(runs[n], 1000)?; if !e.is_null() { out.push(e) } }
+        return .Ok(t3.json.bytes("{\"items\":${out.json()},\"nextCursor\":${if end < runs.len() { "$end" } else { "null" }}}"))
+    }
+    let c = made(match action { "edit" => "queued-run.edit", "reorder" => "queued-run.reorder", "promote_to_steer" => "queued-message.promote-to-steer", _ => "queued-run.cancel" }, t.str("id"))
+    c.set(if action == "promote_to_steer" { "queuedRunId" } else { "runId" }, i.get("queuedRunId"))
+    match action {
+        "edit" => {
+            c.set("text", i.get("text"))
+            // An agent must not turn a person's queued message into a sign-out.
+            if std.text.ascii_lower_str(t3.shape.trim(i.str("text"))) == "/logout" {
+                let r = t3.orch.one("runs", "run_id", id)?
+                let files = if r.str("threadId") == t.str("id") && r.str("status") == "queued" { t3.orch.one("messages", "message_id", r.str("userMessageId"))?.get("attachments") } else { t3.js_null() }
+                if files.len() == 0 { return no("invalid_request", "A queued message cannot be edited into a provider sign-out.") }
+                c.set("attachments", files)
+            }
+        }
+        "reorder" => c.set("beforeRunId", i.get("beforeRunId"))
+        "promote_to_steer" => c.set("targetRunId", i.get("targetRunId"))
+        _ => {}
+    }
+    send(who, c)?
+}
+
+// Results and background work
+
+pub fn submit(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let runs = t3.orch.all("runs", who.thread)?
+    let active = t3.orch.find(runs, t3.mcp_access.active_run(who.thread)?)
+    // A turn that ended without its result still owes it: its agent may have ended it to wait for something.
+    let run = active.clone()
+    if !active.has("outputSchema") {
+        run = t3.js_null()
+        for r in runs { if r.has("outputSchema") && r.str("status") != "queued" && !(r.str("status") == "cancelled" && !r.has("startedAt")) && (run.is_null() || r.int("ordinal") > run.int("ordinal")) { run = r.clone() } }
+        if run.str("status") != "completed" || run.has("output") || t3.send.boundary(runs)? > run.int("ordinal") { run = t3.js_null() }
+    }
+    if active.is_null() || run.is_null() { return no("invalid_request", "This turn was not asked for a result. Reply in your message instead.") }
+    let value = std.json.Value.parse_bytes(std.bytes.of_str(i.str("json"))) ?? return no("invalid_request", "`json` is not valid JSON text.")
+    if t3.json_schema.problem(run.get("outputSchema")).len > 0 { return no("invalid_request", "The output schema is not a usable JSON Schema.") }
+    let bad = t3.json_schema.check(run.get("outputSchema"), t3.V { raw: value.clone() })
+    let all = std.text.join(bad, "\n")
+    if bad.len() > 0 { return no("invalid_request", "The result does not match the schema.\n${all[0..t3.cut.at(all, t3.tool.offset(all, 2000))]}") }
+    let c = made("run.output.submit", who.thread)
+    c.set("runId", run.get("id"))
+    c.set("value", t3.V { raw: value })
+    if t3.commands.dispatch(c)? is .Err(_) { return t3.tool_shared.unavailable() }
+    .Ok(t3.json.bytes("{\"runId\":${t3.q(run.str("id"))}}"))
+}
+
+pub fn background_wait(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t3.orch.thread(who.thread)?
+    let home = t3.orch.one("provider_threads", "provider_thread_id", t.str("activeProviderThreadId"))?
+    let session = home.str("providerSessionId")
+    if t.has("deletedAt") || home.str("appThreadId") != who.thread || !t3.send.alive(session) { return no("orchestration_error", "This thread has no live provider session.") }
+    let on = !i.defined("waiting") || i.bool("waiting")
+    if on && i.bool("needsUserAction") && t3.orch.driver_of(home.str("providerInstanceId")) == "antigravity" { return no("invalid_request", "This provider keeps the thread Working while it waits, so it cannot show that the wait needs the user. Nothing was marked. Tell the user in your message what they must do, then call again without `needsUserAction`.") }
+    let ask = t3.js("{}")
+    ask.set("providerThread", home)
+    ask.set("taskIds", i.get("taskIds"))
+    ask.setb("awaited", on)
+    ask.setb("needsUserAction", on && i.bool("needsUserAction"))
+    let r = t3.turns.ask(session, "awaitBackgroundTasks", ask) catch { t3.effects.Failed { message, .. } => return if message.contains("has no operation") { no("invalid_request", "This provider cannot mark background work as awaited.") } else { no("orchestration_error", "Failed to update the awaited background work.") } }
+    let matched = r.get("matched")
+    if on && matched.len() == 0 { return no("task_not_found", "None of these IDs is running background work on this thread, so this request registers no wait for them. If the task already finished, read its output now. Otherwise pass the task ID of a background command or Monitor you started. Subagent, Agent tool, and Workflow runs already keep the thread working until they finish, and delegate_task IDs don't go here either.") }
+    let rest = t3.js("[]")
+    for n in 0..i.get("taskIds").len() { let x = i.get("taskIds").item(n); if !matched.holds(x.text()) { rest.push(x) } }
+    .Ok(t3.json.bytes("{\"matched\":${matched.json()},\"unmatched\":${rest.json()}}"))
+}
+
+test "a pin goes above the first one" {
+    assert above("") == "n"
+    assert above("n") == "h"
+    assert above("b") == "an"
+    assert above("bn") == "b"
+    assert above("ac") == "ab"
+    assert above("0c") == "0b"
+    assert above("ba") == ""
+    assert above("B") == ""
+}
+test "quoted answer keys find their question" {
+    let q = t3.js(r#"[{"id":"0"},{"id":"Which one?"}]"#)
+    assert unwrapped(t3.js(r#"{"\"0\"":"a","Which one?":"b","\"Which one?\"":"c"}"#), q).json() == r#"{"0":"a","Which one?":"b","\"Which one?\"":"c"}"#
+    assert cut("a👨‍👩‍👧b", 3) == "a"
+}
+test "a snooze for good is a time" { assert t3.core.parse_iso("9999-12-31T23:59:59.000Z") == 253_402_300_799_000 && t3.core.iso(253_402_300_799_000) == "9999-12-31T23:59:59.000Z" && t3.core.iso(9_214_646_400_000) == "2262-01-01T00:00:00.000Z" }

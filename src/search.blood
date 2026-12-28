@@ -1,0 +1,472 @@
+/// Finding threads and text inside them.
+namespace t3.search
+
+/// The newest hits read for a query, and all of them for a phrase, as most hold its words apart.
+const HITS: i64 = 2000
+const PHRASE_HITS: i64 = 10000
+/// Settled threads added to a search for their titles.
+const OLDER_ROWS: u64 = 15
+
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    match c.tag {
+        "orchestration.searchThreads" => threads(p)?
+        "orchestration.searchThread" => t3.find.rpc(c, p, false)?
+        "orchestration.searchThreadStream" => t3.find.rpc(c, p, true)?
+        _ => .Unknown
+    }
+}
+
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    let _ = req
+    .None
+}
+
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    let _ = kind
+    let _ = arg
+    false
+}
+
+pub fn start() needs { t3.World } {}
+
+pub fn tick(now: i64) needs { t3.World } { let _ = now }
+
+// ---- Threads
+
+/// The best message of a thread.
+struct Best {
+    thread: str,
+    message: str,
+    project: str,
+    user: bool,
+    at: str,
+    text: Vec<u16>,
+    quality: f64,
+    offset: u64,
+    /// How many of its messages match as well.
+    hits: u64 = 1,
+    picked: f64 = 0.0,
+    score: f64 = 0.0,
+}
+
+fn threads(p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let query = p.field("query")?.as_str()?.trim()
+    let size = t3.screen.units(query)
+    let limit = if p.get_field("limit")? is .Some(v) { v.as_i64()? } else { 50 }
+    if size < 2 || size > 200 || limit < 1 || limit > 50 { return .Die("The search is not valid.") }
+    let projects: Option<str> = if p.get_field("projectIds")? is .Some(v) { .Some(std.text.from_utf8_lossy(v.raw()?)) } else { .None }
+    let label = p.opt_str("environmentLabel")? ?? ""
+    let before = p.opt_str("olderSettledBefore")?
+    let titles_only = p.bool_or("titlesOnly", false)?
+    if before is .Some(b) && t3.core.parse_iso(b) == 0 { return .Die("The search is not valid.") }
+    let done = try {
+        let found = if titles_only { [] } else { messages(query, limit.to_u64(), projects)? }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"matches\":[")
+        for i in 0..found.len() { if i > 0 { out.push_str(",") }; put(mut out, found[i]) }
+        out.push_str("]")
+        if before is .Some(b) {
+            let page = t3.shell.page_of(older(query, b, projects, label, found)?)?
+            out.push_str(",")
+            out.push_str(page[t3.cut.at(page, 1)..page.len])
+        } else { out.push_str("}") }
+        out
+    }
+    match move done {
+        .Ok(b) => .Ok(move b)
+        .Err(_) => t3.rpc.failed("OrchestrationSearchThreadsError", "Failed to search threads")
+    }
+}
+
+fn put(mut out: std.bytes.Bytes, b: Best) {
+    t3.json.obj(mut out)
+    out.push_str("\"hits\":${b.hits}")
+    for (k, v) in [("threadId", b.thread.clone()), ("messageId", b.message.clone()), ("projectId", b.project.clone()), ("source", if b.user { "user" } else { "assistant" }), ("snippet", t3.hits.line(b.text[0..b.text.len()], b.offset))] {
+        t3.json.key(mut out, k)
+        t3.json.str(mut out, v)
+    }
+    t3.json.key(mut out, "messageCreatedAt")
+    out.push_str(t3.doc.quote(b.at))
+    t3.json.key(mut out, "quality")
+    out.push_str("${b.quality}")
+    t3.json.end_obj(mut out)
+}
+
+/// The best message of each thread that holds the query, best thread first.
+fn messages(query: str, limit: u64, projects: Option<str>, skip: str = "[]", picks: bool = true) -> Vec<Best> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let best: Vec<Best> = []
+    let words = t3.hits.words(query)
+    if words.long.len() == 0 { return best }
+    let (sql, args) = message_query(words, projects)
+    args[1] = t3.sqlite.Val.Text(skip.clone())
+    let place: std.Map<str, u64> = std.Map.new()
+    let m = t3.hits.matcher(query)
+    let rows = t3.read.view { db => t3.shell_rows.table(db, sql, args.view_of(), 7)? }?
+    for r in rows {
+        let read = if r[5] == "1" { r[4].clone() } else { t3.plain.read(r[4]) }
+        if read.contains("/hooks/") { read = t3.hits.withheld(read) }
+        let text = t3.rank.units(read)
+        let hit = t3.hits.grade(m, text[0..text.len()]) ?? continue
+        let b = Best { thread: r[1].clone(), message: r[0].clone(), project: r[2].clone(), user: r[3] == "user", at: r[6].clone(), text, quality: hit.quality, offset: hit.at }
+        let i = place.lookup(r[1]) ?? {
+            place.insert(r[1].clone(), best.len())
+            best.push(b)
+            continue
+        }
+        if b.quality < best[i].quality { continue }
+        if b.quality == best[i].quality {
+            best[i].hits += 1
+            // What the user wrote is what they remember, then the newest by its own date: imports arrive in one go.
+            if (best[i].user && !b.user) || (best[i].user == b.user && best[i].at >= b.at) { continue }
+            b.hits = best[i].hits
+        }
+        best[i] = b
+    }
+    if best.len() == 0 { return best }
+    let ids: Vec<str> = []
+    for b in best { ids.push(b.thread.clone()) }
+    let now = t3.core.now_ms().to_f64()
+    let chosen = t3.rank.picked(t3.rank.fold(query))
+    let kept: Vec<Best> = []
+    let uses = t3.read.view { db => t3.shell_rows.table(db, t3.search_sql.USE, [t3.sqlite.Val.Text(t3.shell_rows.list_of(ids))], 8)? }?
+    for r in uses {
+        let i = place.lookup(r[0]) ?? continue
+        let opens = opens_of(r[1])
+        let s = t3.rank.Subject { active: ms(if r[3] != "" { r[3] } else { r[2] }), automated: automated(r[5], r[3], r[4] == "1", opens is .Some(_)), opens, settled: r[6] == "settled", pinned: r[7] != "" }
+        best[i].score = (1.0 + std.f64.log2(1.0 + best[i].hits.to_f64())) * t3.rank.boost(s, now) * (if best[i].user { 1.35 } else { 1.0 })
+        if picks { if t3.rank.pick(s, chosen, now) is .Some(k) { best[i].picked = k.at } }
+    }
+    for i in 0..best.len() { if best[i].score > 0.0 { kept.push(best[i].clone()) } }
+    kept.sort_by(|a, b| {
+        let ta = tier(a.quality)
+        let tb = tier(b.quality)
+        if ta != tb { return if ta > tb { .Less } else { .Greater } }
+        for (x, y) in [(a.picked, b.picked), (a.quality, b.quality), (a.score, b.score)] { if x != y { return if x > y { .Less } else { .Greater } } }
+        if a.at > b.at { .Less } else if a.at < b.at { .Greater } else { .Equal }
+    })
+    kept.truncate(limit)
+    kept
+}
+
+/// Words together, then words that start where words do, then the rest.
+fn tier(quality: f64) -> u64 { if quality >= 1.25 { 2 } else if quality >= 0.8 { 1 } else { 0 } }
+
+fn ms(iso: str) -> f64 { t3.core.parse_iso(iso).to_f64() }
+
+/// Made by an agent or a schedule, and neither opened nor written in by the user.
+fn automated(by: str, wrote: str, any: bool, opened: bool) -> bool { wrote == "" && !opened && ((by != "" && by != "user") || any) }
+
+fn number(raw: str) -> Option<f64> {
+    if raw == "" { return .None }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    if (try c.as_f64()) is .Ok(x) { .Some(x) } else { .None }
+}
+
+/// How often a thread was opened, from its `opens` field; `None` when that is not in the shape known here.
+pub fn opens_of(raw: str) -> Option<t3.rank.Opens> {
+    if !raw.starts_with("{") { return .None }
+    let opened = number(t3.doc.raw(raw, "openedAt")) ?? return .None
+    let score = number(t3.doc.raw(raw, "score")) ?? return .None
+    let list = t3.doc.raw(raw, "picks")
+    let scored = t3.doc.raw(raw, "scoredAt")
+    if score < 0.0 || !list.starts_with("[") { return .None }
+    let picks: Vec<t3.rank.Pick> = []
+    for p in t3.doc.items(list) { picks.push(t3.rank.Pick { query: t3.doc.text(p, "query"), at: number(t3.doc.raw(p, "at")) ?? return .None }) }
+    if picks.len() > 3 { return .None }
+    .Some(t3.rank.Opens { opened, scored: if scored == "" { opened } else { number(scored) ?? return .None }, score, picks })
+}
+
+// ---- The query
+
+fn quoted(all: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for t in all { out.push("\"${std.text.replace(t, "\"", "\"\"")}\"") }
+    std.text.join(out, " ")
+}
+
+/// Whether a letter has an accent and folds to an ASCII one.
+fn accented(c: u32) -> bool {
+    if !((c >= 0xc0 && c < 0x250) || (c >= 0x1e00 && c < 0x1f00)) { return false }
+    let f = t3.letters.fold(c.to_u16())
+    f >= 'a' && f <= 'z'
+}
+
+fn latin(token: str) -> bool {
+    for c in token.chars() { let x: u32 = c; if x > 127 && !accented(x) { return false } }
+    true
+}
+
+fn fold_of(c: u32) -> u32 { if c > 0xffff { c } else { t3.letters.fold(c.to_u16()).to_u32() } }
+
+/// A GLOB pattern for a word anywhere, in any case and with or without accents.
+fn glob(token: str) -> str {
+    let out: str = "*"
+    for x in token.chars() {
+        let c: u32 = x
+        let f = fold_of(c)
+        if f >= 'a' && f <= 'z' {
+            out.push("[")
+            std.text.push_scalar(mut out, f)
+            std.text.push_scalar(mut out, f - 32)
+            for a in t3.letters.accented(f) { std.text.push_scalar(mut out, a) }
+            out.push("]")
+        } else if c == 0x3c3 || c == 0x3c2 { out.push("[σςΣ]") } else {
+            let up = t3.hits.upper(c)
+            let set = up != c || c == '*' || c == '?' || c == '['
+            if set { out.push("[") }
+            std.text.push_scalar(mut out, c)
+            if up != c { std.text.push_scalar(mut out, up) }
+            if set { out.push("]") }
+        }
+    }
+    out.push("*")
+    out
+}
+
+/// Every way a short word may be written: SQLite only knows the case of ASCII letters.
+fn spellings(token: str) -> Vec<str> {
+    let all: Vec<str> = [""]
+    let n = t3.hits.count(token)
+    let i: u64 = 0
+    for x in token.chars() {
+        let c: u32 = x
+        let forms: Vec<u32> = if c == 0x3c3 || c == 0x3c2 { if i > 0 && i == n - 1 { [0x3c3, 0x3c2, 0x3a3] } else { [c, 0x3a3] } } else { [c, t3.hits.upper(c), fold_of(c), t3.hits.upper(fold_of(c))] }
+        if c >= 'a' && c <= 'z' { forms.append_copy(t3.letters.accented(c)) }
+        let next: Vec<str> = []
+        for a in all { for f in forms { let s = a.clone(); std.text.push_scalar(mut s, f); next.push(s) } }
+        all = next
+        i += 1
+    }
+    let out: Vec<str> = []
+    for a in all { for s in [a.clone(), t3.letters.joined(a)] { if !t3.shell_rows.holds(out, s) { out.push(s.clone()) } } }
+    out
+}
+
+/// The query for messages that may hold the words, with its arguments. Words of three letters go to the word
+/// index; a Chinese, Japanese or Korean word of two is found by its letter pair; else the newest are read.
+fn message_query(w: t3.hits.Words, projects: Option<str>) -> (str, Vec<t3.sqlite.Val>) {
+    let indexed = true
+    for t in w.long { if t3.hits.count(t) < 3 { indexed = false } }
+    let pairs: Vec<str> = []
+    let substrings: Vec<str> = []
+    if !indexed {
+        for t in w.long {
+            let v = t3.rank.units(t)
+            let asian = t3.plain.cjk_word(t)
+            if asian { for i in 1..v.len() { pairs.push(t3.rank.text(v[i - 1..i + 1])) } }
+            if !asian || v.len() > 2 { substrings.push(t.clone()) }
+        }
+    }
+    let short: Vec<str> = []
+    for t in w.short {
+        if latin(t) { substrings.push(t.clone()) } else {
+            let b = std.bytes.Bytes.new()
+            t3.json.arr(mut b)
+            for s in spellings(t) { t3.json.str(mut b, s) }
+            t3.json.end_arr(mut b)
+            short.push(std.text.from_utf8_lossy(b.view_of()))
+        }
+    }
+    let match_ = quoted(if indexed { w.long.clone() } else { pairs })
+    if indexed && w.exact && w.long.len() > 1 {
+        let near = t3.screen.units(std.text.join(w.all.clone(), " ")) + (w.all.len() - 1) * (t3.hits.GAP + t3.hits.ACCENTS)
+        match_ = "NEAR($match_, $near)"
+    }
+    let holds: Vec<str> = []
+    let any_accent = false
+    for t in substrings {
+        let glob_only = false
+        let ascii: str = ""
+        for x in t.chars() {
+            let c: u32 = x
+            if accented(c) || (c > 127 && t3.hits.upper(c) != c) { glob_only = true }
+            std.text.push_scalar(mut ascii, if accented(c) { fold_of(c) } else { c })
+        }
+        let extra = !std.text.is_ascii(t) && latin(t)
+        if extra { any_accent = true }
+        holds.push("{\"token\":${std.json.encode(t)}${if extra { ",\"asciiToken\":${std.json.encode(ascii)}" } else { "" }},\"accentInsensitive\":${std.json.encode(glob(t))},\"needsGlob\":$glob_only}")
+    }
+    let scoped = projects is .Some(_)
+    let sql = (if indexed { if scoped { t3.search_sql.WORDS_SCOPED } else { t3.search_sql.WORDS } } else if pairs.len() > 0 { if scoped { t3.search_sql.PAIRS_SCOPED } else { t3.search_sql.PAIRS } } else if scoped { t3.search_sql.SCAN_SCOPED } else { t3.search_sql.SCAN }).clone()
+    if holds.len() > 0 { sql.push(if any_accent { t3.search_sql.HOLDS_ACCENTED } else { t3.search_sql.HOLDS }) }
+    if short.len() > 0 { sql.push(t3.search_sql.SPELLED) }
+    sql.push(if indexed { if scoped { t3.search_sql.WORDS_SCOPED_END } else { t3.search_sql.WORDS_END } } else if pairs.len() > 0 { if scoped { t3.search_sql.PAIRS_SCOPED_END } else { t3.search_sql.PAIRS_END } } else if scoped { t3.search_sql.SCAN_SCOPED_END } else { t3.search_sql.SCAN_END })
+    // Only the arguments up to the last one the text names can be bound.
+    let args: Vec<t3.sqlite.Val> = [
+        t3.sqlite.Val.Int(if w.exact && w.all.len() > 1 { PHRASE_HITS } else { HITS }), t3.sqlite.Val.Text("[]"),
+        t3.sqlite.Val.Text("[${std.text.join(holds, ",")}]"), t3.sqlite.Val.Text("[${std.text.join(short, ",")}]"),
+        t3.sqlite.Val.Text(match_), t3.shell.text_or_null(projects),
+    ]
+    args.truncate(if scoped { 6 } else if indexed || pairs.len() > 0 { 5 } else if sql.contains("?4") { 4 } else if sql.contains("?3") { 3 } else { 2 })
+    (sql, args)
+}
+
+// ---- Settled threads the client's list leaves out
+
+/// The settled threads before `before` to add to the client's list: the best by title and the like, then those
+/// among the message matches.
+fn older(query: str, before: str, projects: Option<str>, label: str, found: Vec<Best>) -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let folded = t3.rank.fold(query)
+    let now = t3.core.now_ms().to_f64()
+    let args: Vec<t3.sqlite.Val> = [t3.sqlite.Val.Text(before.clone())]
+    let sql = t3.search_sql.OLDER.clone()
+    if projects is .Some(p) { args.push(t3.sqlite.Val.Text(p.clone())); sql.push(" AND threads.project_id IN (SELECT value FROM json_each(?2))") }
+    let all: Vec<t3.rank.Subject> = []
+    let by: Vec<str> = []
+    let made: Vec<str> = []
+    let rows = t3.read.view { db => t3.shell_rows.table(db, sql, args.view_of(), 3)? }?
+    for r in rows {
+        let f = t3.doc.items(r[1])
+        if f.len() < 10 { continue }
+        let who = t3.doc.unquote(f[8])
+        let opens = opens_of(f[6])
+        all.push(t3.rank.Subject {
+            id: r[0].clone(), title: t3.doc.unquote(f[0]), branch: t3.doc.unquote(f[1]), project: r[2].clone(), environment: label.clone(),
+            pulls: pulls(f[2], f[3], f[4]), issues: issues(f[5]), active: ms(t3.doc.unquote(f[7])),
+            automated: automated(who, "", false, opens is .Some(_)), opens, settled: true, pinned: f[9] != "null",
+        })
+        by.push(who)
+        made.push(t3.doc.unquote(f[7]))
+    }
+    let ranked = by_title(mut all, by, made, folded, now, true)?
+    let out: Vec<str> = []
+    for i in 0..ranked.len() { if i < OLDER_ROWS { out.push(all[ranked[i].index].id.clone()) } }
+    let rest: Vec<str> = []
+    for b in found { if !t3.shell_rows.holds(out, b.thread) { rest.push(b.thread.clone()) } }
+    if rest.len() == 0 { return out }
+    let old = t3.read.view { db => t3.shell_rows.column(db, "SELECT threads.thread_id FROM orchestration_v2_projection_threads AS threads WHERE threads.thread_id IN (SELECT value FROM json_each(?2)) AND json_extract(threads.payload_json, '$.settledOverride') = 'settled' AND json_extract(threads.payload_json, '$.settledAt') < ?1 AND ${t3.search_sql.SEARCHABLE} AND (?3 IS NULL OR threads.project_id IN (SELECT value FROM json_each(?3)))", [t3.sqlite.Val.Text(before.clone()), t3.sqlite.Val.Text(t3.shell_rows.list_of(rest)), t3.shell.text_or_null(projects)])? }?
+    for id in rest { if t3.shell_rows.holds(old, id) { out.push(id.clone()) } }
+    out
+}
+
+/// Ranks threads by their titles and the like. When the user last wrote is only read for the ones that match, which
+/// are all that is left in `all`.
+fn by_title(mut all: Vec<t3.rank.Subject>, by: Vec<str>, made: Vec<str>, folded: str, now: f64, picks: bool) -> Vec<t3.rank.Fit> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let ranked = t3.rank.threads(all, folded, now, picks)
+    if ranked.len() > 1 {
+        let some: Vec<t3.rank.Subject> = []
+        let ids: Vec<str> = []
+        for r in ranked { ids.push(all[r.index].id.clone()) }
+        let wrote = t3.read.view { db => t3.shell_rows.table(db, t3.search_sql.LATEST, [t3.sqlite.Val.Text(t3.shell_rows.list_of(ids))], 3)? }?
+        for r in ranked {
+            let s = all[r.index].clone()
+            for w in wrote {
+                if w[0] != s.id || (w[1] == "" && w[2] == "0") { continue }
+                s.active = ms(if w[1] != "" { w[1] } else { made[r.index] })
+                s.automated = automated(by[r.index], w[1], w[2] == "1", s.opens is .Some(_))
+            }
+            some.push(s)
+        }
+        ranked = t3.rank.threads(some, folded, now, picks)
+        all = some
+    }
+    ranked
+}
+
+/// What an agent's search finds: threads by title first, then by what was said in the others (`ThreadSearch.searchThreads`).
+pub fn for_agents(query: str, limit: u64, project: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let folded = t3.rank.fold(query)
+    let now = t3.core.now_ms().to_f64()
+    let sql = "SELECT threads.thread_id, json_extract(threads.payload_json, '$$.title', '$$.branch', '$$.pullRequests', '$$.linkedPullRequest', '$$.branchPullRequest', '$$.issues', '$$.opens', '$$.createdAt', '$$.createdBy', '$$.pinnedAt', '$$.settledOverride'), projects.title, threads.project_id FROM orchestration_v2_projection_threads AS threads INNER JOIN projection_projects AS projects ON projects.project_id = threads.project_id WHERE ${t3.search_sql.SEARCHABLE} AND projects.deleted_at IS NULL"
+    let args: Vec<t3.sqlite.Val> = []
+    if project.len > 0 { sql.push(" AND threads.project_id = ?1"); args.push(t3.sqlite.Val.Text(project.clone())) }
+    let all: Vec<t3.rank.Subject> = []
+    let by: Vec<str> = []
+    let made: Vec<str> = []
+    let of: std.Map<str, (str, str)> = std.Map.new()
+    let rows = t3.read.view { db => t3.shell_rows.table(db, sql, args.view_of(), 4)? }?
+    for r in rows {
+        let f = t3.doc.items(r[1])
+        if f.len() < 11 { continue }
+        let who = t3.doc.unquote(f[8])
+        let opens = opens_of(f[6])
+        let title = t3.doc.unquote(f[0])
+        of.insert(r[0].clone(), (title.clone(), r[3].clone()))
+        all.push(t3.rank.Subject {
+            id: r[0].clone(), title, branch: t3.doc.unquote(f[1]), project: r[2].clone(), environment: "",
+            pulls: pulls(f[2], f[3], f[4]), issues: issues(f[5]), active: ms(t3.doc.unquote(f[7])),
+            automated: automated(who, "", false, opens is .Some(_)), opens, settled: f[10] == "\"settled\"", pinned: f[9] != "null",
+        })
+        by.push(who)
+        made.push(t3.doc.unquote(f[7]))
+    }
+    let ranked = by_title(mut all, by, made, folded, now, false)?
+    let shown: Vec<str> = []
+    for r in ranked { shown.push(all[r.index].id.clone()) }
+    let said = t3.js("[]")
+    for b in messages(query, 50, if project.len > 0 { .Some(t3.shell_rows.list_of([project.clone()])) } else { .None }, t3.shell_rows.list_of(shown), false)? {
+        let (title, _) = of.lookup(b.thread) ?? continue
+        let o = t3.js("{}")
+        o.sets("threadId", b.thread)
+        o.sets("projectId", b.project)
+        o.sets("title", title)
+        o.sets("source", if b.user { "user" } else { "assistant" })
+        o.sets("snippet", t3.hits.line(b.text[0..b.text.len()], b.offset))
+        o.sets("messageCreatedAt", b.at)
+        said.push(o)
+    }
+    // Titles come first, but a fifth of the places stay for messages.
+    let titles = limit - std.num.min(said.len().to_i64(), (limit / 5).to_i64()).to_u64()
+    let out = t3.js("[]")
+    for i in 0..shown.len() {
+        if i >= titles { break }
+        let (title, home) = of.lookup(shown[i]) ?? continue
+        let o = t3.js("{}")
+        o.sets("threadId", shown[i])
+        o.sets("projectId", home)
+        o.sets("title", title)
+        o.sets("source", "title")
+        out.push(o)
+    }
+    for i in 0..said.len() { if out.len() < limit { out.push(said.item(i)) } }
+    out
+}
+
+fn issues(raw: str) -> Vec<t3.rank.Issue> {
+    let out: Vec<t3.rank.Issue> = []
+    for i in t3.doc.items(raw) { out.push(t3.rank.Issue { key: t3.doc.text(i, "displayKey"), scope: t3.doc.text(i, "scope"), url: t3.doc.text(i, "url") }) }
+    out
+}
+
+fn pull(raw: str, title: str) -> t3.rank.Pull {
+    let n = t3.doc.int(raw, "number")
+    t3.rank.Pull { number: n, title: title.clone(), refs: ["${t3.doc.text(raw, "repository")}#$n", t3.doc.text(raw, "url")] }
+}
+
+fn host(url: str) -> str { if (try std.url.parse(url)) is .Ok(u) { "${std.text.lower(u.host)}:${if u.port is .Some(p) { "$p" } else { "" }}" } else { "" } }
+
+/// A thread's pull requests, newest first: all match by number and link, the first three by title too.
+fn pulls(linked: str, one: str, branch: str) -> Vec<t3.rank.Pull> {
+    let out: Vec<t3.rank.Pull> = []
+    let own = branch.starts_with("{")
+    let all = t3.doc.items(linked)
+    if all.len() == 0 {
+        if own { out.push(pull(branch, "")) }
+        if one.starts_with("{") { out.push(pull(one, "")) }
+        return out
+    }
+    // The branch's own pull request, when it is linked too, is shown once, with the link's title.
+    let same: Option<u64> = .None
+    let where_ = if own { host(t3.doc.text(branch, "url")) } else { "" }
+    if where_ != "" {
+        for i in 0..all.len() {
+            if t3.doc.int(all[i], "number") == t3.doc.int(branch, "number") && std.text.lower(t3.doc.text(all[i], "repository")) == std.text.lower(t3.doc.text(branch, "repository")) && host(t3.doc.text(all[i], "url")) == where_ { same = .Some(i); break }
+        }
+    }
+    if own && same is .None { out.push(pull(branch, "")) }
+    let order: Vec<(f64, u64)> = []
+    for i in 0..all.len() {
+        if t3.doc.text(all[i], "source") == "stack-dismissed" { continue }
+        let at = t3.doc.text(t3.doc.raw(all[i], "snapshot"), "updatedAt")
+        order.push((ms(if at != "" { at } else { t3.doc.text(all[i], "linkedAt") }), i))
+    }
+    order.sort_by(|a, b| if a.0 > b.0 || (a.0 == b.0 && a.1 < b.1) { .Less } else { .Greater })
+    for k in 0..order.len() {
+        let i = order[k].1
+        let made = pull(all[i], if k < 3 { t3.doc.text(t3.doc.raw(all[i], "snapshot"), "title") } else { "" })
+        let url = t3.doc.text(branch, "url")
+        if same is .Some(s) && s == i && url != t3.doc.text(all[i], "url") { made.refs.push(url) }
+        out.push(made)
+    }
+    out
+}

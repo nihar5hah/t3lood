@@ -1,0 +1,175 @@
+/// The node process that loads workflow files and runs their bodies. It keeps nothing: each step
+/// asks this server, one JSON message per line, and this server asks it in the same way.
+namespace t3.flows_worker
+
+/// Older ones read no TypeScript, or have no hook to watch a file's imports with.
+priv const OLDEST: [i64; 2] = [22, 18]
+pub const NEEDS: str = "Workflows run in Node.js. Install Node.js 22.18 or later, make sure `node` is on this server's PATH, and turn workflows on again."
+
+/// Tells the worker, without waiting for an answer. `false` when there is none.
+pub fn send(what: str, with: [(str, t3.V)]) -> bool needs { t3.World } { post(order("", what, with)) }
+priv fn post(v: t3.V) -> bool needs { t3.World } {
+    let b = v.bytes()
+    b.push_byte(10)
+    t3.jobs.Jobs.post("flows.write", b.view_of())
+}
+priv fn order(re: str, what: str, with: [(str, t3.V)]) -> t3.V {
+    let o = t3.js("{}")
+    if re.len > 0 { o.sets("re", re) }
+    o.sets("do", what)
+    for (k, v) in with { o.set(k, v) }
+    o
+}
+
+/// Asks the worker and waits; `null` when it is gone or could not answer. Never on the task that reads it.
+pub fn ask(what: str, with: [(str, t3.V)]) -> t3.V needs { t3.World } {
+    let id = "${t3.memory.Memory.add("flows:asks", 1)}"
+    let box = "flows.re:$id"
+    if !t3.jobs.Jobs.open(box) { return t3.js_null() }
+    defer t3.jobs.Jobs.close(box)
+    if !post(order(id, what, with)) { return t3.js_null() }
+    let r = t3.js_bytes(t3.jobs.Jobs.take(box).view_of())
+    if r.has("error") { t3.flows_worker.warn("The workflow worker could not $what: ${r.str("error")}") }
+    r.get("ok")
+}
+
+pub fn warn(s: str) needs { t3.World } { std.sys.Stdio.eprintln(s) }
+
+/// Whether a worker runs.
+pub fn up() -> bool needs { t3.World } { t3.memory.Memory.get("flows:up") is .Some(_) }
+
+/// Starts the worker unless one runs. Answers what is wrong, or "".
+pub fn start() -> str needs { t3.World } {
+    if up() { return "" }
+    let env = t3.child.environment([])
+    let node = t3.instances.which("node", env) ?? return NEEDS.clone()
+    let file = code() catch { std.sys.IoError { .. } => return "The workflow worker could not be written to this server's cache folder." }
+    let child = t3.child.spawn([node, "--no-warnings", file], "", env) catch { std.os.Errno { .. } => return NEEDS.clone() }
+    if !t3.jobs.Jobs.open("flows.ready") { return "" }
+    defer t3.jobs.Jobs.close("flows.ready")
+    let who = t3.js("{}")
+    for (k, v) in [("pid", child.pid), ("stdin", child.stdin), ("stdout", child.stdout), ("stderr", child.stderr)] { who.seti(k, v.to_i64()) }
+    t3.memory.Memory.put("flows:up", who.bytes().view_of())
+    for kind in ["flows.read", "flows.errors", "flows.send"] { t3.jobs.Jobs.start(kind, who.json()) }
+    let said = t3.jobs.Jobs.take_for("flows.ready", 20_000)
+    let v = if said is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+    let parts = std.text.split(if v.len > 1 { v[t3.cut.at(v, 1)..v.len].clone() } else { "" }, ".")
+    let major = if parts.len() > 1 { t3.js(parts[0]).raw.as_i64() ?? 0 } else { 0 }
+    let minor = if parts.len() > 1 { t3.js(parts[1]).raw.as_i64() ?? 0 } else { 0 }
+    if major > OLDEST[0] || (major == OLDEST[0] && minor >= OLDEST[1]) { t3.memory.Memory.put("flows:live", []); return "" }
+    stop()
+    NEEDS.clone()
+}
+
+/// Ends the worker and waits until it is gone.
+pub fn stop() needs { t3.World } {
+    let b = t3.memory.Memory.get("flows:up") ?? return
+    let _ = t3.memory.Memory.remove("flows:live")
+    t3.child.signal(t3.js_bytes(b.view_of()).int("pid").to_i32(), t3.child.TERM)
+    for _ in 0..500 { if !up() { return }; std.sys.Clock.sleep(std.time.millis(10)) }
+}
+
+/// The worker's program as a file: node reads a module from one.
+priv fn code() -> str needs { t3.World } fails { std.sys.IoError } {
+    let dir = "${t3.core.Cfg.get().base}/caches"
+    let name = "flows-worker-${std.enc.hex_32(std.crypto.sha256(t3.flows_worker_js.CODE))[0..16]}.mjs"
+    let path = "$dir/$name"
+    if std.sys.Fs.exists(path) ?? false { return path }
+    std.sys.Fs.make_dir_all(dir)?
+    for e in std.sys.Fs.list(dir)? { if e.name.starts_with("flows-worker-") { let _ = try std.sys.Fs.remove("$dir/${e.name}") } }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(t3.flows_worker_js.CODE))?
+    path
+}
+
+/// Job: writes what is posted to the worker, in order.
+pub fn sending(who: t3.V) needs { t3.World } {
+    if !t3.jobs.Jobs.open("flows.write") { return }
+    defer t3.jobs.Jobs.close("flows.write")
+    let fd = who.int("stdin").to_i32()
+    defer t3.child.close(fd)
+    loop {
+        let m = t3.jobs.Jobs.take("flows.write")
+        // Empty: the server is stopping. One zero: the worker has ended.
+        if m.view_of().len <= 1 || !t3.child.write(fd, m.view_of()) { return }
+    }
+}
+
+/// Job: what the worker prints is its author's, or a fault worth seeing.
+pub fn errors(who: t3.V) needs { t3.World } {
+    let fd = who.int("stderr").to_i32()
+    defer t3.child.close(fd)
+    let b = std.bytes.Bytes.new()
+    while t3.child.read(fd, mut b) > 0 {
+        let _ = try std.sys.Stdio.write_err_bytes(b.view_of())
+        b.clear()
+    }
+}
+
+/// Job: hears the worker until it ends.
+pub fn reading(who: t3.V) needs { t3.World } {
+    let fd = who.int("stdout").to_i32()
+    let held = std.bytes.Bytes.new()
+    loop {
+        let old = held.len()
+        if t3.child.read(fd, mut held) == 0 { break }
+        let v = held.view_of()
+        let at: u64 = 0
+        for i in old..v.len {
+            if v[i] == 10 {
+                if i > at { heard(v[at..i]) }
+                at = i + 1
+            }
+        }
+        if at > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(v[at..v.len])
+            held = move rest
+        }
+    }
+    t3.child.close(fd)
+    let _ = t3.jobs.Jobs.post("flows.write", [0u8])
+    let _ = t3.child.wait(who.int("pid").to_i32())
+    let _ = t3.memory.Memory.remove("flows:up")
+    for box in t3.jobs.Jobs.names("flows.re:") { let _ = t3.jobs.Jobs.post(box, std.bytes.of_str(r#"{"error":"The worker has ended."}"#)) }
+    for k in t3.memory.Memory.keys("flows:call:") { let _ = t3.memory.Memory.remove(k) }
+    let _ = t3.jobs.Jobs.post("flows.ready", [48u8])
+    // One that never got ready would only fail again; `start` has told why.
+    if t3.memory.Memory.remove("flows:live") && !t3.jobs.Jobs.stopped() {
+        warn("The workflow worker ended by itself. It is started again.")
+        std.sys.Clock.sleep(std.time.millis(1000))
+        t3.flows_runtime.turn()
+    }
+}
+
+priv fn heard(line: [u8]) needs { t3.World } {
+    let m = t3.js_bytes(line)
+    if m.has("re") { let _ = t3.jobs.Jobs.post("flows.re:${m.str("re")}", line); return }
+    if m.has("ready") { let _ = t3.jobs.Jobs.post("flows.ready", std.bytes.of_str(m.str("ready"))); return }
+    if m.has("drop") { let _ = t3.memory.Memory.remove("flows:call:${m.int("drop")}"); return }
+    let name = m.str("call")
+    let args = m.get("args")
+    if !m.has("id") { if name == "turnLeft" { t3.flows_engine.turn_left(args.item(0).text(), args.item(1).text()) }; return }
+    let id = m.int("id")
+    let quick = t3.flows_engine.quick(name, args) catch { t3.sqlite.SqlError { message, .. } => { answer(id, t3.js_null(), t3.js_str(message)); return } }
+    if quick is .Some(v) { answer(id, v, t3.js_null()); return }
+    t3.memory.Memory.put("flows:call:$id", [])
+    t3.jobs.Jobs.start("flows.call", std.text.from_utf8_lossy(line))
+}
+
+/// Whether the worker still waits for this call.
+pub fn wanted(id: i64) -> bool needs { t3.World } { t3.memory.Memory.get("flows:call:$id") is .Some(_) && !t3.jobs.Jobs.stopped() }
+
+pub fn answer(id: i64, ok: t3.V, error: t3.V) needs { t3.World } {
+    let o = t3.js("{}")
+    o.seti("id", id)
+    if error.is_null() { o.set("ok", ok) } else { o.set("error", error) }
+    let _ = post(o)
+}
+
+/// Job: a call that takes its time, or that asks the worker something itself.
+pub fn call(line: str) needs { t3.World } {
+    let m = t3.js(line)
+    let id = m.int("id")
+    let (ok, error) = t3.flows_engine.slow(id, m.str("call"), m.get("args"))
+    if t3.memory.Memory.remove("flows:call:$id") { answer(id, ok, error) }
+}

@@ -1,0 +1,94 @@
+/// What a plan or an administrator allows: banked resets of the usage limits, and permission modes that settings turn off.
+namespace t3.provider_limits
+
+priv fn read(path: str) -> std.json.Value needs { t3.World } { t3.dom.parse((try std.sys.Fs.read_text(path)).ok() ?? "") }
+
+/// Spends one banked reset of the instance's plan limits; `credit` picks which.
+pub fn consume(id: str, credit: Option<str>) -> t3.rpc.Reply needs { t3.World } {
+    let op = "consume-reset-credit"
+    let i = t3.instances.find(id) ?? return t3.provider_install.refused(id, op, "Provider instance not found.")
+    if t3.provider_status.unavailable(i, "") is .Some(_) { return t3.provider_install.refused(id, op, "Provider instance not found.") }
+    if !i.enabled { return t3.provider_install.refused(id, op, "This provider is disabled.") }
+    match i.driver {
+        // Claude's resets are read with its own sign-in, which macOS keeps in the keychain, so none are ever known there.
+        "claudeAgent" => if std.os.linux() { claude(i, credit) } else { .Ok(t3.json.bytes("{\"outcome\":\"noCredit\"}")) }
+        "codex" => codex(i)
+        _ => t3.provider_install.refused(id, op, "This provider does not bank reset credits.")
+    }
+}
+
+priv fn codex(i: t3.instances.Instance) -> t3.rpc.Reply needs { t3.World } {
+    let failed = "Codex could not redeem the reset credit."
+    let op = "consume-reset-credit"
+    let lock = "providers:credit-lock:${i.home}"
+    while !t3.memory.Memory.claim(lock, []) { std.sys.Clock.sleep(std.time.millis(50)) }
+    defer { let _ = t3.memory.Memory.remove(lock) }
+    // The same key again after a failure, so a retry never spends a second reset.
+    let key = "providers:credit:${i.home}"
+    let _ = t3.memory.Memory.claim(key, t3.core.uuid())
+    let once = std.text.from_utf8_lossy((t3.memory.Memory.get(key) ?? std.bytes.Bytes.new()).view_of())
+    let until = t3.core.now_ms() + 20_000
+    let (r, _) = match t3.codex_rpc.open(i, t3.core.Cfg.get().cwd, until) { .Ok(x) => x, .Err(_) => return t3.provider_install.refused(i.id, op, failed) }
+    let ask = t3.codex_rpc.ask(mut r, "account/rateLimitResetCredit/consume", "{\"idempotencyKey\":${std.json.encode(once)}}")
+    let got = t3.codex_rpc.answer(mut r, ask, until)
+    t3.codex_rpc.close(move r)
+    let outcome = if got is .Got { value } { t3.dom.text(value, "outcome") } else { "" }
+    if !" reset nothingToReset noCredit alreadyRedeemed ".contains(" $outcome ") { return t3.provider_install.refused(i.id, op, failed) }
+    let _ = t3.memory.Memory.remove(key)
+    settled(i, outcome, "Codex")
+}
+
+priv fn claude(i: t3.instances.Instance, credit: Option<str>) -> t3.rpc.Reply needs { t3.World } {
+    let shown = t3.provider_store.one(i.id)
+    let version = t3.dom.text(shown, "version")
+    let grant = t3.claude_resets.chosen(t3.dom.path(shown, "usageLimits.resetCredits"), credit)
+    if grant.len == 0 || version.len == 0 { return settled(i, "noCredit", "Claude") }
+    let lock = "providers:credit-lock:${i.home}"
+    while !t3.memory.Memory.claim(lock, []) { std.sys.Clock.sleep(std.time.millis(50)) }
+    let key = "providers:credit:${i.home}"
+    let _ = t3.memory.Memory.claim(key, t3.core.uuid())
+    let once = std.text.from_utf8_lossy((t3.memory.Memory.get(key) ?? std.bytes.Bytes.new()).view_of())
+    let r = t3.claude_resets.spend(i, version, grant, once)
+    if !(r is .Unsure { .. }) { let _ = t3.memory.Memory.remove(key) }
+    let _ = t3.memory.Memory.remove(lock)
+    match r {
+        .Done { outcome } => settled(i, outcome, "Claude")
+        .Refused { why } | .Unsure { why } => t3.provider_install.refused(i.id, "consume-reset-credit", why)
+    }
+}
+
+/// Answers once the limits were read again, after a reset only when they are new.
+priv fn settled(i: t3.instances.Instance, outcome: str, agent: str) -> t3.rpc.Reply needs { t3.World } {
+    let before = seen(i.id)
+    for wait in [0i64, 1000, 2000, 4000] {
+        if wait > 0 { std.sys.Clock.sleep(std.time.millis(wait)) }
+        if agent == "Claude" { t3.provider_status.forget(i.id) }
+        t3.provider_store.refresh(i.id, false)
+        let now = seen(i.id)
+        if outcome != "reset" || (now.0 != before.0 && now.1 != "probeFailed") { return .Ok(t3.dom.bytes(t3.dom.of([("outcome", .Some(t3.dom.of_str(outcome)))]))) }
+    }
+    t3.provider_install.refused(i.id, "consume-reset-credit", "The reset was applied, but $agent could not confirm the new limits. Refresh to check.")
+}
+
+/// When the shown limits were read, and why there are none.
+priv fn seen(id: str) -> (str, str) needs { t3.World } {
+    let u = t3.dom.get(t3.provider_store.one(id), "usageLimits")
+    (t3.dom.text(u, "checkedAt"), t3.dom.text(t3.dom.get(u, "unavailable"), "reason"))
+}
+
+priv fn no_auto(v: std.json.Value) -> bool { t3.dom.text(v, "disableAutoMode") == "disable" || t3.dom.text(t3.dom.get(v, "permissions"), "disableAutoMode") == "disable" }
+
+/// The permission modes that settings turn off for `cwd`, with who turned them off.
+pub fn modes(id: str, cwd: str) -> t3.rpc.Reply needs { t3.World } {
+    let none = t3.json.bytes("{\"limits\":[]}")
+    let i = t3.instances.find(id) ?? return .Ok(none)
+    if i.driver != "claudeAgent" { return .Ok(none) }
+    let managed = read("${t3.here.CLAUDE}/managed-settings.json")
+    let user = read("${i.home}/settings.json")
+    let remote = read("${i.home}/remote-settings.json")
+    let args = t3.cli_args.split(t3.dom.text(i.config, "launchArgs"))
+    let given = (t3.cli_args.flag(args, "settings") ?? "").trim().clone()
+    let launch = if given.starts_with("{") { t3.dom.parse(given) } else if given.len > 0 { let p = t3.instances.expand(given, t3.core.Cfg.get().home); read(if p.starts_with("/") { p } else { "$cwd/$p" }) } else { std.json.Value.Null }
+    let why = if no_auto(managed) || no_auto(remote) { "managed-settings" } else if no_auto(user) || no_auto(launch) { "user-settings" } else if no_auto(read("$cwd/.claude/settings.json")) || no_auto(read("$cwd/.claude/settings.local.json")) { "project-settings" } else { return .Ok(none) }
+    .Ok(t3.json.bytes("{\"limits\":[{\"mode\":\"auto\",\"reason\":\"$why\"}]}"))
+}

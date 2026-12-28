@@ -1,0 +1,100 @@
+/// The public price table, kept for a day on disk (`usage/usagePricing.ts` and the rates half of `UsageService.ts`).
+namespace t3.usage_rates
+
+const FROM: str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+const ALSO: str = "https://api.github.com/repos/BerriAI/litellm/contents/model_prices_and_context_window.json?ref=main"
+const DAY: i64 = 86_400_000
+const FLOOR: i64 = 60_000
+
+/// `at` is when the table was fetched, 0 when there is none; `failed` when a fetch last failed.
+pub struct State { at: i64 = 0, failed: i64 = 0, status: str = "unavailable", known: u64 = 0 }
+
+priv fn file() -> str needs { t3.World } { "${t3.core.Cfg.get().state}/usage-model-rates.json" }
+priv fn put(s: State) needs { t3.World } {
+    let b = std.bytes.Bytes.new()
+    for x in [s.at, s.failed, s.known.to_i64()] { b.push_str("$x ") }
+    b.push_str(s.status)
+    t3.memory.Memory.put("usage.rates", b.view_of())
+}
+/// What is known about the table; the saved one is looked at once.
+pub fn now() -> State needs { t3.World } {
+    if t3.memory.Memory.get("usage.rates") is .Some(b) {
+        let p = std.text.split(std.text.from_utf8_lossy(b.view_of()), " ")
+        return State { at: std.text.parse_i64(p[0]) ?? 0, failed: std.text.parse_i64(p[1]) ?? 0, known: std.text.parse_u64(p[2]) ?? 0, status: p[3].clone() }
+    }
+    let s = State {}
+    let saved = t3.dom.parse((try std.sys.Fs.read_text(file())).ok() ?? "{}")
+    if t3.dom.num(saved, "fetchedAtMs") is .Some(at) {
+        s.known = parsed(saved).names.len()
+        if s.known > 0 { s.at = at.to_i64(); s.status = "cached" }
+    }
+    put(s)
+    s
+}
+priv fn parsed(saved: std.json.Value) -> t3.usage_prices.Table { if saved.get_view("document") is .Some(d) { t3.usage_prices.parse(d) } else { t3.usage_prices.Table.none() } }
+pub fn table() -> t3.usage_prices.Table needs { t3.World } {
+    if now().known == 0 { return t3.usage_prices.Table.none() }
+    parsed(t3.dom.parse((try std.sys.Fs.read_text(file())).ok() ?? "{}"))
+}
+/// As the clients read it.
+pub fn State.shown(s: State) -> std.json.Value {
+    t3.dom.of([("status", .Some(t3.dom.of_str(s.status))), ("source", .Some(t3.dom.of_str(FROM))), ("fetchedAt", .Some(if s.at > 0 { t3.dom.of_str(t3.tasks_schedule.iso(s.at)) } else { .Null })), ("knownModels", .Some(t3.dom.of_int(s.known.to_i64())))])
+}
+
+/// Fetches the table when it is older than a day, or a minute when `force`d. A table that is there but old is good
+/// enough to answer with, so the fetch then happens behind the answer.
+pub fn ensure(force: bool) needs { t3.World } {
+    let s = now()
+    if settled(s, force) { return }
+    if !force && s.known > 0 {
+        s.status = "cached"
+        put(s)
+        t3.jobs.Jobs.start("usage.rates", "")
+        return
+    }
+    fetch(force)
+}
+priv fn settled(s: State, force: bool) -> bool needs { t3.World } {
+    let t = t3.core.now_ms()
+    (s.at > 0 && t - s.at < (if force { FLOOR } else { DAY })) || (s.failed > 0 && t - s.failed < FLOOR)
+}
+/// One fetch at a time; whoever waited takes what the other one got.
+pub fn fetch(force: bool) needs { t3.World } {
+    while !t3.memory.Memory.claim("usage.rates-asking", []) { if t3.jobs.Jobs.stopped() { return }; std.sys.Clock.sleep(std.time.millis(20)) }
+    defer { let _ = t3.memory.Memory.remove("usage.rates-asking") }
+    let s = now()
+    if settled(s, force) { return }
+    let at = t3.core.now_ms()
+    let got = ask(FROM, "application/json") ?? (ask(ALSO, "application/vnd.github.raw+json") ?? {
+        s.failed = t3.core.now_ms()
+        if s.known > 0 { s.status = "cached" }
+        put(s)
+        return
+    })
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"fetchedAtMs\":$at,\"document\":")
+    b.push_bytes(got.1.view_of())
+    b.push_str("}")
+    if (try std.sys.Fs.write_atomic(file(), b)) is .Err(_) { s.failed = at; put(s); return }
+    put(State { at, status: "fresh", known: got.0 })
+}
+/// The table's size and text, `None` when what came is no table.
+priv fn ask(url: str, accept: str) -> Option<(u64, std.bytes.Bytes)> needs { t3.World } {
+    let a = t3.web.ask(.Get, url, [("accept", accept.clone())], "", 10, 64 << 20) ?? return .None
+    if a.status < 200 || a.status > 299 { return .None }
+    let doc = std.json.Value.parse_bytes(a.body.view_of()) catch { std.json.Bad { .. } => return .None }
+    let n = t3.usage_prices.parse(doc).names.len()
+    if n > 0 { .Some((n, a.body)) } else { .None }
+}
+
+/// A model newer than the table makes it fetched early, once for each such model. `true` when that brought another table.
+pub fn catch_up(models: Set<str>, table: t3.usage_prices.Table) -> bool needs { t3.World } {
+    let new: Vec<str> = []
+    for m in models.items_view() { if table.unlisted(m) && t3.memory.Memory.get("usage.rates-checked:$m") is .None { new.push(m.clone()) } }
+    if new.len() == 0 { return false }
+    let before = now().at
+    ensure(true)
+    let after = now().at
+    if after > 0 && t3.core.now_ms() - after < FLOOR { for m in new { t3.memory.Memory.put("usage.rates-checked:$m", []) } }
+    after != before
+}

@@ -1,0 +1,277 @@
+/// HTML pages agents show in a thread: `html_preview` draws one for the agent, `html_render` publishes it for the
+/// reader. A page is an attachment that the web client shows in a frame.
+namespace t3.html
+
+const MIB: u64 = 1048576
+const PAGE_MAX: u64 = 26214400
+const IMAGE_MAX: u64 = 10485760
+const COLUMN: i64 = 728
+const WIDTHS: [u64; 9] = [320, 375, 430, 520, 640, 728, 860, 1000, 1144]
+
+/// A refusal the calling agent reads.
+pub struct Refused { code: str = "invalid_request", message: str }
+
+priv struct Input { html: Option<str>, path: Option<str>, images: bool }
+priv struct Page { html: str, missing: Vec<str> }
+
+fn mib(bytes: u64) -> str { let n = (bytes * 10 + MIB - 1) / MIB; "${n / 10}.${n % 10} MiB" }
+fn number(i: std.json.Value, name: str) -> Option<i64> { .Some(std.f64.round(t3.dom.num(i, name) ?? return .None).to_i64()) }
+
+/// The server reads files for the caller, so only a thread that reads files without asking may name one.
+priv fn source(who: t3.tools.Caller, i: std.json.Value) -> Input needs { t3.World } fails { t3.sqlite.SqlError, Refused } {
+    let thread = t3.orch.thread(who.thread)?
+    if thread.is_null() || thread.str("deletedAt") != "" { fail Refused { code: "thread_not_found", message: "The calling thread was not found." } }
+    let r = Input { html: t3.dom.opt(i, "html"), path: t3.dom.opt(i, "path"), images: thread.str("runtimeMode") == "full-access" }
+    if (r.html is .Some(_)) == (r.path is .Some(_)) { fail Refused { message: "Pass exactly one of html or path." } }
+    if r.path is .Some(_) && !r.images { fail Refused { code: "capability_denied", message: "Pass html instead of path: only full-access threads may pass a path." } }
+    r
+}
+
+pub fn tool(who: t3.tools.Caller, name: str, i: std.json.Cursor) -> t3.tools.Answer needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    try {
+        match name {
+            "html_preview" => preview(who, t3.dom.of_cursor(i)?)?
+            "html_render" => publish(who, t3.dom.of_cursor(i)?)?
+            _ => .Unknown
+        }
+    } catch {
+        // Its answer has a picture, so its failures are written out here too.
+        Refused { code, message } => if name == "html_preview" {
+            .Raw(t3.json.bytes("{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(message)}}],\"structuredContent\":{\"error\":{\"_tag\":\"OrchestratorMcpFailure\",\"operation\":\"preview\",\"failureCount\":1,\"message\":${std.json.encode(message)}}},\"isError\":true}"))
+        } else { t3.tools.failed(code, message) }
+        // A pattern from this file that no longer compiles.
+        regex.Refused { .. } => t3.tools.failed("orchestration_error", "The page could not be read.")
+        _ => ?
+    }
+}
+
+// ---- The page
+
+/// The page's text as the agent wrote it.
+priv fn read(i: Input) -> str needs { t3.World } fails { Refused } {
+    if i.html is .Some(h) { return h.clone() }
+    let given = i.path ?? ""
+    let bad = Refused { message: "$given is not a readable HTML document. Pass an absolute path to a regular .html file that starts with <!doctype html> or <html>, or pass html instead." }
+    let places: Vec<str> = []
+    for c in candidates(given) { if c.starts_with("/") { places.push(c.clone()) } }
+    if places.len() == 0 { fail bad }
+    // The file a link leads to is judged, so a link named .html reaches nothing else.
+    let real = ""
+    for k in 0..places.len() {
+        real = t3.paths.real(places[k]) catch { std.sys.IoError { kind, .. } => {
+            let gone = kind is .NotFound
+            if k + 1 < places.len() && (gone || places[k].len > 255) { continue }
+            fail if gone { Refused { message: "$given does not exist. Write the file first or fix the path, or pass html instead." } } else { bad }
+        } }
+        break
+    }
+    let ext = low(t3.paths.ext(real))
+    if !(ext == ".html" || ext == ".htm") || t3.paths.internal(real) { fail bad }
+    let st = std.sys.Fs.lstat(real) catch { std.sys.IoError { .. } => fail bad }
+    // The caller may be confined: a second hard link could give any file an .html name.
+    if !(st.kind is .File) || t3.procs.links(real) != 1 { fail bad }
+    if st.len > PAGE_MAX { fail Refused { message: "$given is ${mib(st.len)}; a page must be at most ${mib(PAGE_MAX)}." } }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(real, PAGE_MAX) catch { std.sys.IoError { .. } => fail bad }
+    let html = std.text.from_utf8_lossy(bytes.view_of())
+    // Like images, judged by its bytes: a renamed key does not start like a page.
+    let start = low(first((if html.starts_with("\u{FEFF}") { html[t3.cut.at(html, 3)..html.len] } else { html[0..html.len] }).trim_start(), 64))
+    let ok = if start.starts_with("<html") { blank(start, 5) } else if start.starts_with("<!doctype") && start.len > 9 && blank(start, 9) && start.byte(9) != '>' {
+        let rest = start[t3.cut.at(start, 9)..start.len].trim_start()
+        rest.starts_with("html") && blank(rest.clone(), 4)
+    } else { false }
+    if !ok { fail bad }
+    html
+}
+
+priv fn blank(s: str, at: u64) -> bool { s.len > at && (s.byte(at) == '>' || s.byte(at) <= ' ') }
+
+/// The page as it is stored: with T3's styles and script, and its local images inside it.
+priv fn finished(html: str, images: bool) -> Page needs { t3.World } fails { Refused, regex.Refused } {
+    let found = tall(html)?
+    if found != "" { fail Refused { message: "The page uses a viewport height unit ($found). The frame grows to fit the page, so a size that follows the viewport makes it grow again and again. Let content set the height, or use fixed pixel heights." } }
+    let page = dressed(html)?
+    let named = local_images(page)?
+    if named.len() == 0 { return Page { html: page, missing: [] } }
+    let paths: Vec<str> = []
+    for n in named { if !paths.contains(n.path) { paths.push(n.path.clone()) } }
+    if !images { fail Refused { code: "capability_denied", message: "Embed these images as data: URIs instead of local paths: ${std.text.join(paths, ", ")}. Only full-access threads may pass a local image path." } }
+    let files: Vec<Option<(str, u64)>> = []
+    for p in paths {
+        let file: Option<(str, u64)> = .None
+        for c in candidates(p) {
+            let st: Option<std.sys.Stat> = try t3.paths.stat(c)
+            if st is .Some(s) { if s.kind is .File { file = .Some((c.clone(), s.len)); break } }
+        }
+        files.push(file)
+    }
+    for k in 0..files.len() { if files[k] is .Some((_, size)) { if size > IMAGE_MAX { fail large(paths[k], size) } } }
+    let total = page.len
+    for n in named {
+        let k = (try paths.index_of(n.path)).ok() ?? continue
+        if files[k] is .Some((_, size)) { total = total + data_uri(n.path).len + (size + 2) / 3 * 4 - (n.to - n.from) }
+    }
+    if total > PAGE_MAX { fail over(total) }
+    let inside: Vec<str> = []
+    let missing: Vec<str> = []
+    for k in 0..files.len() {
+        let uri = ""
+        if files[k] is .Some((file, _)) {
+            let bytes: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(file, IMAGE_MAX)
+            if bytes is .Some(b) { if is_image(b.view_of()) { uri = "${data_uri(paths[k])}${std.enc.base64_str(b.view_of(), .Standard)}" } }
+        }
+        if uri == "" { missing.push(paths[k].clone()) }
+        inside.push(uri)
+    }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for n in named {
+        let k = (try paths.index_of(n.path)).ok() ?? continue
+        if inside[k] == "" { continue }
+        out.push_str(page[t3.cut.from(page, at, n.from)..t3.cut.at(page, n.from)])
+        out.push_str(inside[k])
+        at = n.to
+    }
+    out.push_str(page[t3.cut.at(page, at)..page.len])
+    if out.len() > PAGE_MAX { fail over(out.len()) }
+    Page { html: std.bytes.Bytes.into_str_lossy(move out), missing }
+}
+
+priv fn large(path: str, size: u64) -> Refused { Refused { message: "$path is ${mib(size)}; each local image must be at most ${mib(IMAGE_MAX)}." } }
+priv fn over(size: u64) -> Refused { Refused { message: "With its images inlined the page is ${mib(size)}; the limit is ${mib(PAGE_MAX)}. Use smaller images." } }
+
+// ---- html_render
+
+priv fn publish(who: t3.tools.Caller, i: std.json.Value) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError, Refused, regex.Refused } {
+    let input = source(who, i)?
+    let written = read(input)?
+    let page = finished(written, input.images)?
+    if page.missing.len() > 0 { fail Refused { message: "These local images could not be read: ${std.text.join(page.missing, ", ")}. Use absolute paths to existing image files, or remove them." } }
+    let title = t3.dom.text(i, "title")
+    let height = number(i, "height") ?? 0
+    let lost = Refused { code: "orchestration_error", message: "The HTML render could not be saved." }
+    let segment = t3.attachments.segment(who.thread)
+    if segment == "" { fail lost }
+    // The `-html` at its end has the asset route serve it as a confined document.
+    let id = "$segment-${t3.core.uuid()}-html"
+    std.sys.Fs.write_atomic("${t3.attachments.folder()}/$id.html", std.bytes.of_str(page.html)) catch { std.sys.IoError { .. } => fail lost }
+    let shown = t3.wire.head_units(t3.shape.trim(title), 200)
+    let heights = measured(page.html)
+    let reference = "{\"attachmentId\":${std.json.encode(id)},\"title\":${std.json.encode(if shown == "" { "HTML" } else { shown })},\"height\":${std.num.max(80, std.num.min(2000, height))}${if heights == "" { "" } else { ",\"heights\":$heights" }}}"
+    record(who, written, input.path, title, height, reference)
+    .Ok(t3.json.bytes("{\"htmlRender\":$reference,\"message\":\"Shown to the reader above your reply. Don't mention or describe the page; reply with only what it doesn't already say.\"}"))
+}
+
+/// `[[width, height], ..]` when the browser is here and in time, "" otherwise: the page is published either way.
+priv fn measured(html: str) -> str needs { t3.World } {
+    let executable = t3.preview.installed_browser() ?? return ""
+    let widths: Vec<u64> = []
+    for w in WIDTHS { widths.push(w) }
+    let shot = t3.chrome.draw(t3.chrome.Ask {
+        executable, html: html.clone(), widths, fragment: "#t3-theme=${t3.media.component(t3.html_assets.DARK)}", appearance: "dark",
+        picture: false, until: t3.core.now_ms() + 6000, late: "measuring took longer than 6 seconds",
+    }) catch { t3.chrome.Failed { .. } => return "" }
+    let parts: Vec<str> = []
+    for k in 0..WIDTHS.len { parts.push("[${WIDTHS[k]},${shot.heights[k]}]") }
+    "[${std.text.join(parts, ",")}]"
+}
+
+// ---- html_preview
+
+priv fn preview(who: t3.tools.Caller, i: std.json.Value) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError, Refused, regex.Refused } {
+    let input = source(who, i)?
+    let width = std.num.max(240, std.num.min(1600, number(i, "width") ?? COLUMN)).to_u64()
+    let viewer = t3.themes.preview_theme(who.thread)
+    let seen = if viewer is .Some(v) { t3.dom.text(v, "appearance") } else { "" }
+    let asked = t3.dom.opt(i, "appearance") ?? ""
+    let appearance = if asked != "" { asked } else if seen != "" { seen.clone() } else { "dark" }
+    let page = finished(read(input)?, input.images)?
+    let executable = t3.preview.browser() catch { t3.preview.NoBrowser { message } => fail Refused { code: "orchestration_error", message } }
+    let theme = t3.dom.parse(if appearance == "light" { t3.html_assets.LIGHT } else { t3.html_assets.DARK })
+    if viewer is .Some(v) {
+        if seen == appearance {
+            let mine = t3.dom.get(theme, "variables")
+            let theirs = t3.dom.get(v, "colors")
+            for k in t3.dom.keys(mine) { if k != "--radius" && !k.starts_with("--font-") { if t3.dom.opt(theirs, k) is .Some(c) { t3.dom.set(mut mine, k, t3.dom.of_str(c)) } } }
+            t3.dom.set(mut theme, "variables", mine)
+        }
+    }
+    let shot = t3.chrome.draw(t3.chrome.Ask {
+        executable: executable.clone(), html: page.html.clone(), widths: [width], fragment: "#t3-theme=${t3.media.component(theme.encode())}", appearance,
+        picture: true, until: 0, late: "the page did not finish loading within 20 seconds",
+    }) catch { t3.chrome.Failed { reason, exit, output } => fail Refused { code: "orchestration_error", message: t3.browser_host.trouble(executable, "${output ?? ""} ") ?? t3.chrome.Failed.message(t3.chrome.Failed { reason, exit }) } }
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kint(mut b, "width", width.to_i64())
+    t3.json.kint(mut b, "contentHeight", shot.heights[0].to_i64())
+    t3.json.kint(mut b, "capturedHeight", shot.captured.to_i64())
+    t3.json.kraw(mut b, "consoleMessages", std.bytes.of_str("[${std.text.join(shot.messages, ",")}]"))
+    if page.missing.len() > 0 {
+        t3.json.key(mut b, "missingImages")
+        t3.json.arr(mut b)
+        for m in page.missing { t3.json.str(mut b, m) }
+        t3.json.end_arr(mut b)
+    }
+    t3.json.kraw(mut b, "screenshot", std.bytes.of_str("{\"mimeType\":\"image/png\",\"width\":$width,\"height\":${shot.captured}}"))
+    t3.json.end_obj(mut b)
+    let about = std.text.from_utf8_lossy(b.view_of())
+    .Raw(t3.json.bytes("{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(about)}},{\"type\":\"image\",\"data\":\"${shot.png}\",\"mimeType\":\"image/png\"}],\"structuredContent\":$about,\"isError\":false}"))
+}
+
+// ---- Kept references
+
+// An agent whose protocol drops what a tool returned finds its page again by what it asked for.
+// `html:<thread>:<MCP session>:<number>`: a new session starts without the pages of the one before.
+priv fn record(who: t3.tools.Caller, html: str, path: Option<str>, title: str, height: i64, reference: str) needs { t3.World } {
+    let mine = "html:${who.thread}:${who.session}:"
+    for k in t3.memory.Memory.keys("html:${who.thread}:") { if !k.starts_with(mine) { let _ = t3.memory.Memory.remove(k) } }
+    let n = t3.memory.Memory.add("html-count", 1) + 1_000_000_000_000
+    let v = "{\"path\":${if path is .Some(p) { std.json.encode(p) } else { "null" }},\"title\":${std.json.encode(title)},\"height\":$height,\"length\":${t3.wire.units(html)},\"hash\":\"${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(html)))}\",\"end\":${std.json.encode(t3.wire.tail_units(html, 8000))},\"reference\":$reference}"
+    t3.memory.Memory.put("$mine$n", std.bytes.of_str(v))
+    let all = kept(who.thread)
+    let k: u64 = 0
+    while k + 64 < all.len() { let _ = t3.memory.Memory.remove(all[k]); k += 1 }
+}
+
+priv fn kept(thread: str) -> Vec<str> needs { t3.memory.Memory } { let all = t3.memory.Memory.keys("html:$thread:"); all.sort(); all }
+
+/// The reference of a page this thread published, as JSON, and forgets it. `reported` is the attachment id when the
+/// agent still knows it, "" to find the page by the tool's input.
+pub fn take(thread: str, input: std.json.Value, reported: str) -> Option<str> needs { t3.memory.Memory } {
+    let keys = kept(thread)
+    let pages: Vec<std.json.Value> = []
+    for k in keys { pages.push(t3.dom.parse(std.text.from_utf8_lossy((t3.memory.Memory.get(k) ?? std.bytes.Bytes.new()).view_of()))) }
+    let i = if reported != "" { reported_at(pages, reported) } else { matching(pages, input) }
+    let at = i ?? return .None
+    let _ = t3.memory.Memory.remove(keys[at])
+    .Some(t3.dom.get(pages[at], "reference").encode())
+}
+
+priv fn reported_at(pages: Vec<std.json.Value>, id: str) -> Option<u64> {
+    for k in 0..pages.len() { if t3.dom.text(t3.dom.get(pages[k], "reference"), "attachmentId") == id { return .Some(k) } }
+    .None
+}
+
+priv fn matching(pages: Vec<std.json.Value>, input: std.json.Value) -> Option<u64> {
+    let height = t3.dom.num(input, "height") ?? std.num.parse_f64((t3.dom.opt(input, "height") ?? return .None).trim()) ?? return .None
+    let title = t3.dom.opt(input, "title") ?? return .None
+    let given = !(t3.dom.get(input, "path") is .Null)
+    if given && !(t3.dom.get(input, "html") is .Null) { return .None }
+    let path = t3.dom.text(input, "path")
+    let html = t3.dom.text(input, "html")
+    if path == "" && html == "" { return .None }
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(html)))
+    // Antigravity shortens a long page to a marked end of it.
+    let mark = "[Earlier output truncated]\n\n"
+    let tail = if html.starts_with(mark) { html[t3.cut.at(html, mark.len)..html.len].clone() } else { "" }
+    let found: Vec<u64> = []
+    let same = true
+    for k in 0..pages.len() {
+        let p = pages[k]
+        if t3.dom.text(p, "title") != title || t3.dom.num(p, "height") != .Some(height) { continue }
+        if path != "" { if t3.dom.text(p, "path") == path { return .Some(k) }; continue }
+        let whole = t3.dom.text(p, "hash") == hash
+        if t3.dom.get(p, "path") is .Null && (whole || (tail != "" && t3.wire.units(tail).to_f64() < (t3.dom.num(p, "length") ?? 0.0) && t3.dom.text(p, "end").ends_with(tail))) { found.push(k); same = same && whole }
+    }
+    // Pages that are the same are taken in the order they were published.
+    if found.len() == 1 || (found.len() > 1 && same) { .Some(found[0]) } else { .None }
+}

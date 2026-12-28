@@ -1,0 +1,265 @@
+/// The sessions inside an agent's process: opening, loading, forking, and what the thread's owner may ask about them.
+namespace t3.acp
+
+/// Tells the session's readers that it is starting its agent again, or is done with that.
+priv fn report_phase(mut s: Session, requested: str) needs { t3.World } {
+    let phase = if requested.len > 0 { requested.clone() } else if s.restart && !s.on { "launch" } else { "" }
+    if phase == s.phase { return }
+    s.phase = phase.clone()
+    s.json = t3.wire.with(t3.wire.without(s.json, ["startupPhase"]), [("startupPhase", if phase.len > 0 { t3.wire.q(phase) } else { "" }), ("updatedAt", t3.wire.q(t3.core.now_iso()))])
+    emit(s, "provider_session.updated", [("providerSession", s.json.clone())])
+}
+
+/// An agent may name its models only once it has started: the session can switch between them from then on.
+priv fn report_switching(mut s: Session) needs { t3.World } {
+    if s.json.len == 0 || flag_of(peek_raw(peek_raw(s.json, "capabilities"), "sessions"), "supportsModelSwitchInSession") { return }
+    if model_option(s) is .None { return }
+    let c = peek_raw(s.json, "capabilities")
+    s.json = t3.wire.with(s.json, [("capabilities", t3.wire.with(c, [("sessions", t3.wire.with(peek_raw(c, "sessions"), [("supportsModelSwitchInSession", "true")]))])), ("updatedAt", t3.wire.q(t3.core.now_iso()))])
+    emit(s, "provider_session.updated", [("providerSession", s.json.clone())])
+}
+
+/// Forgets everything that was true of the session before.
+priv fn forget(mut s: Session) {
+    s.selection = ""
+    s.interaction = ""
+    s.told = []
+    s.informed = []
+    s.apps = []
+    s.markers = []
+    s.compactions = []
+    forget_said(mut s)
+}
+
+priv fn forget_said(mut s: Session) {
+    s.said = []
+    s.thoughts = []
+    s.said_role = ""
+    s.said_source = ""
+    s.said_next = 0
+}
+
+/// Starts the agent again when it has gone. Answers whether it did.
+priv fn revive(mut s: Session, thread: str) -> bool needs { t3.World } fails { Refused } {
+    if !s.restart { return false }
+    report_phase(mut s, "launch")
+    let r: Result<(), Refused> = try start_process(mut s, thread)
+    if r is .Err(e) { s.restart = true; report_phase(mut s, ""); fail Refused { cause: e.cause.clone() } }
+    s.active = ""
+    forget(mut s)
+    true
+}
+
+/// What every request that opens a session says.
+priv fn place(s: Session, thread: str, more: [(str, str)]) -> str needs { t3.World } {
+    let roots = peek_raw(peek_raw(peek_raw(s.opened, "runtimePolicy"), "workspace"), "extraRoots")
+    let base = t3.wire.ob([("cwd", t3.wire.q(s.cwd)), ("mcpServers", servers(s, thread)), ("additionalDirectories", if can(s, "additionalDirectories") && roots.len > 2 { roots } else { "" })])
+    let own = t3.wire.with(base, more)
+    if google(s) { t3.wire.with(own, [("_meta", google_meta(s))]) } else if s.flavor == "fx" { t3.wire.with(own, [("_meta", "{\"fx\":{\"profileMcpServers\":true}}")]) } else { own }
+}
+
+/// Whether the agent offers a session method.
+priv fn can(s: Session, name: str) -> bool {
+    let v = peek_raw(peek_raw(s.agent, "sessionCapabilities"), name)
+    v.len > 0 && v != "null"
+}
+
+/// Opens a new session, in a new process when this one belongs to another thread.
+// ponytail: the old process ends before its replacement has proved itself; start both when a failed replacement must not cost the old session.
+priv fn fresh(mut s: Session, thread: str) needs { t3.World } fails { Refused } {
+    if !s.up || s.restart || thread != s.thread {
+        let r: Result<(), Refused> = try start_process(mut s, thread)
+        if r is .Err(e) { s.restart = true; s.active = ""; fail Refused { cause: e.cause.clone() } }
+    }
+    cancel_asks(mut s)
+    let before = s.active.clone()
+    s.active = ""
+    s.loading = "new"
+    let body = place(s, thread, [])
+    let r: Result<str, Refused> = try session_call(mut s, "session/new", body)
+    s.loading = ""
+    match r {
+        .Err(e) => { s.active = before; fail Refused { cause: e.cause.clone() } }
+        .Ok(v) => { s.active = peek(v, "sessionId"); s.unmoded = s.active.clone(); forget(mut s); take_setup(mut s, v) }
+    }
+    report_phase(mut s, "")
+}
+
+/// Loads a session the agent has kept.
+priv fn activate(mut s: Session, native: str, thread: str) needs { t3.World } fails { Refused } {
+    if s.lost == native && native.len > 0 { let why = s.lost_why.clone(); s.lost = ""; s.lost_why = ""; fail Refused { cause: why } }
+    let loads = flag_of(s.agent, "loadSession")
+    if !loads && !can(s, "resume") { fail Refused { cause: protocol(s, "ACP driver cannot load or resume session $native") } }
+    report_phase(mut s, "resume")
+    let r: Result<(), Refused> = try load(mut s, native, thread, if loads && !(google(s) && can(s, "resume")) { "session/load" } else { "session/resume" })
+    report_phase(mut s, "")
+    if r is .Err(e) { fail Refused { cause: e.cause.clone() } }
+}
+
+priv fn load(mut s: Session, native: str, thread: str, method: str) needs { t3.World } fails { Refused } {
+    if google(s) && google_elsewhere(s.g.profile, native, s.cwd) { fail invalid_params("The Antigravity session belongs to another workspace.") }
+    let before = s.active.clone()
+    s.active = native.clone()
+    s.loading = "load"
+    let body = place(s, thread, [("sessionId", t3.wire.q(native))])
+    let r: Result<str, Refused> = try session_call(mut s, method, body)
+    s.loading = ""
+    match r {
+        .Err(e) => { s.active = before; fail Refused { cause: e.cause.clone() } }
+        .Ok(v) => { s.unmoded = native.clone(); s.taken = if method == "session/resume" { native.clone() } else { "" }; take_setup(mut s, v) }
+    }
+}
+
+/// Configures the session just activated; without its settings it is not used.
+priv fn settle(mut s: Session, selection: str, policy: str) needs { t3.World } fails { Refused } {
+    let r: Result<(), Refused> = try configure(mut s, selection, policy)
+    if r is .Err(e) { s.active = ""; fail Refused { cause: e.cause.clone() } }
+}
+
+priv fn versioned(v: str) -> bool { present(peek_raw(v, "nativeMetadata"), "itemIdentityVersion") }
+
+priv fn thread_json(s: Session, thread: str, owner: str, forked: str) -> str needs { t3.World } {
+    let now = t3.wire.q(t3.core.now_iso())
+    t3.wire.ob([
+        ("id", t3.wire.q(thread_id(s, s.active))), ("driver", t3.wire.q(s.driver)), ("providerInstanceId", t3.wire.q(s.instance)), ("providerSessionId", t3.wire.q(s.id)), ("appThreadId", when(thread)), ("ownerNodeId", t3.wire.or_null(owner)),
+        ("nativeThreadRef", ref_of(s, s.active, "strong")), ("nativeConversationHeadRef", "null"), ("status", "\"idle\""), ("firstRunOrdinal", "null"), ("lastRunOrdinal", "null"), ("handoffIds", "[]"), ("forkedFrom", t3.wire.or_null(forked)),
+        ("contextUsage", "null"), ("nativeMetadata", if s.scoped { "{\"itemIdentityVersion\":2}" } else { "null" }), ("createdAt", now.clone()), ("updatedAt", now.clone()),
+    ])
+}
+
+priv fn keep_thread(mut s: Session, thread: str) { let v = s.threads.clone(); put(mut v, s.active.clone(), thread); s.threads = v }
+
+/// `ensureThread`: the thread of the open session, or of a new one when asked to start over.
+priv fn ensure(mut s: Session, input: str) -> str needs { t3.World } fails { Refused } {
+    let thread = peek(input, "threadId")
+    let force = flag_of(input, "forceNewNativeThread")
+    if force {
+        if s.on { fail Refused { cause: protocol(s, "Cannot replace ACP session while a turn or background work is active") } }
+        let before = s.scoped
+        s.scoped = true
+        let r: Result<(), Refused> = try fresh(mut s, thread)
+        if r is .Err(e) { s.scoped = before; fail Refused { cause: e.cause.clone() } }
+    }
+    if s.active.len == 0 { fail Refused { cause: protocol(s, "ACP runtime did not produce a session id") } }
+    let old = peek_raw(input, "existingProviderThread")
+    let made = thread_json(s, thread, "", "")
+    let made = if force && is_object(old) { t3.wire.with(made, [("id", peek_raw(old, "id"))]) } else { t3.wire.with(made, [("contextUsage", t3.wire.or_null(get(s.usages, s.active) ?? ""))]) }
+    keep_thread(mut s, made)
+    made
+}
+
+/// `resumeThread`.
+priv fn resume(mut s: Session, input: str) -> str needs { t3.World } fails { Refused } {
+    let p = peek_raw(input, "providerThread")
+    if peek(p, "status") == "error" { fail Refused { cause: protocol(s, "The native session history is unusable.") } }
+    let native = native_of(p)
+    if native.len == 0 { fail Refused { cause: protocol(s, "Provider thread ${peek(p, "id")} is missing its ACP session id") } }
+    let thread = peek(p, "appThreadId")
+    let before = s.scoped
+    s.scoped = versioned(p)
+    // The original does not ask for a thread it has loaded: its turn starts the agent again.
+    if s.restart && s.active == native { return idled(s, p) }
+    let r: Result<(), Refused> = try bring_back(mut s, input, native, thread)
+    if r is .Err(e) { s.scoped = before; fail Refused { cause: e.cause.clone() } }
+    idled(s, p)
+}
+
+priv fn idled(s: Session, p: str) -> str needs { t3.World } { t3.wire.with(p, [("providerSessionId", t3.wire.q(s.id)), ("status", "\"idle\""), ("updatedAt", t3.wire.q(t3.core.now_iso()))]) }
+
+priv fn bring_back(mut s: Session, input: str, native: str, thread: str) needs { t3.World } fails { Refused } {
+    let again = revive(mut s, thread)?
+    if s.active == native && !again { return }
+    forget_said(mut s)
+    activate(mut s, native, thread)?
+    let chosen = peek_raw(input, "modelSelection")
+    let policy = peek_raw(input, "runtimePolicy")
+    settle(mut s, if chosen.len > 0 { chosen } else { peek_raw(s.opened, "modelSelection") }, if policy.len > 0 { policy } else { peek_raw(s.opened, "runtimePolicy") })?
+}
+
+/// `readThreadSnapshot`: the conversation as the agent repeats it.
+priv fn snapshot(mut s: Session, input: str) -> str needs { t3.World } fails { Refused } {
+    let p = peek_raw(input, "providerThread")
+    s.scoped = versioned(p)
+    let thread = peek(p, "appThreadId")
+    let again: Result<bool, Refused> = try revive(mut s, thread)
+    report_phase(mut s, "")
+    if again is .Err(e) { fail Refused { cause: e.cause.clone() } }
+    let native = native_of(p)
+    if native.len == 0 { fail Refused { cause: protocol(s, "Provider thread ${peek(p, "id")} is missing its ACP session id") } }
+    if s.active != native {
+        if !flag_of(s.agent, "loadSession") { fail Refused { cause: protocol(s, "ACP driver does not support session/load snapshots") } }
+        forget_said(mut s)
+        load(mut s, native, thread, "session/load")?
+        s.selection = ""
+        s.interaction = ""
+    }
+    let out: Vec<str> = []
+    for (id, m) in s.said {
+        let _ = id
+        let shown = if peek(m, "role") == "user" { t3.wire.with(m, [("text", t3.wire.q(unwrapped_text(peek(m, "text"))))]) } else { m.clone() }
+        if peek(shown, "text").trim().len > 0 || list_of(shown, "attachments").len() > 0 { out.push(shown) }
+    }
+    let thoughts: Vec<str> = []
+    for t in s.thoughts { thoughts.push(t3.wire.q(t)) }
+    t3.wire.ob([("providerThread", idled(s, p)), ("messages", t3.wire.list(out)), ("reasoningMessageIds", t3.wire.list(thoughts)), ("runtimeRequests", "[]"), ("providerPayload", t3.wire.ob([("protocol", "\"acp.ndjson-jsonrpc\""), ("sessionId", t3.wire.q(native))]))])
+}
+
+/// `rollbackThread`: agents cannot take turns back, so the thread goes on in a new session.
+priv fn rollback(mut s: Session, input: str) -> str needs { t3.World } fails { Refused } {
+    let p = peek_raw(input, "providerThread")
+    if s.on { fail Refused { cause: protocol(s, "Cannot roll back ACP provider thread ${peek(p, "id")} while turn ${s.t.id} is active") } }
+    s.scoped = true
+    let thread = peek(p, "appThreadId")
+    let r: Result<(), Refused> = try fresh(mut s, thread)
+    if r is .Err(_) { fresh(mut s, thread)? }
+    let meta = peek_raw(p, "nativeMetadata")
+    let now = t3.wire.with(idled(s, p), [("nativeThreadRef", ref_of(s, s.active, "strong")), ("nativeConversationHeadRef", "null"), ("nativeMetadata", t3.wire.with(if is_object(meta) { meta } else { "{}" }, [("itemIdentityVersion", "2")]))])
+    t3.wire.ob([("providerThread", now.clone()), ("messages", "[]"), ("runtimeRequests", "[]")])
+}
+
+/// The message Kiro must fork at: "" for the end of the conversation, `None` when it cannot fork there.
+priv fn fork_point(s: Session, input: str) -> Option<str> {
+    let turn = peek(input, "providerTurnId")
+    if turn.len == 0 { return .Some("") }
+    let source = peek(peek_raw(input, "sourceProviderThread"), "id")
+    let target = ""
+    let most: i64 = -1
+    for t in list_of(input, "sourceProviderTurns") {
+        if peek(t, "providerThreadId") != source { continue }
+        let n = int_of(t, "ordinal") ?? 0
+        if n > most { most = n }
+        if peek(t, "id") == turn { target = t.clone() }
+    }
+    if target.len == 0 { return .None }
+    if (int_of(target, "ordinal") ?? 0) >= most { return .Some("") }
+    let r = peek_raw(target, "nativeTurnRef")
+    if !forks_at(s) || peek(r, "driver") != s.driver || peek(r, "strength") != "strong" || peek(r, "nativeId").len == 0 { return .None }
+    .Some(peek(r, "nativeId"))
+}
+
+priv fn forks_at(s: Session) -> bool { s.kiro && flag_of(peek_raw(peek_raw(peek_raw(peek_raw(s.agent, "sessionCapabilities"), "fork"), "_meta"), "kiro"), "messageId") }
+
+/// `forkThread`.
+priv fn fork(mut s: Session, input: str) -> str needs { t3.World } fails { Refused } {
+    let p = peek_raw(input, "sourceProviderThread")
+    s.scoped = versioned(p)
+    let again: Result<bool, Refused> = try revive(mut s, peek(p, "appThreadId"))
+    report_phase(mut s, "")
+    if again is .Err(e) { fail Refused { cause: e.cause.clone() } }
+    if !can(s, "fork") { fail Refused { cause: protocol(s, "ACP driver did not negotiate session/fork") } }
+    let at = fork_point(s, input) ?? fail Refused { cause: protocol(s, "ACP session/fork can only fork the current session head") }
+    let native = native_of(p)
+    if native.len == 0 { fail Refused { cause: protocol(s, "Provider thread ${peek(p, "id")} is missing its ACP session id") } }
+    let thread = peek(input, "targetThreadId")
+    let body = place(s, thread, [("sessionId", t3.wire.q(native)), ("_meta", if at.len > 0 { "{\"kiro\":{\"messageId\":${t3.wire.q(at)}}}" } else { "" })])
+    let v = session_call(mut s, "session/fork", body)?
+    s.active = peek(v, "sessionId")
+    s.unmoded = s.active.clone()
+    take_setup(mut s, v)
+    s.selection = ""
+    s.interaction = ""
+    s.scoped = true
+    let made = thread_json(s, thread, peek_raw(input, "ownerNodeId"), t3.wire.ob([("providerThreadId", t3.wire.or_null(peek_raw(p, "id"))), ("providerTurnId", peek_raw(input, "providerTurnId"))]))
+    keep_thread(mut s, made)
+    made
+}

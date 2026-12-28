@@ -1,0 +1,326 @@
+/// Going back to a checkpoint: the agent's conversation, and the files when asked, return to how a run left them.
+namespace t3.rewind
+
+const FAILED: str = "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs."
+
+/// What the person reads when going back failed; other reasons name ids or Git output.
+pub fn client_text(message: str) -> str { if message == t3.git.INDEX_LOCKED { message.clone() } else { FAILED } }
+
+/// A baseline between two runs: the start of a handoff, not the end of a run.
+priv fn between(c: t3.V) -> bool { !c.has("appRunOrdinal") && !c.has("runId") && c.int("ordinalWithinScope") > 0 }
+priv fn ordinal(c: t3.V) -> i64 { if c.has("appRunOrdinal") { c.int("appRunOrdinal") } else { c.int("ordinalWithinScope") } }
+
+/// The turn an attempt ended on.
+priv fn turn_of(attempt: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let a = t3.orch.one("run_attempts", "attempt_id", attempt)?
+    let u = t3.orch.row("select payload_json from orchestration_v2_projection_provider_turns where run_attempt_id = ? order by ordinal desc limit 1", [.Text(attempt.clone())])?
+    if u.is_null() { t3.orch.one("provider_turns", "provider_turn_id", a.str("providerTurnId"))? } else { u }
+}
+
+/// The handoff that began at a baseline, when going back to it can undo it (`findProviderHandoffAtRewindBoundary`).
+priv fn handed(thread: str, home: t3.V, c: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let n = ordinal(c)
+    let r = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? and ordinal = ?", [.Text(thread.clone()), .Int(n)])?
+    let next = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? and ordinal = ?", [.Text(thread.clone()), .Int(n + 1)])?
+    let h = t3.orch.one("context_handoffs", "context_handoff_id", next.str("contextHandoffId"))?
+    let ok = r.str("status") == "failed" && !r.has("checkpointId") && r.has("providerThreadId") && r.str("providerThreadId") != home.str("id") && home.int("firstRunOrdinal") == n + 1 && next.str("rootNodeId") == c.str("nodeId")
+        && h.str("toProviderThreadId") == home.str("id") && h.get("fromProviderThreadIds").holds(r.str("providerThreadId")) && h.int("coveredRunOrdinals.to") == n && h.str("strategy") == "full_thread_summary" && h.str("status") == "ready"
+    if ok { h } else { t3.js_null() }
+}
+
+/// The snapshot a rewind to run `n` puts a repository back to (`repositoryRewindCheckpoint`): its records are
+/// sparse, so the first at or after `n` is the target's own, or the one taken before the first later run that
+/// changed it. Null when no later run did, or when that state was never kept.
+priv fn kept(all: Vec<t3.V>, scope: str, n: i64) -> t3.V {
+    let first = t3.js_null()
+    for c in all { if c.str("scopeId") == scope && c.str("status") == "ready" && c.int("ordinalWithinScope") >= n && (first.is_null() || c.int("ordinalWithinScope") < first.int("ordinalWithinScope")) { first = c.clone() } }
+    if first.is_null() { return first }
+    let end = first.int("ordinalWithinScope")
+    if end != n && first.has("runId") { return t3.js_null() }
+    // A run whose snapshot failed in between may have changed the repository unrecorded.
+    for c in all { if c.str("scopeId") == scope && c.has("runId") && c.str("status") is "error" | "missing" && c.int("ordinalWithinScope") > n && c.int("ordinalWithinScope") < end { return t3.js_null() } }
+    first
+}
+/// The snapshots of a thread's repositories.
+priv fn recorded(thread: str) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.rows("select payload_json from orchestration_v2_projection_checkpoints where thread_id = ?1 and scope_id in (select scope_id from orchestration_v2_projection_checkpoint_scopes where thread_id = ?1 and kind = 'manual') order by scope_id, ordinal_within_scope", [.Text(thread.clone())])?
+}
+/// Whether the thread works in a folder of links that is no repository, which has no snapshot of its own.
+priv fn plain(folder: Option<t3.task_folders.TaskFolder>) -> bool { if folder is .Some(f) { !f.is_worktree } else { false } }
+priv fn folder(t: t3.V) -> Option<t3.task_folders.TaskFolder> needs { t3.World } fails { t3.sqlite.SqlError } { if t.has("worktreePath") { t3.task_folders.find(t.str("worktreePath"))? } else { .None } }
+
+/// `checkpoint.rollback`: checks the target and queues the work.
+pub fn decide(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let t = p.live()?
+    let id = p.cmd.str("checkpointId")
+    let want = p.cmd.str("scopeId")
+    let files = !p.cmd.defined("restoreFiles") || p.cmd.bool("restoreFiles")
+    if t.has("archivedAt") { fail p.no("Thread ${p.thread} is archived.") }
+    let home = t3.orch.one("provider_threads", "provider_thread_id", t.str("activeProviderThreadId"))?
+    if home.is_null() { fail p.no("No active provider thread exists for rollback.") }
+    if !home.has("providerSessionId") { fail p.no("Provider thread ${home.str("id")} has no provider session.") }
+    let can = t3.orch.one("provider_sessions", "provider_session_id", home.str("providerSessionId"))?.get("capabilities.threads")
+    if can.defined("canRollbackThread") && !can.bool("canRollbackThread") {
+        let inst = t.str("modelSelection.instanceId")
+        fail p.unable(inst, "cannot rewind its conversation, so this checkpoint cannot be restored on this thread.", "rollback", "providerInstanceId conversation rollback is unavailable")
+    }
+    let c = t3.orch.one("checkpoints", "checkpoint_id", id)?
+    if c.is_null() || c.str("threadId") != p.thread { fail p.no("Checkpoint $id was not found.") }
+    if between(c) {
+        if files { fail p.no("The preceding run has no file checkpoint. Rewind the conversation and keep file changes.") }
+        if handed(p.thread, home, c)?.str("delivery.status") != "inline" { fail p.no("The provider conversation cannot be restored to the start of this handoff.") }
+    }
+    let st = c.str("status")
+    let repositories = false
+    // A folder of links has no snapshot; its repositories can still go back.
+    if st == "missing" && files && plain(folder(t)?) { let all = recorded(p.thread)?; repositories = all.any({ x => !kept(all, x.str("scopeId"), ordinal(c)).is_null() }) }
+    if st != "ready" && !((st == "error" || st == "missing") && !files) && !repositories { fail p.no("Checkpoint $id is $st and cannot be restored.") }
+    let scope = t3.orch.one("checkpoint_scopes", "scope_id", c.str("scopeId"))?
+    if scope.is_null() { fail p.no("Checkpoint scope ${c.str("scopeId")} was not found.") }
+    if scope.str("id") != want { fail p.no("Checkpoint $id belongs to scope ${scope.str("id")}, not $want.") }
+    if scope.has("repositoryPath") { fail p.no("Checkpoint $id belongs to a tracked repository; roll back to the thread's own checkpoint instead.") }
+    if files && !t3.turn_files.alone(p.thread, scope.str("cwd"))? { fail p.no(t3.turn_files.SHARED) }
+    let n = ordinal(c)
+    if !between(c) && n > 0 {
+        let r = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? and ordinal = ?", [.Text(p.thread.clone()), .Int(n)])?
+        let u = if r.is_null() { t3.js_null() } else { turn_of(r.str("activeAttemptId"))? }
+        if r.is_null() || r.str("status") == "rolled_back" || u.is_null() { fail p.no("Cannot roll back to checkpoint $id: its provider turn is unavailable.") }
+        if u.str("providerThreadId") != home.str("id") { fail p.no("Cannot roll back provider thread ${home.str("id")} to checkpoint $id: target provider turn ${u.str("id")} belongs to provider thread ${u.str("providerThreadId")}.") }
+    }
+    t.sets("rollbackRequestId", p.id)
+    t.setn("rollbackFailure")
+    t.setn("rollbackUnrestored")
+    t.sets("updatedAt", p.now)
+    p.thread_event("thread.metadata-updated", t)
+    let e = t3.js("{}")
+    e.set("scopeId", scope.get("id"))
+    e.sets("checkpointId", id)
+    e.sets("requestedAt", p.now)
+    p.emit("checkpoint.rollback-requested", e, "", "", "", t.str("modelSelection.instanceId"))
+    let q = t3.js(r#"{"type":"provider-thread.rollback"}"#)
+    if p.cmd.defined("restoreFiles") { q.set("restoreFiles", p.cmd.get("restoreFiles")) }
+    q.set("providerThreadId", home.get("id"))
+    q.sets("checkpointId", id)
+    q.set("scopeId", scope.get("id"))
+    p.effect(q, "${home.str("id")}:$id")
+}
+
+/// `checkpoint.rollback.fail`: tells the person that going back did not work.
+pub fn failed(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let t = p.known()?
+    if t.has("deletedAt") { return }
+    let id = p.cmd.str("requestId")
+    if t.str("rollbackRequestId") != id { fail p.no("Rollback $id is no longer the thread's current rollback.") }
+    t.set("rollbackFailure", t3.js("{\"requestId\":${t3.q(id)},\"message\":${t3.q(p.cmd.str("message"))}}"))
+    t.sets("updatedAt", p.now)
+    p.thread_event("thread.metadata-updated", t)
+}
+
+priv fn bad(why: str) -> t3.effects.Failed { t3.effects.Failed { message: why.clone() } }
+
+/// `provider-thread.rollback`: takes the agent's conversation back, then the files, then the records.
+pub fn run(thread: str, command: str, r: t3.V) needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let t = t3.orch.thread(thread)?
+    if t.is_null() || t.has("deletedAt") { return }
+    let home = t3.orch.one("provider_threads", "provider_thread_id", r.str("providerThreadId"))?
+    let c = t3.orch.one("checkpoints", "checkpoint_id", r.str("checkpointId"))?
+    let scope = t3.orch.one("checkpoint_scopes", "scope_id", r.str("scopeId"))?
+    let files = !r.defined("restoreFiles") || r.bool("restoreFiles")
+    let st = c.str("status")
+    let tree = folder(t)?
+    if t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ? and status in ('running','waiting')", [.Text(thread.clone())])? > 0 || !home.has("providerSessionId") || scope.is_null() || c.str("scopeId") != scope.str("id") || scope.has("repositoryPath") || (st != "ready" && !(st == "error" && !files) && !(st == "missing" && (!files || plain(tree)))) { fail bad("Rollback target ${r.str("checkpointId")} is incomplete or invalid.") }
+    if t.str("activeProviderThreadId") != home.str("id") || t.str("modelSelection.instanceId") != home.str("providerInstanceId") { fail bad("Active provider changed before rollback target ${c.str("id")} could execute.") }
+    let half = between(c)
+    let hand = if half { handed(thread, home, c)? } else { t3.js_null() }
+    if half && (files || hand.str("delivery.status") != "inline") { fail bad("Rollback target ${c.str("id")} is incomplete or invalid.") }
+    let n = ordinal(c)
+    let target = t3.js("{}")
+    if n == 0 || half {
+        target.sets("type", "thread_start")
+        target.set("checkpointId", c.get("id"))
+        target.seti("appRunOrdinal", 0)
+    } else {
+        let x = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? and ordinal = ? and status <> 'rolled_back'", [.Text(thread.clone()), .Int(n)])?
+        let u = if x.is_null() { t3.js_null() } else { turn_of(x.str("activeAttemptId"))? }
+        if u.is_null() || u.str("providerThreadId") != home.str("id") { fail bad("Provider turn for rollback target ${c.str("id")} is unavailable.") }
+        target.sets("type", "provider_turn")
+        target.set("checkpointId", c.get("id"))
+        target.seti("appRunOrdinal", n)
+        target.set("providerTurn", u)
+        let m = t3.orch.one("messages", "message_id", x.str("userMessageId"))?
+        if !m.is_null() { target.set("message", m) }
+    }
+    let cwd = scope.str("cwd")
+    let aside = ""
+    if tree is .Some(f) { if t.has("branch") {
+        t3.turns.suits(home, t.str("modelSelection.instanceId"))?
+        let lock = t3.task_layout.key(f)
+        t3.git.lock(lock)
+        defer t3.git.unlock(lock)
+        t3.task_layout.restore(f, t.str("branch"), t3.task_layout.Who { thread: thread.clone() }) catch { t3.restore.Failed { message } => fail bad(message), _ => ? }
+    } } else if t.has("worktreePath") && t.has("branch") { aside = refilled(t, home, files)? }
+    defer { if aside.len > 0 { put_aside_back(aside, cwd) } }
+    if files && !t3.turn_files.alone(thread, cwd)? { fail bad(t3.turn_files.SHARED) }
+    // Known before the conversation changes: a rewind with nothing to put back is refused.
+    let root = t3.turn_files.Scope { id: scope.str("id"), thread: thread.clone(), cwd: cwd.clone() }
+    let targets: Vec<t3.turn_files.Target> = []
+    let scopes: Vec<(str, str)> = [(root.id.clone(), cwd.clone())]
+    let left: Vec<str> = []
+    let inner: Vec<t3.turn_files.Inner> = []
+    if st == "ready" { targets.push(target_in(c, cwd)) }
+    if files && tree is .Some(_) {
+        let (some, _) = t3.turn_files.inner(root, t.str("projectId"), t.str("worktreePath"))? ?? fail bad("The thread's repositories could not be read.")
+        inner = some
+        let all = recorded(thread)?
+        for x in inner {
+            scopes.push((x.scope.id.clone(), x.scope.cwd.clone()))
+            let k = kept(all, x.scope.id, n)
+            if !k.is_null() { targets.push(target_in(k, x.scope.cwd)) }
+            // Changed by a discarded run, with no snapshot of how it was before: left as it is.
+            else if all.any({ y => y.str("scopeId") == x.scope.id && y.int("ordinalWithinScope") > n && y.str("status") != "stale" && (y.str("status") == "ready" || y.has("runId")) }) { left.push(x.place.name.clone()) }
+        }
+    }
+    if files && targets.len() == 0 { fail bad("Rollback target ${c.str("id")} is incomplete or invalid.") }
+    let session = home.str("providerSessionId")
+    t3.turns.reopen(t, home)?
+    if aside.len > 0 {
+        // Only what has moved is there twice: with one file still in it, the folder is all there is of that file.
+        if !merge("$aside/folder", cwd) || (try std.sys.Fs.remove_tree(aside)) is .Err(_) { std.sys.Stdio.eprintln("going back left a worktree folder set aside in $aside") }
+        aside = ""
+    }
+    let turns = t3.js("[]")
+    for u in move t3.orch.rows("select u.payload_json from orchestration_v2_projection_provider_turns u left join orchestration_v2_projection_run_attempts a on a.attempt_id = u.run_attempt_id left join orchestration_v2_projection_runs r on r.run_id = a.run_id where u.provider_thread_id = ? and coalesce(r.status,'') <> 'rolled_back' order by u.ordinal", [.Text(home.str("id"))])? { turns.push(u) }
+    let gone = discarded(thread, n)?
+    let after = home.clone()
+    if gone.len() > 0 && (home.has("nativeThreadRef.nativeId") || turns.len() > 0) {
+        let i = t3.js("{}")
+        i.set("providerThread", home)
+        i.set("target", target)
+        i.set("providerThreadTurns", turns)
+        let a = t3.turns.ask(session, "rollbackThread", i)?
+        after = if a.has("providerThread") { a.get("providerThread") } else if a.has("id") { a } else { home.clone() }
+    }
+    if files {
+        try { t3.turn_files.put_back(targets, scopes)? } catch { t3.git.Failed { detail, .. } => fail bad(detail) }
+    }
+    let old: Vec<i64> = []
+    {
+        let held = t3.orch.hold([thread.clone()])
+        defer t3.orch.release(held)
+        let now = t3.orch.thread(thread)?
+        if now.has("deletedAt") { return }
+        if now.str("activeProviderThreadId") != home.str("id") || now.str("modelSelection.instanceId") != home.str("providerInstanceId") { fail bad("Active provider changed before rollback target ${c.str("id")} could execute.") }
+        let p = t3.orch.system(thread)
+        let inst = home.str("providerInstanceId")
+        // First, so a client that sees the runs rolled back already knows what was left.
+        if left.len() > 0 {
+            let names = t3.js("[]")
+            for x in left { names.push(t3.js(t3.q(x))) }
+            let u = t3.js("{}")
+            u.sets("requestId", command)
+            u.set("repositories", names)
+            now.set("rollbackUnrestored", u)
+            now.sets("updatedAt", p.now)
+            p.thread_event("thread.metadata-updated", now)
+        }
+        after.set("id", home.get("id"))
+        after.set("createdAt", home.get("createdAt"))
+        after.setn("contextUsage")
+        if half { after.set("firstRunOrdinal", home.get("firstRunOrdinal")) }
+        if n == 0 { after.setn("lastRunOrdinal") } else { after.seti("lastRunOrdinal", n) }
+        after.sets("updatedAt", p.now)
+        p.emit("provider-thread.updated", after, "", "", home.str("driver"), inst)
+        let runs = discarded(thread, n)?
+        let hands: Vec<t3.V> = []
+        if half && !hand.is_null() { hands.push(hand.clone()) }
+        for h in move t3.orch.rows("select payload_json from orchestration_v2_projection_context_handoffs where thread_id = ? and json_extract(payload_json,'$.toProviderThreadId') = ? and json_extract(payload_json,'$.delivery.status') = 'inline' order by rowid", [.Text(thread.clone()), .Text(home.str("id"))])? {
+            let by = if h.has("delivery.runId") { h.str("delivery.runId") } else { h.str("targetRunId") }
+            if t3.orch.find(runs, by).is_null() || h.str("id") == hand.str("id") { continue }
+            hands.push(h)
+        }
+        for h in hands {
+            let x = h.clone()
+            x.del("delivery")
+            x.set("toProviderThreadId", home.get("id"))
+            x.sets("updatedAt", p.now)
+            p.emit("context-handoff.updated", x, "", "", "", inst)
+        }
+        for k in move t3.orch.rows("select payload_json from orchestration_v2_projection_checkpoints where thread_id = ?1 and status <> 'stale' and (scope_id = ?2 and coalesce(app_run_ordinal, ordinal_within_scope) > ?3 or ordinal_within_scope > ?3 and scope_id in (select scope_id from orchestration_v2_projection_checkpoint_scopes where thread_id = ?1 and kind = 'manual')) order by scope_id = ?2 desc, scope_id, ordinal_within_scope", [.Text(thread.clone()), .Text(scope.str("id")), .Int(n)])? {
+            if k.str("scopeId") == scope.str("id") && k.str("status") != "missing" { old.push(k.int("ordinalWithinScope")) }
+            k.sets("status", "stale")
+            p.emit("checkpoint.captured", k, k.str("runId"), k.str("nodeId"), "", inst)
+        }
+        for x in runs {
+            for l in move t3.orch.rows("select payload_json from orchestration_v2_projection_plans where run_id = ? and status <> 'superseded' order by plan_id", [.Text(x.str("id"))])? { l.sets("status", "superseded"); p.emit("plan.updated", l, l.str("runId"), l.str("nodeId"), "", inst) }
+        }
+        for x in runs {
+            let node = t3.orch.one("nodes", "node_id", x.str("rootNodeId"))?
+            let y = x.clone()
+            y.sets("status", "rolled_back")
+            y.sets("completedAt", p.now)
+            p.run_event("run.updated", y, x, node.str("id"))
+            if node.is_null() { continue }
+            node.sets("status", "rolled_back")
+            node.sets("completedAt", p.now)
+            p.run_event("node.updated", node, x, node.str("id"))
+        }
+        p.settle()?
+    }
+    if old.len() > 0 { t3.turn_files.forget(root, old) }
+    let runs: Vec<i64> = []
+    for x in gone { runs.push(x.int("ordinal")) }
+    if inner.len() == 0 { if t3.turn_files.inner(root, t.str("projectId"), t.str("worktreePath"))? is .Some((some, _)) { inner = some.clone() } }
+    for x in inner { t3.turn_files.forget_inner(x.scope, runs) }
+}
+priv fn target_in(c: t3.V, cwd: str) -> t3.turn_files.Target { t3.turn_files.Target { scope: c.str("scopeId"), cwd: cwd.clone(), ordinal: c.int("ordinalWithinScope"), ref: c.str("ref"), status: c.str("status") } }
+
+/// Makes a thread's own worktree again when its folder is gone, or holds files without a checkout and the
+/// files are to go back. Such a folder is set aside; answers where, "" for none.
+priv fn refilled(t: t3.V, home: t3.V, files: bool) -> str needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let path = t.str("worktreePath")
+    let there = t3.folders.there(path)
+    if there && (!files || t3.folders.there("$path/.git")) || !t3.restore.managed(path) { return "" }
+    t3.turns.suits(home, t.str("modelSelection.instanceId"))?
+    let root = t3.projects.root(t.str("projectId"))?
+    if root.len == 0 { return "" }
+    let aside = ""
+    if there {
+        if !t3.turn_files.alone(t.str("id"), path)? { fail bad(t3.turn_files.SHARED) }
+        aside = "${t3.paths.dir(path)}/.t3-replaced-${t3.core.uuid()[0..8]}"
+        try { std.sys.Fs.create_dir(aside)?; std.sys.Fs.rename(path, "$aside/folder")? } catch { std.sys.IoError { kind, path, .. } => fail bad(t3.paths.node_error(kind, "rename", path)) }
+    }
+    t3.restore.recreate(root, path, t.str("branch")) catch { t3.restore.Failed { message } => { if aside.len > 0 { put_aside_back(aside, path) }; fail bad(message) } }
+    aside
+}
+priv fn put_aside_back(aside: str, path: str) needs { t3.World } {
+    let r: Option<()> = try { std.sys.Fs.remove_tree(path)?; std.sys.Fs.rename("$aside/folder", path)?; std.sys.Fs.remove(aside)? }
+    if r is .None { std.sys.Stdio.eprintln("going back left a worktree folder set aside in $aside") }
+}
+/// Moves what `to` does not have yet, so that ignored files such as `.env.local` survive. `false` when something could not move.
+priv fn merge(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try {
+        for e in std.sys.Fs.list(from)? {
+            let (a, b) = ("$from/${e.name}", "$to/${e.name}")
+            if (try std.sys.Fs.exists(b)) is .Ok(false) { std.sys.Fs.rename(a, b)?; continue }
+            if std.sys.Fs.lstat(a)?.kind is .Dir && std.sys.Fs.lstat(b)?.kind is .Dir { if !merge(a, b) { return false } }
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "a file that cannot move back is noticed" {
+    provide { std.sys.Host } {
+        let at = "/tmp/t3b-rewind-${t3.core.uuid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(at) }
+        std.sys.Fs.make_dir_all("$at/old/sub")?
+        std.sys.Fs.make_dir_all("$at/new/sub")?
+        std.sys.Fs.write("$at/old/.env.local", std.bytes.of_str("k"))?
+        assert merge("$at/old", "$at/new") && std.sys.Fs.read_text("$at/new/.env.local")? == "k"
+        std.sys.Fs.create_dir_mode("$at/shut", 0o555)?
+        std.sys.Fs.write("$at/old/.env.local", std.bytes.of_str("k"))?
+        assert !merge("$at/old", "$at/shut") && std.sys.Fs.read_text("$at/old/.env.local")? == "k"
+    }
+}
+priv fn discarded(thread: str, n: i64) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.rows("select payload_json from orchestration_v2_projection_runs where thread_id = ? and ordinal > ? and status in ('completed','interrupted','failed','cancelled') order by ordinal", [.Text(thread.clone()), .Int(n)])?
+}

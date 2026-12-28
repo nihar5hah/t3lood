@@ -1,0 +1,396 @@
+/// JSON-RPC with one ACP agent, and the life of its process.
+namespace t3.acp
+
+priv const NEVER: i64 = 9_000_000_000_000
+/// How long an agent may take to start, or to load a session.
+priv const SLOW: i64 = 90_000
+
+/// Why the agent, or this adapter, refused. `cause` is JSON.
+priv struct Refused { cause: str }
+
+priv fn protocol(s: Session, detail: str) -> str { t3.wire.ob([("_tag", "\"ProviderAdapterProtocolError\""), ("driver", t3.wire.q(s.driver)), ("detail", t3.wire.q(detail))]) }
+priv fn transport(method: str, detail: str) -> str {
+    t3.wire.ob([("_tag", "\"AcpTransportError\""), ("operation", if method.len > 0 { "\"call-rpc\"" } else { "" }), ("method", if method.len > 0 { t3.wire.q(method) } else { "" }), ("detail", t3.wire.q(detail))])
+}
+
+priv fn write(mut s: Session, line: str) needs { t3.World } {
+    if !s.up { return }
+    let b = std.bytes.Bytes.with_capacity(line.len + 1)
+    b.push_str(line)
+    b.push_byte(10)
+    // After a write that failed the process's exit follows, or it no longer listens; half a line may have gone out.
+    if !t3.child.write(s.stdin, b.view_of()) { t3.child.close(s.stdin); s.stdin = -1 }
+}
+
+priv fn log_call(s: Session, payload: str) needs { t3.World } { t3.agent_log.call(s.thread, t3.core.uuid(), [("kind", "\"request\""), ("provider", t3.wire.q(s.driver))], payload) }
+
+/// Sends a request whose answer `answered` handles. Answers its id.
+priv fn send(mut s: Session, name: str, fields: str, kind: str, a: str, due: i64) -> i64 needs { t3.World } {
+    let (method, params) = if s.v2 { v2_call(name, fields) } else { (name.clone(), fields.clone()) }
+    let own = method.starts_with("_")
+    let id = if own { s.extra } else { s.next }
+    if own { s.extra += 1 } else { s.next += 1 }
+    // The original counts the request before it is written for either version of the protocol.
+    let noted = t3.wire.ob([("method", t3.wire.q(t3.agent_log.plain_name(name, "unknown"))), ("status", "\"started\""), ("request", t3.agent_log.outline(if name == "initialize" { t3.wire.without(fields, ["info", "capabilities"]) } else { fields }))])
+    log_call(s, noted)
+    s.afters.push(After { id, kind: kind.clone(), a: a.clone(), due, noted })
+    write(mut s, "{\"jsonrpc\":\"2.0\",\"method\":${t3.wire.q(method)},\"params\":$params,\"id\":$id}")
+    id
+}
+
+/// Sends a request and waits for its answer, handling everything else the agent says meanwhile. No limit with `ms` 0.
+priv fn call(mut s: Session, method: str, params: str, ms: i64) -> str needs { t3.World } fails { Refused } {
+    if !s.up { fail Refused { cause: if s.gone.len > 0 { s.gone.clone() } else { transport("", "The ACP session runtime is closed.") } } }
+    let id = send(mut s, method, params, "call", method, if ms == 0 { 0 } else { t3.core.now_ms() + ms })
+    loop {
+        for i in 0..s.answers.len() {
+            if s.answers[i].0 != id { continue }
+            let (_, ok, body) = s.answers[i].clone()
+            let _ = try s.answers.remove(i)
+            if ok { return if s.v2 { t3.wire.without(v2_options(body), ["models", "modes"]) } else { body } }
+            fail Refused { cause: body }
+        }
+        if s.over.len > 0 { fail Refused { cause: s.over.clone() } }
+        pump(mut s, NEVER)
+    }
+}
+
+/// Handles what is due, or waits for the next message.
+priv fn pump(mut s: Session, until: i64) needs { t3.World } {
+    let now = t3.core.now_ms()
+    let next = until
+    for t in s.timers { if t.at < next { next = t.at } }
+    for a in s.afters { if a.due > 0 && a.due < next { next = a.due } }
+    if next <= now { due(mut s, now); return }
+    let wait = if next - now > 60_000 { 60_000 } else { next - now }
+    let m = t3.jobs.Jobs.take_for("session:${s.id}", wait.to_u64()) ?? return
+    let v = m.view_of()
+    if v.len == 0 {
+        if t3.jobs.Jobs.stopped() { s.over = protocol(s, "The ACP session was closed.") }
+        return
+    }
+    let text = std.text.from_utf8_lossy(v)
+    if v[0] == 76 { incoming(mut s, text[t3.cut.at(text, 1)..text.len].clone()); return }
+    if v[0] == 88 { exited(mut s, text[t3.cut.at(text, 1)..text.len].clone()); return }
+    if v[0] == 84 || v[0] == 69 { term_heard(mut s, text[t3.cut.at(text, 1)..text.len], v[0] == 69); return }
+    if v[0] == 77 { mcp_answered(mut s, text[t3.cut.at(text, 1)..text.len]); return }
+    // The answer to a page the user was sent to: `R<request>\n<result>`.
+    if v[0] == 82 { let cut = text.find("\n") ?? return; reply(mut s, text[t3.cut.from(text, 1, cut)..t3.cut.at(text, cut)], text[t3.cut.at(text, cut + 1)..text.len]); return }
+    match peek(text, "op") {
+        "respond" | "respondToRuntimeRequest" => respond(mut s, text)
+        "close" => { s.over = protocol(s, "The ACP session was closed."); s.queue.push(text) }
+        _ => s.queue.push(text)
+    }
+}
+
+priv fn due(mut s: Session, now: i64) needs { t3.World } {
+    let fired: Vec<Timer> = []
+    let kept: Vec<Timer> = []
+    for t in s.timers { if t.at <= now { fired.push(t.clone()) } else { kept.push(t.clone()) } }
+    s.timers = kept
+    for t in fired {
+        match t.kind {
+            "flush" => flush(mut s, t.n, t.key)
+            "said" => sub_due(mut s, t.n, t.key)
+            // The agent cancelled a prompt nobody stopped, and did not end within its grace.
+            "cancelled" => if s.on && s.t.id == t.key { finalize(mut s, "cancelled", "") }
+            "quiet" => if s.on && s.t.id == t.key && s.t.hushed == t.n && !s.t.interrupted && !(agy(s) && s.asks.len() > 0) { if google(s) && !s.t.open && google_wakes(s, s.t.session) { s.t.open = true; hush(mut s) } else { finalize(mut s, "completed", "") } }
+            "unanswered" => if s.on && s.t.id == t.key { google_unanswered(mut s, t.n) }
+            "hold" => if s.on && s.t.id == t.key { hold_due(mut s, t.n.to_i64()) }
+            "released" => loose_due(mut s)
+            "silent" => if s.on && s.t.id == t.key { google_silent(mut s) }
+            "follow" | "trail" => kid_due(mut s, t.key, t.n, t.kind == "trail")
+            "parked" => crew_due(mut s)
+            "prompt" => if s.on && s.t.id == t.key { send_prompt(mut s) }
+            "termkill" => for x in s.terms { if x.id == t.key && x.ended.len == 0 { t3.child.signal(x.pid, 9) } }
+            _ => {}
+        }
+    }
+    let late: Vec<After> = []
+    let waiting: Vec<After> = []
+    for a in s.afters { if a.due > 0 && a.due <= now { late.push(a.clone()) } else { waiting.push(a.clone()) } }
+    s.afters = waiting
+    for a in late { answered(mut s, a, false, transport(a.a, "${a.a} timed out waiting for RPC response")) }
+}
+
+/// One line the agent printed.
+priv fn incoming(mut s: Session, line: str) needs { t3.World } {
+    let b = t3.wire.own(line)
+    let c = over(b)
+    let method = t3.wire.str(c, "method")
+    let id = t3.wire.raw(c, "id")
+    if method.len > 0 {
+        let p = t3.wire.raw(c, "params")
+        let params = if p.len > 0 { p } else { "{}" }
+        if id.len == 0 { if method == "session/update" { heard(mut s, params) } else if method == "mcp/message" { mcp_heard(mut s, "", method, params) } else { noted(mut s, method, params) }; return }
+        match method {
+            "session/request_permission" => permission(mut s, id, if s.v2 { v2_permission(id, params) } else { params })
+            "mcp/connect" | "mcp/message" | "mcp/disconnect" => mcp_heard(mut s, id, method, params)
+            "elicitation/create" | "session/elicitation" => elicitation(mut s, id, params)
+            "fs/read_text_file" => if google(s) { google_read(mut s, id, params) } else { refuse(mut s, id, -32601, "Method not found: $method") }
+            // Files are offered to Antigravity only, terminals to Devin.
+            _ => if s.flavor == "devin" && method.starts_with("terminal/") && has(["create", "output", "wait_for_exit", "kill", "release"], method[t3.cut.at(method, 9)..method.len]) { terminal(mut s, id, method, params) } else { refuse(mut s, id, -32601, "Method not found: $method") }
+        }
+        return
+    }
+    let n = t3.wire.int(c, "id") ?? return
+    for i in 0..s.afters.len() {
+        if s.afters[i].id != n { continue }
+        let a = s.afters[i].clone()
+        let _ = try s.afters.remove(i)
+        if t3.wire.at(c, "error") is .Some(e) {
+            // A request outside the protocol fails with more about itself.
+            let own = a.a.starts_with("_")
+            let error: str = t3.wire.raw(c, "error")
+            answered(mut s, a, false, t3.wire.ob([("requestId", if own { "$n" } else { "" }), ("operation", if own { "\"receive-response\"" } else { "" }), ("cause", if own { "[{\"_tag\":\"Fail\",\"error\":$error}]" } else { "" }), ("_tag", "\"AcpRequestError\""), ("code", t3.wire.or_null(t3.wire.raw(e, "code"))), ("errorMessage", t3.wire.q(t3.wire.str(e, "message"))), ("method", if a.a.len > 0 { t3.wire.q(a.a) } else { "" }), ("data", t3.wire.raw(e, "data"))]))
+        } else { answered(mut s, a, true, t3.wire.or_null(t3.wire.raw(c, "result"))) }
+        return
+    }
+}
+
+priv fn answered(mut s: Session, a: After, ok: bool, body: str) needs { t3.World } {
+    if a.noted.len > 0 { log_call(s, t3.wire.with(a.noted, if ok { [("status", "\"succeeded\""), ("result", t3.agent_log.outline(body)), ("", "")] } else { [("status", "\"failed\""), ("errorTag", t3.wire.q(t3.agent_log.plain_name(peek(body, "_tag"), "TaggedError"))), ("reasonCount", "1")] })) }
+    match a.kind {
+        "call" => s.answers.push((a.id, ok, body.clone()))
+        "prompt" => {
+            if !s.on { return }
+            let mine = false
+            for n in s.t.prompts { if n == a.id { mine = true } }
+            if !mine { return }
+            // Version 2 answers at once, and says later that it is done.
+            if ok && s.v2 { return }
+            // An answer whose reason version 1 does not know is read as an empty one, usage and all.
+            let body: str = if ok && !s.t.compacts && !has(["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"], peek(body, "stopReason")) { "{}" } else { body.clone() }
+            if ok { used(mut s, peek_raw(body, "usage")) }
+            // Only the last message of a turn ends it.
+            if s.t.prompt == a.id { if ok { prompt_ended(mut s, body) } else { prompt_failed(mut s, body) } } else if ok { prompt_done(mut s, body) }
+        }
+        "steer" => {
+            if s.on && s.t.prompt == a.id && !ok && int_of(body, "code") == .Some(-32600) && !s.t.interrupted {
+                // The prompt had ended by the time the message arrived: it is one of its own then.
+                for i in 0..s.t.prompts.len() { if s.t.prompts[i] == a.id { let _ = try s.t.prompts.remove(i); break } }
+                send_words(mut s, s.t.steer.clone(), "")
+                return
+            }
+            let b = a.clone()
+            b.kind = "prompt"
+            b.noted = ""
+            answered(mut s, b, ok, body)
+        }
+        _ => {}
+    }
+}
+
+priv fn reply(mut s: Session, id: str, result: str) needs { t3.World } { write(mut s, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}") }
+priv fn refuse(mut s: Session, id: str, code: i64, message: str) needs { t3.World } {
+    write(mut s, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${t3.wire.q(message)}}}")
+}
+
+// ---- the process
+
+/// The process ended: `<code>\n<last of stderr>`. The session lives on, and starts the agent again when it is next used.
+priv fn exited(mut s: Session, text: str) needs { t3.World } {
+    if !s.up { return }
+    let cut = text.find("\n") ?? text.len
+    let stderr = text[t3.cut.at(text, if cut < text.len { cut + 1 } else { cut })..text.len].trim().clone()
+    let code = std.text.parse_i64(text[0..t3.cut.at(text, cut)]) catch { _ => 0 }
+    down(mut s)
+    s.restart = true
+    t3.child.close(s.stdin)
+    // `wait` reports a signal as 128 and its number.
+    let signal = match code { 129 => "SIGHUP", 130 => "SIGINT", 134 => "SIGABRT", 137 => "SIGKILL", 139 => "SIGSEGV", 143 => "SIGTERM", _ => "" }
+    s.gone = if cut == 0 { "{\"_tag\":\"AcpInputStreamEndedError\"}" } else { t3.wire.ob([
+        ("_tag", "\"AcpProcessExitedError\""), ("code", if signal.len > 0 { "" } else { "$code" }), ("signal", if signal.len > 0 { t3.wire.q(signal) } else { "" }), ("pid", "${s.pid}"),
+        ("stderr", if stderr.len > 0 { t3.wire.q(t3.wire.bounded(t3.wire.redact(stderr), 4096)) } else { "" }),
+    ]) }
+    let waiting = s.afters.clone()
+    s.afters = []
+    let why = s.gone.clone()
+    if s.on { cancel_asks(mut s) }
+    for a in waiting { answered(mut s, a, false, why) }
+    if s.over.len > 0 { return }
+    if s.follows { kin_lost(mut s) }
+    crew_lost(mut s)
+    if s.on { prompt_failed(mut s, why) }
+    report_phase(mut s, "")
+}
+
+/// The process is gone; a copy of Antigravity that T3 manages may be removed again.
+priv fn down(mut s: Session) needs { t3.World } {
+    if s.up && google(s) { t3.antigravity_install.release(s.argv[0]) }
+    s.up = false
+}
+
+/// Ends the process and waits until it is gone.
+priv fn stop_process(mut s: Session) needs { t3.World } {
+    if !s.up { return }
+    t3.child.close(s.stdin)
+    t3.child.signal(s.pid, 15)
+    let until = t3.core.now_ms() + 2_000
+    let killed = false
+    while s.up {
+        if t3.jobs.Jobs.take_for("session:${s.id}", 100) is .Some(m) {
+            let v = m.view_of()
+            if v.len > 0 && v[0] == 88 { down(mut s) }
+            if v.len > 0 && v[0] == 123 { s.queue.push(std.text.from_utf8_lossy(v)) }
+        }
+        if s.up && t3.core.now_ms() > until {
+            if killed { down(mut s) }
+            t3.child.signal(s.pid, 9)
+            killed = true
+            until += 2_000
+        }
+    }
+    s.afters = []
+    s.answers = []
+    crew_lost(mut s)
+}
+
+/// Starts the agent for `thread` and says hello.
+priv fn start_process(mut s: Session, thread: str) needs { t3.World } fails { Refused } {
+    stop_process(mut s)
+    if google(s) { google_ready(mut s)? }
+    let env = s.env.clone()
+    for (k, v) in bridge_env(thread) { t3.program.set(mut env, k, v) }
+    let at = t3.program.located(s.argv[0], env)
+    if at.len == 0 { fail Refused { cause: spawn_refused(s.argv, "ENOENT") } }
+    let command = s.argv.clone()
+    command[0] = at
+    let started: Result<t3.child.Child, std.os.Errno> = try t3.agent_scopes.spawn("acp", command, s.cwd, env, thread)
+    let child = match move started {
+        .Ok(c) => c
+        .Err(e) => fail Refused { cause: spawn_refused(s.argv, if e.code == 2 { "ENOENT" } else if e.code == 13 { "EACCES" } else { "errno ${e.code}" }) }
+    }
+    t3.pressure.track(child.pid, "acp", thread)
+    s.pid = child.pid
+    s.stdin = child.stdin
+    s.up = true
+    if google(s) { t3.antigravity_install.hold(s.argv[0]) }
+    s.since = t3.core.now_ms()
+    s.restart = false
+    s.gone = ""
+    s.thread = thread.clone()
+    t3.program.watch("acp.reader", "session:${s.id}", child, false, true)
+    let fixed = s.kiro || s.flavor == "fx"
+    let meta = if s.kiro { ",\"_meta\":{\"kiro\":{\"hooks\":{\"enabled\":true,\"v2\":true}}}" } else { "" }
+    if s.flavor == "devin" { meta = ",\"_meta\":$DEVIN_META" }
+    if s.flavor == "copilot" { meta = ",\"_meta\":$COPILOT_META" }
+    let web = if fixed || google(s) { "" } else { ",\"url\":{}" }
+    let plan = if fixed || google(s) { "" } else { "\"plan\":{}," }
+    let who = if google(s) { "{\"name\":\"t3-code\",\"title\":\"T3 Code\",\"version\":\"${t3.core.VERSION}\"}" } else { "{\"name\":\"t3-code\",\"version\":\"0.0.0\"}" }
+    let v = call(mut s, "initialize", "{\"protocolVersion\":2,\"info\":$who,\"capabilities\":{\"session\":{\"promptSuggestions\":{}},\"elicitation\":{\"form\":{}$web}$meta},\"clientCapabilities\":{\"fs\":{\"readTextFile\":${google(s)},\"writeTextFile\":false},\"terminal\":${s.flavor == "devin"},\"session\":{\"promptSuggestions\":{},\"notices\":{},\"compaction\":{}},$plan\"elicitation\":{\"form\":{}$web}$meta},\"clientInfo\":$who}", SLOW)?
+    let agent = peek_raw(v, "agentCapabilities")
+    s.agent = if agent.len > 0 { agent } else { "{}" }
+    s.v2 = present(v, "info")
+    s.follows = s.driver == "acpRegistry" && int_of(v, "protocolVersion") == .Some(2)
+    kin_forget(mut s)
+    s.foreground = ""
+    s.version = t3.antigravity.version_of(peek(peek_raw(v, "agentInfo"), "version"))
+    s.defers = agy(s) || (s.driver == "acpRegistry" && peek(peek_raw(v, if s.v2 { "info" } else { "agentInfo" }), "name") == "hermes-agent")
+    s.wakes = s.defers || s.flavor == "copilot"
+    s.lines = []
+    s.calls = []
+    s.takes = if google(s) { s.version.len > 0 && t3.semver.compare(s.version, "1.5.0") >= 0 } else { s.flavor == "fx" && flag_of(peek_raw(peek_raw(s.agent, "_meta"), "fx"), "steering") }
+    let methods = list_of(v, "authMethods")
+    if s.v2 { let (own, ways) = v2_hello(v); s.agent = own; methods = ways }
+    if google(s) { google_enter(mut s, methods)?; return }
+    if s.auth.len > 0 && methods.len() > 0 {
+        let offered = false
+        for m in methods { if peek(m, "id") == s.auth { offered = true } }
+        if !offered { fail Refused { cause: transport("", "ACP agent did not advertise configured authentication method \"${s.auth}\".") } }
+    }
+    let method = s.auth.clone()
+    if method.len == 0 { for m in methods { let kind = peek(m, "type"); if method.len == 0 && (kind.len == 0 || kind == "agent") { method = peek(m, "id") } } }
+    s.auth_with = method
+}
+
+priv fn spawn_refused(argv: Vec<str>, why: str) -> str {
+    t3.wire.ob([("_tag", "\"AcpSpawnError\""), ("command", t3.wire.q(std.text.join(argv, " "))), ("cause", t3.wire.q("spawn ${argv[0]} $why"))])
+}
+
+/// A session request, signing in first when the agent says it must.
+priv fn session_call(mut s: Session, method: str, params: str) -> str needs { t3.World } fails { Refused } {
+    let r: Result<str, Refused> = try call(mut s, method, params, SLOW)
+    match r {
+        .Ok(v) => v
+        .Err(e) => {
+            if int_of(e.cause, "code") != .Some(-32000) || s.auth_with.len == 0 { fail Refused { cause: e.cause.clone() } }
+            let _ = call(mut s, "authenticate", t3.wire.ob([("methodId", t3.wire.q(s.auth_with))]), 0)?
+            call(mut s, method, params, SLOW)?
+        }
+    }
+}
+
+// ---- T3 Code's own tools
+
+/// What the MCP module keeps for a thread; "" when it has none.
+priv fn mcp_session(thread: str) -> str needs { t3.World } {
+    if thread.len == 0 { return "" }
+    let b = t3.memory.Memory.get("mcp-session:$thread") ?? return ""
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn self_path() -> str needs { t3.World } { (try std.sys.Process.self_path()).ok() ?? "t3b" }
+
+priv fn bridge_env(thread: str) -> Vec<(str, str)> needs { t3.World } {
+    let m = mcp_session(thread)
+    if m.len == 0 { return [] }
+    [("T3CODE_THREAD_ID", thread.clone()), ("T3_ACP_MCP_ENDPOINT", peek(m, "endpoint")), ("T3_ACP_MCP_AUTHORIZATION", peek(m, "authorizationHeader")), ("T3_ACP_MCP_NODE", self_path()), ("T3_ACP_MCP_ENTRYPOINT", "")]
+}
+
+priv fn takes_http(s: Session) -> bool { flag_of(peek_raw(s.agent, "mcpCapabilities"), "http") }
+
+/// The user's servers that need HTTP this agent does not speak.
+priv fn left_out(s: Session, thread: str) -> Vec<str> needs { t3.World } {
+    let out: Vec<str> = []
+    if takes_http(s) { return out }
+    let m = mcp_session(thread)
+    let endpoint = peek(m, "endpoint")
+    for v in list_of(peek_raw(m, "tools"), "servers") {
+        let t = peek_raw(v, "transport")
+        // Servers signed in through T3 Code's own gateway are reached over the bridge.
+        if peek(t, "type") == "http" && !peek(t, "url").starts_with("$endpoint/up/") { out.push(peek(v, "name")) }
+    }
+    out
+}
+
+priv fn pair(name: str, value: str) -> str { t3.wire.ob([("name", t3.wire.q(name)), ("value", t3.wire.q(value))]) }
+
+/// A server of ours at `url`, through the bridge program.
+priv fn bridged(m: str, name: str, url: str, how: str) -> str needs { t3.World } {
+    let env: Vec<str> = [pair("T3_ACP_MCP_ENDPOINT", url), pair("T3_ACP_MCP_AUTHORIZATION", peek(m, "authorizationHeader"))]
+    if how.len > 0 { env.push(pair("T3_ACP_MCP_TOOL_EXPOSURE", how)) }
+    t3.wire.ob([("name", t3.wire.q(name)), ("command", t3.wire.q(self_path())), ("args", "[\"acp-mcp-bridge\"]"), ("env", t3.wire.list(env))])
+}
+
+/// `mcpServers` for a session of `thread`.
+priv fn servers(s: Session, thread: str) -> str needs { t3.World } {
+    let m = mcp_session(thread)
+    if m.len == 0 { return "[]" }
+    let endpoint = peek(m, "endpoint")
+    let auth = pair("Authorization", peek(m, "authorizationHeader"))
+    let proxied = s.flavor != "copilot" && s.flavor != "claude"
+    let over_acp = flag_of(peek_raw(s.agent, "mcpCapabilities"), "acp")
+    let over_http = !over_acp && takes_http(s) && (s.flavor == "copilot" || s.flavor == "command" || google(s))
+    let out: Vec<str> = [if over_acp { "{\"type\":\"acp\",\"name\":\"t3-code\",\"serverId\":\"t3-code\"}" } else if over_http {
+        t3.wire.ob([("type", "\"http\""), ("name", "\"t3-code\""), ("url", t3.wire.q(endpoint)), ("headers", t3.wire.list([auth.clone(), pair("t3-tool-exposure", if proxied { "deferred-proxy" } else { "deferred" })]))])
+    } else { bridged(m, "t3-code", endpoint, if proxied { "deferred-proxy" } else { "" }) }]
+    // Servers signed in through T3 Code's own gateway are reached over the bridge.
+    let last: Vec<str> = []
+    let own = google_servers(s)
+    for v in list_of(peek_raw(m, "tools"), "servers") {
+        if has(own, peek(v, "name")) { continue }
+        let t = peek_raw(v, "transport")
+        let named: Vec<str> = []
+        let stdio = peek(t, "type") == "stdio"
+        for e in list_of(t, if stdio { "env" } else { "headers" }) { named.push(pair(peek(e, "name"), peek(e, "value"))) }
+        if stdio {
+            let args = peek_raw(t, "args")
+            out.push(t3.wire.ob([("name", peek_raw(v, "name")), ("command", peek_raw(t, "command")), ("args", if args.len > 0 { args } else { "[]" }), ("env", t3.wire.list(named))]))
+        } else if !over_http && peek(t, "url").starts_with("$endpoint/up/") { last.push(bridged(m, peek(v, "name"), peek(t, "url"), "")) } else if takes_http(s) {
+            out.push(t3.wire.ob([("type", "\"http\""), ("name", peek_raw(v, "name")), ("url", peek_raw(t, "url")), ("headers", t3.wire.list(named))]))
+        }
+    }
+    for b in last { out.push(b.clone()) }
+    t3.wire.list(out)
+}

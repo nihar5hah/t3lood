@@ -1,0 +1,649 @@
+/// Storing what an agent reports: each `ProviderAdapterEvent` becomes the thread events the original
+/// writes for it, streamed text goes out a paragraph at a time, and the end of a turn ends its run.
+namespace t3.ingest
+
+/// The run an event belongs to, and the thread that owns it.
+struct Place {
+    thread: str,
+    run: t3.V,
+    instance: str,
+    driver: str,
+}
+
+/// Takes one event from the session that saw it.
+pub fn take(session: str, said: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let v = said.clone()
+    let kind = v.str("type")
+    if kind == "stream.failed" { let said = t3.failures.shown(v.get("error")); t3.turns.release(session, "runtime_error", if said.len > 0 { said } else { "Provider turn failed." }, true)?; return }
+    if kind == "session.ended" { t3.turns.release(session, if v.str("reason").len > 0 { v.str("reason") } else { "runtime_error" }, v.str("detail"), true)?; return }
+    // A session we ended has nobody listening: what its agent says while it closes is not kept.
+    if t3.memory.Memory.get("session:gone:$session") is .Some(_) { return }
+    t3.turns.touch(session)
+    if t3.runs_reports.take(v) { return }
+    if kind == "command_output.delta" { t3.output.append(v.str("threadId"), v.str("itemId"), v.str("chunk"), v.bool("replace")); return }
+    if kind == "prompt_suggestion.updated" { t3.threads.suggest(v.str("threadId"), v.str("runId"), v.str("text")); return }
+    v = t3.runs_retry.track(said)
+    if kind == "provider_session.updated" { return about(session, v.get("providerSession"))? }
+    if kind == "background_work.updated" { return }
+    if kind == "continuation.requested" { return t3.delegate.wake(v)? }
+    if kind == "background_work.lost" { t3.recover.gone(v.str("threadId"), v.str("providerThreadId"), v.get("tasks"))?; return }
+    if kind == "turn.terminal" && v.str("status") == "failed" && t3.agent_scopes.out_of_memory(place(session, v)?.thread) {
+        let f = v.get("failure")
+        f.sets("message", "Killed: out of memory.")
+        f.sets("code", "oom_kill")
+        v.set("failure", f)
+    }
+    if kind == "turn.terminal" && v.str("failure.class") == "usage_limit" && !v.has("failure.resetAt") {
+        // A hub in between can drop the time of the reset, but knows when its accounts have room again.
+        let run = place(session, v)?.run
+        let hub = t3.dom.text(t3.dom.get(t3.provider_store.one(run.str("providerInstanceId")), "auth"), "endpoint")
+        if hub.len > 0 { if t3.usage_limits_sources.reset_at(v.str("driver"), hub, run.str("modelSelection.model")) is .Some(at) { let f = v.get("failure"); f.sets("resetAt", at); v.set("failure", f) } }
+    }
+    {
+        let held = t3.orch.hold(["stream:$session"])
+        defer t3.orch.release(held)
+        if kind == "turn.terminal" { flush(session, true)? }
+        let e = shown(session, v)?
+        if !e.is_null() { store(session, e)? }
+    }
+    if kind == "turn.terminal" { let a = place(session, v)?; t3.finish.after(a.thread, a.run.str("id"))? }
+    // Work that outlived its run may be the last thing a parent waits for.
+    if kind == "subagent.updated" && !t3.orch.unfinished(v.str("subagent.status")) { t3.delegate.child_ended(v.str("subagent.threadId"))? }
+    if kind == "provider_thread.updated" && v.get("providerThread.pendingBackgroundTasks").len() == 0 { t3.delegate.child_ended(v.str("providerThread.appThreadId"))? }
+}
+
+/// What a session says about itself goes to every thread on it.
+priv fn about(session: str, s: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for t in move t3.turns.served(session)? {
+        let p = t3.orch.system(t)
+        p.emit("provider-session.updated", s, "", "", s.str("driver"), s.str("providerInstanceId"))
+        p.settle()?
+    }
+}
+
+/// The thread and run an event is about.
+priv fn place(session: str, v: t3.V) -> Place needs { t3.World } fails { t3.sqlite.SqlError } {
+    let run = ""
+    let thread = v.str("threadId")
+    let attempt = ""
+    match v.str("type") {
+        "app_thread.created" => { thread = v.str("appThread.lineage.parentThreadId") }
+        "provider_thread.updated" => { thread = v.str("providerThread.appThreadId") }
+        "provider_turn.updated" => { attempt = v.str("providerTurn.runAttemptId"); if thread.len == 0 { thread = t3.orch.one("nodes", "node_id", v.str("providerTurn.nodeId"))?.str("threadId") } }
+        "node.updated" => { run = v.str("node.runId"); thread = v.str("node.threadId") }
+        "subagent.updated" => { run = v.str("subagent.runId"); thread = v.str("subagent.threadId") }
+        "message.updated" => { run = v.str("message.runId"); thread = v.str("message.threadId") }
+        "turn_item.updated" => { run = v.str("turnItem.runId"); thread = v.str("turnItem.threadId") }
+        "steer.updated" => { run = v.str("runId") }
+        "runtime_request.updated" => { let n = t3.orch.one("nodes", "node_id", v.str("runtimeRequest.nodeId"))?; run = n.str("runId"); if thread.len == 0 { thread = n.str("threadId") } }
+        "plan.updated" => { run = v.str("plan.runId"); thread = v.str("plan.threadId") }
+        "turn.terminal" => { attempt = t3.orch.one("provider_turns", "provider_turn_id", v.str("providerTurnId"))?.str("runAttemptId"); thread = t3.orch.one("provider_threads", "provider_thread_id", v.str("providerThreadId"))?.str("appThreadId") }
+        _ => {}
+    }
+    if attempt.len > 0 { run = t3.orch.one("run_attempts", "attempt_id", attempt)?.str("runId") }
+    if thread.len == 0 { thread = t3.orch.row("select json_quote(thread_id) from orchestration_v2_projection_provider_session_bindings where provider_session_id = ? limit 1", [.Text(session.clone())])?.text() }
+    let s = t3.orch.one("provider_sessions", "provider_session_id", session)?
+    let r = if run.len > 0 { t3.orch.one("runs", "run_id", run)? } else { t3.js_null() }
+    // An agent's own helper has a thread without runs: what it does belongs to the run that started it.
+    let at = thread.clone()
+    // A request that belongs to no run, such as one of an agent that outlived it, stays without one.
+    if run.len == 0 && ((v.has("runtimeRequest") && !v.has("runtimeRequest.providerTurnId")) || v.has("node.runtimeRequestId") || v.has("turnItem.requestId")) { at = "" }
+    for _ in 0..16 {
+        if !r.is_null() || at.len == 0 { break }
+        r = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? and status not in ('queued','starting','preparing') and not (status = 'cancelled' and json_extract(payload_json,'$.startedAt') is null) order by ordinal desc limit 1", [.Text(at.clone())])?
+        if r.is_null() { at = t3.orch.thread(at)?.str("lineage.parentThreadId") }
+    }
+    Place { thread: if r.is_null() { thread } else { r.str("threadId") }, instance: if s.is_null() { r.str("providerInstanceId") } else { s.str("providerInstanceId") }, driver: v.str("driver"), run: r }
+}
+
+/// The run an event is about, "" for none.
+pub fn run_of(session: str, v: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError } { place(session, v)?.run.str("id") }
+
+/// Adds one event with the metadata every agent's event carries.
+priv fn add(mut p: t3.orch.Plan, a: Place, kind: str, payload: t3.V, thread: str = "", run: str = "", node: str = "") {
+    let was = p.thread.clone()
+    p.thread = if thread.len > 0 { thread.clone() } else { a.thread.clone() }
+    p.emit(kind, payload, if run.len > 0 { run.clone() } else { a.run.str("id") }, if node.len > 0 { node.clone() } else { a.run.str("rootNodeId") }, a.driver, a.instance)
+    p.thread = was
+}
+
+priv fn store(session: str, v: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let a = place(session, v)?
+    let p = t3.orch.system(a.thread)
+    let now = p.now.clone()
+    let kind = v.str("type")
+    let keys: Vec<str> = [a.thread.clone()]
+    let child = v.str("subagent.childThreadId")
+    if child.len > 0 { keys.push(child.clone()) }
+    if kind == "app_thread.created" { keys.push(v.str("appThread.id")) }
+    if kind == "thread_model_selection.updated" { keys.push(v.str("threadId")) }
+    let held = t3.orch.hold(keys)
+    defer t3.orch.release(held)
+    match kind {
+        "app_thread.created" => {
+            let o = v.get("appThread")
+            let old = t3.orch.thread(o.str("id"))?
+            if old.is_null() { add(mut p, a, "thread.created", o, o.str("id")) } else {
+                if v.bool("createOnly") || (old.str("title") == o.str("title") && old.get("modelSelection").same(o.get("modelSelection"))) { return }
+                old.set("title", o.get("title"))
+                old.set("modelSelection", o.get("modelSelection"))
+                old.sets("updatedAt", now)
+                add(mut p, a, "thread.metadata-updated", old, old.str("id"))
+            }
+        }
+        "thread_model_selection.updated" => {
+            let t = t3.orch.thread(v.str("threadId"))?
+            let c = t.get("modelSelection")
+            if t.is_null() || c.str("instanceId") != v.str("instanceId") { return }
+            let changed = false
+            if v.has("modelChange") && v.str("modelChange.from") == c.str("model") && v.str("modelChange.to") != c.str("model") { c.set("model", v.get("modelChange.to")); changed = true }
+            if c.has("options") {
+                let out = t3.js("[]")
+                let had = c.get("options")
+                let list = v.get("changes")
+                for i in 0..had.len() {
+                    let o = had.item(i)
+                    for j in 0..list.len() { let x = list.item(j); if x.str("id") == o.str("id") && x.get("from").same(o.get("value")) { o.set("value", x.get("to")); changed = true; break } }
+                    out.push(o)
+                }
+                c.set("options", out)
+            }
+            if !changed { return }
+            t.set("modelSelection", c)
+            t.sets("updatedAt", now)
+            add(mut p, a, "thread.model-selection-updated", t, t.str("id"))
+        }
+        "provider_thread.updated" => {
+            let raw = v.get("providerThread")
+            let h = t3.js(t3.item.provider_thread(raw.json()))
+            if h.str("id") == a.run.str("providerThreadId") && !(a.run.str("status") == "running") {
+                // A newer run owns the conversation now.
+                if t3.orch.one("provider_threads", "provider_thread_id", h.str("id"))?.int("lastRunOrdinal") != a.run.int("ordinal") { return }
+            }
+            let to = if h.str("appThreadId").len > 0 { h.str("appThreadId") } else { a.thread.clone() }
+            add(mut p, a, "provider-thread.updated", h, to)
+            // The end of the run writes the conversation as its agent told it, without the fields a stored one always has.
+            if h.str("id") == a.run.str("providerThreadId") && a.run.str("status") == "running" {
+                let bare = t3.js("[]")
+                for k in ["contextUsage", "nativeMetadata", "goal", "pendingBackgroundTasks"] { if !raw.defined(k) { bare.push(t3.js_str(k)) } }
+                if bare.len() > 0 { t3.memory.Memory.put("run:bare:${a.run.str("id")}", bare.bytes().view_of()) } else { let _ = t3.memory.Memory.remove("run:bare:${a.run.str("id")}") }
+            }
+            if v.has("retainedNativeTurnIds") { rewound(mut p, a, to, h.str("id"), v.get("retainedNativeTurnIds"))? }
+        }
+        "provider_turn.updated" => {
+            let u = v.get("providerTurn")
+            let old = t3.orch.one("provider_turns", "provider_turn_id", u.str("id"))?
+            let st = u.str("status")
+            let over = st != "running" && st != "pending"
+            if u.has("runAttemptId") && over && old.str("status") == st {
+                let x = u.clone()
+                x.set("completedAt", old.get("completedAt"))
+                if !u.defined("tokenUsage") && old.defined("tokenUsage") { x.set("tokenUsage", old.get("tokenUsage")) }
+                if equal(x, old) { return }
+            }
+            let to = v.str("threadId")
+            if over { dismiss(mut p, a, u.str("id"), if to.len > 0 { to.clone() } else { a.thread.clone() }, v.get("retainedRuntimeRequestIds"))? }
+            add(mut p, a, "provider-turn.updated", u, to, "", u.str("nodeId"))
+            p.settle()?
+            t3.usage_report.turned(a.driver, a.run, u)?
+            let root = !a.run.is_null() && u.str("runAttemptId") == a.run.str("activeAttemptId") && u.str("providerThreadId") == a.run.str("providerThreadId")
+            if root && !over && old.is_null() {
+                let r = t3.orch.one("runs", "run_id", a.run.str("id"))?
+                if r.str("status") != "running" || t3.send.stopping(r.str("id"))? {
+                    // Stop was faster than the agent.
+                    let i = t3.js("{}")
+                    i.set("providerThread", t3.orch.one("provider_threads", "provider_thread_id", u.str("providerThreadId"))?)
+                    i.set("providerTurnId", u.get("id"))
+                    let _ = t3.jobs.Jobs.post("session:$session", t3.json.bytes("{\"op\":\"interrupt\",\"reply\":\"\",\"input\":${i.json()}}").view_of())
+                } else if t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ? and status = 'queued' and json_extract(payload_json,'$.steerWhenReadyRunId') = ?", [.Text(a.thread.clone()), .Text(r.str("id"))])? > 0 { t3.jobs.Jobs.start("runs.ready", r.str("id")) }
+            }
+            return
+        }
+        "node.updated" => {
+            let n = v.get("node")
+            if equal(n, t3.orch.one("nodes", "node_id", n.str("id"))?) { return }
+            add(mut p, a, "node.updated", n, n.str("threadId"), n.str("runId"), n.str("id"))
+        }
+        "subagent.updated" => {
+            let s = v.get("subagent")
+            add(mut p, a, "subagent.updated", s, s.str("threadId"), s.str("runId"), s.str("id"))
+            if s.str("origin") == "provider_native" && child.len > 0 { helper(mut p, a, s, t3.orch.thread(child)?) }
+        }
+        "message.updated" => { let m = v.get("message"); add(mut p, a, "message.updated", m, m.str("threadId"), m.str("runId"), m.str("nodeId")) }
+        "turn_item.updated" => {
+            let i = v.get("turnItem")
+            i = t3.image_bytes.stripped(i)
+            if i.str("type") == "file_change" { for k in ["diffStr", "oldStr", "newStr"] { if i.has(k) { i.sets(k, bounded(i.str(k))) } } }
+            add(mut p, a, "turn-item.updated", i, i.str("threadId"), i.str("runId"), i.str("nodeId"))
+        }
+        "runtime_request.updated" => { let r = v.get("runtimeRequest"); add(mut p, a, "runtime-request.updated", r, v.str("threadId"), "", r.str("nodeId")) }
+        "plan.updated" => {
+            let n = v.get("plan")
+            if n.str("kind") == "todo_list" {
+                n.set("steps", timed(n.get("steps"), t3.orch.one("plans", "plan_id", n.str("id"))?.get("steps"), now))
+                if !a.run.is_null() { n.set("reportedByRunId", a.run.get("id")) }
+            }
+            add(mut p, a, "plan.updated", n, n.str("threadId"), n.str("runId"), n.str("nodeId"))
+        }
+        "steer.updated" => {
+            let i = t3.orch.one("turn_items", "turn_item_id", t3.ids.message_item(v.str("messageId")))?
+            let to = v.str("status")
+            let st = i.str("status")
+            if i.is_null() || i.str("runId") != v.str("runId") || st == to || (st != "pending" && st != "completed") || (to == "cancelled" && i.has("source.launchedThreadId")) { return }
+            i.sets("status", to)
+            i.setq("completedAt", if to == "pending" { "" } else { now.clone() })
+            i.sets("updatedAt", now)
+            // It is read now, so it belongs after what the agent did before it.
+            if to == "completed" && v.bool("atPromptStart") && i.str("type") == "user_message" { let _ = t3.store.tx { db => db.exec("delete from orchestration_v2_turn_item_positions where thread_id = ? and turn_item_id = ?", [.Text(i.str("threadId")), .Text(i.str("id"))])? }? }
+            add(mut p, a, "turn-item.updated", i, i.str("threadId"), i.str("runId"), i.str("nodeId"))
+        }
+        "turn.terminal" => {
+            dismiss(mut p, a, v.str("providerTurnId"), a.thread, v.get("retainedRuntimeRequestIds"))?
+            let u = t3.orch.one("provider_turns", "provider_turn_id", v.str("providerTurnId"))?
+            let cut = v.bool("promptDropped") || u.bool("promptDropped")
+            let told = false
+            if !u.is_null() && !(u.str("status") == v.str("status") && u.has("completedAt") && cut == u.bool("promptDropped")) {
+                u.set("status", v.get("status"))
+                if !u.has("completedAt") { u.sets("completedAt", now) }
+                if cut { u.setb("promptDropped", true) }
+                told = true
+                add(mut p, a, "provider-turn.updated", u, "", "", u.str("nodeId"))
+            }
+            let bad = v.str("status") == "failed"
+            if bad { add(mut p, a, "turn-item.updated", t3.finish.failure_item(v.str("failureItemId"), a.driver, a.run, a.run.str("rootNodeId"), v.str("providerThreadId"), v.str("providerTurnId"), v.get("failure"), v.get("retry"), v.get("retryStartedAt"), now)) }
+            p.settle()?
+            if told { t3.usage_report.turned(a.driver, a.run, u)? }
+            if !a.run.is_null() { let _ = t3.finish.terminal(a.thread, a.run, v, bad)? }
+            return
+        }
+        _ => return,
+    }
+    p.settle()?
+}
+
+/// Whether two entities say the same, whatever order their fields are in.
+pub fn equal(a: t3.V, b: t3.V) -> bool {
+    if a.raw.is_array() && b.raw.is_array() {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() { if !equal(a.item(i), b.item(i)) { return false } }
+        return true
+    }
+    let keys = a.keys()
+    if keys.len() == 0 { return a.same(b) }
+    if keys.len() != b.keys().len() { return false }
+    for k in keys { if !b.defined(k) || !equal(a.get_key(k), b.get_key(k)) { return false } }
+    true
+}
+
+/// A long diff cut to what a client is shown.
+priv fn bounded(s: str) -> str {
+    if s.len <= 32768 { return s.clone() }
+    let mark = "\n… output truncated for transport"
+    let end = 32768 - mark.len
+    while end > 0 && s.byte(end) & 0xc0 == 0x80 { end -= 1 }
+    "${s[0..t3.cut.at(s, end)]}$mark"
+}
+
+/// Nobody can answer what a turn asked once it is over (`dismissNativeRequests`).
+priv fn dismiss(mut p: t3.orch.Plan, a: Place, turn: str, thread: str, kept: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let asks: Vec<t3.V> = []
+    for r in move t3.orch.rows("select payload_json from orchestration_v2_projection_runtime_requests where thread_id = ? and status = 'pending' and json_extract(payload_json,'$.providerTurnId') = ? and json_extract(payload_json,'$.responseCapability.type') <> 'message' order by rowid", [.Text(thread.clone()), .Text(turn.clone())])? { if !kept.holds(r.str("id")) { asks.push(r) } }
+    for r in asks { let x = r.clone(); x.sets("status", "cancelled"); x.sets("resolvedAt", p.now); add(mut p, a, "runtime-request.updated", x, thread, "", r.str("nodeId")) }
+    for r in asks {
+        let n = t3.orch.one("nodes", "node_id", r.str("nodeId"))?
+        if !t3.orch.unfinished(n.str("status")) { continue }
+        n.sets("status", "cancelled")
+        n.sets("completedAt", p.now)
+        add(mut p, a, "node.updated", n, thread, n.str("runId"), n.str("id"))
+    }
+    for r in asks {
+        let i = t3.requests.card(thread, r.str("id"))?
+        if i.is_null() || !t3.orch.unfinished(i.str("status")) { continue }
+        i.sets("status", "cancelled")
+        i.sets("completedAt", p.now)
+        i.sets("updatedAt", p.now)
+        add(mut p, a, "turn-item.updated", i, thread, i.str("runId"), i.str("nodeId"))
+    }
+}
+
+/// Keeps the thread of an agent's own helper in step: its model, and open again when it goes on.
+priv fn helper(mut p: t3.orch.Plan, a: Place, s: t3.V, t: t3.V) {
+    if t.is_null() { return }
+    let m = t.get("modelSelection")
+    let to = if s.has("modelSelection") { s.get("modelSelection") } else if s.has("model") && s.str("model") != m.str("model") { t3.js("{\"instanceId\":${t3.q(m.str("instanceId"))},\"model\":${t3.q(s.str("model"))}}") } else { m.clone() }
+    let x = t.clone()
+    if !equal(to, m) {
+        x.set("modelSelection", to)
+        x.sets("updatedAt", p.now)
+        add(mut p, a, "thread.model-selection-updated", x, x.str("id"))
+    }
+    if x.str("settledOverride") == "settled" && s.has("startedAt") && t3.orch.unfinished(s.str("status")) && x.str("settledAt") <= s.str("startedAt") {
+        x.setn("settledOverride")
+        x.setn("settledAt")
+        x.sets("unsettledAt", p.now)
+        x.sets("updatedAt", p.now)
+        add(mut p, a, "thread.unsettled", x, x.str("id"))
+    }
+}
+
+/// The agent took its own conversation back: runs it no longer remembers are rolled back (`rollBackRewoundRuns`).
+priv fn rewound(mut p: t3.orch.Plan, a: Place, thread: str, home: str, kept: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let runs = t3.orch.rows("select payload_json from orchestration_v2_projection_runs where thread_id = ? and provider_thread_id = ? and status in ('completed','interrupted','failed') and run_id <> ? order by ordinal", [.Text(thread.clone()), .Text(home.clone()), .Text(a.run.str("id"))])?
+    let last: i64 = 0
+    let off: Vec<t3.V> = []
+    let none: Vec<t3.V> = []
+    for r in runs {
+        let named = false
+        let has = false
+        for u in move t3.orch.rows("select u.payload_json from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_run_attempts x on x.attempt_id = u.run_attempt_id where x.run_id = ?", [.Text(r.str("id"))])? {
+            if u.str("nativeTurnRef.strength") != "strong" { continue }
+            named = true
+            if kept.holds(u.str("nativeTurnRef.nativeId")) { has = true }
+        }
+        if has { last = r.int("ordinal") } else if named { off.push(r.clone()) } else { none.push(r.clone()) }
+    }
+    for r in none { if r.int("ordinal") > last { off.push(r.clone()) } }
+    for c in t3.orch.all("checkpoints", thread)? {
+        if c.str("status") != "ready" || t3.orch.find(off, c.str("runId")).is_null() { continue }
+        let x = c.clone()
+        x.sets("status", "stale")
+        p.emit("checkpoint.captured", x, c.str("runId"), c.str("nodeId"), "", a.instance)
+    }
+    for r in off {
+        let x = r.clone()
+        x.sets("status", "rolled_back")
+        x.sets("completedAt", p.now)
+        p.run_event("run.updated", x, r, r.str("rootNodeId"))
+        let n = t3.orch.one("nodes", "node_id", r.str("rootNodeId"))?
+        if n.is_null() { continue }
+        n.sets("status", "rolled_back")
+        n.sets("completedAt", p.now)
+        p.run_event("node.updated", n, r, n.str("id"))
+    }
+}
+
+/// Steps of a to-do list with how long each took (`withPlanStepDurations`).
+pub fn timed(steps: t3.V, before: t3.V, now: str) -> t3.V {
+    let at = t3.core.parse_iso(now)
+    let fresh = false
+    for i in 0..steps.len() { let s = steps.item(i); if s.str("status") == "completed" && prior(s, before).str("status") != "completed" { fresh = true } }
+    let used = false
+    let out = t3.js("[]")
+    for i in 0..steps.len() {
+        let s = steps.item(i)
+        let old = prior(s, before)
+        let x = t3.js("{}")
+        for k in ["id", "text", "status"] { x.set(k, s.get(k)) }
+        match s.str("status") {
+            "completed" => {
+                if old.str("status") == "completed" { if old.has("durationMs") { x.set("durationMs", old.get("durationMs")) } } else {
+                    let from = if old.str("status") == "running" || !used { old.str("durationAnchorAt") } else { now.clone() }
+                    used = true
+                    let ms = if from.len == 0 { 0 } else { at - t3.core.parse_iso(from) }
+                    if ms > 0 { x.seti("durationMs", ms) }
+                }
+            }
+            "running" => { x.sets("durationAnchorAt", if old.str("status") == "running" && old.has("durationAnchorAt") { old.str("durationAnchorAt") } else { now.clone() }) }
+            _ => { x.sets("durationAnchorAt", if fresh || old.str("status") != "pending" || !old.has("durationAnchorAt") { now.clone() } else { old.str("durationAnchorAt") }) }
+        }
+        out.push(x)
+    }
+    out
+}
+priv fn prior(s: t3.V, before: t3.V) -> t3.V {
+    for i in 0..before.len() { let b = before.item(i); if b.str("id") == s.str("id") { return if b.str("text") == s.str("text") { b } else { t3.js_null() } } }
+    t3.js_null()
+}
+
+// Streamed text
+
+/// What of an event to store now: all of it, its text up to the last finished paragraph, or nothing yet.
+priv fn shown(session: str, v: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let kind = v.str("type")
+    if kind == "node.updated" && v.str("node.kind") == "assistant_message" && v.str("node.status") == "running" { return t3.js_null() }
+    if kind == "provider_turn.updated" { return counted(session, v)? }
+    let part = if kind == "message.updated" && v.str("message.role") == "assistant" { "message" } else if kind == "turn_item.updated" && (v.str("turnItem.type") == "assistant_message" || v.str("turnItem.type") == "reasoning") { "turnItem" } else { "" }
+    if part.len == 0 { return v.clone() }
+    let m = v.get(part)
+    let key = "stream:$session:$kind:${m.str("id")}"
+    if !m.bool("streaming") { let _ = t3.memory.Memory.remove(key); return v.clone() }
+    if mode(m.str("threadId"))? == "turn" { return t3.js_null() }
+    let old = if t3.memory.Memory.get(key) is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js_null() }
+    let now = t3.core.now_ms()
+    let text = m.str("text")
+    let sent = old.str("text")
+    let ready = if !old.is_null() && now - old.int("at") < 400 { "" } else { let n = boundary(text); if n > 0 { text[0..t3.cut.at(text, n.to_u64())].clone() } else { "" } }
+    let put = !sent.starts_with(ready)
+    let t = t3.js("{}")
+    t.sets("text", if put { ready.clone() } else { sent.clone() })
+    t.seti("at", if put { now } else { old.int("at") })
+    t.set("held", if (put && ready != text) || (!put && text != sent) { v.clone() } else { t3.js_null() })
+    // Thinking may go on without a pause, so its first wait counts.
+    t.seti("due", if !put && m.str("type") == "reasoning" && old.has("held") { old.int("due") } else { now + 800 })
+    t3.memory.Memory.put(key, t.bytes().view_of())
+    if t.has("held") { later(session, t.int("due")) }
+    if put { let x = v.clone(); m.sets("text", ready); x.set(part, m); return x }
+    // Its place in the timeline is where it began, not where its first paragraph ends.
+    if part == "turnItem" && old.is_null() { t3.store.tx { db =>
+        let base = t3.store.int(db, "select coalesce((select ordinal from orchestration_v2_projection_runs where run_id = ?), 0)", [.Text(m.str("runId"))])? * 1000000
+        db.exec("insert or ignore into orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) values (?1, ?2, (select coalesce(max(ordinal), ?3) + 1 from orchestration_v2_turn_item_positions where thread_id = ?1 and ordinal >= ?3 and ordinal < ?3 + 1000000))", [.Text(m.str("threadId")), .Text(m.str("id")), .Int(base)])?
+    }? }
+    t3.js_null()
+}
+/// Counters of a run's own turn are stored at most every 10 seconds while nobody watches the thread (`makeTurnUsageCheckpoints`).
+priv fn counted(session: str, v: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let u = v.get("providerTurn")
+    if !u.has("runAttemptId") { return v.clone() }
+    let key = "stream:$session:usage:${u.str("runAttemptId")}"
+    let old = if t3.memory.Memory.get(key) is .Some(b) { t3.js_bytes(b.view_of()) } else {
+        let r = t3.orch.one("runs", "run_id", t3.orch.one("run_attempts", "attempt_id", u.str("runAttemptId"))?.str("runId"))?
+        if r.str("providerThreadId") != u.str("providerThreadId") { return v.clone() }
+        t3.js("{\"thread\":${t3.q(r.str("threadId"))}}")
+    }
+    let counts = u.has("tokenUsage")
+    let rest = u.clone()
+    rest.del("tokenUsage")
+    let now = t3.core.now_ms()
+    let copies = counts && t3.compaction.near(session, old.str("thread"), u)
+    let same = !copies && u.str("status") == "running" && counts && old.bool("counts") && equal(rest, old.get("turn"))
+    if same && now < old.int("next") && t3.hub.Hub.subs("thread:${old.str("thread")}").len() == 0 {
+        old.set("held", v)
+        old.seti("due", old.int("next"))
+        t3.memory.Memory.put(key, old.bytes().view_of())
+        later(session, old.int("due"))
+        return t3.js_null()
+    }
+    if old.has("held") && (!counts || old.str("held.providerTurn.id") != u.str("id")) { store(session, old.get("held"))? }
+    let t = t3.js("{}")
+    t.set("thread", old.get("thread"))
+    t.set("turn", rest)
+    t.setb("counts", counts)
+    t.seti("next", now + 10_000)
+    t3.memory.Memory.put(key, t.bytes().view_of())
+    v.clone()
+}
+priv fn mode(thread: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let s = t3.orch.settings()
+    let own = s.get("projectSettingsOverrides").get_key(t3.orch.thread(thread)?.str("projectId")).str("responseStreamingMode")
+    if own.len > 0 { own } else { s.str("responseStreamingMode") }
+}
+
+/// Stores held text that is due, or forgets it all at the end of a turn. Milliseconds until more is due, 0 for none.
+priv fn flush(session: str, over: bool) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let next: i64 = 0
+    let now = t3.core.now_ms()
+    for k in t3.memory.Memory.keys("stream:$session:") {
+        let b = t3.memory.Memory.get(k)
+        let t = if b is .Some(x) { t3.js_bytes(x.view_of()) } else { continue }
+        if over { let _ = t3.memory.Memory.remove(k); if t.has("held.providerTurn") && t3.orch.unfinished(t3.orch.one("provider_turns", "provider_turn_id", t.str("held.providerTurn.id"))?.str("status")) { store(session, t.get("held"))? }; continue }
+        if !t.has("held") { continue }
+        if t.int("due") > now { let w = t.int("due") - now; if next == 0 || w < next { next = w }; continue }
+        let v = t.get("held")
+        // A forced stop or a deletion ended the run before its agent: nothing would end this text any more.
+        let m = v.get(if v.has("message") { "message" } else { "turnItem" })
+        if t3.orch.count("select (select count(*) from orchestration_v2_projection_runs where run_id = ?1 and thread_id = ?2 and status not in ('preparing','starting','running','waiting')) + (select count(*) from orchestration_v2_projection_threads where thread_id = ?2 and deleted_at is not null)", [.Text(m.str("runId")), .Text(m.str("threadId"))])? > 0 { let _ = t3.memory.Memory.remove(k); continue }
+        if v.has("providerTurn") { t.seti("next", now + 10_000) }
+        t.set("text", if v.has("message") { v.get("message.text") } else { v.get("turnItem.text") })
+        t.seti("at", now)
+        t.setn("held")
+        t3.memory.Memory.put(k, t.bytes().view_of())
+        store(session, v) catch { t3.sqlite.SqlError { code, message } => { std.sys.Stdio.eprintln("held text not stored: $message"); t3.runs_lost.begin(session, v, code) } }
+    }
+    next
+}
+/// Forgets what an ended session was still writing.
+pub fn over(session: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let held = t3.orch.hold(["stream:$session"])
+    defer t3.orch.release(held)
+    let _ = flush(session, true)?
+}
+/// When a session's held text is due; one job looks after all of them, for a thread per session that writes is more than the runtime has.
+priv fn later(session: str, due: i64) needs { t3.World } {
+    if due < due_of(session) { t3.memory.Memory.put("streaming:$session", t3.json.bytes("$due").view_of()) }
+    if t3.memory.Memory.claim("runs:flush", []) { t3.jobs.Jobs.start("runs.flush", "") }
+}
+priv fn due_of(session: str) -> i64 needs { t3.World } { if t3.memory.Memory.get("streaming:$session") is .Some(b) { t3.js_bytes(b.view_of()).raw.as_i64() ?? 0 } else { std.i64.MAX } }
+/// Shows text the agents paused in the middle of, for as long as one is writing.
+pub fn flushing() needs { t3.World } {
+    while !t3.jobs.Jobs.stopped() {
+        std.sys.Clock.sleep(std.time.millis(50))
+        for k in t3.memory.Memory.keys("streaming:") {
+            let session = k[t3.cut.at(k, "streaming:".len)..k.len].clone()
+            if due_of(session) > t3.core.now_ms() { continue }
+            let held = t3.orch.hold(["stream:$session"])
+            defer t3.orch.release(held)
+            let wait = flush(session, false) catch { t3.sqlite.SqlError { message, .. } => { std.sys.Stdio.eprintln("held text not stored: $message"); 0 } }
+            if wait <= 0 { let _ = t3.memory.Memory.remove(k) } else { t3.memory.Memory.put(k, t3.json.bytes("${t3.core.now_ms() + wait}").view_of()) }
+        }
+        if t3.memory.Memory.keys("streaming:").len() > 0 { continue }
+        let _ = t3.memory.Memory.remove("runs:flush")
+        // One that came meanwhile found the job still there.
+        if t3.memory.Memory.keys("streaming:").len() == 0 || !t3.memory.Memory.claim("runs:flush", []) { return }
+    }
+}
+
+/// How many bytes of a growing Markdown text end at a place where a reader can stop; -1 for none.
+pub fn boundary(s: str) -> i64 {
+    let at: i64 = -1
+    let start: u64 = 0
+    let open = false
+    let mark = Fence { kind: 0, size: 0, indent: 0 }
+    let least: u64 = 0
+    let title = false
+    let i: u64 = 0
+    while i < s.len {
+        let c = s.byte(i)
+        if c != '\n' && c != '\r' { i += 1; continue }
+        let end = i
+        while end > start && (s.byte(end - 1) == ' ' || s.byte(end - 1) == '\t' || s.byte(end - 1) == '\r') { end -= 1 }
+        let line = s[t3.cut.from(s, start, end)..t3.cut.at(s, end)].clone()
+        if c == '\r' && i + 1 < s.len && s.byte(i + 1) == '\n' { i += 1 }
+        if open && least > 0 && line.len > 0 && column(line, 0, 0).1 < least { open = false }
+        if !open && start > 0 && !title && listed(line, 0) > 0 { at = start.to_i64() }
+        let f = fence(line, 0)
+        let g = if !open && f.size == 0 { inner(line) } else { Fence { kind: 0, size: 0, indent: 0 } }
+        if f.size > 0 {
+            if !open { open = true; mark = f; least = 0; title = false } else if f.kind == mark.kind && f.size >= mark.size && f.indent <= mark.indent + 3 && blank(line, column(line, 0, 0).0 + f.size) { open = false; at = (i + 1).to_i64() }
+        } else if g.size > 0 { open = true; mark = g; least = g.indent; title = false } else if !open && line.len == 0 && start > 0 { if !title { at = (i + 1).to_i64() } } else if !open {
+            if start > 0 && !title && heading(line, 0) { at = start.to_i64() }
+            title = named(line)
+        }
+        i += 1
+        start = i
+    }
+    // The last line may still change, but a list item that has begun ends what is before it.
+    if !open && start > 0 && !title {
+        let line = s[t3.cut.at(s, start)..s.len].clone()
+        let n = listed(line, 0)
+        if n > 0 && !blank(line, n) { return start.to_i64() }
+    }
+    at
+}
+struct Fence {
+    kind: u8,
+    size: u64,
+    indent: u64,
+}
+/// Past the spaces and tabs from `i`: where, and in which column.
+priv fn column(s: str, i0: u64, col0: u64) -> (u64, u64) {
+    let i = i0
+    let col = col0
+    while i < s.len { if s.byte(i) == ' ' { col += 1 } else if s.byte(i) == '\t' { col += 4 - col % 4 } else { break }; i += 1 }
+    (i, col)
+}
+priv fn blank(s: str, i: u64) -> bool { if i >= s.len { return true }; s[t3.cut.at(s, i)..s.len].trim().len == 0 }
+/// How long the list marker at `i` is: `-`, `*`, `+` or a number with `.` or `)`.
+priv fn marker(s: str, i: u64) -> u64 {
+    if i >= s.len { return 0 }
+    if s.byte(i) == '-' || s.byte(i) == '*' || s.byte(i) == '+' { return 1 }
+    let n: u64 = 0
+    while i + n < s.len && n < 9 && s.byte(i + n) >= '0' && s.byte(i + n) <= '9' { n += 1 }
+    if n > 0 && i + n < s.len && (s.byte(i + n) == '.' || s.byte(i + n) == ')') { n + 1 } else { 0 }
+}
+/// Where a list item's text starts, 0 when the line starts none.
+priv fn listed(s: str, i: u64) -> u64 {
+    let (at, _) = column(s, i, 0)
+    let n = marker(s, at)
+    if n > 0 && at + n < s.len && (s.byte(at + n) == ' ' || s.byte(at + n) == '\t') { at + n + 1 } else { 0 }
+}
+priv fn fence(s: str, from: u64) -> Fence {
+    let none = Fence { kind: 0, size: 0, indent: 0 }
+    let (i, col) = column(s, from, 0)
+    if i >= s.len || (s.byte(i) != '`' && s.byte(i) != '~') { return none }
+    let c = s.byte(i)
+    let n: u64 = 0
+    while i + n < s.len && s.byte(i + n) == c { n += 1 }
+    if n < 3 || (c == '`' && s[t3.cut.at(s, i + n)..s.len].contains("`")) { return none }
+    Fence { kind: c, size: n, indent: col }
+}
+/// A fence that opens on a list item's own line.
+priv fn inner(s: str) -> Fence {
+    let none = Fence { kind: 0, size: 0, indent: 0 }
+    let (i, col) = column(s, 0, 0)
+    let some = false
+    for _ in 0..64 {
+        let n = marker(s, i)
+        if n == 0 { break }
+        let after = col + n
+        let (j, c) = column(s, i + n, after)
+        if c == after || c - after > 4 { return none }
+        i = j
+        col = c
+        some = true
+    }
+    if !some { return none }
+    let f = fence(s, i)
+    if f.size == 0 { none } else { Fence { kind: f.kind, size: f.size, indent: col } }
+}
+priv fn heading(s: str, from: u64) -> bool {
+    let n: u64 = 0
+    while from + n < s.len && s.byte(from + n) == '#' { n += 1 }
+    n >= 1 && n <= 6 && (from + n == s.len || s.byte(from + n) == ' ' || s.byte(from + n) == '\t')
+}
+/// A heading, or a line that is all bold: what it names has to follow it.
+priv fn named(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len && i < 3 && s.byte(i) == ' ' { i += 1 }
+    if heading(s, i) { return true }
+    let t = s[t3.cut.at(s, i)..s.len].clone()
+    let b = if t.ends_with(":") { t[0..t3.cut.at(t, t3.cut.less(t.len, 1))].clone() } else { t }
+    b.len > 4 && b.starts_with("**") && b.ends_with("**") && !b[t3.cut.from(b, 2, t3.cut.less(b.len, 2))..t3.cut.at(b, t3.cut.less(b.len, 2))].contains("**")
+}
+
+test "ingest: text goes out at paragraphs, items and closed fences" {
+    assert boundary("one") == -1
+    assert boundary("one\n\ntwo") == 5
+    assert boundary("# Title\n\ntext") == -1
+    assert boundary("a\n- b") == 2
+    assert boundary("a\n-") == -1
+    assert boundary("```\nx\n\ny\n") == -1
+    assert boundary("```\nx\n```\nz") == 10
+    assert boundary("- ```\n  x\n\ntext\n\n") == 17
+    assert boundary("a\n**Next:**\n\nb") == -1
+}
+test "ingest: a finished step says how long it took" {
+    let was = timed(t3.js(r#"[{"id":"1","text":"a","status":"running"},{"id":"2","text":"b","status":"pending"}]"#), t3.js_null(), "2026-01-01T00:00:00.000Z")
+    let now = timed(t3.js(r#"[{"id":"1","text":"a","status":"completed"},{"id":"2","text":"b","status":"running"}]"#), was, "2026-01-01T00:00:02.000Z")
+    assert now.item(0).int("durationMs") == 2000
+    assert now.item(1).str("durationAnchorAt") == "2026-01-01T00:00:02.000Z"
+}

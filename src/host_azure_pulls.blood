@@ -1,0 +1,694 @@
+/// Change requests of Azure DevOps: lists, details, checks, conversations, differences and what can be done to them.
+/// The original's `AzureDevOpsPullRequestProvider`, `AzureDevOpsPullRequestCli`, `azureDevOpsPullRequestJson`, `azureDevOpsDiff` and `azureDevOpsBlobZip`.
+namespace t3.host_azure
+
+/// Azure tells nobody what an account may do, so everything is offered and Azure refuses what is not allowed.
+const MAY: str = r#"{"actions":["merge","ready","draft","close","reopen","enable-auto-merge","disable-auto-merge"],"comment":false,"resolve":false,"verdicts":[],"requestReviewers":true}"#
+
+pub fn perform(v: t3.forge.Via, op: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let n = i.int("number")
+    match op {
+        "getViewer" => viewer(v.cwd)?
+        "listChangeRequests" => pulls(v, i)?
+        "getChangeRequest" => detail(v.cwd, n)?
+        "getChangeRequestActivity" => activity(v.cwd, n)?
+        "getViewerPermissions" => t3.js(MAY)
+        "getDiff" => slice(v.cwd, n, i.str("cursor"))?
+        "runAction" => act(v.cwd, n, i.str("action"), i.str("mergeMethod"))?
+        "setReviewerRequest" => ask_reviewers(v.cwd, n, i)?
+        "getChangeRequestChecks" => { let raw = shown(v.cwd, n)?; let o = t3.js("{}"); o.sets("state", state_of(raw.str("status"))); o.set("checks", checks(v.cwd, raw)?); o }
+        "getChangeRequestPreview" => preview(shown(v.cwd, n)?)
+        "getChangeRequestSummary" => {
+            let raw = shown(v.cwd, n)?
+            let o = summary(raw)
+            // Without an answer the last known state stays; null would say that there are none.
+            let c = try checks(v.cwd, raw)
+            if c is .Ok(all) { let states: Vec<str> = []; for x in t3.github.items_of(all) { states.push(x.str("status")) }; o.setq("checksState", t3.github.rollup(states)) }
+            o
+        }
+        "getDiffFileContents" => contents(v.cwd, n, i)?
+        "getFileRevisions" => revisions(v.cwd, n, i.get("paths"))?
+        "updateChangeRequest" => edit(v.cwd, n, i)?
+        "comment" | "submitReview" | "replyToThread" | "setReaction" | "setThreadResolution" => fail bad("PullRequestProviderError", "Azure DevOps reviews cannot be written from here yet.")
+        "listReviewerCandidates" => fail bad("PullRequestProviderError", "Azure DevOps cannot say who may review a pull request.")
+        _ => fail t3.forge.lacks()
+    }
+}
+
+fn unreadable(what: str) -> t3.forge.Failed { bad("AzureDevOpsPullRequestReadError", "Azure CLI returned an unreadable $what response.") }
+fn trimmed(v: t3.V, key: str) -> str { v.str(key).trim().clone() }
+
+/// One `git` route of Azure's own interface, with the extension's sign-in.
+fn invoke(cwd: str, what: str, resource: str, route: Vec<str>, query: Vec<str>, max: u64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let args = joined(["devops", "invoke", "--detect", "true", "--area", "git", "--resource", resource.clone(), "--api-version", "7.1", "--route-parameters"], route)
+    if query.len() > 0 { args = joined(joined(args, ["--query-parameters"]), query) }
+    let v = t3.js(az(cwd, "", json_args(args), "", max)?.out)
+    if !v.raw.is_object() { fail unreadable(what) }
+    v
+}
+
+// One pull request.
+
+/// Who somebody is; the login is the address `az account show` gives.
+fn actor(v: t3.V) -> t3.V {
+    let name = trimmed(v, "displayName")
+    let login = if trimmed(v, "uniqueName") != "" { trimmed(v, "uniqueName") } else { name.clone() }
+    if login == "" { t3.js_null() } else { t3.js("{\"login\":${t3.q(login)},\"name\":${t3.qn(name)},\"avatarUrl\":${t3.qn(trimmed(v, "imageUrl"))}}") }
+}
+fn people(l: t3.V) -> Vec<t3.V> { let out: Vec<t3.V> = []; for x in t3.github.items_of(l) { let a = actor(x); if !a.is_null() { out.push(a) } }; out }
+fn labels(l: t3.V) -> t3.V { let out: Vec<t3.V> = []; for x in t3.github.items_of(l) { if trimmed(x, "name") != "" { out.push(t3.js("{\"name\":${t3.q(trimmed(x, "name"))},\"color\":null}")) } }; t3.github.list_of(out) }
+
+fn complete(raw: t3.V) -> bool { sound(raw, false) is .Some(_) && trimmed(raw, "creationDate") != "" }
+/// Enough to be shown: a page and both branches.
+fn placed(raw: t3.V) -> bool { page_of(raw) != "" && branch_of(raw.str("sourceRefName")) != "" && branch_of(raw.str("targetRefName")) != "" }
+
+fn summary(raw: t3.V) -> t3.V {
+    let state = state_of(raw.str("status"))
+    let closed = trimmed(raw, "closedDate")
+    let o = t3.js("{}")
+    o.seti("number", raw.int("pullRequestId"))
+    o.sets("title", raw.str("title"))
+    o.sets("url", page_of(raw))
+    o.set("author", actor(raw.get("createdBy")))
+    o.sets("headBranch", branch_of(raw.str("sourceRefName")))
+    o.sets("baseBranch", branch_of(raw.str("targetRefName")))
+    o.sets("state", state)
+    o.setb("isDraft", raw.bool("isDraft"))
+    o.sets("mergeability", match std.text.lower(raw.str("mergeStatus").trim()) { "succeeded" => "mergeable", "conflicts" | "failure" | "rejectedbypolicy" => "conflicting", _ => "unknown" })
+    o.setq("closedAt", if state == "closed" { closed } else { "" })
+    o.setq("mergedAt", if state == "merged" { closed } else { "" })
+    o.sets("updatedAt", if closed != "" { closed } else { raw.str("creationDate") })
+    o
+}
+fn preview(raw: t3.V) -> t3.V { let s = summary(raw); let o = t3.js("{}"); for k in ["number", "title", "url", "author", "state", "isDraft"] { o.set(k, s.get(k)) }; o.sets("createdAt", raw.str("creationDate")); o }
+/// As a list has it. Azure counts no lines; that would take both sides of every file.
+fn row(raw: t3.V) -> t3.V {
+    let o = summary(raw)
+    o.seti("additions", 0)
+    o.seti("deletions", 0)
+    o.sets("createdAt", raw.str("creationDate"))
+    let asked: Vec<t3.V> = []
+    for p in people(raw.get("reviewers")) { asked.push(p.get("login")) }
+    o.set("reviewRequestLogins", t3.github.list_of(asked))
+    o.set("labels", labels(raw.get("labels")))
+    o
+}
+fn auto_merge(mut o: t3.V, raw: t3.V) {
+    let on = raw.has("autoCompleteSetBy")
+    o.setb("autoMergeEnabled", on)
+    if !on { return }
+    let how = match std.text.lower(raw.str("completionOptions.mergeStrategy").trim()) { "squash" => "squash", "rebase" | "rebasemerge" => "rebase", "nofastforward" => "merge", _ => if raw.bool("completionOptions.squashMerge") { "squash" } else { "" } }
+    if how != "" { o.sets("autoMergeMethod", how) }
+}
+
+fn spot(cwd: str, n: i64) -> str { "azure:place\t$cwd $n" }
+/// The project and the repository a pull request is in; null when Azure does not say.
+fn place(raw: t3.V) -> t3.V {
+    let project = trimmed(raw, "repository.project.name")
+    let name = trimmed(raw, "repository.name")
+    if project == "" || name == "" { t3.js_null() } else { t3.js("[${t3.q("project=$project")},${t3.q("repositoryId=$name")}]") }
+}
+const DAY: i64 = 86_400_000
+
+/// One pull request as Azure has it. Where it is never changes, so that is kept.
+fn shown(cwd: str, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let busy = "azure:reading\t$cwd $n"
+    t3.memory.Memory.put(busy, [])
+    defer { let _ = t3.memory.Memory.remove(busy) }
+    let raw = t3.js(az(cwd, "", json_args(["repos", "pr", "show", "--detect", "true", "--id", "$n"]))?.out)
+    if !complete(raw) { fail unreadable("getPullRequest") }
+    if !placed(raw) { fail bad("AzureDevOpsPullRequestIncompleteError", "Azure DevOps returned no branch or link for the pull request.") }
+    if !place(raw).is_null() { t3.github.note(spot(cwd, n), DAY, place(raw), 128) }
+    raw
+}
+/// The route to a pull request, waiting for a read that is under way rather than starting an `az` of its own.
+fn route(cwd: str, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    while true {
+        if t3.github.recall(spot(cwd, n)) is .Some(p) { return p }
+        if t3.memory.Memory.get("azure:reading\t$cwd $n") is .None { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    place(shown(cwd, n)?)
+}
+fn texts_of(l: t3.V) -> Vec<str> { let out: Vec<str> = []; for x in t3.github.items_of(l) { out.push(x.text()) }; out }
+
+fn detail(cwd: str, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let raw = shown(cwd, n)?
+    let at = place(raw)
+    let o = row(raw)
+    let (sha, files, found, tags) = scope {
+        // The last push rather than the trial merge's commit, which can lag behind it.
+        let versions = fork { if at.is_null() { ("", 0u64) } else { let l: Vec<t3.V> = (try iterations(cwd, at, n)).ok() ?? []; if l.len() == 0 { ("", 0u64) } else { let last = l[l.len() - 1].clone(); let c = try changes(cwd, at, n, last.int("id")); (last.str("head"), if c is .Ok(x) { x.get("changes").len() } else { 0u64 }) } } }
+        let own = fork { (try checks(cwd, raw)).ok() ?? t3.js("[]") }
+        let names: Option<t3.V> = if at.is_null() { .None } else { try invoke(cwd, "listLabels", "pullRequestLabels", joined(texts_of(at), ["pullRequestId=$n"]), [], 1_000_000) }
+        let (sha, files) = std.tasks.Task.join_ok(move versions)
+        (sha, files, std.tasks.Task.join_ok(move own), names)
+    }
+    if tags is .Some(t) { if t.get("value").raw.is_array() { o.set("labels", labels(t.get("value"))) } }
+    o.sets("body", raw.str("description"))
+    if sha != "" { o.sets("headSha", sha) }
+    o.seti("changedFiles", files.to_i64())
+    o.set("reviewers", t3.github.list_of(people(raw.get("reviewers"))))
+    o.set("checks", found)
+    o.set("mergeCapabilities", t3.js("{\"merge\":true,\"squash\":true,\"rebase\":false}"))
+    o.set("viewerPermissions", t3.js(MAY))
+    auto_merge(mut o, raw)
+    o
+}
+
+// Checks: the build and status policies of the target branch.
+
+fn checks(cwd: str, raw: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let good: Vec<t3.V> = []
+    let failing: Vec<t3.V> = []
+    for skip in 0..10 {
+        let said = az(cwd, "", json_args(["repos", "pr", "policy", "list", "--detect", "true", "--id", "${raw.int("pullRequestId")}", "--top", "100", "--skip", "${skip * 100}"]))?
+        let all = t3.js(said.out)
+        if said.cut || !all.raw.is_array() { fail unreadable("listPolicyChecks") }
+        for p in t3.github.items_of(all) {
+            // One row nobody can read fails them all: a required check that is lost would read as passed.
+            if p.get("status").raw.as_str() is .None || p.get("configuration.type.id").raw.as_str() is .None { fail unreadable("listPolicyChecks") }
+            let c = check(p, raw.bool("isDraft"))
+            if c.str("status") == "failure" { failing.push(c) } else if !c.is_null() { good.push(c) }
+        }
+        if all.len() < 100 { for c in good { failing.push(c.clone()) }; return t3.github.list_of(failing) }
+    }
+    fail unreadable("listPolicyChecks")
+}
+
+/// A policy as a check; null for one that waits for people, or for a build Azure holds back on a draft.
+fn check(p: t3.V, draft: bool) -> t3.V {
+    let c = p.get("configuration")
+    let kind = std.text.lower(c.str("type.id"))
+    if (kind != "0609b952-1397-4640-95ec-e00a01b2c241" && kind != "cbdc66da-9728-4af8-aada-9a5a32e4a226") || (c.has("isEnabled") && !c.bool("isEnabled")) || c.bool("isDeleted") { return t3.js_null() }
+    let status = std.text.lower(p.str("status").trim())
+    if draft && status == "queued" && !p.has("context.buildId") { return t3.js_null() }
+    let blocks = c.bool("isBlocking")
+    let (state, why) = match status {
+        "approved" => ("success", "")
+        "rejected" | "broken" => ("failure", "")
+        "notapplicable" => ("skipped", "")
+        // Azure says `queued` too of a build that starts only when somebody starts it.
+        "queued" => { let expired = p.bool("context.isExpired"); if expired || c.bool("settings.manualQueueOnly") { (if blocks { "action-required" } else { "skipped" }, if expired { "Expired. Queue it again on Azure DevOps." } else { "Queue it on Azure DevOps." }) } else { ("pending", "") } }
+        // A watch takes anything settled for passed.
+        _ => ("pending", "")
+    }
+    let name = "Policy"
+    for x in [trimmed(c, "settings.displayName"), trimmed(c, "settings.defaultDisplayName"), trimmed(p, "context.buildDefinitionName"), trimmed(c, "settings.statusName"), trimmed(c, "type.displayName")] { if x != "" { name = x.clone(); break } }
+    let at = c.str("url")
+    let url = if p.has("context.buildId") && (try at.find("/_apis/")) is .Ok(i) { "${at[0..t3.cut.at(at, i)]}/_build/results?buildId=${p.int("context.buildId")}" } else { "" }
+    t3.js("{\"name\":${t3.q(name)},\"status\":${t3.q(state)},\"description\":${t3.qn(why)},\"url\":${t3.qn(url)},\"required\":$blocks}")
+}
+
+// Lists.
+
+fn viewer(cwd: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let r = try az(cwd, "", json_args(["account", "show", "--query", "user"]))
+    let who = match r { .Ok(s) => trimmed(t3.js(s.out), "name"), .Err(e) => { if e.kind == "missing-tool" { fail e.clone() }; "" } }
+    if who == "" {
+        // Somebody signed in with a token has no account there; the extension knows who `me` is.
+        let l = t3.js(az(cwd, "", json_args(["repos", "pr", "list", "--detect", "true", "--creator", "me", "--status", "all", "--top", "1"]))?.out)
+        for x in t3.github.items_of(l) { if complete(x) && placed(x) { who = actor(x.get("createdBy")).str("login"); break } }
+        if who == "" { fail bad("AzureDevOpsViewerUnavailableError", "Azure CLI could not name the signed-in account. Run `az login` and retry.") }
+    }
+    let o = t3.js("{}")
+    o.sets("viewer", who)
+    o
+}
+
+fn pulls(v: t3.forge.Via, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let limit = i.int("limit")
+    let me = i.str("viewer")
+    let wanted: Vec<(str, str)> = [("--repository", v.repository.clone())]
+    let involved = i.str("involvement")
+    if involved == "authored" { wanted.push(("--creator", me.clone())) } else {
+        if involved == "reviewing" { wanted.push(("--reviewer", me.clone())) }
+        if i.has("filters.author") { let a = i.str("filters.author").trim().clone(); let l = std.text.lower(a); wanted.push(("--creator", if (l == "me" || l == "@me") && me.trim() != "" { me } else { a })) }
+    }
+    let items: Vec<t3.V> = []
+    let skip = i.int("cursor.delivered")
+    let used: i64 = 0
+    let more = false
+    while true {
+        let left = limit - items.len().to_i64()
+        let after = joined(["--status", status_of(i.str("state")), "--include-links"], if skip == 0 { [] } else { ["--skip", "$skip"] })
+        after = json_args(joined(after, ["--top", "${left + 1}"]))
+        let said = filtered(v.cwd, ["repos", "pr", "list", "--detect", "true"], wanted, after)?
+        if said == "" { break }
+        let all = t3.js(said)
+        if !all.raw.is_array() { fail unreadable("listPullRequests") }
+        // Rows nobody can read count too: Azure pages by how many it gave.
+        let full = false
+        for k in 0..all.len() {
+            let raw = all.item(k)
+            if complete(raw) && placed(raw) { items.push(row(raw)) }
+            if items.len().to_i64() == limit { full = true; used += k.to_i64() + 1; more = k + 1 < all.len() || all.len().to_i64() == left + 1; break }
+        }
+        if full { break }
+        used += all.len().to_i64()
+        if all.len().to_i64() < left + 1 { break }
+        skip += all.len().to_i64()
+    }
+    let o = t3.js("{}")
+    o.set("items", t3.github.list_of(items))
+    o.setb("truncated", more)
+    o.seti("cursorAdvance", used)
+    o.setb("continues", true)
+    o
+}
+/// `az` with values that come from a remote, from Azure and from people: the first that starts with `@` goes to stdin, any other into a file.
+fn filtered(cwd: str, before: Vec<str>, values: Vec<(str, str)>, after: Vec<str>) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let odd: u64 = 0
+    for (_, value) in values { if value.starts_with("@") { odd += 1 } }
+    if odd < 2 { return filtered_in("", cwd, before, values, after)? }
+    let dir = folder("t3-azure-values-", unreadable("listPullRequests"))?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    filtered_in(dir, cwd, before, values, after)?
+}
+fn filtered_in(dir: str, cwd: str, before: Vec<str>, values: Vec<(str, str)>, after: Vec<str>) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let args = before.clone()
+    let given = ""
+    for (option, value) in values {
+        let (arg, stdin) = text(option, value)
+        if stdin != "" { if given == "" { given = stdin } else { std.sys.Fs.write("$dir/${args.len()}", std.bytes.of_str(value)) catch { _ => fail unreadable("listPullRequests") }; arg = "$option=@$dir/${args.len()}" } }
+        args.push(arg)
+    }
+    az(cwd, "", joined(args, after), given, 16_777_216)?.out.clone()
+}
+
+// The conversation.
+
+fn activity(cwd: str, n: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let at = route(cwd, n)?
+    let said: Option<t3.V> = if at.is_null() { .None } else { try invoke(cwd, "listThreads", "pullRequestThreads", joined(texts_of(at), ["pullRequestId=$n"]), [], 8_388_608) }
+    let there = if said is .Some(x) { x.get("value").raw.is_array() } else { false }
+    let all = comments(if said is .Some(x) { x.get("value") } else { t3.js_null() })
+    let o = t3.js("{}")
+    o.set("comments", t3.github.list_of(all))
+    o.seti("commentCount", all.len().to_i64())
+    o.setb("commentsTruncated", !there)
+    o.set("reviewThreads", t3.js("[]"))
+    o.set("commits", t3.js("[]"))
+    o
+}
+fn comments(threads: t3.V) -> Vec<t3.V> {
+    let out: Vec<t3.V> = []
+    for t in t3.github.items_of(threads) {
+        if t.bool("isDeleted") || !t.get("id").raw.is_number() { continue }
+        let path = inside(t.str("threadContext.filePath"))
+        for c in t3.github.items_of(t.get("comments")) {
+            let when = trimmed(c, "publishedDate")
+            if c.bool("isDeleted") || std.text.lower(c.str("commentType").trim()) == "system" || c.str("content").trim() == "" || when == "" { continue }
+            let o = t3.js("{}")
+            o.sets("id", "${t.int("id")}:${c.int("id")}")
+            o.sets("kind", if path == "" { "issue-comment" } else { "review-comment" })
+            o.set("author", actor(c.get("author")))
+            o.sets("body", c.str("content"))
+            o.sets("createdAt", when)
+            o.setn("url")
+            o.setq("path", path)
+            o.setn("reviewState")
+            out.push(o)
+        }
+    }
+    out.sort_by({ a, b => t3.git.locale_cmp(a.str("createdAt"), b.str("createdAt")) })
+    out
+}
+/// A path as patches have it: Azure's begin with a slash.
+fn inside(path: str) -> str { let p = path.clone(); while p.starts_with("/") { p = p[t3.cut.at(p, 1)..p.len].clone() }; p }
+
+// Differences: every push is an iteration, which keeps its commits and its list of files for good.
+
+/// `{id, head, base}` of each push, oldest first.
+fn iterations(cwd: str, at: t3.V, n: i64) -> Vec<t3.V> needs { t3.World } fails { t3.forge.Failed } {
+    let v = invoke(cwd, "listIterations", "pullRequestIterations", joined(texts_of(at), ["pullRequestId=$n"]), [], 8_388_608)?
+    if !v.get("value").raw.is_array() { fail unreadable("listIterations") }
+    let out: Vec<t3.V> = []
+    for x in t3.github.items_of(v.get("value")) {
+        let head = trimmed(x, "sourceRefCommit.commitId")
+        let base = trimmed(x, "commonRefCommit.commitId")
+        if x.get("id").raw.is_number() && head != "" && base != "" { out.push(t3.js("{\"id\":${x.int("id")},\"head\":${t3.q(head)},\"base\":${t3.q(base)}}")) }
+    }
+    out.sort_by({ a, b => a.int("id").cmp(b.int("id")) })
+    out
+}
+
+/// `{changes: [{path, old, kind, id, was}], truncated}` of an iteration, from the merge base on.
+fn changes(cwd: str, at: t3.V, n: i64, iteration: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let key = "azure:changes\t$cwd $n $iteration"
+    if t3.github.recall(key) is .Some(v) { return v }
+    let all: Vec<t3.V> = []
+    let skip: i64 = 0
+    let cut = false
+    while true {
+        let v = invoke(cwd, "listIterationChanges", "pullRequestIterationChanges", joined(texts_of(at), ["pullRequestId=$n", "iterationId=$iteration"]), ["$$top=2000", "$$skip=$skip"], 8_388_608)?
+        if !v.get("changeEntries").raw.is_array() { fail unreadable("listIterationChanges") }
+        for x in t3.github.items_of(v.get("changeEntries")) { let c = change(x); if !c.is_null() { all.push(c) } }
+        let next = v.int("nextSkip")
+        if next <= 0 { break }
+        if next <= skip || next >= 10_000 { cut = true; break }
+        skip = next
+    }
+    let o = t3.js("{}")
+    o.set("changes", t3.github.list_of(all))
+    o.setb("truncated", cut)
+    t3.github.note(key, DAY, o, 32)
+    o
+}
+/// One changed file; null for folders and rows without a path.
+fn change(x: t3.V) -> t3.V {
+    let parts: Vec<str> = []
+    for p in std.text.split(std.text.lower(x.str("changeType")), ",") { parts.push(p.trim().clone()) }
+    let deleted = parts.contains("delete")
+    // Either names where a renamed file was, by route and version.
+    let from = if inside(x.str("sourceServerItem")) != "" { inside(x.str("sourceServerItem")) } else { inside(x.str("originalPath")) }
+    let path = inside(x.str("item.path"))
+    if path == "" && deleted { path = from.clone() }
+    if path == "" || x.bool("item.isFolder") || (x.has("item.gitObjectType") && std.text.lower(x.str("item.gitObjectType")) != "blob") { return t3.js_null() }
+    let old = if from != "" { from } else { path.clone() }
+    let kind = if deleted { "deleted" } else if old != path || parts.contains("rename") { if parts.contains("edit") { "rename-changed" } else { "rename-pure" } } else if parts.contains("add") { "new" } else { "change" }
+    t3.js("{\"path\":${t3.q(path)},\"old\":${t3.q(old)},\"kind\":${t3.q(kind)},\"id\":${t3.q(if deleted { "" } else { trimmed(x, "item.objectId") })},\"was\":${t3.q(trimmed(x, "item.originalObjectId"))}}")
+}
+
+/// A file's text, or that it is none.
+struct Content { text: str = "", binary: bool = false }
+
+fn content(cwd: str, at: t3.V, path: str, commit: str) -> Content needs { t3.World } fails { t3.forge.Failed } {
+    // Nothing here escapes a value of the query, so `#` and `&` in a name would cut it. Only with `$format` does Azure not send the bare file.
+    let v = invoke(cwd, "readItemContent", "items", texts_of(at), ["path=${t3.media.component(if path.starts_with("/") { path } else { "/$path" })}", "versionDescriptor.versionType=commit", "versionDescriptor.version=$commit", "includeContent=true", "includeContentMetadata=true", "$$format=json"], 4_194_304)?
+    Content { text: v.str("content"), binary: v.bool("contentMetadata.isBinary") }
+}
+/// Both sides of a file. Azure fails for one that is not there.
+fn sides(cwd: str, at: t3.V, push: t3.V, kind: str, old: str, path: str) -> (Content, Content) needs { t3.World } fails { t3.forge.Failed } {
+    scope {
+        let before = fork { if kind == "new" { Result<Content, t3.forge.Failed>.Ok(Content {}) } else { try content(cwd, at, old, push.str("base")) } }
+        let after = if kind == "deleted" { Result<Content, t3.forge.Failed>.Ok(Content {}) } else { try content(cwd, at, path, push.str("head")) }
+        let b = std.tasks.Task.join_ok(move before)
+        ((move b)?, (move after)?)
+    }
+}
+
+const BATCH: u64 = 100
+
+fn slice(cwd: str, n: i64, cursor: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let none = t3.js("{\"patch\":\"\",\"truncated\":false,\"nextCursor\":null}")
+    let (iteration, index) = position(cursor)
+    let at = route(cwd, n)?
+    if at.is_null() { return none }
+    // A later part names its iteration, so a push in between renumbers nothing.
+    let key = "azure:iterations\t$cwd $n"
+    let known = if iteration > 0 { t3.github.items_of(t3.github.recall(key) ?? t3.js_null()) } else { [] }
+    if !known.any({ x => x.int("id") == iteration }) { known = iterations(cwd, at, n)?; t3.github.note(key, DAY, t3.github.list_of(known), 128) }
+    let push = t3.js_null()
+    for x in known { if iteration == 0 || x.int("id") == iteration { push = x.clone() } }
+    if push.is_null() { return none }
+    let listed = changes(cwd, at, n, push.int("id"))?
+    let all = t3.github.items_of(listed.get("changes"))
+    let cut = listed.bool("truncated")
+    let patch = ""
+    let files: u64 = 0
+    let edits: u64 = 0
+    let blobs: Map<str, Content> = Map.new<str, Content>()
+    let until = index
+    let full = false
+    while !full && index < all.len() {
+        if index >= until {
+            until = index + BATCH
+            let r = try blobs_of(cwd, at, all[index..std.num.min(until, all.len())])
+            // One file at a time then, which says what is wrong with it.
+            blobs = match move r { .Ok(m) => m, .Err(e) => { if serious(e) { fail e }; Map.new<str, Content>() } }
+        }
+        let end = std.num.min(std.num.min(index + width(files, patch.len, edits), until), all.len())
+        let read: Vec<Option<(Content, Content)>> = []
+        scope {
+            let tasks = Vec.new_linear()
+            for k in index..end { tasks.push_linear(fork { try either(cwd, at, push, all[k], blobs) }) }
+            let worst: Option<t3.forge.Failed> = .None
+            std.Vec.drain_with(move tasks) { move t => { let r = std.tasks.Task.join_ok(move t); match move r { .Ok(x) => read.push(.Some(x)), .Err(e) => { if serious(e) && worst is .None { worst = .Some(e) }; read.push(.None) } } } }
+            if worst is .Some(e) { fail e.clone() }
+        }
+        for r in read {
+            let c = all[index].clone()
+            let p = if r is .Some((a, b)) { file_patch(c, a, b) } else { Patch { section: "${header(c)}\n", cut: true } }
+            patch.push(p.section)
+            files += 1
+            edits += p.edits
+            cut = cut || p.cut
+            index += 1
+            // After the file: one that is too large alone must not hold the reader up.
+            if patch.len >= 262_144 || edits + 2_000 > 6_000 || files >= 300 || p.abandoned { full = true; break }
+        }
+    }
+    let o = t3.js("{}")
+    o.sets("patch", patch)
+    o.setb("truncated", cut)
+    o.setq("nextCursor", if index >= all.len() { "" } else { "${push.int("id")}:$index" })
+    o
+}
+/// What no other way of reading gets around.
+fn serious(e: t3.forge.Failed) -> bool { e.kind != "failed" && e.kind != "not-found" }
+/// The iteration and the file a cursor names; 0 and 0 without one.
+fn position(cursor: str) -> (i64, u64) {
+    let g = t3.acp.rx("^(\\d{1,15}):(\\d{1,15})$", cursor)
+    let i = std.text.parse_i64(t3.acp.group(g, 1)) ?? 0
+    if i <= 0 { (0, 0) } else { (i, (std.text.parse_i64(t3.acp.group(g, 2)) ?? 0).to_u64()) }
+}
+/// How many files to read at once: what lies beyond the end of this part would be read again.
+fn width(files: u64, bytes: u64, edits: u64) -> u64 {
+    if files == 0 { return 4 }
+    let most = std.num.min(4u64, 300 - files)
+    for (left, spent) in [(262_144 - bytes, bytes), (4_000 - edits, edits)] {
+        // ceil(left / max(1, spent / files))
+        let n = if spent <= files { left } else { (left * files + spent - 1) / spent }
+        most = std.num.min(most, n)
+    }
+    std.num.max(1u64, most)
+}
+
+/// The same bytes under another name.
+fn moved(c: t3.V) -> bool { c.str("kind") == "rename-pure" && c.str("was") != "" && c.str("was") == c.str("id") }
+/// Both sides of a change: from what was read for many files at once, or by themselves.
+fn either(cwd: str, at: t3.V, push: t3.V, c: t3.V, blobs: Map<str, Content>) -> (Content, Content) needs { t3.World } fails { t3.forge.Failed } {
+    let held = held_sides(c, blobs)
+    match move held { .Some(h) => h, .None => sides(cwd, at, push, c.str("kind"), c.str("old"), c.str("path"))? }
+}
+fn held_sides(c: t3.V, blobs: Map<str, Content>) -> Option<(Content, Content)> {
+    if moved(c) { return .Some((Content {}, Content {})) }
+    let a = if c.str("kind") == "new" { Content {} } else { (blobs.get(std.text.lower(c.str("was"))) ?? return .None).clone() }
+    let b = if c.str("kind") == "deleted" { Content {} } else { (blobs.get(std.text.lower(c.str("id"))) ?? return .None).clone() }
+    .Some((a, b))
+}
+
+/// Many files with one `az`, by the lower case of their ids. What only Azure can turn into text, or is too large, is left out.
+fn blobs_of(cwd: str, at: t3.V, files: [t3.V]) -> Map<str, Content> needs { t3.World } fails { t3.forge.Failed } {
+    let ids: Vec<str> = []
+    let low: Vec<str> = []
+    for c in files {
+        if moved(c) { continue }
+        for id in [if c.str("kind") == "new" { "" } else { c.str("was") }, if c.str("kind") == "deleted" { "" } else { c.str("id") }] {
+            if t3.acp.matches("^(?i)[0-9a-f]{40}$", id) && !low.contains(std.text.lower(id)) { ids.push(t3.q(id)); low.push(std.text.lower(id)) }
+        }
+    }
+    if ids.len() == 0 { return Map.new<str, Content>() }
+    let dir = folder("t3-azure-blobs-", unreadable("readBlobs"))?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    std.sys.Fs.write("$dir/ids.json", std.bytes.of_str("[${std.text.join(ids, ",")}]")) catch { _ => fail unreadable("readBlobs") }
+    let route = joined(["devops", "invoke", "--detect", "true", "--area", "git", "--resource", "blobs", "--api-version", "7.1", "--route-parameters"], texts_of(at))
+    let _ = az(cwd, "", joined(route, ["--http-method", "POST", "--in-file", "$dir/ids.json", "--accept-media-type", "application/zip", "--out-file", "$dir/blobs.zip", "--only-show-errors"]))?
+    let size = (std.sys.Fs.stat("$dir/blobs.zip") catch { _ => fail unreadable("readBlobs") }).len
+    let out: Map<str, Content> = Map.new<str, Content>()
+    // Too much to hold: one file at a time then.
+    if size <= 67_108_864 {
+        let zip = std.sys.Fs.read("$dir/blobs.zip") catch { _ => fail unreadable("readBlobs") }
+        for (name, bytes) in unzipped(zip.view_of()) ?? fail unreadable("readBlobs") { if low.contains(name) { if plain(bytes.view_of()) is .Some(c) { out.insert(name.clone(), c) } } }
+    }
+    out
+}
+/// A blob as Azure would give its text; `None` where Azure turns another encoding into it.
+fn plain(b: [u8]) -> Option<Content> {
+    if b.len > 1 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff)) { return .None }
+    if std.bytes.find_byte(b, 0, b.len, 0) < b.len { return .Some(Content { binary: true }) }
+    let from: u64 = if b.len > 2 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3 } else { 0 }
+    let t: Option<str> = try std.text.from_utf8_slice(b[from..b.len])
+    .Some(Content { text: t? })
+}
+
+fn u16_at(b: [u8], i: u64) -> u64 { b[i].to_u64() | (b[i + 1].to_u64() << 8) }
+fn u32_at(b: [u8], i: u64) -> u64 { u16_at(b, i) | (u16_at(b, i + 2) << 16) }
+/// The files of the archive Azure answers with; `None` when it cannot be read. Azure streams them, so only the directory at the end knows their sizes.
+fn unzipped(b: [u8]) -> Option<Vec<(str, std.bytes.Bytes)>> {
+    if b.len < 22 { return .None }
+    let end = b.len - 22
+    while u32_at(b, end) != 0x06054b50 { if end == 0 || b.len - 22 - end >= 65_535 { return .None }; end -= 1 }
+    let count = u16_at(b, end + 10)
+    let at = u32_at(b, end + 16)
+    if count == 0xffff || at == 0xffffffff { return .None }
+    let out: Vec<(str, std.bytes.Bytes)> = []
+    let total: u64 = 0
+    for _ in 0..count {
+        if at + 46 > b.len || u32_at(b, at) != 0x02014b50 { return .None }
+        let method = u16_at(b, at + 10)
+        let packed = u32_at(b, at + 20)
+        let size = u32_at(b, at + 24)
+        let named = u16_at(b, at + 28)
+        let from = u32_at(b, at + 42)
+        if at + 46 + named > b.len || packed == 0xffffffff || size == 0xffffffff || from == 0xffffffff { return .None }
+        let name = std.text.lower(std.text.from_utf8_lossy(b[at + 46..at + 46 + named]))
+        at += 46 + named + u16_at(b, at + 30) + u16_at(b, at + 32)
+        if from + 30 > b.len || u32_at(b, from) != 0x04034b50 { return .None }
+        let data = from + 30 + u16_at(b, from + 26) + u16_at(b, from + 28)
+        if data + packed > b.len { return .None }
+        if size > 4_194_304 || total + size > 16_777_216 || (method != 0 && method != 8) { continue }
+        let raw = b[data..data + packed]
+        let plain = std.bytes.Bytes.new()
+        if method == 0 { plain.push_bytes(raw) } else { let r: Option<Vec<u8>> = try std.compress.deflate.inflate(raw, std.compress.deflate.Options { max_out: size + 1 }); plain.push_bytes((r?).view_of()) }
+        if plain.len() != size { return .None }
+        total += size
+        out.push((name, plain))
+    }
+    .Some(out)
+}
+
+struct Patch { section: str, cut: bool = false, abandoned: bool = false, edits: u64 = 0 }
+
+/// The lines above a file's changes. Azure names no modes.
+fn header(c: t3.V) -> str {
+    let kind = c.str("kind")
+    let a = t3.github.quoted("a/${c.str("old")}")
+    let b = t3.github.quoted("b/${c.str("path")}")
+    let mid = match kind { "new" => "\nnew file mode 100644", "deleted" => "\ndeleted file mode 100644", "rename-pure" | "rename-changed" => "\nsimilarity index ${if kind == "rename-pure" { "100" } else { "0" }}%\nrename from ${t3.github.quoted(c.str("old"))}\nrename to ${t3.github.quoted(c.str("path"))}", _ => "" }
+    "diff --git $a $b$mid\n--- ${if kind == "new" { "/dev/null" } else { a }}\n+++ ${if kind == "deleted" { "/dev/null" } else { b }}"
+}
+const LARGE: u64 = 524_288
+
+fn file_patch(c: t3.V, a: Content, b: Content) -> Patch {
+    let top = header(c)
+    let bare = Patch { section: "$top\n", cut: true }
+    if a.binary || b.binary || a.text.contains("\0") || b.text.contains("\0") { return Patch { section: "$top\nBinary files ${t3.github.quoted("a/${c.str("old")}")} and ${t3.github.quoted("b/${c.str("path")}")} differ\n", cut: true } }
+    if a.text.len > LARGE || b.text.len > LARGE { return bare }
+    if a.text == b.text { return Patch { section: "$top\n" } }
+    let (body, edits) = hunks(a.text, b.text)
+    let whole = a.text == "" || b.text == ""
+    // The search is given up at this many lines, and a file replaced whole could hide a small change.
+    if !whole && edits > 2_000 { return Patch { abandoned: true, edits: 2_000, ..bare } }
+    if (whole && a.text.len + b.text.len + edits > LARGE) || top.len + body.len + 1 > LARGE { return Patch { edits, ..bare } }
+    Patch { section: "$top\n$body", edits }
+}
+/// The hunks between two texts and how many lines they change. A lone line has no count, as git writes it.
+// ponytail: past the library's budget (8 million steps) the answer is right but not the shortest, where the original may still find that one.
+fn hunks(a: str, b: str) -> (str, u64) {
+    let raw: Vec<u8> = []
+    let size = diff.abi_patch("a", "b", a, b, "", "", 3, 0, mut raw)
+    if size <= 16 { return ("", 0) }
+    std.Vec.resize_u8(mut raw, size.to_u64(), 0u8)
+    let _ = diff.abi_patch("a", "b", a, b, "", "", 3, 0, mut raw)
+    let v = raw.view_of()
+    let out = ""
+    let lines = std.text.split(std.text.from_utf8_lossy(v[16..v.len]), "\n")
+    for i in 0..lines.len() {
+        if i + 1 == lines.len() && lines[i] == "" { break }
+        out.push(if lines[i].starts_with("@@ ") { lines[i].replace(",1 ", " ") } else { lines[i].clone() })
+        out.push("\n")
+    }
+    (out, std.bytes.load_u32_le(v, 0).to_u64() + std.bytes.load_u32_le(v, 4).to_u64())
+}
+
+/// The last push a pull request has, and the way to it; null for either when there is none.
+fn newest(cwd: str, n: i64) -> (t3.V, t3.V) needs { t3.World } fails { t3.forge.Failed } {
+    let at = route(cwd, n)?
+    let l = if at.is_null() { [] } else { iterations(cwd, at, n)? }
+    (at, if l.len() == 0 { t3.js_null() } else { l[l.len() - 1].clone() })
+}
+fn contents(cwd: str, n: i64, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let (at, push) = newest(cwd, n)?
+    let (a, b) = if push.is_null() { (Content {}, Content {}) } else { sides(cwd, at, push, i.str("changeType"), i.str("oldPath"), i.str("newPath"))? }
+    let o = t3.js("{}")
+    o.sets("oldContents", a.text)
+    o.sets("newContents", b.text)
+    o
+}
+/// The blob of each path. One that is not among the changes is gone ("") unless the list was cut.
+fn revisions(cwd: str, n: i64, paths: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let r = t3.js("{}")
+    if paths.len() > 0 {
+        let (at, push) = newest(cwd, n)?
+        let listed = if push.is_null() { t3.js("{}") } else { changes(cwd, at, n, push.int("id"))? }
+        if !at.is_null() && !listed.bool("truncated") { for p in texts_of(paths) { r.sets(p, "") } }
+        for c in t3.github.items_of(listed.get("changes")) { if c.str("id") != "" && paths.holds(c.str("path")) { r.sets(c.str("path"), c.str("id")) } }
+    }
+    let o = t3.js("{}")
+    o.set("revisions", r)
+    o
+}
+
+// Changing it.
+
+fn updated(cwd: str, n: i64, what: Vec<str>, stdin: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } { t3.js(az(cwd, "", json_args(joined(["repos", "pr", "update", "--detect", "true", "--id", "$n"], what)), stdin)?.out) }
+
+/// Azure answers with the pull request as it is then; null when that cannot be read.
+fn act(cwd: str, n: i64, action: str, method: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let squash = if method == "squash" { "true" } else { "false" }
+    let args: Vec<str> = match action {
+        "merge" => ["--status", "completed", "--squash", squash]
+        "enable-auto-merge" => if method == "" { ["--auto-complete", "true"] } else { ["--auto-complete", "true", "--squash", squash] }
+        "disable-auto-merge" => ["--auto-complete", "false"]
+        "ready" => ["--draft", "false"]
+        "draft" => ["--draft", "true"]
+        "close" => ["--status", "abandoned"]
+        "reopen" => ["--status", "active"]
+        _ => fail t3.forge.lacks()
+    }
+    let raw = updated(cwd, n, args, "")?
+    if !complete(raw) || !placed(raw) { return t3.js_null() }
+    let o = summary(raw)
+    auto_merge(mut o, raw)
+    o
+}
+fn edit(cwd: str, n: i64, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let args: Vec<str> = []
+    let given = ""
+    for (key, option) in [("title", "--title"), ("body", "--description")] {
+        if !i.has(key) { continue }
+        let (arg, stdin) = text(option, i.str(key))
+        // One stdin for each call.
+        if stdin != "" && given != "" { let _ = updated(cwd, n, args, given)?; args = [] }
+        if stdin != "" { given = stdin }
+        args.push(arg)
+    }
+    let _ = updated(cwd, n, args, given)?
+    t3.js_null()
+}
+fn ask_reviewers(cwd: str, n: i64, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let who: Vec<str> = []
+    for r in t3.github.items_of(i.get("reviewers")) {
+        let id = r.str("id")
+        // One that begins with a dash would be an option.
+        if id.trim() == "" || id.trim().starts_with("-") { fail bad("AzureDevOpsReviewerNameError", "A reviewer is named by an email address or an identity id.") }
+        who.push(id)
+    }
+    let _ = az(cwd, "", json_args(joined(["repos", "pr", "reviewer", if i.bool("requested") { "add" } else { "remove" }, "--detect", "true", "--id", "$n", "--reviewers"], who)))?
+    t3.js_null()
+}
+
+fn queued(more: str, draft: bool) -> t3.V { let p = t3.js("{\"status\":\"queued\",\"configuration\":{\"isBlocking\":true,\"url\":\"https://dev.azure.com/a/p/_apis/policy/configurations/1\",\"settings\":{\"displayName\":\" CI \"},\"type\":{\"id\":\"0609B952-1397-4640-95EC-E00A01B2C241\"}}}"); p.merge(t3.js(more)); check(p, draft) }
+
+test "azure: policies as checks" {
+    assert queued("{\"status\":\"approved\",\"context\":{\"buildId\":7}}", false).json() == "{\"name\":\"CI\",\"status\":\"success\",\"description\":null,\"url\":\"https://dev.azure.com/a/p/_build/results?buildId=7\",\"required\":true}"
+    assert queued("{}", false).str("status") == "pending" && queued("{}", true).is_null()
+    assert queued("{\"context\":{\"isExpired\":true}}", false).str("status") == "action-required"
+    // One that waits for people.
+    assert queued("{\"configuration\":{\"type\":{\"id\":\"fa4e907d-c16b-4a4c-9dfa-4906e5d171dd\"}}}", false).is_null()
+}
+
+test "azure: patches, cursors and archives" {
+    let c = t3.js("{\"kind\":\"changed\",\"old\":\"a b.ts\",\"path\":\"a b.ts\"}")
+    assert file_patch(c, Content { text: "one\n" }, Content { text: "two\n" }).section == "diff --git a/a b.ts b/a b.ts\n--- a/a b.ts\n+++ b/a b.ts\n@@ -1 +1 @@\n-one\n+two\n"
+    assert file_patch(c, Content { binary: true }, Content { text: "two\n" }).cut
+    assert position("3:12") == (3, 12) && position("3:12x") == (0, 0) && position("0:5") == (0, 0) && position("") == (0, 0)
+    assert width(0, 0, 0) == 4 && width(2, 262_000, 10) == 1
+    // One stored file, "A" holding "hi", and every shorter piece of the same archive.
+    let zip = std.enc.hex_decode_vec("504b03041400000000000000000000000000020000000200000001000000416869504b010214001400000000000000000000000000020000000200000001000000000000000000000000000000000041504b050600000000010001002f000000210000000000") catch { _ => [] }
+    let all = unzipped(zip.view_of()) ?? []
+    assert all.len() == 1 && all[0].0 == "a" && all[0].1.view_of() == std.bytes.of_str("hi").view_of()
+    for n in 0..zip.len() { assert unzipped(zip[0..n]) is .None }
+}

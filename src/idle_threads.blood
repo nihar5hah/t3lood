@@ -1,0 +1,112 @@
+/// Conversations nobody uses, on an agent that serves many of them: each leaves by itself, and a delegated task's is
+/// archived once its parent has the result.
+namespace t3.idle_threads
+
+const REST: i64 = 120000
+/// Codex keeps its prompt cache for longer, so a thread somebody looks at stays that long.
+const LOOKED_AT: i64 = 480000
+
+priv fn key(session: str, thread: str) -> str { "thread:rest:$session:$thread" }
+/// Its next turn begins, so the conversation stays.
+pub fn wanted(session: str, thread: str) needs { t3.memory.Memory } { let _ = t3.memory.Memory.remove(key(session, thread)) }
+
+/// The threads `session` has loaded.
+pub fn loaded(session: str) -> Vec<str> needs { t3.memory.Memory } {
+    let out: Vec<str> = []
+    let head = "session:loaded:$session:"
+    for k in t3.memory.Memory.keys(head) { out.push(k[t3.cut.at(k, head.len)..k.len].clone()) }
+    out
+}
+/// When to look again at something idle since `since`, or 0 when nobody looks at any of `threads`.
+pub fn looked_at(driver: str, threads: [str], since: i64, now: i64) -> i64 needs { t3.World } {
+    if driver != "codex" || now - since >= LOOKED_AT { return 0 }
+    for t in threads { if t3.hub.Hub.subs("thread:$t").len() > 0 { return if now + REST < since + LOOKED_AT { now + REST } else { since + LOOKED_AT } } }
+    0
+}
+
+/// `ready` when a delegated thread's agent can put its conversation away, `waiting` while the parent has not taken the
+/// result, else "" (`delegatedChildArchive`).
+pub fn child(thread: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t3.orch.thread(thread)?
+    let parent = t.str("lineage.parentThreadId")
+    let run = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? order by ordinal desc limit 1", [.Text(thread.clone())])?
+    let task = if run.has("delegatedTaskId") { run.str("delegatedTaskId") } else if t.str("forkedFrom.type") == "node" { t.str("forkedFrom.nodeId") } else { "" }
+    if parent.len == 0 || task.len == 0 { return "" }
+    let s = t3.orch.one("subagents", "subagent_id", task)?
+    if s.str("threadId") != parent || s.str("origin") != "app_owned" || s.str("childThreadId") != thread || s.str("status") != "completed" { return "" }
+    match s.str("completionDelivery.state") { "pending" | "claimed" => "waiting", "delivered" | "acknowledged" => "ready", _ => "" }
+}
+
+/// Asks the agent to let a conversation go, or to archive it. `false` when it refused.
+pub fn let_go(session: str, home: t3.V, archive: bool) -> bool needs { t3.World } {
+    let i = t3.js("{}")
+    i.set("providerThread", home)
+    for put_away in [true, false] {
+        if put_away && !archive { continue }
+        i.setb("archive", put_away)
+        try { let _ = t3.turns.ask(session, "unloadThread", i, 10000)?; return true } catch { t3.effects.Failed { message, .. } => std.sys.Stdio.eprintln("a conversation could not be ${if put_away { "archived" } else { "unloaded" }}: $message") }
+    }
+    false
+}
+
+/// Lets go of the other conversations a thread that left `session` had there: its agent's own helpers and, with their
+/// result taken, delegated tasks. With `keep` those still at work stay, and with `own` its own conversations go too.
+pub fn helpers(session: str, thread: str, keep: bool, own: bool, but: str = "") needs { t3.World } fails { t3.sqlite.SqlError } {
+    for h in move t3.orch.rows("select payload_json from orchestration_v2_projection_provider_threads where provider_session_id = ?1 and (thread_id = ?2 or owner_node_id in (select node_id from orchestration_v2_projection_nodes where thread_id = ?2))", [.Text(session.clone()), .Text(thread.clone())])? {
+        let owner = if h.has("appThreadId") { h.str("appThreadId") } else { thread.clone() }
+        if !h.has("nativeThreadRef") || h.str("id") == but { continue }
+        if owner == thread { if !own { continue } }
+        else if t3.turns.served(session)?.contains(owner) { continue }
+        if keep && (h.has("ownerNodeId") || owner != thread) && t3.turns.works(session, h, 5000, true) { continue }
+        let archive = child(owner)? == "ready"
+        let i = t3.js("{}")
+        i.set("providerThread", h)
+        if archive && (try { t3.turns.ask(session, "isThreadArchived", i, 5000)?.raw.as_bool() ?? false } catch { t3.effects.Failed { .. } => false }) { continue }
+        let _ = let_go(session, h, archive)
+    }
+}
+
+/// Runs once a second for each agent that serves many threads.
+pub fn tick(session: str, driver: str, now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for thread in loaded(session) {
+        let k = key(session, thread)
+        let was = t3.memory.Memory.get(k)
+        let v = if was is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js("{\"since\":$now,\"due\":${now + REST}}") }
+        if was is .Some(_) && now < v.int("due") { continue }
+        if t3.orch.count("select count(*) from orchestration_v2_projection_runs where thread_id = ? and status in ('starting','running','waiting')", [.Text(thread.clone())])? > 0 { wanted(session, thread); continue }
+        if was is .Some(_) {
+            let until = looked_at(driver, [thread.clone()], v.int("since"), now)
+            v.seti("due", if until > 0 { until } else { now + REST })
+            if until == 0 { t3.jobs.Jobs.start("runs.leave", t3.js("{\"session\":${t3.q(session)},\"thread\":${t3.q(thread)}}").json()) }
+        }
+        t3.memory.Memory.put(k, v.bytes().view_of())
+    }
+}
+
+/// Takes a thread nobody used for two minutes off its agent, unless something of it is still at work: then in two more.
+pub fn leave(v: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let session = v.str("session")
+    let thread = v.str("thread")
+    let held = t3.orch.hold(["loaded:$session:$thread"])
+    defer t3.orch.release(held)
+    if t3.memory.Memory.get(key(session, thread)) is .None || !t3.send.alive(session) { return }
+    // A fresh start leaves the conversation before it loaded too.
+    let homes: Vec<t3.V> = []
+    for h in move t3.orch.rows("select payload_json from orchestration_v2_projection_provider_threads where provider_session_id = ? and thread_id = ? and json_extract(payload_json,'$.appThreadId') = thread_id and json_extract(payload_json,'$.nativeThreadRef') is not null order by rowid", [.Text(session.clone()), .Text(thread.clone())])? { if t3.turns.works(session, h, 5000, true) { return }; homes.push(h) }
+    if homes.len() == 0 || t3.local_servers.agent_threads().contains(thread) { return }
+    let kid = child(thread)?
+    if kid == "waiting" { return }
+    t3.turns.unload(session, thread)
+    wanted(session, thread)
+    let home = homes[0].clone()
+    for h in homes { home = h.clone(); if !let_go(session, h, kid == "ready") { return } }
+    {
+        let one = t3.orch.hold([thread.clone()])
+        defer t3.orch.release(one)
+        let p = t3.orch.system(thread)
+        p.emit("provider-session.detached", t3.js("{\"providerSessionId\":${t3.q(session)},\"detachedAt\":${t3.q(p.now)},\"reason\":\"Idle thread unloaded from the shared provider session.\"}"), "", "", home.str("driver"), home.str("providerInstanceId"))
+        p.settle()?
+    }
+    t3.memory.Memory.put("session:left:$session", std.bytes.of_str(thread))
+    helpers(session, thread, true, false)?
+}

@@ -1,0 +1,195 @@
+/// What clients see of workflows as it changes: the list of runs and questions, and the counts
+/// behind a badge. One job looks at the store once per burst of changes, for every watcher.
+namespace t3.flows_watch
+
+priv const BOX: str = "flows.watch"
+priv const LISTS: str = "workflows.list"
+priv const COUNTS: str = "workflows.counts"
+priv const QUIET_MS: u64 = 100
+/// As many runs that wait on a person as a list keeps past its newest ones.
+priv const KEPT: u64 = 500
+
+/// Opens `workflows.subscribe` or `workflows.counts`; the job sends the first value.
+pub fn open(c: t3.rpc.Call, changes: bool) -> t3.rpc.Reply needs { t3.World } {
+    let kind = if c.tag == "workflows.counts" { COUNTS } else if changes { "$LISTS:changes" } else { "$LISTS:whole" }
+    t3.hub.Hub.hold(c.slot, c.rid, kind)
+    let m = t3.js("{}")
+    m.seti("slot", c.slot.to_i64())
+    m.sets("rid", c.rid)
+    m.sets("kind", kind)
+    if !t3.jobs.Jobs.post(BOX, m.bytes().view_of()) { return .Die("Workflows are not ready yet.") }
+    .Stream
+}
+
+/// Everything is to be sent anew: the definitions changed, or the switch turned.
+pub fn anew() needs { t3.World } { let _ = t3.jobs.Jobs.post(BOX, [42u8]) }
+
+priv const DAYS: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv fn words(g: t3.V) -> str {
+    match g.str("kind") {
+        "webhook" => return "webhook ${g.str("name")}"
+        "schedule" => {}
+        k => return "new ${if k == "issues" { "issues" } else { "pull requests" }} in ${g.str("project")}"
+    }
+    let s = g.get("schedule")
+    if s.str("type") == "interval" { return "every ${g.str("every")}" }
+    let days: Vec<str> = []
+    for d in 0i64..7i64 { for i in 0..s.get("weekdays").len() { if s.get("weekdays").item(i).raw.as_i64() == .Some(d) { days.push(DAYS[d.to_u64()].clone()); break } } }
+    "daily at ${s.str("timeOfDay")}${if days.len() > 0 && days.len() < 7 { " on ${std.text.join(days, ", ")}" } else { "" }}"
+}
+priv fn summaries() -> t3.V needs { t3.World } {
+    let out = t3.js("[]")
+    for d in t3.flows_read.newest(t3.flows_read.defs()) {
+        let o = t3.js("{}")
+        o.set("name", d.get("name"))
+        o.set("version", d.get("version"))
+        let l = t3.js("[]")
+        for i in 0..d.get("triggers").len() { l.push(t3.js_str(words(d.get("triggers").item(i)))) }
+        o.set("triggers", l)
+        if d.get("asks").len() > 0 { o.set("asks", d.get("asks")) }
+        out.push(o)
+    }
+    out
+}
+
+/// What the watchers hold: `runs` and `questions` by their keys, each run's `progress`, and the
+/// whole `list`.
+priv fn look(was: t3.V, dirty: Vec<str>) -> (t3.V, bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let progress = if was.is_null() { t3.js("{}") } else { was.get("progress") }
+    let sent = progress.keys()
+    for d in dirty { progress.del(d) }
+    let rows = t3.flows_store.runs("", true)?
+    let listed = t3.js("{}")
+    for r in rows { listed.setb(r.str("run_id"), true) }
+    // A run sent stays while it waits on a person, though newer ones push it past the limit:
+    // leaving the list would tell its open questions as closed.
+    let left: Vec<str> = []
+    for id in sent { if !listed.defined(id) { left.push(id.clone()) } }
+    let kept = t3.flows_store.waiting_among(left)?
+    let whole = kept.len() > KEPT
+    if !whole { for r in kept { rows.push(r.clone()) } }
+    let missing: Vec<str> = []
+    let ids: Vec<str> = []
+    for r in rows { let id = r.str("run_id"); if !progress.defined(id) { missing.push(id.clone()) }; ids.push(id) }
+    let found = t3.flows_store.progress(missing)?
+    let d = t3.flows_read.defs()
+    let next = t3.js("{}")
+    let runs = t3.js("[]")
+    let run_keys = t3.js("{}")
+    let paused: Vec<str> = []
+    for r in rows {
+        let id = r.str("run_id")
+        let run = t3.flows_read.run(r, d)
+        let p = if progress.get_key(id).is_null() { found.get_key(id) } else { progress.get_key(id) }
+        next.set(id, p)
+        if !p.is_null() { run.set("progress", p) }
+        if r.str("status") == "paused" { paused.push(id.clone()) }
+        run_keys.set(id, run)
+        runs.push(run)
+    }
+    let questions = t3.flows_read.questions(t3.flows_store.requests(.Some(ids))?)?
+    let question_keys = t3.js("{}")
+    let waiting = t3.js("{}")
+    for id in paused { waiting.setb(id, true) }
+    for i in 0..questions.len() {
+        let q = questions.item(i)
+        question_keys.set(key(q), q)
+        waiting.setb(q.str("runId"), true)
+    }
+    let list = t3.js("{}")
+    list.set("workflows", summaries())
+    list.set("runs", runs)
+    list.set("questions", questions)
+    // Counted apart from the list, so a run that changed in between can make this slightly off.
+    let all = t3.flows_store.waiting_on_person()?
+    let more_runs = all.int("runs") - waiting.keys().len().to_i64()
+    let more = all.int("questions") - questions.len().to_i64()
+    if more_runs > 0 || more > 0 {
+        let u = t3.js("{}")
+        u.seti("runs", if more_runs > 0 { more_runs } else { 0 })
+        u.seti("questions", if more > 0 { more } else { 0 })
+        list.set("unlisted", u)
+    }
+    let state = t3.flows_runtime.state()
+    if !state.is_null() { list.set("definition", state) }
+    let o = t3.js("{}")
+    o.set("progress", next)
+    o.set("runs", run_keys)
+    o.set("questions", question_keys)
+    o.set("list", list)
+    (o, whole)
+}
+priv fn key(q: t3.V) -> str { "[${t3.q(q.str("runId"))},${t3.q(q.str("name"))}]" }
+
+/// What `now` has that `was` had not, or had otherwise.
+priv fn change(was: t3.V, now: t3.V) -> t3.V {
+    let o = t3.js(r#"{"_tag":"changed"}"#)
+    o.set("runs", fresh(was.get("runs"), now.get("runs")))
+    let gone = t3.js("[]")
+    for k in was.get("runs").keys() { if !now.get("runs").defined(k) { gone.push(t3.js_str(k)) } }
+    o.set("removed", gone)
+    o.set("questions", fresh(was.get("questions"), now.get("questions")))
+    let closed = t3.js("[]")
+    for k in was.get("questions").keys() {
+        if now.get("questions").defined(k) { continue }
+        let q = was.get("questions").get_key(k)
+        let c = t3.js("{}")
+        c.set("runId", q.get("runId"))
+        c.set("name", q.get("name"))
+        closed.push(c)
+    }
+    o.set("closed", closed)
+    if now.has("list.unlisted") { o.set("unlisted", now.get("list.unlisted")) }
+    o
+}
+priv fn fresh(was: t3.V, now: t3.V) -> t3.V { let l = t3.js("[]"); for k in now.keys() { let x = now.get_key(k); if !was.get_key(k).same(x) { l.push(x) } }; l }
+
+/// Job, for as long as the server runs.
+pub fn run() needs { t3.World } {
+    if !t3.jobs.Jobs.open(BOX) { return }
+    defer t3.jobs.Jobs.close(BOX)
+    let was = t3.js_null()
+    let counted = ""
+    let seq: i64 = 0
+    loop {
+        let dirty: Vec<str> = []
+        let first: Vec<t3.V> = []
+        let all = false
+        let m = t3.jobs.Jobs.take(BOX)
+        loop {
+            let text = std.text.from_utf8_lossy(m.view_of())
+            if text.len == 0 { return }
+            if text == "*" { all = true } else if text.starts_with("{") { first.push(t3.js(text)); break } else { dirty.push(text.clone()) }
+            m = t3.jobs.Jobs.take_for(BOX, QUIET_MS) ?? break
+        }
+        seq += 1
+        try {
+            let on = t3.flows_runtime.ready() != "off"
+            if t3.hub.Hub.subs(LISTS).len() == 0 { was = t3.js_null() } else {
+                let (now, whole) = if on { look(was, dirty)? } else { (t3.js(r#"{"list":{"workflows":[],"runs":[],"questions":[]}}"#), true) }
+                if !was.is_null() && (all || dirty.len() > 0) {
+                    let list = now.get("list").bytes()
+                    t3.hub.Hub.publish("$LISTS:whole", seq, list.view_of())
+                    t3.hub.Hub.publish("$LISTS:changes", seq, if all || whole { list.view_of() } else { change(was, now).bytes().view_of() })
+                    was = now.clone()
+                } else if was.is_null() { was = now.clone() }
+                for f in first { if f.str("kind") != COUNTS { t3.hub.Hub.release(f.int("slot").to_u64(), f.str("rid"), now.get("list").bytes().view_of(), seq) } }
+            }
+            if t3.hub.Hub.subs(COUNTS).len() > 0 {
+                let c = if on { t3.flows_store.counts()?.json() } else { r#"{"needsYou":0,"active":0,"total":0}"# }
+                if all || c != counted { t3.hub.Hub.publish(COUNTS, seq, std.bytes.of_str(c)); counted = c.clone() }
+                for f in first { if f.str("kind") == COUNTS { t3.hub.Hub.release(f.int("slot").to_u64(), f.str("rid"), std.bytes.of_str(c), seq) } }
+            }
+        } catch { t3.sqlite.SqlError { message, .. } => t3.flows_worker.warn("The workflow list could not be read: $message") }
+    }
+}
+
+test "a list's change names what is new, other and gone" {
+    let was = t3.js(r#"{"runs":{"a":{"s":1},"b":{"s":1}},"questions":{"[\"a\",\"q\"]":{"runId":"a","name":"q"}},"list":{}}"#)
+    let now = t3.js(r#"{"runs":{"b":{"s":2},"c":{"s":1}},"questions":{},"list":{}}"#)
+    assert change(was, now).json() == r#"{"_tag":"changed","runs":[{"s":2},{"s":1}],"removed":["a"],"questions":[],"closed":[{"runId":"a","name":"q"}]}"#
+}
+test "a trigger in words" {
+    assert words(t3.js(r#"{"kind":"schedule","schedule":{"type":"fixed_time","timeOfDay":"09:00","weekdays":[2,1,1]}}"#)) == "daily at 09:00 on Mon, Tue"
+    assert words(t3.js(r#"{"kind":"pullRequests","project":"p"}"#)) == "new pull requests in p"
+}

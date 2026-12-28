@@ -1,0 +1,716 @@
+/// What this server and everything it started use, and the desktop app that started it. One job owns the samples: it takes one every
+/// second while a client watches, and one for each question asked of it, and keeps an hour of them.
+namespace t3.telemetry
+
+priv const BOX: str = "telemetry"
+priv const TOPIC: str = "telemetry"
+/// Counters further apart than this say nothing about a rate.
+priv const GAP: i64 = 30_000
+priv const HOUR: i64 = 3_600_000
+
+pub struct Row {
+    pid: i32,
+    ppid: i32,
+    start: i64,
+    run: i64,
+    name: str,
+    command: str,
+    /// Percent of one processor since the sample before.
+    cpu: f64,
+    cpu_ms: i64,
+    resident: i64,
+    virtual: i64,
+    read: i64,
+    written: i64,
+    /// What a process of the desktop app does (`main`, `renderer`, `gpu`, `utility`); "" for the server's.
+    part: str = "",
+    /// The app's own words for it, as `t3.desktop` got them; `null` for none.
+    said: str = "null",
+}
+
+pub struct Shot {
+    at: i64,
+    seq: i64,
+    micros: i64,
+    scanned: i64,
+    missed: i64,
+    rows: Vec<Row>,
+}
+
+/// A process with what it did since the sample before.
+pub struct Proc {
+    row: Row,
+    kids: Vec<i32>,
+    depth: i64,
+    cpu: f64,
+    peak: i64,
+    reads: f64,
+    writes: f64,
+    first: i64,
+    last: i64,
+    more_cpu: i64,
+    more_read: i64,
+    more_written: i64,
+}
+
+priv struct Counters {
+    cpu_ms: i64 = 0,
+    read: i64 = 0,
+    written: i64 = 0,
+    starts: i64 = 0,
+    exits: i64 = 0,
+}
+
+priv struct State {
+    root: i32,
+    /// Processor time of each known process, and when it was read.
+    marks: Map<str, (i64, i64)>,
+    before: Map<str, Proc>,
+    now: Vec<Proc>,
+    totals: Counters,
+    app: Counters,
+    shots: Vec<Shot>,
+    seq: i64 = 0,
+    at: i64 = 0,
+}
+
+priv fn key(r: Row) -> str { "${r.pid}:${r.start}" }
+
+/// The provider a script runs for; for anything else its own name.
+priv fn command(pid: i32, name: str) -> str needs { t3.procs.Kernel } {
+    match std.text.ascii_lower_str(name) { "node" | "bun" | "deno" => {}, _ => return name.clone() }
+    let l = t3.procs.launch(pid) ?? return name.clone()
+    let args = std.text.ascii_lower_str(std.text.join(l.args, "\0"))
+    for p in ["codex", "claude", "cursor", "opencode", "grok", "antigravity"] { if args.contains(p) { return p.clone() } }
+    if args.contains("gemini") { "antigravity" } else { name.clone() }
+}
+
+priv fn part(pid: i32, said: t3.V) -> str needs { t3.procs.Kernel } {
+    match said.str("type") { "Browser" => return "main", "Tab" => return "renderer", "GPU" => return "gpu", "" => {}, _ => return "utility" }
+    let l = t3.procs.launch(pid) ?? return "utility"
+    if l.args.contains("--type=renderer") { "renderer" } else if l.args.contains("--type=gpu-process") { "gpu" } else { "utility" }
+}
+
+/// Reads `root` and all below it, and the desktop app with all below it.
+priv fn take(mut s: State) -> Shot needs { t3.World } {
+    let began = std.sys.Clock.wall().ns
+    let table = t3.procs.table()
+    let picked = t3.procs.tree(table, s.root)
+    let own = picked.len()
+    let desk = t3.desktop.sample()
+    if desk.int("electronPid") > 0 { for i in t3.procs.tree(table, desk.int("electronPid").to_i32()) { if !picked.contains(i) { picked.push(i) } } }
+    let at = t3.core.now_ms()
+    let rows: Vec<Row> = []
+    let marks: Map<str, (i64, i64)> = Map.new()
+    for n in 0..picked.len() {
+        let p = table[picked[n]]
+        let u = t3.procs.usage(p.pid) ?? continue
+        let start = p.started / 1000 * 1000
+        let id = "${p.pid}:$start"
+        let cpu = 0.0
+        if s.marks.lookup_str(id) is .Some((used, when)) { if at > when && u.cpu_ms > used { cpu = (u.cpu_ms - used).to_f64() / (at - when).to_f64() * 100.0 } }
+        marks.insert(id, (u.cpu_ms, at))
+        let said = t3.js("null")
+        for k in 0..(if n < own { 0u64 } else { desk.get("electronProcesses").len() }) {
+            let e = desk.get("electronProcesses").item(k)
+            // A number can be a new process's by now.
+            if e.int("pid") == p.pid.to_i64() && std.num.max(e.int("creationTimeMs") - start, start - e.int("creationTimeMs")) <= 2000 { said = e }
+        }
+        rows.push(Row {
+            pid: p.pid, ppid: p.ppid, start, run: (at - start) / 1000 * 1000, name: p.name.clone(), command: command(p.pid, p.name), cpu,
+            cpu_ms: u.cpu_ms, resident: u.resident, virtual: u.virtual, read: u.read, written: u.written,
+            part: if n < own { "" } else if p.pid.to_i64() == desk.int("electronPid") { "main" } else { part(p.pid, said) }, said: said.json(),
+        })
+    }
+    s.marks = move marks
+    rows.sort_by { a, b => a.pid.cmp(b.pid) }
+    s.seq += 1
+    Shot { at, seq: s.seq, micros: (std.sys.Clock.wall().ns - began) / 1000, scanned: table.len().to_i64(), missed: (picked.len() - rows.len()).to_i64(), rows }
+}
+
+priv fn since(now: i64, before: i64, elapsed: i64) -> i64 { if elapsed <= 0 || elapsed > GAP || now < before { 0 } else { now - before } }
+
+/// The processes of a sample, parents before children, each compared with `before`: the server's, then the app's.
+pub fn merge(shot: Shot, before: Map<str, Proc>, root: i32) -> Vec<Proc> {
+    let out: Vec<Proc> = []
+    let stack: Vec<(u64, i64)> = []
+    for i in 0..shot.rows.len() { if shot.rows[i].part == "main" { stack.push((i, 0)) } }
+    for i in 0..shot.rows.len() { if shot.rows[i].pid == root { stack.push((i, 0)) } }
+    while (try stack.pop()) is .Ok((i, depth)) {
+        let r = shot.rows[i]
+        let kids: Vec<i32> = []
+        for k in 0..shot.rows.len() { if shot.rows[k].ppid == r.pid { kids.push(shot.rows[k].pid) } }
+        for back in 0..shot.rows.len() {
+            let k = shot.rows.len() - 1 - back
+            if shot.rows[k].ppid == r.pid && shot.rows[k].pid != root { stack.push((k, depth + 1)) }
+        }
+        let p = Proc {
+            row: r.clone(), kids, depth, cpu: r.cpu, peak: if r.part == "" { r.resident } else { std.num.max(r.resident, t3.js(r.said).int("peakWorkingSetBytes")) }, reads: 0.0, writes: 0.0, first: shot.at, last: shot.at, more_cpu: 0, more_read: 0, more_written: 0,
+        }
+        if before.get_view_str(key(r)) is .Some(old) {
+            let elapsed = shot.at - old.last
+            p.first = old.first
+            if old.peak > p.peak { p.peak = old.peak }
+            p.more_cpu = since(r.cpu_ms, old.row.cpu_ms, elapsed)
+            p.more_read = since(r.read, old.row.read, elapsed)
+            p.more_written = since(r.written, old.row.written, elapsed)
+            if elapsed > 0 {
+                if elapsed <= GAP { p.cpu = p.more_cpu.to_f64() / elapsed.to_f64() * 100.0 }
+                p.reads = (p.more_read * 1000).to_f64() / elapsed.to_f64()
+                p.writes = (p.more_written * 1000).to_f64() / elapsed.to_f64()
+            }
+        }
+        out.push(p)
+    }
+    out
+}
+
+priv fn count(mut c: Counters, p: Proc, new: i64) { c.cpu_ms += p.more_cpu; c.read += p.more_read; c.written += p.more_written; c.starts += new }
+
+priv fn sample(mut s: State) needs { t3.World } {
+    if s.seq == 0 {
+        // The first figure needs something to compare with.
+        let _ = take(mut s)
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    let gap = t3.core.now_ms() - s.at
+    // Two samples close together make wild percentages.
+    if gap >= 0 && gap < 200 { std.sys.Clock.sleep(std.time.millis(200 - gap)) }
+    let shot = take(mut s)
+    let procs = merge(shot, s.before, s.root)
+    let next: Map<str, Proc> = Map.new()
+    for p in procs {
+        let id = key(p.row)
+        let new: i64 = if s.before.contains_str(id) { 0 } else { 1 }
+        if p.row.part == "" { count(mut s.totals, p, new) } else { count(mut s.app, p, new) }
+        next.insert(id, p.clone())
+    }
+    for old in s.before.values() { if !next.contains_str(key(old.row)) { if old.row.part == "" { s.totals.exits += 1 } else { s.app.exits += 1 } } }
+    s.before = move next
+    s.now = procs
+    s.at = shot.at
+    // A clock set back leaves samples from the future.
+    s.shots.retain { x => x.at <= shot.at && x.at >= shot.at - HOUR }
+    s.shots.push(shot)
+    let rows: u64 = 0
+    let from = s.shots.len()
+    while from > 0 && s.shots.len() - from < 3600 && rows + s.shots[from - 1].rows.len() <= 20_000 { from -= 1; rows += s.shots[from].rows.len() }
+    if from > 0 {
+        let oldest = s.shots[from].seq
+        s.shots.retain { x => x.seq >= oldest }
+    }
+    t3.memory.Memory.put("telemetry:latest", snapshot(s, watched()).view_of())
+}
+
+priv fn watched() -> bool needs { t3.hub.Hub } { t3.hub.Hub.subs(TOPIC).len() > 0 }
+
+priv fn num(mut b: std.bytes.Bytes, k: str, v: f64) { t3.json.kraw(mut b, k, std.bytes.of_str("$v")) }
+
+priv fn time(mut b: std.bytes.Bytes, k: str, at: i64) { t3.json.kstr(mut b, k, t3.core.iso(at)) }
+
+priv fn some(text: str) -> str { "{\"_tag\":\"Some\",\"value\":$text}" }
+priv const NONE: str = "{\"_tag\":\"None\"}"
+
+priv fn group(mut b: std.bytes.Bytes, name: str, procs: [Proc], t: Counters) {
+    let cpu = 0.0
+    let reads = 0.0
+    let writes = 0.0
+    let resident: i64 = 0
+    let peak: i64 = 0
+    for p in procs { cpu += p.cpu; reads += p.reads; writes += p.writes; resident += p.row.resident; peak += p.peak }
+    t3.json.key(mut b, name)
+    t3.json.obj(mut b)
+    t3.json.kint(mut b, "processCount", procs.len.to_i64())
+    num(mut b, "currentCpuPercent", cpu)
+    t3.json.kint(mut b, "cpuTimeMs", t.cpu_ms)
+    t3.json.kint(mut b, "currentRssBytes", resident)
+    t3.json.kint(mut b, "peakRssBytes", peak)
+    t3.json.kint(mut b, "ioReadBytes", t.read)
+    t3.json.kint(mut b, "ioWriteBytes", t.written)
+    num(mut b, "ioReadBytesPerSecond", reads)
+    num(mut b, "ioWriteBytesPerSecond", writes)
+    t3.json.kint(mut b, "processStarts", t.starts)
+    t3.json.kint(mut b, "processExits", t.exits)
+    t3.json.end_obj(mut b)
+}
+
+priv fn identity(mut b: std.bytes.Bytes, r: Row) {
+    t3.json.key(mut b, "identity")
+    t3.json.obj(mut b)
+    t3.json.kint(mut b, "pid", r.pid.to_i64())
+    t3.json.kint(mut b, "startTimeMs", r.start)
+    t3.json.end_obj(mut b)
+}
+
+priv fn category(r: Row, depth: i64) -> str { if r.part != "" { "electron-${r.part}" } else if depth == 0 { "server" } else { "server-child" } }
+
+priv fn health(s: State) -> str needs { t3.World } {
+    let desk = t3.desktop.health()
+    let (heard, wrong) = (if desk.int("at") > 0 { some("\"${t3.core.iso(desk.int("at"))}\"") } else { NONE }, if desk.str("error") == "" { NONE } else { some(t3.q(desk.str("error"))) })
+    let last = if s.at > 0 { some("\"${t3.core.iso(s.at)}\"") } else { NONE }
+    let n = s.shots.len()
+    let (micros, scanned, kept, missed) = if n > 0 { (s.shots[n - 1].micros, s.shots[n - 1].scanned, s.shots[n - 1].rows.len().to_i64(), s.shots[n - 1].missed) } else { (0i64, 0i64, 0i64, 0i64) }
+    "{\"native\":{\"status\":\"healthy\",\"lastSampleAt\":$last,\"lastError\":$NONE},\"desktop\":{\"status\":\"${desk.str("status")}\",\"lastSampleAt\":$heard,\"lastError\":$wrong},\"sidecarVersion\":$NONE,\"sidecarPid\":$NONE,\"restartCount\":0,\"collectionDurationMicros\":$micros,\"scannedProcessCount\":$scanned,\"retainedProcessCount\":$kept,\"inaccessibleProcessCount\":$missed}"
+}
+
+priv fn snapshot(s: State, live: bool) -> std.bytes.Bytes needs { t3.World } {
+    let at = if s.at > 0 { s.at } else { t3.core.now_ms() }
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    time(mut b, "readAt", at)
+    t3.json.kint(mut b, "sampleIntervalMs", if live { 1000 } else { 0 })
+    t3.json.key(mut b, "processes")
+    t3.json.arr(mut b)
+    for p in s.now {
+        let r = p.row
+        t3.json.obj(mut b)
+        identity(mut b, r)
+        t3.json.kint(mut b, "ppid", r.ppid.to_i64())
+        t3.json.key(mut b, "childPids")
+        t3.json.arr(mut b)
+        for k in p.kids { t3.json.int(mut b, k.to_i64()) }
+        t3.json.end_arr(mut b)
+        t3.json.kint(mut b, "depth", p.depth)
+        t3.json.kstr(mut b, "name", r.name)
+        t3.json.kstr(mut b, "command", r.command)
+        t3.json.kstr(mut b, "status", "Run")
+        t3.json.kstr(mut b, "category", category(r, p.depth))
+        num(mut b, "cpuPercent", p.cpu)
+        t3.json.kint(mut b, "cpuTimeMs", r.cpu_ms)
+        t3.json.kint(mut b, "residentBytes", r.resident)
+        t3.json.kint(mut b, "peakResidentBytes", p.peak)
+        t3.json.kint(mut b, "virtualBytes", r.virtual)
+        t3.json.kint(mut b, "ioReadBytes", r.read)
+        t3.json.kint(mut b, "ioWriteBytes", r.written)
+        num(mut b, "ioReadBytesPerSecond", p.reads)
+        num(mut b, "ioWriteBytesPerSecond", p.writes)
+        t3.json.kstr(mut b, "ioSemantics", "storage")
+        t3.json.kint(mut b, "runTimeMs", r.run)
+        time(mut b, "firstSeenAt", p.first)
+        time(mut b, "lastSeenAt", p.last)
+        if r.said != "null" {
+            let e = t3.js(r.said)
+            t3.json.kstr(mut b, "electronType", e.str("type"))
+            if e.has("serviceName") { t3.json.kstr(mut b, "electronServiceName", e.str("serviceName")) }
+            t3.json.kraw(mut b, "idleWakeupsPerSecond", e.get("idleWakeupsPerSecond").bytes().view_of())
+        }
+        t3.json.end_obj(mut b)
+    }
+    t3.json.end_arr(mut b)
+    t3.json.key(mut b, "groups")
+    t3.json.obj(mut b)
+    let (own, app) = (s.now.clone(), s.now.clone())
+    own.retain { p => p.row.part == "" }
+    app.retain { p => p.row.part != "" }
+    let (o, a) = (s.totals.clone(), s.app.clone())
+    group(mut b, "backend", own, o)
+    group(mut b, "electron", app, a)
+    group(mut b, "monitor", [], Counters {})
+    group(mut b, "allT3", s.now, Counters { cpu_ms: o.cpu_ms + a.cpu_ms, read: o.read + a.read, written: o.written + a.written, starts: o.starts + a.starts, exits: o.exits + a.exits })
+    t3.json.end_obj(mut b)
+    let desk = t3.desktop.sample()
+    if desk.has("power") { t3.json.kraw(mut b, "power", desk.get("power").bytes().view_of()) } else { t3.json.kraw(mut b, "power", std.bytes.of_str("{\"source\":\"unknown\",\"idle\":\"unknown\",\"idleSeconds\":null,\"locked\":\"unknown\",\"suspended\":false,\"onBattery\":\"unknown\",\"lowPowerMode\":\"unknown\",\"thermalState\":\"unknown\",\"stale\":true,\"updatedAt\":\"${t3.core.iso(at)}\"}")) }
+    t3.json.kraw(mut b, "speedLimitPercent", std.bytes.of_str(if desk.has("speedLimitPercent") { some(desk.get("speedLimitPercent").json()) } else { NONE }))
+    t3.json.kraw(mut b, "attribution", std.bytes.of_str("{\"readAt\":\"${t3.core.iso(at)}\",\"entries\":${attributed()}}"))
+    t3.json.kraw(mut b, "health", std.bytes.of_str(health(s)))
+    t3.json.end_obj(mut b)
+    b
+}
+
+/// Counts what the server itself wrote to one of its logs. One task writes each kind.
+pub fn attribute(component: str, operation: str, bytes: u64, count: u64, ms: i64) needs { t3.memory.Memory } {
+    let key = "attribution:$component\0$operation"
+    let old = std.text.split(std.text.from_utf8_lossy((t3.memory.Memory.get(key) ?? t3.json.bytes("0 0 0")).view_of()), " ")
+    t3.memory.Memory.put(key, "${(std.text.parse_u64(old[0]) ?? 0) + bytes} ${(std.text.parse_u64(old[1]) ?? 0) + count} ${(std.text.parse_i64(old[2]) ?? 0) + ms}")
+}
+
+priv fn attributed() -> str needs { t3.memory.Memory } {
+    let rows: Vec<(u64, str)> = []
+    for key in t3.memory.Memory.keys("attribution:") {
+        let cut = key.find("\0") ?? continue
+        let n = std.text.split(std.text.from_utf8_lossy((t3.memory.Memory.get(key) ?? continue).view_of()), " ")
+        rows.push((std.text.parse_u64(n[0]) ?? 0, "{\"component\":\"${key[t3.cut.from(key, 12, cut)..t3.cut.at(key, cut)]}\",\"operation\":\"${key[t3.cut.at(key, cut + 1)..key.len]}\",\"logicalReadBytes\":0,\"logicalWriteBytes\":${n[0]},\"count\":${n[1]},\"durationMs\":${n[2]}}"))
+    }
+    rows.sort_by { a, b => b.0.cmp(a.0) }
+    let texts: Vec<str> = []
+    for r in rows { texts.push(r.1.clone()) }
+    "[${std.text.join(texts, ",")}]"
+}
+
+/// One sample of all processes together.
+priv struct Sum {
+    at: i64,
+    cpu: f64 = 0.0,
+    resident: i64 = 0,
+    count: i64 = 0,
+    read: i64 = 0,
+    written: i64 = 0,
+}
+
+pub struct Bucket {
+    from: i64,
+    to: i64,
+    average: f64 = 0.0,
+    most: f64 = 0.0,
+    resident: i64 = 0,
+    count: i64 = 0,
+    read: i64 = 0,
+    written: i64 = 0,
+}
+
+pub struct Summary {
+    last: Proc,
+    first: i64,
+    cpu: f64,
+    most: f64,
+    cpu_ms: i64,
+    peak: i64,
+    read: i64,
+    written: i64,
+    samples: i64,
+}
+
+pub struct History {
+    window: i64,
+    bucket: i64,
+    samples: i64,
+    buckets: Vec<Bucket>,
+    /// Only the buckets that can have changed since the client's cursor.
+    partial: bool,
+    top: Vec<Summary>,
+}
+
+/// The hour's samples as buckets of `bucket` milliseconds over the last `window`. With `cursor`
+/// inside the window only the buckets that may differ from the last answer are returned. `own` leaves the app out.
+pub fn history(shots: [Shot], root: i32, now: i64, window_asked: i64, bucket_asked: i64, cursor: Option<i64>, own: bool = false) -> History {
+    let window = std.num.max(1000, std.num.min(HOUR, window_asked))
+    let bucket = std.num.max(1000, std.num.min(window, bucket_asked))
+    let start = now - window
+    let from: u64 = 0
+    while from < shots.len && shots[from].at < start { from += 1 }
+    let led = from > 0
+    if led { from -= 1 }
+    let sums: Vec<Sum> = []
+    let tops: Map<str, Summary> = Map.new()
+    let samples: i64 = 0
+    let before: Map<str, Proc> = Map.new()
+    let slot = start / bucket * bucket
+    let again: Vec<i64> = [slot]
+    let whole = false
+    let first = if from < shots.len { shots[from].at } else { start }
+    let last: i64 = 0
+    for i in from..shots.len {
+        let shot = shots[i]
+        if shot.at > now { break }
+        if i > from && shot.seq != shots[i - 1].seq + 1 { whole = true }
+        // The part of the first step that lies inside the window.
+        let share = 1.0
+        if i > from && shots[i - 1].at < start && shot.at > shots[i - 1].at { share = std.f64.max(0.0, (shot.at - start).to_f64() / (shot.at - shots[i - 1].at).to_f64()) }
+        let inside = shot.at >= start
+        let procs = merge(shot, before, root)
+        if own { procs.retain { p => p.row.part == "" } }
+        if inside {
+            let own = shot.at / bucket * bucket
+            let sum = Sum { at: shot.at }
+            let fresh = share < 1.0
+            for p in procs {
+                let id = key(p.row)
+                if shot.at - first <= GAP && !before.contains_str(id) { fresh = true }
+                let (cpu, read, written) = if share == 1.0 { (p.more_cpu, p.more_read, p.more_written) } else { (scaled(p.more_cpu, share), scaled(p.more_read, share), scaled(p.more_written, share)) }
+                sum.cpu += p.cpu
+                sum.resident += p.row.resident
+                sum.count += 1
+                sum.read += read
+                sum.written += written
+                samples += 1
+                let t = tops.lookup_str(id) ?? Summary { last: p.clone(), first: p.first, cpu: 0.0, most: 0.0, cpu_ms: 0, peak: 0, read: 0, written: 0, samples: 0 }
+                t.last = p.clone()
+                t.cpu += p.cpu
+                t.most = std.f64.max(t.most, p.cpu)
+                t.cpu_ms += cpu
+                t.peak = std.num.max(t.peak, p.row.resident)
+                t.read += read
+                t.written += written
+                t.samples += 1
+                tops.insert(id, t)
+            }
+            if fresh && !again.contains(own) { again.push(own) }
+            sums.push(sum)
+            samples += 1
+        }
+        last = shot.at
+        for p in procs { before.insert(key(p.row), p.clone()) }
+    }
+    let all: Vec<Bucket> = []
+    let k: u64 = 0
+    let at = start
+    while at < now {
+        let end = std.num.min(now, at / bucket * bucket + bucket)
+        let b = Bucket { from: at, to: end }
+        let n: i64 = 0
+        while k < sums.len() && (sums[k].at < end || (end == now && sums[k].at == end)) {
+            let s = sums[k]
+            n += 1
+            b.average += s.cpu
+            b.most = std.f64.max(b.most, s.cpu)
+            b.resident = std.num.max(b.resident, s.resident)
+            b.count = std.num.max(b.count, s.count)
+            b.read += s.read
+            b.written += s.written
+            k += 1
+        }
+        if n > 0 { b.average = b.average / n.to_f64() }
+        all.push(b)
+        at = end
+    }
+    let partial = false
+    if cursor is .Some(c) {
+        if c >= start && c <= now && sums.len() > 0 && !whole {
+            let tail = std.num.max(start, c / bucket * bucket)
+            let some: Vec<Bucket> = []
+            for b in all {
+                let own = b.from / bucket * bucket
+                if (!led && own <= first / bucket * bucket) || own >= last / bucket * bucket || again.contains(own) || b.from >= tail { some.push(b.clone()) }
+            }
+            if some.len() < all.len() { all = some; partial = true }
+        }
+    }
+    let top = tops.values()
+    top.sort_by { a, b => if a.cpu_ms != b.cpu_ms { b.cpu_ms.cmp(a.cpu_ms) } else { b.peak.cmp(a.peak) } }
+    History { window, bucket, samples, buckets: all, partial, top }
+}
+
+priv fn scaled(v: i64, share: f64) -> i64 { (v.to_f64() * share + 0.5).to_i64() }
+
+/// `own` asks for the shape of `server.getProcessResourceHistory`, the older of the two calls.
+priv fn history_json(h: History, s: State, now: i64, own: bool) -> std.bytes.Bytes needs { t3.World } {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    time(mut b, "readAt", now)
+    t3.json.kint(mut b, "windowMs", h.window)
+    t3.json.kint(mut b, "bucketMs", h.bucket)
+    t3.json.kint(mut b, "sampleIntervalMs", if watched() { 1000 } else { 0 })
+    t3.json.kint(mut b, "retainedSampleCount", h.samples)
+    if own {
+        let total = 0.0
+        for t in h.top { total += t.cpu_ms.to_f64() / 1000.0 }
+        num(mut b, "totalCpuSecondsApprox", total)
+    }
+    t3.json.key(mut b, "buckets")
+    t3.json.arr(mut b)
+    for x in h.buckets {
+        t3.json.obj(mut b)
+        time(mut b, "startedAt", x.from)
+        time(mut b, "endedAt", x.to)
+        num(mut b, "avgCpuPercent", x.average)
+        num(mut b, "maxCpuPercent", x.most)
+        t3.json.kint(mut b, "maxRssBytes", x.resident)
+        if !own {
+            t3.json.kint(mut b, "ioReadBytes", x.read)
+            t3.json.kint(mut b, "ioWriteBytes", x.written)
+        }
+        t3.json.kint(mut b, "maxProcessCount", x.count)
+        t3.json.end_obj(mut b)
+    }
+    t3.json.end_arr(mut b)
+    t3.json.key(mut b, "topProcesses")
+    t3.json.arr(mut b)
+    for t in h.top {
+        let r = t.last.row
+        t3.json.obj(mut b)
+        if own {
+            t3.json.kstr(mut b, "processKey", key(r))
+            t3.json.kint(mut b, "pid", r.pid.to_i64())
+        } else { identity(mut b, r) }
+        t3.json.kint(mut b, "ppid", r.ppid.to_i64())
+        if own { t3.json.kstr(mut b, "command", r.command); t3.json.kstr(mut b, "name", r.command) }
+        t3.json.kint(mut b, "depth", t.last.depth)
+        if own { t3.json.kbool(mut b, "isServerRoot", t.last.depth == 0) }
+        else {
+            t3.json.kstr(mut b, "name", r.name)
+            t3.json.kstr(mut b, "command", r.command)
+            t3.json.kstr(mut b, "category", category(r, t.last.depth))
+        }
+        time(mut b, "firstSeenAt", t.first)
+        time(mut b, "lastSeenAt", t.last.last)
+        num(mut b, "currentCpuPercent", t.last.cpu)
+        num(mut b, "avgCpuPercent", t.cpu / t.samples.to_f64())
+        num(mut b, "maxCpuPercent", t.most)
+        if own { num(mut b, "cpuSecondsApprox", t.cpu_ms.to_f64() / 1000.0) } else { t3.json.kint(mut b, "cpuTimeMs", t.cpu_ms) }
+        t3.json.kint(mut b, "currentRssBytes", r.resident)
+        t3.json.kint(mut b, if own { "maxRssBytes" } else { "peakRssBytes" }, t.peak)
+        if !own {
+            t3.json.kint(mut b, "ioReadBytes", t.read)
+            t3.json.kint(mut b, "ioWriteBytes", t.written)
+            t3.json.kstr(mut b, "ioSemantics", "storage")
+        }
+        t3.json.kint(mut b, "sampleCount", t.samples)
+        t3.json.end_obj(mut b)
+    }
+    t3.json.end_arr(mut b)
+    if own { t3.json.kraw(mut b, "error", std.bytes.of_str(NONE)) } else { t3.json.kraw(mut b, "health", std.bytes.of_str(health(s))) }
+    if h.partial { t3.json.kbool(mut b, "incremental", true) }
+    t3.json.end_obj(mut b)
+    b
+}
+
+/// `1:02:03` or `2:03`.
+pub fn clock(ms: i64) -> str {
+    let s = ms / 1000
+    if s >= 3600 { "${s / 3600}:${pad(s % 3600 / 60)}:${pad(s % 60)}" } else { "${s / 60}:${pad(s % 60)}" }
+}
+
+priv fn pad(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn diagnostics(s: State) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let cpu = 0.0
+    let resident: i64 = 0
+    let n: i64 = 0
+    for p in s.now { if p.depth > 0 && p.row.part == "" { n += 1; cpu += p.cpu; resident += p.row.resident } }
+    t3.json.obj(mut b)
+    t3.json.kint(mut b, "serverPid", s.root.to_i64())
+    time(mut b, "readAt", s.at)
+    t3.json.kint(mut b, "processCount", n)
+    t3.json.kint(mut b, "totalRssBytes", resident)
+    num(mut b, "totalCpuPercent", cpu)
+    t3.json.key(mut b, "processes")
+    t3.json.arr(mut b)
+    for p in s.now {
+        if p.depth == 0 || p.row.part != "" { continue }
+        let r = p.row
+        t3.json.obj(mut b)
+        t3.json.kint(mut b, "pid", r.pid.to_i64())
+        t3.json.kint(mut b, "startTimeMs", r.start)
+        t3.json.kint(mut b, "ppid", r.ppid.to_i64())
+        t3.json.kraw(mut b, "pgid", std.bytes.of_str(NONE))
+        t3.json.kstr(mut b, "status", "Run")
+        num(mut b, "cpuPercent", p.cpu)
+        t3.json.kint(mut b, "rssBytes", r.resident)
+        t3.json.kstr(mut b, "elapsed", clock(r.run))
+        t3.json.kstr(mut b, "command", if r.command == "" { "unknown" } else { r.command })
+        t3.json.kstr(mut b, "name", if r.command == "" { "unknown" } else { r.command })
+        t3.json.kint(mut b, "depth", p.depth - 1)
+        t3.json.key(mut b, "childPids")
+        t3.json.arr(mut b)
+        for k in p.kids { t3.json.int(mut b, k.to_i64()) }
+        t3.json.end_arr(mut b)
+        t3.json.end_obj(mut b)
+    }
+    t3.json.end_arr(mut b)
+    t3.json.kraw(mut b, "error", std.bytes.of_str(NONE))
+    t3.json.end_obj(mut b)
+    b
+}
+
+/// Signals one process the server started, if it is still the one the client saw. "" when done.
+priv fn signal(s: State, pid: i64, start: i64, name: str) -> str needs { t3.World } {
+    if pid == s.root.to_i64() { return "Refusing to signal the T3 server process." }
+    for p in s.now {
+        if p.row.pid.to_i64() != pid || p.row.start != start || p.row.part != "" { continue }
+        return if std.sys.ProcSys.kill(p.row.pid, if name == "SIGKILL" { t3.child.KILL } else { t3.child.INT }) == 0 { "" } else { "Failed to signal process $pid with $name." }
+    }
+    "Process $pid no longer matches the selected process identity."
+}
+
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad } {
+    match c.tag {
+        "server.getProcessDiagnostics" => {}
+        "server.retryResourceTelemetry" | "subscribeResourceTelemetry" => {}
+        "server.signalProcess" => {
+            let name = p.field("signal")?.as_str()?
+            if whole(p, "pid")? == 0 || (name != "SIGINT" && name != "SIGKILL") { fail t3.files.bad() }
+            let _ = whole(p, "startTimeMs")?
+        }
+        "server.getResourceTelemetryHistory" | "server.getProcessResourceHistory" => {
+            let _ = whole(p, "windowMs")?
+            let _ = whole(p, "bucketMs")?
+            if p.opt_field("sinceTimestamp")? is .Some(_) { let _ = whole(p, "sinceTimestamp")? }
+        }
+        _ => return .Unknown
+    }
+    if t3.jobs.Jobs.open(BOX) { t3.jobs.Jobs.start("telemetry", "") }
+    if c.tag == "subscribeResourceTelemetry" {
+        let first = t3.memory.Memory.get("telemetry:latest") ?? snapshot(empty(), true)
+        let r = t3.rpc.stream(c, TOPIC, first.view_of())
+        let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("t"))
+        return r
+    }
+    let b = t3.json.bytes("{\"tag\":${std.json.encode(c.tag)},\"slot\":${c.slot},\"rid\":${std.json.encode(c.rid)},\"p\":")
+    b.push_bytes(p.raw()?)
+    b.push_byte(125)
+    if !t3.jobs.Jobs.post(BOX, b.view_of()) { return .Die("Process figures are not available.") }
+    .Stream
+}
+
+/// A non-negative whole number of the request.
+priv fn whole(p: std.json.Cursor, name: str) -> i64 fails { std.json.Bad } {
+    let n = p.field(name)?.as_i64()?
+    if n < 0 { fail t3.files.bad() }
+    n
+}
+
+priv fn empty() -> State needs { std.sys.Process } {
+    State { root: std.sys.Process.pid().to_i32(), marks: Map.new(), before: Map.new(), now: [], totals: Counters {}, app: Counters {}, shots: [] }
+}
+
+/// The job behind every call here.
+pub fn run() needs { t3.World } {
+    let s = empty()
+    loop {
+        let m = t3.jobs.Jobs.take(BOX)
+        if m.len() == 0 { return }
+        if m.view_of() == std.bytes.of_str("t") {
+            if watched() && t3.core.now_ms() - s.at >= 500 { sample(mut s); publish() }
+            continue
+        }
+        let _ = try { answer(mut s, std.json.Cursor.new(m.view_of()))? }
+    }
+}
+
+priv fn publish() needs { t3.World } {
+    if t3.memory.Memory.get("telemetry:latest") is .Some(b) { t3.hub.Hub.publish(TOPIC, 0, b.view_of()) }
+}
+
+priv fn answer(mut s: State, m: std.json.Cursor) needs { t3.World } fails { std.json.Bad } {
+    let tag = m.field("tag")?.as_str()?
+    let p = m.field("p")?
+    let reply = match tag {
+        "server.getProcessDiagnostics" => { sample(mut s); publish(); diagnostics(s) }
+        "server.signalProcess" => {
+            let pid = whole(p, "pid")?
+            let name = p.field("signal")?.as_str()?
+            if pid != s.root.to_i64() { sample(mut s); publish() }
+            let why = signal(s, pid, whole(p, "startTimeMs")?, name)
+            let b = std.bytes.Bytes.new()
+            t3.json.obj(mut b)
+            t3.json.kint(mut b, "pid", pid)
+            t3.json.kstr(mut b, "signal", name)
+            t3.json.kbool(mut b, "signaled", why == "")
+            t3.json.kraw(mut b, "message", std.bytes.of_str(if why == "" { NONE } else { some(std.json.encode(why)) }))
+            t3.json.end_obj(mut b)
+            b
+        }
+        "server.retryResourceTelemetry" => {
+            // There is no helper that could have stopped.
+            let b = t3.json.bytes("{\"accepted\":false,\"snapshot\":")
+            b.push_bytes(snapshot(s, watched()).view_of())
+            b.push_byte(125)
+            b
+        }
+        _ => {
+            let now = t3.core.now_ms()
+            let cursor: Option<i64> = Option.None
+            if p.opt_field("sinceTimestamp")? is .Some(_) { cursor = .Some(whole(p, "sinceTimestamp")?) }
+            let h = history(s.shots, s.root, now, whole(p, "windowMs")?, whole(p, "bucketMs")?, cursor, tag == "server.getProcessResourceHistory")
+            history_json(h, s, now, tag == "server.getProcessResourceHistory")
+        }
+    }
+    t3.rpc.answer(m.field("slot")?.as_i64()?.to_u64(), m.field("rid")?.as_str()?, .Ok(reply))
+}
+
+pub fn tick() needs { t3.World } {
+    let on = watched()
+    if on { let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("t")) }
+    if if on { t3.memory.Memory.claim("telemetry:asked", []) } else { t3.memory.Memory.remove("telemetry:asked") } { t3.desktop.order("{\"version\":1,\"type\":\"setDiagnosticsDemand\",\"enabled\":$on}") }
+}

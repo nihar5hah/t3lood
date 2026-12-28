@@ -1,0 +1,156 @@
+/// Bitbucket Cloud over HTTP: whose credential is sent, one request within its limits, what its refusals mean and pages of answers.
+/// The original's `BitbucketApi`.
+namespace t3.host_bitbucket
+
+/// The host's pause and sign-in are those of Bitbucket Cloud, also with another API address.
+priv const HOST: str = "bitbucket.org"
+priv const MANY: u64 = 1000
+
+/// `T3CODE_BITBUCKET_API_BASE_URL` also makes a self-hosted name Bitbucket's.
+priv fn root() -> str needs { t3.World } {
+    let own = t3.environment.variable("T3CODE_BITBUCKET_API_BASE_URL")
+    if own == "" { own = "https://api.bitbucket.org/2.0" }
+    while own.ends_with("/") { own = own[0..t3.cut.at(own, t3.cut.less(own.len, 1))].clone() }
+    own
+}
+
+/// The `Authorization` header, "" without a credential, and the account's address for an API token. Never log or store it.
+priv struct Key { header: str = "", email: str = "" }
+
+/// What a header may hold; anything else counts as not set.
+priv fn plain(s: str) -> bool { s != "" && t3.schemas.all(s, { c => c > 32 && c < 127 }) }
+priv fn key_of(token: str, email: str, secret: str) -> Key {
+    if plain(token) { return Key { header: "Bearer $token" } }
+    if plain(email) && plain(secret) { Key { header: "Basic ${std.enc.base64_str(std.bytes.of_str("$email:$secret"), .Standard)}", email: email.clone() } } else { Key {} }
+}
+priv fn key() -> Key needs { t3.World } fails { t3.forge.Failed } {
+    let token = t3.forge.setting_secret(KIND, "accessToken")?
+    let own = key_of(token, t3.forge.setting(KIND, "email").text().trim(), if plain(token) { "" } else { t3.forge.setting_secret(KIND, "apiToken")? })
+    if own.header != "" { return own }
+    key_of(t3.environment.variable("T3CODE_BITBUCKET_ACCESS_TOKEN"), t3.environment.variable("T3CODE_BITBUCKET_EMAIL"), t3.environment.variable("T3CODE_BITBUCKET_API_TOKEN"))
+}
+
+/// What an HTTP status means, asked with a credential or without.
+priv fn refused(status: i64, known: bool, at: i64) -> t3.forge.Failed {
+    let f = t3.forge.Failed { tag: "BitbucketAuthenticationError", kind: "unauthenticated", host: HOST, status, retry_at: at }
+    if (status == 401 || status == 403 || status == 429) && !known { f.detail = "Bitbucket isn't connected. Add your Bitbucket token in Settings → Source control & issues."; return f }
+    if status == 403 { f.kind = "forbidden"; f.detail = "Your Bitbucket token can't access this repository or action."; return f }
+    if status == 401 { f.detail = "Bitbucket rejected the configured credentials. Check Settings → Source control & issues (an access token there takes precedence over an API token); API tokens require \"Create API token with scopes\" for Bitbucket, not classic Atlassian API tokens."; return f }
+    f.tag = "BitbucketResponseError"
+    f.kind = match status { 429 => "rate-limited", 404 => "not-found", _ => "failed" }
+    f.detail = if status == 429 { "Bitbucket's rate limit was reached. Try again later." } else { "Bitbucket returned HTTP $status." }
+    f
+}
+priv fn down() -> t3.forge.Failed { t3.forge.Failed { tag: "BitbucketRequestError", host: HOST, detail: "Failed to send the Bitbucket request." } }
+priv fn unreadable(op: str) -> t3.forge.Failed { t3.forge.Failed { tag: "BitbucketPullRequestReadError", host: HOST, detail: "Bitbucket returned an unreadable $op response.", message: "Bitbucket failed in $op: Bitbucket returned an unreadable $op response." } }
+/// The original names the request it made in the message behind the answer.
+priv fn within(e: t3.forge.Failed, request: str) -> t3.forge.Failed { let f = e.clone(); if f.message == "" { f.message = "Bitbucket API failed in $request: ${e.detail}" }; f }
+
+priv fn origin(url: str) -> str { if (try http.parse_url(url)) is .Ok(u) { t3.web.origin(u) } else { "" } }
+
+priv const SLOTS: str = "bitbucket:slots"
+priv const MOST: u64 = 8388608
+
+/// Who waits, and for how long at most.
+priv struct Wait { interactive: bool, seconds: u64 = 30 }
+
+/// One request: the answer's text, and whether it was cut after `max` bytes. `to` is below the API's root, or a whole address that
+/// an answer named, which must be there too. A pause holds back the reads nobody waits for, separately with a credential and without.
+priv fn send(w: Wait, method: http.Method, to: str, body: str = "", max: u64 = MOST) -> (str, bool) needs { t3.World } fails { t3.forge.Failed } {
+    let top = root()
+    let url = if to.starts_with("https://") || to.starts_with("http://") { to.clone() } else { "$top$to" }
+    let there = origin(url)
+    if there == "" || there != origin(top) { fail t3.forge.Failed { tag: "BitbucketUntrustedUrlError", host: HOST, detail: "The response pointed at ${if there == "" { "an unreadable url" } else { there }}, outside the configured Bitbucket." } }
+    let k = key()?
+    let scope_of = if k.header == "" { "anonymous" } else { "" }
+    let lease = t3.forge.check(KIND, HOST, scope_of, w.interactive || !(method is .Get)) catch { e => fail if k.header == "" { refused(429, false, e.retry_at) } else { e } }
+    // At most 4 requests at a time: a look at many branches would reach Bitbucket as one burst.
+    if t3.jobs.Jobs.open(SLOTS) { for _ in 0..4 { let _ = t3.jobs.Jobs.post(SLOTS, "1") } }
+    if t3.jobs.Jobs.take(SLOTS).len() == 0 { fail down() }
+    let r = try once(w, method, url, k, body, max)
+    let _ = t3.jobs.Jobs.post(SLOTS, "1")
+    match r {
+        .Ok(_) => t3.forge.settle_success(KIND, HOST, scope_of, lease)
+        .Err(e) => if e.status == 429 { t3.forge.settle_limit(KIND, HOST, scope_of, lease, e.retry_at) }
+    }
+    r?
+}
+
+priv fn once(w: Wait, method: http.Method, url: str, k: Key, body: str, max: u64) -> (str, bool) needs { t3.World } fails { t3.forge.Failed } {
+    let q = t3.forge.Sent { method, url: url.clone(), headers: if body == "" { [] } else { [("Content-Type", "application/json")] }, secrets: if k.header == "" { [] } else { [("Authorization", k.header.clone())] }, body: body.clone(), seconds: w.seconds, max, unreached: down() }
+    let a = t3.forge.fetch(q) catch { e => { if e.tag == "TooLarge" { return (start_of(w, url, q.secrets, max)?, true) }; fail e } }
+    let s = a.status.to_i64()
+    if s < 200 || s > 299 { fail refused(s, k.header != "", t3.forge.retry_at(a.headers, t3.core.now_ms())) }
+    // Storage that a log is redirected to was asked for its start alone.
+    (std.text.from_utf8_lossy(a.body.view_of()), s == 206)
+}
+
+/// The first `max` bytes of a long answer of the API itself.
+priv fn start_of(w: Wait, url: str, secrets: Vec<(str, str)>, max: u64) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let at = url.clone()
+    for _ in 0..5 {
+        let a = t3.web.begin(.Get, at, secrets, "", w.seconds, max + 65536, { b => b.len >= max }) ?? fail down()
+        let next = a.headers.get("location") ?? ""
+        if a.status >= 300 && a.status < 400 && next != "" {
+            let to = at.clone()
+            let _ = try { to = std.url.resolve(at, next)?.text.clone() }
+            if origin(to) != origin(url) { fail down() }
+            at = to
+            continue
+        }
+        let b = a.body.view_of()
+        let end = std.num.min(b.len, max)
+        // Not in the middle of a letter.
+        while end > 0 && end < b.len && (b[end] & 0xC0) == 0x80 { end -= 1 }
+        return std.text.from_utf8_lossy(b[0..end])
+    }
+    fail down()
+}
+
+// Answers.
+
+/// The items of a page, and where the next one is ("" for the last).
+priv fn page(w: Wait, op: str, to: str) -> (Vec<t3.V>, str) needs { t3.World } fails { t3.forge.Failed } {
+    let v = t3.js(send(w, .Get, to)?.0)
+    if !v.get("values").raw.is_array() { fail unreadable(op) }
+    (t3.github.items_of(v.get("values")), t3.github.trimmed(v, "next"))
+}
+/// Every page up to `most`, one after the other, and whether more follow.
+priv fn pages(w: Wait, op: str, to: str, most: u64 = MANY) -> (Vec<Vec<t3.V>>, bool) needs { t3.World } fails { t3.forge.Failed } {
+    let out: Vec<Vec<t3.V>> = []
+    let next = to.clone()
+    while next != "" && out.len() < most { let (items, more) = page(w, op, next)?; out.push(items); next = more }
+    (out, next != "")
+}
+
+priv fn part(s: str) -> str { t3.media.component(s) }
+/// A change request's repository: its names, both, and where it is below the root.
+priv struct Repo { workspace: str, slug: str, full: str, path: str }
+priv fn repo(workspace: str, slug: str) -> Repo { Repo { workspace: workspace.clone(), slug: slug.clone(), full: "$workspace/$slug", path: "/repositories/${part(workspace)}/${part(slug)}" } }
+priv fn repository(name: str) -> Repo fails { t3.forge.Failed } {
+    let p: Vec<str> = []
+    for x in std.text.split(name, "/") { if x.trim() != "" { p.push(x.trim().clone()) } }
+    if p.len() != 2 { fail t3.forge.Failed { tag: "BitbucketRepositoryUnsupportedError", host: HOST, detail: "A Bitbucket repository is addressed as workspace/repository.", message: "Bitbucket failed in resolveRepository: A Bitbucket repository is addressed as workspace/repository." } }
+    repo(p[0], p[1])
+}
+
+/// This host's entry of `server.discoverSourceControl`.
+pub fn discover() -> t3.V needs { t3.World } {
+    t3.discovery.service(KIND, "Bitbucket", "Add a Bitbucket token in Settings → Source control & issues.", signed_in() catch { e => t3.discovery.auth("unauthenticated", "", HOST, e.detail) })
+}
+priv fn signed_in() -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let k = key()?
+    // Without a credential Bitbucket has nothing to tell.
+    if k.header == "" { return t3.discovery.auth("unauthenticated", "", HOST, "Add a Bitbucket token in Settings → Source control & issues, or set the T3CODE_BITBUCKET_* environment variables on the server.") }
+    let r = try send(Wait { interactive: false, seconds: 3 }, .Get, "/user")
+    match r {
+        .Ok((text, _)) => {
+            let u = t3.js(text)
+            if u.raw.is_object() { return t3.discovery.auth("authenticated", first(u, ["username", "display_name", "account_id"]), HOST, "") }
+        }
+        .Err(e) => if e.cause.contains("TimeoutError") { return t3.discovery.auth("unknown", "", "", t3.discovery.SLOW) }
+    }
+    t3.discovery.auth("unknown", k.email, HOST, if k.email == "" { "An access token is configured." } else { "An API token is configured." })
+}
+/// The first of these fields with something in it.
+priv fn first(v: t3.V, names: Vec<str>) -> str { for n in names { let s = t3.github.trimmed(v, n); if s != "" { return s } }; "" }

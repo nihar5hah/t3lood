@@ -1,0 +1,231 @@
+/// Background compaction (`BackgroundCompaction.ts`, `BackgroundCompactionService.ts`): once a turn fills most of the
+/// context, the agent compacts a copy of the conversation beside it, and a later turn starts on that copy instead of
+/// waiting for a compaction. Copies are known in memory only.
+namespace t3.compaction
+
+/// Codex starts at this share of its own limit, so the others do too.
+const START: i64 = 65
+
+pub fn on() -> bool needs { t3.memory.Memory } { t3.dom.flag(t3.settings.now(), "backgroundCompactionEnabled") }
+
+/// A session that can compact a copy says at how many tokens its agent compacts by itself; 0 takes that back.
+pub fn limit(session: str, tokens: i64) needs { t3.memory.Memory } {
+    if tokens > 0 { t3.memory.Memory.put("session:compacts:$session", std.bytes.of_str("$tokens")) } else { let _ = t3.memory.Memory.remove("session:compacts:$session") }
+}
+priv fn known(key: str) -> t3.V needs { t3.memory.Memory } { if t3.memory.Memory.get(key) is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js_null() } }
+priv fn entry(home: str) -> t3.V needs { t3.memory.Memory } { known("bgc:copy:$home") }
+/// Whether the entry a job works for still stands.
+pub fn stands(home: str, token: str) -> bool needs { t3.memory.Memory } { entry(home).str("token") == token }
+/// Whether the session is making a copy or holds one.
+pub fn holds(session: str) -> bool needs { t3.memory.Memory } {
+    for k in t3.memory.Memory.keys("bgc:copy:") { if known(k).str("session") == session { return true } }
+    false
+}
+
+fn full(used: i64, limit: i64) -> bool { limit > 0 && used * 100 >= START * limit }
+
+/// Looks at the usage a running turn reports, and starts a copy when it is time. `true` when it did.
+pub fn near(session: str, thread: str, turn: t3.V) -> bool needs { t3.World } {
+    let u = turn.get("tokenUsage")
+    if turn.str("status") != "running" || !u.has("usedTokens") { return false }
+    let limit = if t3.memory.Memory.get("session:compacts:$session") is .Some(b) { t3.js_bytes(b.view_of()).raw.as_i64() ?? 0 } else { return false }
+    let home = turn.str("providerThreadId")
+    if !full(u.int("usedTokens"), if u.has("autoCompactThreshold") { u.int("autoCompactThreshold") } else { limit }) || !on() || t3.memory.Memory.get("bgc:over:$home") is .Some(b) && std.text.from_utf8_lossy(b.view_of()) == turn.str("id") { return false }
+    let input = if u.has("inputTokens") { u.int("inputTokens") } else { u.int("usedTokens") - u.int("outputTokens") }
+    let last = known("bgc:skip:$home")
+    if last.str("attempt") == turn.str("runAttemptId") && (last.str("why") != "no-cut" || last.int("input") == input) { return false }
+    let e = t3.js("{}")
+    e.sets("token", t3.core.uuid())
+    e.sets("home", home)
+    e.sets("session", session)
+    e.sets("thread", thread)
+    e.sets("attempt", turn.str("runAttemptId"))
+    e.seti("used", u.int("usedTokens"))
+    e.seti("input", input)
+    if !t3.memory.Memory.claim("bgc:copy:$home", e.bytes().view_of()) { return false }
+    let _ = t3.memory.Memory.remove("bgc:skip:$home")
+    t3.jobs.Jobs.start("runs.compact-copy", home)
+    true
+}
+
+/// The job `runs.compact-copy`: has the session's agent compact a copy of a conversation.
+pub fn prepare(home: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let e = entry(home)
+    let token = e.str("token")
+    if e.is_null() || e.has("prepared") { return }
+    let h = t3.orch.one("provider_threads", "provider_thread_id", home)?
+    let run = t3.orch.one("runs", "run_id", t3.orch.one("run_attempts", "attempt_id", e.str("attempt"))?.str("runId"))?
+    let why = ""
+    if run.str("status") != "running" || run.str("activeAttemptId") != e.str("attempt") || run.str("providerThreadId") != home || h.str("nativeThreadRef.nativeId").len == 0 || h.str("providerSessionId") != e.str("session") { why = "gone" }
+    // Pi records a head after every turn; for the others one means a rollback.
+    else if h.str("driver") == "claudeAgent" && h.has("nativeConversationHeadRef") { why = "pinned-head" }
+    if why.len == 0 {
+        e.set("instance", run.get("providerInstanceId"))
+        e.set("selection", run.get("modelSelection"))
+        e.set("native", h.get("nativeThreadRef.nativeId"))
+        e.set("driver", h.get("driver"))
+        if !replace(e) { return }
+        let i = t3.js("{}")
+        i.set("providerThread", h)
+        i.set("modelSelection", run.get("modelSelection"))
+        i.set("token", e.get("token"))
+        let r = t3.js_null()
+        try { r = t3.turns.ask(e.str("session"), "prepareCompaction", i)? } catch { t3.effects.Failed { message, .. } => { why = "failed"; if stands(home, token) { std.sys.Stdio.eprintln("background compaction failed: $message") } } }
+        if h.str("driver") == "claudeAgent" && !r.is_null() {
+            match t3.claude.compact_copy(r, home, token) { .Ok(v) => { r = v.clone() }, .Err(message) => { why = "failed"; r = t3.js_null(); if stands(home, token) { std.sys.Stdio.eprintln("background compaction failed: $message") } } }
+        }
+        if !r.is_null() {
+            e.set("prepared", r)
+            if !replace(e) { discard(e) }
+            return
+        }
+        if why.len == 0 { why = "no-cut" }
+    }
+    if drop(home, token) && why != "gone" { t3.memory.Memory.put("bgc:skip:$home", std.bytes.of_str("{\"attempt\":${t3.q(e.str("attempt"))},\"why\":${t3.q(why)},\"input\":${e.int("input")}}")) }
+}
+/// Writes an entry back unless it was dropped meanwhile.
+priv fn replace(e: t3.V) -> bool needs { t3.World } {
+    let held = t3.orch.hold(["bgc"])
+    defer t3.orch.release(held)
+    if !stands(e.str("home"), e.str("token")) { return false }
+    t3.memory.Memory.put("bgc:copy:${e.str("home")}", e.bytes().view_of())
+    true
+}
+priv fn drop(home: str, token: str) -> bool needs { t3.World } {
+    let held = t3.orch.hold(["bgc"])
+    defer t3.orch.release(held)
+    stands(home, token) && t3.memory.Memory.remove("bgc:copy:$home")
+}
+/// Deletes a finished copy nobody took.
+priv fn discard(e: t3.V) needs { t3.World } {
+    if !e.has("prepared") { return }
+    if e.str("driver") == "claudeAgent" { t3.claude.discard_copy(e.get("prepared")); return }
+    if t3.send.alive(e.str("session")) { t3.jobs.Jobs.start("runs.compact-discard", e.json()) }
+}
+/// The job `runs.compact-discard`: asks the agent itself, which can take a while.
+pub fn discarded(e: t3.V) needs { t3.World } { let _ = try t3.turns.ask(e.str("session"), "discardPreparedCompaction", e.get("prepared")) }
+
+/// Drops the copies `gone` names; `consumed` leaves them to the agent, which used its own.
+priv fn sweep(gone: |t3.V| -> bool, consumed: bool = false) needs { t3.World } {
+    for k in t3.memory.Memory.keys("bgc:copy:") {
+        let e = known(k)
+        if e.is_null() || !gone(e) || !drop(e.str("home"), e.str("token")) { continue }
+        if !(consumed && e.str("driver") == "pi") { discard(e) }
+    }
+}
+/// The setting was turned off.
+pub fn settings() needs { t3.World } { if !on() { sweep({ _ => true }) } }
+/// The session ends, and with it what it was asked to make.
+pub fn closed(session: str) needs { t3.World } { limit(session, 0); sweep({ e => e.str("session") == session }) }
+
+/// The agent dropped the summary it was handed.
+pub fn lost(session: str) needs { t3.World } { sweep({ e => e.str("session") == session && e.has("prepared") }, true) }
+
+/// Drops copies the conversation has moved on from.
+pub fn watch(events: Vec<t3.events.Event>) needs { t3.World } {
+    if t3.memory.Memory.keys("bgc:copy:").len() == 0 { return }
+    for ev in events {
+        let relevant = match ev.kind { "provider-thread.updated" | "turn-item.updated" | "run.created" | "run.updated" | "thread.model-selection-updated" | "provider-session.detached" | "provider-session.updated" | "thread.archived" | "thread.deleted" | "thread.provider-switched" => true, _ => false }
+        if !relevant { continue }
+        let v = t3.js_bytes(ev.payload.view_of())
+        let compacts = ev.kind == "turn-item.updated" && v.str("type") == "compaction"
+        if ev.kind == "turn-item.updated" && !compacts { continue }
+        // A late count of the turn that compacted by itself asks for no second summary.
+        if compacts && v.str("providerTurnId").len > 0 && (v.str("status") == "running" || v.str("status") == "completed") { t3.memory.Memory.put("bgc:over:${v.str("providerThreadId")}", std.bytes.of_str(v.str("providerTurnId"))) }
+        sweep({ e => ends(e, ev.kind, ev.thread, v) }, compacts)
+    }
+}
+/// Whether an event shows that the conversation moved on from what a copy was made of.
+fn ends(e: t3.V, kind: str, thread: str, v: t3.V) -> bool {
+    let here = thread == e.str("thread")
+    match kind {
+        "provider-thread.updated" => v.str("id") == e.str("home") && (v.str("providerSessionId") != e.str("session") || (e.has("native") && v.str("nativeThreadRef.nativeId") != e.str("native")) || (e.str("driver") == "claudeAgent" && v.has("nativeConversationHeadRef")))
+        "turn-item.updated" => v.str("providerThreadId") == e.str("home")
+        "run.created" => here && (v.str("providerThreadId") != e.str("home") || (e.has("selection") && !t3.ingest.equal(v.get("modelSelection"), e.get("selection"))))
+        "thread.model-selection-updated" => here && !(e.has("selection") && t3.ingest.equal(v.get("modelSelection"), e.get("selection")))
+        "provider-session.detached" => here && v.str("providerSessionId") == e.str("session")
+        "provider-session.updated" => here && v.str("id") == e.str("session") && (v.str("status") == "stopped" || v.str("status") == "error")
+        "run.updated" => v.str("providerThreadId") == e.str("home") && (v.str("status") == "interrupted" || v.str("status") == "rolled_back")
+        _ => here
+    }
+}
+
+/// The copy a starting run may move to, or `null`. `said` is `compaction` for a bare /compact, `slash` for another
+/// command, else "". The caller moves with `moved` or gives the copy up with `useless`.
+pub fn offer(home: t3.V, run: t3.V, said: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let e = entry(home.str("id"))
+    if !e.has("prepared") || e.str("driver") == "pi" { return t3.js_null() }
+    let fits = on() && home.str("providerSessionId") == e.str("session") && home.str("nativeThreadRef.nativeId") == e.str("native") && !(e.str("driver") == "claudeAgent" && home.has("nativeConversationHeadRef")) && run.str("providerInstanceId") == e.str("instance") && t3.ingest.equal(run.get("modelSelection"), e.get("selection"))
+    let usage = if fits { used(home.str("id"), run)? } else { [] }
+    let limit = known("session:compacts:${e.str("session")}").raw.as_i64() ?? 0
+    let why = if fits { reason(e, said, usage, limit) } else { "" }
+    if why.len == 0 && fits && said != "compaction" { return t3.js_null() }
+    if why.len == 0 || why == "does_not_fit" { if drop(home.str("id"), e.str("token")) { discard(e) }; return t3.js_null() }
+    e.sets("why", why)
+    let (a, b) = counts(e, usage)
+    if b > 0 { e.seti("before", a); e.seti("after", b) }
+    e
+}
+/// The last count of each earlier run since the conversation was last compacted, oldest first.
+priv fn used(home: str, run: t3.V) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.V> = []
+    let last = -1i64
+    for v in move t3.orch.rows("""
+        select json_object('ordinal', r.ordinal, 'usage', json_extract(u.payload_json,'$.tokenUsage'))
+        from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_run_attempts a on a.attempt_id = u.run_attempt_id join orchestration_v2_projection_runs r on r.run_id = a.run_id
+        where u.provider_thread_id = ?1 and r.status <> 'rolled_back' and r.ordinal < ?2 and json_extract(u.payload_json,'$.tokenUsage') is not null
+        and r.ordinal >= coalesce((select max(q.ordinal) from orchestration_v2_projection_turn_items i join orchestration_v2_projection_runs q on q.run_id = json_extract(i.payload_json,'$.runId')
+            where i.thread_id = ?3 and i.type = 'compaction' and i.status = 'completed' and json_extract(i.payload_json,'$.providerThreadId') = ?1 and q.ordinal < ?2 and q.status <> 'rolled_back'), 0)
+        order by r.ordinal, json_extract(u.payload_json,'$.tokenUsage.updatedAt')
+        """, [.Text(home.clone()), .Int(run.int("ordinal")), .Text(run.str("threadId"))])? {
+        if v.int("ordinal") == last { let _ = try out.pop() }
+        last = v.int("ordinal")
+        out.push(v.get("usage"))
+    }
+    out
+}
+/// The context before and after the move, the copy with what was said since; (0, 0) when unknown.
+fn counts(e: t3.V, usage: Vec<t3.V>) -> (i64, i64) {
+    if usage.len() == 0 || !e.has("prepared.afterTokenCount") { return (0, 0) }
+    let now = usage[usage.len() - 1].int("usedTokens")
+    let since = now - (if e.has("prepared.tokensAtCut") { e.int("prepared.tokensAtCut") } else { e.int("used") })
+    (now, e.int("prepared.afterTokenCount") + (if since > 0 { since } else { 0 }))
+}
+/// Why the run moves now: `compaction_command`, `compaction_due` when another turn like the last would not fit,
+/// `does_not_fit` when the copy never can be used, "" to wait.
+fn reason(e: t3.V, said: str, usage: Vec<t3.V>, session: i64) -> str {
+    if said == "slash" { return "" }
+    let n = usage.len()
+    let limit = if n > 0 && usage[n - 1].has("autoCompactThreshold") { usage[n - 1].int("autoCompactThreshold") } else { session }
+    if e.has("prepared.afterTokenCount") {
+        if n == 0 || limit == 0 { return "" }
+        if counts(e, usage).1 >= limit { return "does_not_fit" }
+    }
+    if said == "compaction" { return "compaction_command" }
+    if n < 2 || limit == 0 { return "" }
+    let (now, was) = (usage[n - 1].int("usedTokens"), usage[n - 2].int("usedTokens"))
+    if now + (if now > was { now - was } else { 0 }) >= limit { "compaction_due" } else { "" }
+}
+/// Takes the copy for good; `false` when it was dropped or the setting turned off meanwhile.
+pub fn taken(e: t3.V) -> bool needs { t3.World } { on() && drop(e.str("home"), e.str("token")) }
+/// The copy could not be used.
+pub fn useless(e: t3.V) needs { t3.World } { let _ = drop(e.str("home"), e.str("token")); discard(e) }
+
+priv fn held(n: i64) -> t3.V { t3.js("{\"usedTokens\":$n}") }
+test "a copy is used when asked for or when the next turn would not fit" {
+    let e = t3.js(r#"{"used":110,"prepared":{"afterTokenCount":4,"tokensAtCut":115}}"#)
+    assert full(109, 167) && !full(108, 167) && !full(5, 0)
+    assert reason(e, "", [held(90), held(115)], 167) == "" && reason(e, "", [held(115), held(150)], 167) == "compaction_due"
+    assert reason(e, "compaction", [held(115)], 167) == "compaction_command" && reason(e, "slash", [held(115), held(150)], 167) == ""
+    assert reason(e, "compaction", [held(300)], 167) == "does_not_fit" && counts(e, [held(150)]).1 == 39 && counts(e, [held(100)]).1 == 4
+    assert reason(t3.js(r#"{"prepared":{}}"#), "compaction", [], 0) == "compaction_command"
+}
+test "a copy ends when its conversation moves on" {
+    let e = t3.js(r#"{"home":"h","session":"s","thread":"t","native":"n","driver":"claudeAgent","selection":{"model":"m"}}"#)
+    let h = t3.js(r#"{"id":"h","providerSessionId":"s","nativeThreadRef":{"nativeId":"n"}}"#)
+    assert !ends(e, "provider-thread.updated", "t", h)
+    h.set("nativeConversationHeadRef", t3.js("{}"))
+    assert ends(e, "provider-thread.updated", "t", h)
+    assert !ends(e, "run.created", "t", t3.js(r#"{"providerThreadId":"h","modelSelection":{"model":"m"}}"#)) && ends(e, "run.created", "t", t3.js(r#"{"providerThreadId":"h","modelSelection":{"model":"x"}}"#))
+    assert ends(e, "thread.archived", "t", t3.js("{}")) && !ends(e, "thread.archived", "u", t3.js("{}"))
+}

@@ -1,0 +1,1438 @@
+/// Carrying out a turn: opening the agent's session, loading its conversation, and giving it the prompt.
+namespace t3.turns
+
+/// Asks a session's agent for something and waits for its answer; `null` when it has nothing to say.
+pub fn ask(session: str, op: str, input: t3.V, ms: u64 = 0) -> t3.V needs { t3.World } fails { t3.effects.Failed } {
+    let began = t3.spans.now()
+    let r = t3.adapter.call(session, op, input.bytes().view_of(), ms)
+    t3.metrics.asked(session, op, input.str("modelSelection.model"), r is .Ok(_), began)
+    match move r {
+        .Ok(b) => t3.js_bytes(b.view_of())
+        .Err(b) => {
+            let e = t3.js_bytes(b.view_of())
+            let known = t3.failures.known(e)
+            fail t3.effects.Failed { message: if known.len > 0 { known } else { why(e) }, tag: e.str("_tag"), shown: t3.failures.shown(if op == "injectHistory" { t3.failures.start(e.json()) } else { e }), unsent: t3.failures.unsent(e), lost: t3.failures.lost(e) }
+        }
+    }
+}
+/// What an adapter's error says to a person: its innermost cause, its detail, or its message.
+priv fn why(e: t3.V) -> str {
+    // What the agent's program said when it did not open is not for the chat.
+    if e.str("_tag") == "ProviderAdapterOpenSessionError" { return "Failed to open ${e.str("driver")} provider session ${e.str("providerSessionId")}." }
+    if e.str("cause").len > 0 { return e.str("cause") }
+    if e.has("cause.message") { return e.str("cause.message") }
+    for k in ["detail", "message"] { if e.str(k).len > 0 { return e.str(k) } }
+    "Provider adapter failed (${e.str("_tag")})."
+}
+
+test "a session that does not open is told without the words of the agent's program" {
+    let cause = "\"cause\":{\"_tag\":\"OpenCodeRuntimeError\",\"message\":\"stderr: bad config\"}"
+    assert why(t3.js("{\"_tag\":\"ProviderAdapterOpenSessionError\",\"driver\":\"opencode\",\"providerSessionId\":\"s1\",$cause}")) == "Failed to open opencode provider session s1."
+    assert why(t3.js("{\"_tag\":\"ProviderAdapterTurnStartError\",$cause}")) == "stderr: bad config"
+}
+
+/// A message as an agent gets it.
+pub fn said(m: t3.V) -> t3.V {
+    let v = t3.js("{}")
+    v.set("messageId", m.get("id"))
+    let read = m.clone()
+    read.sets("text", t3.prompt.text(m.str("text"), m.get("context.records")))
+    v.sets("text", t3.handoff.with_note(read))
+    v.set("attachments", if m.has("attachments") { m.get("attachments") } else { t3.js("[]") })
+    v.set("createdBy", m.get("createdBy"))
+    v.set("creationSource", m.get("creationSource"))
+    for k in ["scheduledTaskId", "senderThreadId"] { if m.has(k) { v.set(k, m.get(k)) } }
+    v
+}
+
+/// Steers the stopped turn never read go before the message that restarts it (`restartSteerPrompt`).
+priv fn carry(s: Start, session: str, mut m: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let a = s.attempt
+    if t3.orch.count("select count(*) from orchestration_v2_projection_run_attempts where run_id = ? and attempt_ordinal = ? and json_extract(payload_json,'$.providerInstanceId') is ? and json_extract(payload_json,'$.providerThreadId') is ?", [.Text(s.run.str("id")), .Int(a.int("attemptOrdinal") - 1), .Text(a.str("providerInstanceId")), .Text(a.str("providerThreadId"))])? == 0 { return }
+    let reads = try { ask(session, "supportsRestartSteerReceipts", t3.js("{}"))?.raw.as_bool() ?? false } catch { t3.effects.Failed { .. } => false }
+    if !reads { return }
+    let text = ""
+    let agent = false
+    let ids = t3.js("[]")
+    let files = t3.js("[]")
+    let parts = t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and type = 'user_message' and status = 'pending' and json_extract(payload_json,'$.inputIntent') in ('steer','promoted_queued_to_steer') order by ordinal", [.Text(s.run.str("id"))])?
+    parts.push(s.message.clone())
+    let last = parts.len() - 1
+    for k in 0..parts.len() {
+        let one = parts[k].clone()
+        if k < last && (one.str("providerThreadId") != a.str("providerThreadId") || one.str("messageId") == s.message.str("id") || one.bool("textOmitted") || t3.send.slash(one)) { continue }
+        let v = said(one)
+        if k < last { ids.push(one.get("messageId")) }
+        if text.len > 0 { text = "$text\n\n" }
+        text = "$text${if agent && one.str("createdBy") == "user" { "User message:\n" } else { "" }}${v.str("text")}"
+        agent = one.str("createdBy") == "agent"
+        let own = v.get("attachments")
+        for j in 0..own.len() { files.push(own.item(j)) }
+    }
+    if ids.len() == 0 { return }
+    m.sets("text", text)
+    m.set("attachments", files)
+    m.set("carriedSteerMessageIds", ids)
+}
+
+pub fn policy(t: t3.V, cwd: str) -> t3.V needs { t3.World } {
+    let v = t3.js("{}")
+    // An agent without the thread's mode asks for everything instead.
+    let modes = t3.V { raw: t3.provider_store.one(t.str("modelSelection.instanceId")) }.get("supportedRuntimeModes")
+    v.sets("runtimeMode", if modes.len() > 0 && !modes.holds(t.str("runtimeMode")) { "approval-required" } else { t.str("runtimeMode") })
+    if t3.policy.max_mode() != "" { v.sets("maxRuntimeMode", t3.policy.max_mode()) }
+    v.set("interactionMode", t.get("interactionMode"))
+    v.sets("cwd", cwd)
+    // Without its other folders a turn still runs in its own.
+    let space = t3.thread_folders.of_thread(t.str("projectId"), t.str("worktreePath")) catch { t3.sqlite.SqlError { .. } => .None }
+    if space is .Some(x) { let w = t3.thread_folders.json(x); if !w.is_null() { v.set("workspace", w) } }
+    let own = t3.pulls.agent_environment(cwd, t.str("modelSelection.instanceId"))
+    if !own.is_null() { v.set("environment", own) }
+    v
+}
+
+/// Everything the start of one run is about.
+struct Start {
+    thread: t3.V,
+    run: t3.V,
+    attempt: t3.V,
+    node: t3.V,
+    home: t3.V,
+    message: t3.V,
+    /// The files before the run, on their way to being kept; see `t3.finish.early`.
+    early: str = "",
+    /// "Resume": the agent goes on by itself, unless `first` names a run whose prompt never reached it.
+    resume: bool = false,
+    first: i64 = 0,
+}
+
+/// Commits a plan only while the run is still at this status with this attempt.
+priv fn current(p: t3.orch.Plan, s: Start, status: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let held = t3.orch.hold([p.thread.clone()])
+    defer t3.orch.release(held)
+    if !still(s, status)? { return false }
+    p.settle()?
+    true
+}
+priv fn still(s: Start, status: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    // The agents of a server that stops answer no more: what looks like a failure since then is none.
+    if t3.jobs.Jobs.stopped() { return false }
+    let r = t3.orch.one("runs", "run_id", s.run.str("id"))?
+    r.str("status") == status && r.str("activeAttemptId") == s.attempt.str("id") && !t3.orch.thread(s.thread.str("id"))?.has("deletedAt")
+}
+
+/// The next turn's place in its conversation. An attempt that started after the newest stored turn may still store one, so it keeps a place.
+priv fn next_turn(home: str, attempt: str, thread: str) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let after: i64 = 0
+    for a in move t3.orch.rows("select json_object('stored', exists(select 1 from orchestration_v2_projection_provider_turns u where u.run_attempt_id = a.attempt_id and u.provider_thread_id = ?1)) from orchestration_v2_projection_run_attempts a join orchestration_v2_projection_runs r on r.run_id = a.run_id where a.thread_id = ?3 and json_extract(a.payload_json,'$.providerThreadId') = ?1 and a.attempt_id <> ?2 and json_extract(a.payload_json,'$.startedAt') is not null order by r.ordinal, a.attempt_ordinal", [.Text(home.clone()), .Text(attempt.clone()), .Text(thread.clone())])? {
+        after = if a.int("stored") == 1 || a.bool("stored") { 0 } else { after + 1 }
+    }
+    t3.orch.count("select coalesce(max(ordinal),0)+1 from orchestration_v2_projection_provider_turns where provider_thread_id = ?", [.Text(home.clone())])? + after
+}
+/// Ends a run before any agent saw it, with one line that says why (`writeBeforeStart`).
+priv fn before(s: Start, name: str, status: str, item: t3.V, home: t3.V, started: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let p = t3.orch.system(s.thread.str("id"))
+    let node = s.node.str("id")
+    let i = t3.finish.signal(s.run, node, s.home.str("id"), name, status, "", p.now)
+    i.merge(item)
+    p.run_event("turn-item.updated", i, s.run, node)
+    for (kind, e) in [("run.updated", s.run.clone()), ("run-attempt.updated", s.attempt.clone()), ("node.updated", s.node.clone())] {
+        let x = e.clone()
+        x.sets("status", status)
+        if started { x.sets("startedAt", p.now) }
+        x.sets("completedAt", p.now)
+        p.run_event(kind, x, s.run, node)
+    }
+    if !home.is_null() { let h = home.clone(); filled(mut h); h.sets("updatedAt", p.now); p.run_event("provider-thread.updated", h, s.run, node) }
+    if current(p, s, "starting")? { let _ = t3.queue.start_next(s.thread.str("id"), s.run.str("id"))? }
+}
+priv fn refused(s: Start, name: str, title: str, message: str, code: str = "", class: str = "provider_error") needs { t3.World } fails { t3.sqlite.SqlError } {
+    // The agents of a server that stops are ended first: that is no failure, `recover` puts the run back in the queue.
+    if t3.jobs.Jobs.stopped() { return }
+    let i = t3.js("{}")
+    i.sets("title", title)
+    i.sets("type", "error")
+    i.set("failure", t3.finish.failure(class, message, code))
+    before(s, name, "failed", i, t3.js_null(), false)?
+}
+
+/// Writes what a conversation read back from the store always has.
+/// The fields a stored row without them reads as.
+pub fn filled(mut h: t3.V) {
+    for k in ["contextUsage", "goal", "nativeMetadata"] { if !h.defined(k) { h.setn(k) } }
+    if !h.defined("pendingBackgroundTasks") { h.set("pendingBackgroundTasks", t3.js("[]")) }
+}
+/// Ends a run whose start gave up for good.
+pub fn fail_starting(thread: str, id: str, message: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if t3.jobs.Jobs.stopped() { return }
+    let run = t3.orch.one("runs", "run_id", id)?
+    if run.str("status") != "starting" { return }
+    refused(load(thread, run)?, "provider-turn-start-failure", "Turn failed to start", if message.len > 0 { message } else { "T3 Code could not start this turn. Send the message again; if it keeps failing, check the server logs." }, "", "unknown")?
+}
+
+priv fn load(thread: str, run: t3.V) -> Start needs { t3.World } fails { t3.sqlite.SqlError } {
+    let s = Start {
+        thread: t3.orch.thread(thread)?,
+        run: run.clone(),
+        attempt: t3.orch.one("run_attempts", "attempt_id", run.str("activeAttemptId"))?,
+        node: t3.orch.one("nodes", "node_id", run.str("rootNodeId"))?,
+        home: t3.orch.one("provider_threads", "provider_thread_id", run.str("providerThreadId"))?,
+        message: t3.orch.one("messages", "message_id", run.str("userMessageId"))?,
+    }
+    if run.has("manualContinuationOfRunId") && s.attempt.str("reason") != "steering_restart" {
+        let of = unsent(run)?
+        if of.is_null() { s.resume = true } else { s.message = t3.orch.one("messages", "message_id", of.str("userMessageId"))?; s.first = of.int("ordinal") }
+    }
+    s
+}
+
+/// Starts a run that waits at `starting`. With `retry`, a failure that may pass is raised instead of ending the run.
+pub fn start(thread: str, id: str, retry: bool) needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let run = t3.orch.one("runs", "run_id", id)?
+    let s = load(thread, run)?
+    if run.str("status") != "starting" || s.thread.is_null() || s.thread.has("deletedAt") { return }
+    if s.attempt.is_null() || s.node.is_null() || s.home.is_null() || s.message.is_null() { fail t3.effects.Failed { message: "Run $id is missing its execution projection state.", done: true } }
+    let t = s.thread.clone()
+    let runs = t3.orch.all("runs", thread)?
+    let word = std.text.ascii_lower_str(t3.shape.trim(s.message.str("text")))
+    let bare = s.message.get("attachments").len() == 0
+    let parked = s.home.clone()
+    if parked.str("status") != "error" { parked.sets("status", if parked.has("nativeThreadRef") { "idle" } else { "not_loaded" }) }
+    if bare && word == "/compact" && t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where thread_id = ? and json_extract(payload_json,'$.type') = 'assistant_message'", [.Text(thread.clone())])? == 0 && !t.has("forkedFrom") {
+        let i = t3.js("{}")
+        i.sets("title", "Cannot compact an empty thread")
+        i.sets("type", "error")
+        i.set("failure", t3.finish.failure("validation_error", "Start a conversation before compacting this thread."))
+        before(s, "empty-compaction", "failed", i, parked, true)?
+        return
+    }
+    if t3.shape.units(t3.prompt.citations(s.message.str("text"))) > 120000 {
+        refused(s, "expanded-input-too-long", "Message is too long", "Message exceeds 120,000 characters after expanding quotes. Shorten it and try again.", "", "validation_error")?
+        return
+    }
+    if bare && word == "/logout" && signed_out(s, runs, parked)? { return }
+    let cwd = t3.send.cwd(t)?
+    if bare && word == "/compact" && !s.message.has("idleCompaction") && t.has("worktreePath") && !t3.projects.is_dir(cwd) {
+        let i = t3.js(r#"{"type":"error","title":"Cannot compact without the thread's worktree"}"#)
+        i.set("failure", t3.finish.failure("validation_error", "This thread's worktree was removed. Send a message to recreate it before compacting."))
+        before(s, "removed-worktree-compaction", "failed", i, parked, true)?
+        return
+    }
+    if t.has("worktreePath") {
+        try { let _ = t3.restore.worktree(t)? } catch {
+            t3.restore.Failed { message } => {
+                if retry { fail t3.effects.Failed { message, done: false, tag: "" } }
+                if t3.projects.is_dir(cwd) { refused(s, "worktree-recreate-failure", "Couldn't recreate thread workspace", message)? }
+                else { refused(s, "worktree-recreate-failure", "Couldn't recreate thread workspace", "This thread's workspace folder no longer exists or is not a directory: $cwd", "t3_workspace_missing")? }
+                return
+            }
+            t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+        }
+        try { t3.restore.setup(t)? } catch {
+            t3.restore.Failed { message } => { refused(s, "worktree-setup-failure", "Couldn't set up restored workspace", message)?; return }
+            t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+        }
+    }
+    // A branch switch, pull or commit under way in this checkout goes first; none can switch it once the run is `starting`.
+    if t3.memory.Memory.keys("vcs:lock:checkout:").len() > 0 { t3.git.unlock(t3.vcs.hold(cwd)) }
+    // A fresh session leaves the thread beside it behind; a schedule's own fresh run does not.
+    if s.run.bool("freshContext") && t.bool("lineage.sideChat") && !s.message.has("scheduledTaskId") {
+        for h in move t3.orch.rows("select payload_json from orchestration_v2_projection_context_handoffs where thread_id = ? and json_extract(payload_json,'$.status') = 'ready'", [.Text(thread.clone())])? { if side(s, h) { h.sets("status", "superseded"); store(s, h)? } }
+    }
+    if t3.policy.mode_denial(t.str("runtimeMode")) is .Some(why) { refused(s, "runtime-mode-above-ceiling", "Thread mode is above the policy limit", "$why${t3.orch.SWITCH}")?; return }
+    if !abandoned(s, runs, retry)? { return }
+    s.early = t3.finish.early(t, run, cwd)
+    defer t3.finish.kept(s.early)
+    let session = s.home.str("providerSessionId")
+    let broken = s.home.str("status") == "error"
+    let fresh = broken && s.home.has("nativeThreadRef") && !t3.send.alive(session)
+    let paper = t3.js_null()
+    try { paper = open(s, session, cwd, broken)? } catch {
+        t3.effects.Failed { message, done, tag } => {
+            // What only the end of the server cut short is no failure of the run (see `effects.job`).
+            if (retry || t3.jobs.Jobs.stopped()) && !done { fail t3.effects.Failed { message, done, tag } }
+            refused(s, "provider-session-open-failure", "Provider session failed to open", message, if tag == "ProviderWorkspaceMissingError" { "t3_workspace_missing" } else { "" })?
+            return
+        }
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+    }
+    if !still(s, "starting")? { return }
+    // A history that has not reached the agent yet leaves it nothing to compact.
+    if bare && word == "/compact" && !t3.send.shares(s.home.str("driver"), s.home.str("providerInstanceId")) && t3.orch.count("""
+        select count(*) from orchestration_v2_projection_context_handoffs where thread_id = ?1 and json_extract(payload_json,'$.toProviderThreadId') = ?2
+        and json_extract(payload_json,'$.status') <> 'superseded' and json_extract(payload_json,'$.strategy') = 'full_thread_summary' and json_extract(payload_json,'$.sideChat') is null
+        and (?3 = '' or coalesce(json_extract(payload_json,'$.delivery.nativeThreadId'),'') <> ?3 or json_extract(payload_json,'$.delivery.status') = 'pending')
+        """, [.Text(thread.clone()), .Text(s.home.str("id")), .Text(s.home.str("nativeThreadRef.nativeId"))])? > 0 {
+        let i = t3.js(r#"{"type":"compaction","title":"Nothing to compact yet","summary":"This thread's earlier conversation reaches the agent with your next message. Send a message before compacting."}"#)
+        i.set("driver", s.home.get("driver"))
+        before(s, "empty-compaction", "failed", i, parked, true)?
+        return
+    }
+    unkept(s, runs, session)?
+    if move_over(s, runs, session, if bare && word == "/compact" { "compaction" } else if t3.send.slash(s.message) { "slash" } else { "" })? { return start(thread, id, retry)? }
+    let l = converse(s, runs, session, cwd, retry, fresh)?
+    if l.home.is_null() || !still(s, "starting")? { return }
+    prompt(s, runs, session, cwd, paper, l)?
+}
+
+/// Stopped turns of which nobody said whether the agent kept the request (`unsettledStoppedProviderTurn`): Cursor is asked, and
+/// what it did not keep is marked, so that it goes along with this turn. No answer counts as not kept.
+priv fn unkept(s: Start, runs: Vec<t3.V>, session: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if s.home.str("driver") != "cursor" { return }
+    let native = s.home.str("nativeThreadRef.nativeId")
+    let old: Vec<t3.V> = []
+    for r in runs { if r.int("ordinal") < s.run.int("ordinal") && r.str("providerThreadId") == s.home.str("id") && r.has("startedAt") { old.push(r.clone()) } }
+    old.sort_by { a, b => b.int("ordinal").cmp(a.int("ordinal")) }
+    let p = t3.orch.system(s.thread.str("id"))
+    let lost: Vec<t3.V> = []
+    for r in old {
+        let u = t3.orch.row("select payload_json from orchestration_v2_projection_provider_turns where run_attempt_id = ? and provider_thread_id = ? order by ordinal desc limit 1", [.Text(r.str("activeAttemptId")), .Text(s.home.str("id"))])?
+        if u.is_null() || u.bool("promptDropped") { continue }
+        if !(r.str("status") is "cancelled" | "interrupted") || !(u.str("status") is "cancelled" | "interrupted") || !u.has("nativeTurnRef.nativeId") || (u.defined("nativeThreadRef") && u.str("nativeThreadRef.nativeId") != native) { break }
+        let i = t3.js("{}")
+        i.set("providerThread", s.home)
+        i.set("nativeTurnId", u.get("nativeTurnRef.nativeId"))
+        if try { ask(session, "nativeTurnKept", i)?.raw.as_bool() ?? false } catch { t3.effects.Failed { .. } => false } { break }
+        u.setb("promptDropped", true)
+        p.run_event("provider-turn.updated", u, r, u.str("nodeId"))
+        lost.push(r.clone())
+    }
+    if lost.len() == 0 { return }
+    let first = lost[lost.len() - 1].clone()
+    let a = t3.orch.one("run_attempts", "attempt_id", first.str("activeAttemptId"))?
+    let since = if a.has("startedAt") { a.str("startedAt") } else { first.str("startedAt") }
+    for h in move t3.orch.rows("select payload_json from orchestration_v2_projection_context_handoffs where thread_id = ? and json_extract(payload_json,'$.delivery.status') = 'inline' and json_extract(payload_json,'$.delivery.nativeThreadId') = ?", [.Text(s.thread.str("id")), .Text(native)])? {
+        let own = t3.orch.find(lost, h.str("targetRunId"))
+        if own.is_null() && h.str("updatedAt") < since { continue }
+        h.del("delivery")
+        h.sets("updatedAt", p.now)
+        p.run_event("context-handoff.updated", h, if own.is_null() { first } else { own })
+    }
+    let _ = current(p, s, "starting")?
+}
+
+/// Moves the conversation to the copy its agent compacted beside it, when there is one and it is time. A bare /compact ends
+/// with that; for any other message the run starts over there. `true` when the run is to be looked at again.
+priv fn move_over(s: Start, runs: Vec<t3.V>, session: str, said: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let native = s.home.str("nativeThreadRef.nativeId")
+    if !t3.compaction.holds(session) || native.len == 0 || s.resume || s.run.bool("freshContext") || s.run.has("restartContinuationOfRunId") || s.attempt.str("reason") == "steering_restart" || s.home.str("status") == "error" { return false }
+    for r in runs { if r.str("id") != s.run.str("id") && r.str("providerThreadId") == s.home.str("id") && t3.orch.active(r.str("status")) { return false } }
+    let list = pending(s, native, opened(s.home))?
+    if list.len() > 0 || !beside(s, native, list)?.is_null() { return false }
+    let given = t3.orch.rows("select payload_json from orchestration_v2_projection_context_handoffs where thread_id = ? and json_extract(payload_json,'$.toProviderThreadId') = ? and json_extract(payload_json,'$.delivery.nativeThreadId') = ?", [.Text(s.thread.str("id")), .Text(s.home.str("id")), .Text(native.clone())])?
+    // A delivery under way is settled by a turn where it was made.
+    for h in given { if h.str("delivery.status") == "pending" { return false } }
+    let copy = t3.compaction.offer(s.home, s.run, said)?
+    if copy.is_null() { return false }
+    let i = t3.js("{}")
+    i.set("providerThread", s.home)
+    i.set("prepared", copy.get("prepared"))
+    i.set("modelSelection", copy.get("selection"))
+    let home = try { ask(session, "applyPreparedCompaction", i)? } catch { t3.effects.Failed { message, .. } => { std.sys.Stdio.eprintln("background compaction could not be applied: $message"); t3.js_null() } }
+    if home.str("nativeThreadRef.nativeId").len == 0 || !t3.compaction.taken(copy) { t3.compaction.useless(copy); return false }
+    unload(session, s.thread.str("id"))
+    home.setn("contextUsage")
+    let p = t3.orch.system(s.thread.str("id"))
+    for h in given { let x = h.clone(); let d = h.get("delivery"); d.set("nativeThreadId", home.get("nativeThreadRef.nativeId")); x.set("delivery", d); x.sets("updatedAt", p.now); p.run_event("context-handoff.updated", x, s.run) }
+    let item = t3.js(r#"{"type":"compaction","title":"Context compacted"}"#)
+    item.set("driver", s.home.get("driver"))
+    if copy.has("after") { item.set("beforeTokenCount", copy.get("before")); item.set("afterTokenCount", copy.get("after")) }
+    if copy.str("why") == "compaction_command" {
+        p.settle()?
+        home.sets("status", "idle")
+        before(s, "background-compaction", "completed", item, home, true)?
+        return true
+    }
+    let n = t3.finish.signal(s.run, s.node.str("id"), s.home.str("id"), "background-compaction", "completed", "", p.now)
+    n.merge(item)
+    p.run_event("turn-item.updated", n, s.run, s.node.str("id"))
+    filled(mut home)
+    home.sets("updatedAt", p.now)
+    p.run_event("provider-thread.updated", home, s.run, s.node.str("id"))
+    let _ = current(p, s, "starting")?
+    true
+}
+
+/// `/logout` signs out of the account of the last conversation instead of reaching the agent. `false` when that agent has no sign-out.
+priv fn signed_out(s: Start, runs: Vec<t3.V>, parked: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let homes = t3.orch.all("provider_threads", s.thread.str("id"))?
+    let last = t3.js_null()
+    for r in runs { if r.int("ordinal") < s.run.int("ordinal") && t3.orch.find(homes, r.str("providerThreadId")).has("nativeThreadRef") { last = t3.orch.find(homes, r.str("providerThreadId")) } }
+    if last.is_null() { last = t3.orch.find(homes, s.thread.str("activeProviderThreadId")) }
+    let to = if last.has("nativeThreadRef") { last.str("providerInstanceId") } else { s.run.str("providerInstanceId") }
+    let i = t3.js("{}")
+    i.sets("type", "error")
+    i.sets("title", "Provider sign-out failed")
+    let why = ""
+    if s.message.str("createdBy") != "user" || s.message.has("scheduledTaskId") { why = "Only a person can sign out of a provider from chat. Sign out in Settings." } else {
+        let ask = t3.js("{\"instanceId\":${t3.q(to)}}")
+        let body = t3.json.bytes(ask.json())
+        let reply = try { t3.providers.rpc(t3.rpc.Call { slot: 0, rid: "", tag: "provider.auth.logout", session: t3.rpc.Session {} }, std.json.Cursor.new(body.view_of()))? } catch { std.json.Bad { .. } => t3.rpc.Reply.Die("Sign-out failed."), t3.sqlite.SqlError { message, .. } => t3.rpc.Reply.Die(message) }
+        match reply {
+            .Unknown | .Stream => return false,
+            .Fail(b) => { let v = t3.js_bytes(b.view_of()); why = if v.has("detail") { v.str("detail") } else { v.str("message") } }
+            .Die(m) => why = m
+            _ => { i = t3.js(r#"{"type":"command_execution","title":"Provider signed out","output":"Provider signed out","exitCode":0}"#); i.sets("input", s.message.str("text").trim()) }
+        }
+    }
+    if why.len > 0 { i.set("failure", t3.finish.failure("permission_error", why)) }
+    before(s, "provider-sign-out", if why.len > 0 { "failed" } else { "completed" }, i, parked, true)?
+    true
+}
+
+/// Ends turns an earlier run of this conversation left open. `false` when the run ended here.
+priv fn abandoned(s: Start, runs: Vec<t3.V>, retry: bool) -> bool needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let list = t3.orch.rows("select u.payload_json from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_run_attempts a on a.attempt_id = u.run_attempt_id where u.provider_thread_id = ? and u.status = 'running' and a.run_id <> ? order by u.ordinal", [.Text(s.home.str("id")), .Text(s.run.str("id"))])?
+    if list.len() == 0 { return true }
+    let session = s.home.str("providerSessionId")
+    if t3.send.alive(session) {
+        let i = t3.js("{}")
+        i.set("providerThread", s.home)
+        i.set("providerTurnId", list[list.len() - 1].get("id"))
+        i.setb("requestRuntimeRestart", true)
+        try { let _ = ask(session, "interrupt", i)? } catch { t3.effects.Failed { message, done, tag } => {
+            if retry { fail t3.effects.Failed { message, done, tag } }
+            refused(s, "provider-turn-recovery-failure", "Provider turn recovery failed", message)?
+            return false
+        } }
+    }
+    let p = t3.orch.system(s.thread.str("id"))
+    for u in list {
+        let a = t3.orch.one("run_attempts", "attempt_id", u.str("runAttemptId"))?
+        let old = t3.orch.find(runs, a.str("runId"))
+        let x = u.clone()
+        x.sets("status", "interrupted")
+        x.sets("completedAt", p.now)
+        p.run_event("provider-turn.updated", x, old, u.str("nodeId"))
+    }
+    current(p, s, "starting")?
+}
+
+/// Refuses an account that now stands for another agent than the one the conversation belongs to.
+pub fn suits(home: t3.V, instance: str) needs { t3.World } fails { t3.effects.Failed } {
+    let own = if home.has("nativeThreadRef.driver") { home.str("nativeThreadRef.driver") } else { home.str("driver") }
+    if own != t3.orch.driver_of(instance) { fail t3.effects.Failed { message: "This thread belongs to a different provider integration. Choose another provider to continue.", tag: "ProviderSessionOpenError" } }
+}
+
+/// The threads on a session since it was opened. The store also keeps those of its earlier lives, which have no key for T3's tools now.
+pub fn served(session: str) -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<str> = []
+    for b in move t3.orch.rows("select json_quote(thread_id) from orchestration_v2_projection_provider_session_bindings where provider_session_id = ?", [.Text(session.clone())])? {
+        if t3.memory.Memory.get("mcp-held:$session:${b.text()}") is .Some(_) { out.push(b.text()) }
+    }
+    out
+}
+
+/// Makes sure the session runs and serves this thread; the session as its agent describes it.
+priv fn open(s: Start, session: str, cwd: str, broken: bool) -> t3.V needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    if !t3.projects.is_dir(cwd) { fail t3.effects.Failed { message: "This thread's workspace folder no longer exists or is not a directory: $cwd", done: true, tag: "ProviderWorkspaceMissingError" } }
+    suits(s.home, s.run.str("providerInstanceId"))?
+    let thread = s.thread.str("id")
+    let held = t3.orch.hold(["session:$session"])
+    defer t3.orch.release(held)
+    let old = t3.orch.one("provider_sessions", "provider_session_id", session)?
+    let driver = s.home.str("driver")
+    let mine = served(session)?.contains(thread)
+    let paper = old.clone()
+    // An agent whose start took too long for the first try was never asked to open.
+    let there = t3.send.alive(session)
+    let live = there && !old.is_null()
+    let fresh = ""
+    if !live || !mine { fresh = t3.runs_mcp.prepare(session, s.thread, s.run.str("providerInstanceId"), driver) }
+    t3.tools.touch(thread)
+    // The servers a thread reaches through T3 are read again for every prompt.
+    t3.gateway.equip(thread)?
+    if !live || !mine { t3.agent_scopes.clear(thread) }
+    if !live {
+        unload(session, "")
+        // Codex says its version when it starts.
+        let why: str = if driver == "codex" { "" } else { t3.runs_instances.refused(s.run.str("providerInstanceId")) }
+        if why.len == 0 { why = t3.provider_auth.changing(s.run.str("providerInstanceId")) }
+        if why.len > 0 { fail t3.effects.Failed { message: why, tag: "ProviderSetupError" } }
+        t3.runs_instances.done(session)
+        t3.runs_instances.opened(session, s.run.str("providerInstanceId"), driver)
+        if !there && !t3.adapter.start(driver, session) { fail t3.effects.Failed { message: "The $driver agent did not start.", tag: "ProviderAdapterOpenSessionError" } }
+        let i = t3.js("{}")
+        i.sets("threadId", thread)
+        i.sets("providerSessionId", session)
+        i.set("providerInstanceId", s.run.get("providerInstanceId"))
+        i.set("modelSelection", s.run.get("modelSelection"))
+        i.set("runtimePolicy", policy(s.thread, cwd))
+        i.setb("initialTurnAllowsPromptSuggestions", s.message.str("createdBy") == "user" && !s.message.has("scheduledTaskId") && !s.thread.bool("lineage.sideChat"))
+        if !old.is_null() { i.set("resumeFromSession", old) }
+        if s.home.has("nativeThreadRef.nativeId") && !broken { i.set("initialNativeThreadId", s.home.get("nativeThreadRef.nativeId")) }
+        if s.home.has("nativeMetadata.itemIdentityVersion") { i.set("initialProviderItemIdentityVersion", s.home.get("nativeMetadata.itemIdentityVersion")) }
+        let _ = t3.memory.Memory.remove("session:gone:$session")
+        let r = t3.js_null()
+        try { r = ask(session, "open", i)? } catch { t3.effects.Failed { message, done, tag } => {
+            if fresh.len > 0 { t3.runs_mcp.drop(session, thread) }
+            close(session)
+            t3.runs_instances.done(session)
+            fail t3.effects.Failed { message, done, tag }
+        } }
+        paper = if r.has("providerSession") { r.get("providerSession") } else { r }
+        if t3.orch.thread(thread)?.has("deletedAt") { close(session); t3.runs_instances.done(session); fail t3.effects.Failed { message: "Thread $thread is deleted.", done: true } }
+    }
+    touch(session)
+    if !live || !mine {
+        let p = t3.orch.system(thread)
+        p.emit("provider-session.attached", paper, "", "", driver, s.run.str("providerInstanceId"))
+        p.settle()?
+    }
+    paper
+}
+/// Opens the session a conversation lives in, outside any run.
+pub fn reopen(t: t3.V, home: t3.V) needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let r = t3.js("{}")
+    r.set("modelSelection", t.get("modelSelection"))
+    r.set("providerInstanceId", t.get("modelSelection.instanceId"))
+    let _ = open(Start { thread: t.clone(), run: r, attempt: t3.js_null(), node: t3.js_null(), home: home.clone(), message: t3.js_null() }, home.str("providerSessionId"), t3.send.cwd(t)?, false)?
+}
+/// Notes that a session was used, which keeps it from being let go as idle.
+pub fn touch(session: str) needs { t3.World } { let _ = t3.memory.Memory.remove("session:look:$session"); t3.memory.Memory.put("session:used:$session", t3.json.bytes("${t3.core.now_ms()}").view_of()) }
+/// Asks a session's job to end, and does not wait when it cannot answer.
+pub fn close(session: str) needs { t3.World } { if t3.send.alive(session) { let _ = try ask(session, "close", t3.js("{}")) } }
+
+/// A conversation ready for its next prompt.
+struct Loaded {
+    home: t3.V,
+    /// Handoffs that go with the prompt, besides the stored ones.
+    extra: Vec<t3.V> = [],
+    /// A line for the timeline when the agent had to start over.
+    card: t3.V,
+    /// The transfer a native fork used up.
+    forked: t3.V,
+    /// The agent starts from nothing, so everything before is handed over.
+    over: bool = false,
+}
+priv fn nowhere() -> Loaded { Loaded { home: t3.js_null(), card: t3.js_null(), forked: t3.js_null() } }
+priv fn opened(home: t3.V) -> Loaded { Loaded { home: home.clone(), card: t3.js_null(), forked: t3.js_null() } }
+
+priv fn ensure_input(s: Start, session: str, cwd: str, home: t3.V, anew: bool) -> t3.V needs { t3.World } {
+    let i = t3.js("{}")
+    i.set("threadId", s.thread.get("id"))
+    i.set("title", s.thread.get("title"))
+    i.set("modelSelection", s.run.get("modelSelection"))
+    i.set("runtimePolicy", policy(s.thread, cwd))
+    i.sets("providerSessionId", session)
+    i.set("existingProviderThread", home)
+    if anew { i.setb("forceNewNativeThread", true) }
+    i
+}
+/// Asks a session for a thread's conversation (`ensure`, `resume` or `forkThread`). One it has loaded
+/// for this model and these permissions is not asked for again.
+priv fn ask_loaded(session: str, op: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.effects.Failed } {
+    let thread = if op == "forkThread" { i.str("targetThreadId") } else { i.str("threadId") }
+    let k = "session:loaded:$session:$thread"
+    // It may be leaving just now for want of use.
+    let held = t3.orch.hold(["loaded:$session:$thread"])
+    defer t3.orch.release(held)
+    t3.idle_threads.wanted(session, thread)
+    let model = i.get("modelSelection").clone()
+    let native = i.get("providerThread.nativeThreadRef")
+    if native.str("driver") == "codex" || i.str("existingProviderThread.driver") == "codex" || i.str("sourceProviderThread.driver") == "codex" {
+        // Codex takes the effort with each turn.
+        let l = t3.js("[]")
+        for x in 0..model.get("options").len() { if model.get("options").item(x).str("id") != "reasoningEffort" { l.push(model.get("options").item(x)) } }
+        if l.len() > 0 { model.set("options", l) } else { model.del("options") }
+    }
+    let rest = "${model.json()}\n${i.get("runtimePolicy").json()}"
+    if op == "resume" && !i.has("restartContinuationRunId") {
+        if t3.memory.Memory.get(k) is .Some(b) { if std.text.from_utf8_lossy(b.view_of()) == "${native.str("nativeId")}\n$rest" { return i.get("providerThread").clone() } }
+    }
+    let _ = t3.memory.Memory.remove(k)
+    let r = thread_of(ask(session, op, i)?)
+    t3.memory.Memory.put(k, std.bytes.of_str("${r.str("nativeThreadRef.nativeId")}\n$rest"))
+    r
+}
+/// Has the next turn load the conversation again; of every thread when `thread` is "".
+pub fn unload(session: str, thread: str) needs { t3.World } {
+    if thread.len > 0 { let _ = t3.memory.Memory.remove("session:loaded:$session:$thread"); return }
+    for k in t3.memory.Memory.keys("session:loaded:$session:") { let _ = t3.memory.Memory.remove(k) }
+}
+
+priv fn thread_of(r: t3.V) -> t3.V { if r.has("providerThread") { r.get("providerThread") } else { r.clone() } }
+
+priv fn ensure(s: Start, session: str, i: t3.V, retry: bool) -> t3.V needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    try { ask_loaded(session, "ensure", i)? } catch { t3.effects.Failed { message, done, tag } => {
+        if retry { fail t3.effects.Failed { message, done, tag } }
+        refused(s, "provider-thread-load-failure", "Provider turn failed to start", message)?
+        t3.js_null()
+    } }
+}
+
+/// Loads the agent's conversation: a fork of another, the one it had, or a new one that is told the history.
+priv fn converse(s: Start, runs: Vec<t3.V>, session: str, cwd: str, retry: bool, fresh: bool) -> Loaded needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let thread = s.thread.str("id")
+    let x = t3.orch.row("select payload_json from orchestration_v2_projection_context_transfers where json_extract(payload_json,'$.targetThreadId') = ?1 and json_extract(payload_json,'$.targetRunId') = ?2 and json_extract(payload_json,'$.status') in ('pending','resolved_native') and json_extract(payload_json,'$.type') = 'fork' order by rowid desc limit 1", [.Text(thread.clone()), .Text(s.run.str("id"))])?
+    if x.is_null() && s.home.str("forkedFrom.providerThreadId").len > 0 { x = t3.orch.row("select payload_json from orchestration_v2_projection_context_transfers where json_extract(payload_json,'$.targetThreadId') = ?1 and json_extract(payload_json,'$.status') = 'pending' and json_extract(payload_json,'$.type') = 'fork' order by rowid desc limit 1", [.Text(thread.clone())])? }
+    if !x.is_null() && !s.home.has("nativeThreadRef") { return fork(s, x, session, cwd, retry)? }
+    if !s.home.has("nativeThreadRef") { return opened(ensure(s, session, ensure_input(s, session, cwd, s.home, false), retry)?) }
+    let i = ensure_input(s, session, cwd, s.home, false)
+    i.del("existingProviderThread")
+    i.set("providerThread", s.home)
+    i.setb("importedNativeSession", s.thread.str("historyOrigin") == "v1_import" && s.home.int("lastRunOrdinal") <= s.run.int("ordinal") && !s.home.has("contextUsage"))
+    if s.run.has("restartContinuationOfRunId") { i.set("restartContinuationRunId", s.run.get("id")) }
+    let r = t3.js_null()
+    let failed = ""
+    let what = ""
+    if t3.orch.count("select count(*) from orchestration_v2_projection_context_handoffs where thread_id = ? and json_extract(payload_json,'$.toProviderThreadId') = ? and json_extract(payload_json,'$.delivery.nativeThreadId') = ? and json_extract(payload_json,'$.delivery.status') = 'pending'", [.Text(thread.clone()), .Text(s.home.str("id")), .Text(s.home.str("nativeThreadRef.nativeId"))])? > 0 { failed = "Uncertain native history injection" }
+    let bad = failed.len == 0 && rejected(s, runs)?
+    if bad { failed = "Rejected native history" }
+    let lacks = failed.len == 0 && forgot(s, runs, session)?
+    // The rollback opened that conversation; until something reached it, it can be told of the kept turns itself.
+    if lacks && t3.orch.count("select (select count(*) from orchestration_v2_projection_run_attempts where thread_id = ?1 and json_extract(payload_json,'$.nativeThreadId') = ?2) + (select count(*) from orchestration_v2_projection_context_handoffs where thread_id = ?1 and json_extract(payload_json,'$.delivery.nativeThreadId') = ?2)", [.Text(thread.clone()), .Text(s.home.str("nativeThreadRef.nativeId"))])? > 0 { failed = "Native session holds none of the kept conversation" }
+    if bad && works(session, s.home) { return unready(s, WORKING, retry)? }
+    if failed.len == 0 { try { r = ask_loaded(session, "resume", i)? } catch { t3.effects.Failed { message, tag, .. } => { failed = message; what = tag } } }
+    let tight = false
+    if failed.len == 0 {
+        let l = opened(r)
+        if lacks { l.over = true; recovered(s, runs, mut l)?; return l }
+        if !crowded(s, runs, session, l)? { return l }
+        if works(session, l.home) { return unready(s, WORKING, retry)? }
+        tight = true
+    }
+    if !still(s, "starting")? { return nowhere() }
+    if what == "ProviderAdapterThreadInUseError" || what == "ProviderAdapterSessionStoppedError" {
+        if retry { fail t3.effects.Failed { message: failed, tag: what } }
+        refused(s, "provider-thread-load-failure", "Provider turn failed to start", failed)?
+        return nowhere()
+    }
+    if s.home.str("status") != "error" {
+        let p = t3.orch.system(thread)
+        let h = s.home.clone()
+        h.sets("status", "error")
+        h.sets("updatedAt", p.now)
+        p.emit("provider-thread.updated", h, "", "", h.str("driver"), h.str("providerInstanceId"))
+        if !current(p, s, "starting")? { return nowhere() }
+    }
+    let blank = s.home.clone()
+    blank.setn("nativeThreadRef")
+    let again = ensure(s, session, ensure_input(s, session, cwd, blank, !fresh || tight), retry)?
+    if again.is_null() { return nowhere() }
+    if again.str("nativeThreadRef.nativeId").len > 0 && again.str("nativeThreadRef.nativeId") == s.home.str("nativeThreadRef.nativeId") {
+        refused(s, "provider-thread-load-failure", "Provider turn failed to start", "${s.home.str("driver")} provider protocol error: the provider returned its existing session when asked for a fresh one, so the conversation context could not be moved to a new session.")?
+        return nowhere()
+    }
+    let l = opened(again)
+    l.over = true
+    recovered(s, runs, mut l)?
+    l
+}
+
+priv const WORKING: str = "The target provider still has background work running. Wait for it to finish or stop it before retrying the handoff."
+
+priv fn unready(s: Start, why: str, retry: bool) -> Loaded needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    if retry { fail t3.effects.Failed { message: why.clone() } }
+    refused(s, "provider-thread-load-failure", "Provider turn failed to start", why)?
+    nowhere()
+}
+
+/// Whether the agent still works in the background for this conversation; `mute` when it does not say within `ms`.
+pub fn works(session: str, home: t3.V, ms: u64 = 0, mute: bool = false) -> bool needs { t3.World } {
+    let i = t3.js(r#"{"options":{"includeSubagents":true}}"#)
+    i.set("providerThread", home)
+    for op in ["hasPendingBackgroundWorkForThread", "hasPendingBackgroundWork"] {
+        let r = try { ask(session, op, i, ms)?.raw.as_bool() } catch { t3.effects.Failed { .. } => if mute { .Some(true) } else { .None } }
+        if r is .Some(yes) { return yes }
+    }
+    false
+}
+
+/// Codex keeps input it cannot read in its conversation, so that every later turn there fails too.
+priv fn rejected(s: Start, runs: Vec<t3.V>) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    if s.home.str("driver") != "codex" { return false }
+    let last = t3.js_null()
+    for r in runs { if r.str("providerThreadId") == s.home.str("id") && r.int("ordinal") < s.run.int("ordinal") && (last.is_null() || r.int("ordinal") > last.int("ordinal")) && prompted(r)? { last = r.clone() } }
+    if last.is_null() || !(last.str("status") is "failed" | "interrupted" | "cancelled") { return false }
+    let native = s.home.str("nativeThreadRef.nativeId")
+    let was = t3.orch.one("run_attempts", "attempt_id", last.str("activeAttemptId"))?
+    if was.has("nativeThreadId") { if was.str("nativeThreadId") != native { return false } }
+    else if t3.orch.count("select count(*) from orchestration_v2_projection_context_handoffs where thread_id = ? and json_extract(payload_json,'$.toProviderThreadId') = ? and json_extract(payload_json,'$.strategy') = 'full_thread_summary' and json_extract(payload_json,'$.delivery.nativeThreadId') = ? and json_extract(payload_json,'$.coveredRunOrdinals.to') >= ?", [.Text(s.thread.str("id")), .Text(s.home.str("id")), .Text(native.clone()), .Int(last.int("ordinal"))])? > 0 { return false }
+    for i in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and run_id = ? and type = 'error' and json_extract(payload_json,'$.nodeId') = ?", [.Text(s.thread.str("id")), .Text(last.str("id")), .Text(last.str("rootNodeId"))])? { if t3.codex.poisoned(i.str("failure.code"), i.str("failure.message")) { return true } }
+    false
+}
+/// Whether a prompt of this run reached its agent.
+priv fn prompted(r: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns where run_attempt_id = ? and coalesce(json_extract(payload_json,'$.promptDropped'),0) = 0", [.Text(r.str("activeAttemptId"))])? > 0
+}
+
+/// Whether a rollback left the conversation without the turns that were kept, as with an agent that cannot take turns
+/// back (`nativeSessionMissesKeptTurns`).
+priv fn forgot(s: Start, runs: Vec<t3.V>, session: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let native = s.home.str("nativeThreadRef.nativeId")
+    let can = t3.orch.one("provider_sessions", "provider_session_id", session)?.get("capabilities.checkpointing")
+    if native.len == 0 || can.is_null() || can.bool("providerCanRollbackConversation") { return false }
+    let newest = t3.orch.row("select json_object('native', json_extract(a.payload_json,'$.nativeThreadId'), 'status', r.status) from orchestration_v2_projection_run_attempts a join orchestration_v2_projection_runs r on r.run_id = a.run_id where a.thread_id = ?1 and json_extract(a.payload_json,'$.providerThreadId') = ?2 and exists (select 1 from orchestration_v2_projection_provider_turns u where u.run_attempt_id = a.attempt_id and coalesce(json_extract(u.payload_json,'$.promptDropped'),0) = 0) order by r.ordinal desc, json_extract(a.payload_json,'$.attemptOrdinal') desc limit 1", [.Text(s.thread.str("id")), .Text(s.home.str("id"))])?
+    if newest.is_null() || !(newest.str("status") == "rolled_back" || (newest.has("native") && newest.str("native") != native)) { return false }
+    let keeps = s.thread.str("forkedFrom.type") == "run"
+    for r in runs { if !keeps && r.int("ordinal") < s.run.int("ordinal") && r.str("status") != "rolled_back" && prompted(r)? { keeps = true } }
+    if !keeps { return false }
+    for h in move t3.orch.rows("select payload_json from orchestration_v2_projection_context_handoffs where thread_id = ? and json_extract(payload_json,'$.toProviderThreadId') = ?", [.Text(s.thread.str("id")), .Text(s.home.str("id"))])? {
+        if h.str("delivery.nativeThreadId") == native && h.str("delivery.status") != "pending" { return false }
+        // The handoff that began this conversation waits to be given again.
+        if t3.orch.find(runs, h.str("targetRunId")).str("status") == "rolled_back" && (!h.has("delivery") || h.str("delivery.status") == "pending") { return false }
+    }
+    true
+}
+
+/// Whether what the agent must be told fits no longer into its conversation, but would into a new one.
+priv fn crowded(s: Start, runs: Vec<t3.V>, session: str, l: Loaded) -> bool needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let slash = t3.send.slash(s.message)
+    if slash && s.home.str("driver") != "codex" { return false }
+    let native = l.home.str("nativeThreadRef.nativeId")
+    let list = pending(s, native, l)?
+    let miss = missed(s, runs)?
+    if list.len() == 0 && miss.len() == 0 { return false }
+    let told = given(s, native)?
+    if miss.len() > 0 { let h = t3.handoff.again(s.thread.str("id"), s.run, s.home, miss, "delta_since_target_last_seen", "", false, told)?; if !h.is_null() { list.push(h) } }
+    if list.len() == 0 { return false }
+    let user = asked(s, slash, said(s.message).str("text"))
+    let files = s.message.get("attachments")
+    let size = window(s, session)?
+    let used = usage(s, session, runs, if l.home.has("contextUsage") { l.home.get("contextUsage") } else { s.home.get("contextUsage") })?
+    if !t3.handoff.deliver(list, told, t3.handoff.budget(user, files, used, size, if used.is_null() { taken(s.home.str("id"))? } else { 0 })).bool("over") { return false }
+    let new = opened(l.home)
+    new.home.setn("nativeThreadRef")
+    new.over = true
+    let h = knew(s, runs)?
+    if !h.is_null() { new.extra.push(h) }
+    let all = pending(s, "", new)?
+    all.len() == 0 || !t3.handoff.deliver(all, t3.js("[]"), t3.handoff.budget(user, files, t3.js_null(), size, 0)).bool("over")
+}
+
+/// The person's words as this turn's agent reads them.
+priv fn asked(s: Start, slash: bool, user: str) -> str {
+    if !s.run.has("outputSchema") || slash { return user.clone() }
+    "$user\n\nA program reads the result of this turn, not a person.\nWhen the work is done, call the `t3_submit_output` tool once with `json` set to JSON text matching this JSON Schema:\n${s.run.get("outputSchema").json()}\nIf you could not finish, still submit, with the fields that say so. A rejected submission names what did not fit: correct it and submit again."
+}
+
+/// Everything the thread's conversation knew before this run, as one handoff; `null` when that is nothing.
+priv fn knew(s: Start, runs: Vec<t3.V>) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let thread = s.thread.str("id")
+    let since = t3.send.boundary(runs)?
+    let own: Vec<t3.V> = []
+    for r in runs { if r.int("ordinal") >= since && r.int("ordinal") < s.run.int("ordinal") && r.str("status") != "rolled_back" { own.push(r.clone()) } }
+    t3.handoff.again(thread, s.run, s.home, own, "full_thread_summary", t3.handoff.transfer_id("provider_resume_fallback", thread, thread), since == 0, t3.js("[]"))?
+}
+
+/// Tells a new conversation everything the lost one knew (`recoveryRecords`).
+priv fn recovered(s: Start, runs: Vec<t3.V>, mut l: Loaded) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let thread = s.thread.str("id")
+    let h = knew(s, runs)?
+    if h.is_null() { return }
+    let transfer = h.str("transferId")
+    let p = t3.orch.system(thread)
+    p.run_event("context-handoff.updated", h, s.run)
+    let inst = s.run.get("providerInstanceId")
+    let x = t3.js("{\"id\":${t3.q(transfer)},\"type\":\"provider_handoff\",\"sourceThreadId\":${t3.q(thread)},\"targetThreadId\":${t3.q(thread)},\"sourcePoint\":{\"threadId\":${t3.q(thread)}},\"basePoint\":null}")
+    x.set("sourceProviderInstanceId", s.home.get("providerInstanceId"))
+    x.set("targetProviderInstanceId", inst)
+    x.set("targetRunId", s.run.get("id"))
+    x.sets("status", "resolved_portable")
+    x.set("resolution", t3.js("{\"strategy\":\"portable_context\",\"contextHandoffId\":${t3.q(h.str("id"))}}"))
+    x.sets("createdBy", "system")
+    x.setn("error")
+    x.sets("createdAt", p.now)
+    x.sets("updatedAt", p.now)
+    x.setn("consumedAt")
+    p.run_event("context-transfer.updated", x, s.run)
+    let i = t3.finish.signal(s.run, s.node.str("id"), s.home.str("id"), "resume-fallback-handoff", "completed", "Recovered context", p.now)
+    i.sets("type", "handoff")
+    i.set("contextHandoffId", h.get("id"))
+    i.set("fromProviderThreadIds", h.get("fromProviderThreadIds"))
+    i.set("toProviderThreadId", h.get("toProviderThreadId"))
+    i.set("fromProviderInstanceIds", t3.js("[${t3.q(s.home.str("providerInstanceId"))}]"))
+    i.set("toProviderInstanceId", inst)
+    let models = t3.js("[]")
+    let k = runs.len()
+    while k > 0 { k -= 1; if runs[k].int("ordinal") < s.run.int("ordinal") && runs[k].str("providerThreadId") == s.home.str("id") && runs[k].has("startedAt") { models.push(runs[k].get("modelSelection")); break } }
+    i.set("fromModelSelections", models)
+    i.set("toModel", s.run.get("modelSelection.model"))
+    i.set("strategy", h.get("strategy"))
+    i.set("summary", h.get("summaryText"))
+    // The summary is given ahead of everything else of this run, so its card comes first.
+    let base = s.run.int("ordinal") * 1000000
+    t3.store.tx { db => db.exec("insert or ignore into orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) select ?1, ?2, ?3 where not exists (select 1 from orchestration_v2_turn_item_positions where thread_id = ?1 and ordinal = ?3)", [.Text(thread.clone()), .Text(i.str("id")), .Int(base)])? }?
+    l.card = i
+    l.extra.push(h)
+    let status = t3.orch.one("runs", "run_id", s.run.str("id"))?.str("status")
+    let _ = current(p, s, status)?
+}
+
+/// Starts from another thread's conversation, natively when its agent can.
+priv fn fork(s: Start, x: t3.V, session: str, cwd: str, retry: bool) -> Loaded needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let thread = s.thread.str("id")
+    let from = x.str("sourceThreadId")
+    let source = t3.orch.one("runs", "run_id", x.str("sourcePoint.runId"))?
+    let home = t3.orch.one("provider_threads", "provider_thread_id", source.str("providerThreadId"))?
+    if source.is_null() || home.is_null() { fail t3.effects.Failed { message: "Native fork transfer ${x.str("id")} has no source provider execution." } }
+    let all = t3.orch.all("runs", from)?
+    let busy = false
+    for r in all { if r.int("ordinal") > source.int("ordinal") && t3.orch.active(r.str("status")) { busy = true } }
+    let turn = t3.orch.row("select payload_json from orchestration_v2_projection_provider_turns where run_attempt_id = ? order by ordinal desc limit 1", [.Text(source.str("activeAttemptId"))])?
+    let failed = ""
+    if (source.str("status") == "completed" || source.str("status") == "waiting") && (!busy || t3.handoff.forks_busy(t3.orch.one("provider_sessions", "provider_session_id", session)?.get("capabilities"), turn)) {
+        let i = t3.js("{}")
+        i.set("sourceProviderThread", home)
+        let turns = t3.js("[]")
+        for u in move t3.orch.rows("select u.payload_json from orchestration_v2_projection_provider_turns u left join orchestration_v2_projection_run_attempts a on a.attempt_id = u.run_attempt_id left join orchestration_v2_projection_runs r on r.run_id = a.run_id where u.provider_thread_id = ? and coalesce(r.status,'') <> 'rolled_back' order by u.ordinal", [.Text(home.str("id"))])? { turns.push(u) }
+        i.set("sourceProviderTurns", turns)
+        i.sets("targetThreadId", thread)
+        i.set("modelSelection", s.run.get("modelSelection"))
+        i.set("runtimePolicy", policy(s.thread, cwd))
+        if turn.has("id") { i.set("providerTurnId", turn.get("id")) }
+        let m = t3.orch.one("messages", "message_id", source.str("userMessageId"))?
+        if !m.is_null() { i.set("message", m) }
+        try {
+            let l = opened(ask_loaded(session, "forkThread", i)?)
+            l.forked = x.clone()
+            return l
+        } catch { t3.effects.Failed { message, done, tag } => {
+            if retry { fail t3.effects.Failed { message, done, tag } }
+            failed = t3.finish.failure("", message).str("message")
+        } }
+        if !still(s, "starting")? { return nowhere() }
+    }
+    let own: Vec<t3.V> = []
+    let since = t3.send.boundary(all)?
+    for r in all { if r.int("ordinal") <= source.int("ordinal") && r.int("ordinal") >= since && r.str("status") != "rolled_back" && r.str("status") != "queued" { own.push(r.clone()) } }
+    let h = t3.handoff.again(from, s.run, home, own, "full_thread_summary", x.str("id"), since == 0, t3.js("[]"), thread)?
+    let blank = s.home.clone()
+    blank.setn("nativeThreadRef")
+    blank.setn("forkedFrom")
+    let ready = ensure(s, session, ensure_input(s, session, cwd, blank, failed.len > 0), retry)?
+    if ready.is_null() { return nowhere() }
+    let l = opened(ready)
+    l.home.setn("forkedFrom")
+    let p = t3.orch.system(thread)
+    if !h.is_null() {
+        h.set("toProviderThreadId", s.home.get("id"))
+        p.run_event("context-handoff.updated", h, s.run)
+        l.extra.push(h.clone())
+        let y = x.clone()
+        y.set("targetProviderInstanceId", s.run.get("providerInstanceId"))
+        y.sets("status", "resolved_portable")
+        y.set("resolution", t3.js("{\"strategy\":\"portable_context\",\"contextHandoffId\":${t3.q(h.str("id"))}}"))
+        y.setn("error")
+        y.sets("updatedAt", p.now)
+        p.run_event("context-transfer.updated", y, s.run)
+    }
+    if failed.len > 0 {
+        let i = t3.finish.signal(s.run, s.node.str("id"), s.home.str("id"), "native-fork-fallback", "completed", "Native fork failed", p.now)
+        i.sets("type", "system_notice")
+        i.sets("message", "Could not fork the source conversation natively ($failed). Started a fresh session with its history.")
+        p.run_event("turn-item.updated", i, s.run)
+    }
+    p.settle()?
+    l
+}
+
+/// Runs whose prompt never reached this conversation, though it was meant for it.
+priv fn missed(s: Start, runs: Vec<t3.V>) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.V> = []
+    for r in runs {
+        let st = r.str("status")
+        if r.int("ordinal") >= (if s.first > 0 { s.first } else { s.run.int("ordinal") }) || r.str("providerThreadId") != s.home.str("id") || !(st == "failed" || st == "interrupted" || st == "cancelled") { continue }
+        let sent = t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns where run_attempt_id = ? and coalesce(json_extract(payload_json,'$.promptDropped'),0) = 0", [.Text(r.str("activeAttemptId"))])? > 0
+        let dropped = t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns where run_attempt_id = ? and json_extract(payload_json,'$.promptDropped') = 1", [.Text(r.str("activeAttemptId"))])? > 0
+        if !sent && (st != "cancelled" || dropped) { out.push(r.clone()) }
+    }
+    out
+}
+
+/// Runs whose files go along again, as history is told in words only: prompts this conversation never got, until one after
+/// them got through, and requests another agent left unanswered before the thread moved here.
+priv fn unanswered(s: Start, runs: Vec<t3.V>, miss: Vec<t3.V>, list: Vec<t3.V>) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.V> = []
+    let home = s.home.str("id")
+    if miss.len() > 0 {
+        let last: i64 = 0
+        for r in runs { if r.int("ordinal") > last && r.str("providerThreadId") == home && r.str("id") != s.run.str("id") && t3.orch.find(miss, r.str("id")).is_null() && prompted(r)? && !commands(r)? { last = r.int("ordinal") } }
+        for r in miss { if r.int("ordinal") > last { out.push(r.clone()) } }
+    }
+    for h in list {
+        if h.str("threadId") != s.thread.str("id") || h.str("toProviderThreadId") != home { continue }
+        let from = h.get("fromProviderThreadIds")
+        let own: Vec<t3.V> = []
+        let last: i64 = 0
+        for r in runs {
+            let at = r.str("providerThreadId")
+            if r.int("ordinal") < h.int("coveredRunOrdinals.from") || r.int("ordinal") > h.int("coveredRunOrdinals.to") || r.int("ordinal") >= s.run.int("ordinal") || at.len == 0 || !(at == home || from.holds(at)) { continue }
+            if r.str("status") == "completed" && r.int("ordinal") > last && !commands(r)? { last = r.int("ordinal") }
+            if at != home && r.str("status") is "failed" | "interrupted" { own.push(r.clone()) }
+        }
+        for r in own { if r.int("ordinal") > last { out.push(r.clone()) } }
+    }
+    out
+}
+priv fn commands(r: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { t3.send.slash(t3.orch.one("messages", "message_id", r.str("userMessageId"))?) }
+
+/// How full the conversation is, from its last measured turn. A model change keeps only what is used and the
+/// window (`contextUsageForHandoff`).
+priv fn usage(s: Start, session: str, runs: Vec<t3.V>, known: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let home = s.home.str("id")
+    let u = t3.orch.row("""
+        select json_object('usage', json_extract(u.payload_json,'$.tokenUsage'), 'model', json_extract(r.payload_json,'$.modelSelection'))
+        from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_run_attempts a on a.attempt_id = u.run_attempt_id join orchestration_v2_projection_runs r on r.run_id = a.run_id
+        where u.provider_thread_id = ?1 and json_extract(u.payload_json,'$.tokenUsage.usedTokens') is not null and json_extract(a.payload_json,'$.nativeThreadId') = ?2
+        and json_extract(a.payload_json,'$.providerThreadId') = ?1 and json_extract(a.payload_json,'$.rootNodeId') = json_extract(u.payload_json,'$.nodeId') and r.status <> 'rolled_back'
+        order by json_extract(u.payload_json,'$.tokenUsage.updatedAt') desc, u.ordinal limit 1
+        """, [.Text(home.clone()), .Text(s.home.str("nativeThreadRef.nativeId"))])?
+    let was = u.get("model")
+    if was.is_null() { for r in runs { if r.int("ordinal") < s.run.int("ordinal") && r.has("startedAt") && r.str("providerThreadId") == home { was = r.get("modelSelection") } } }
+    let out = if known.is_null() { t3.js("{}") } else { known.clone() }
+    if u.has("usage") { out.set("usedTokens", u.get("usage.usedTokens")); if u.int("usage.maxTokens") > 0 { out.set("maxTokens", u.get("usage.maxTokens")) } }
+    if !out.has("usedTokens") { return t3.js_null() }
+    if was.is_null() || t3.ingest.equal(was, s.run.get("modelSelection")) { return out }
+    let x = t3.js("{}")
+    x.set("usedTokens", out.get("usedTokens"))
+    let size = if s.home.str("driver") == "codex" && calm(was) == calm(s.run.get("modelSelection")) { 0i64 } else { window(s, session)? }
+    if size > 0 { x.seti("maxTokens", size) } else if out.int("maxTokens") > 0 { x.set("maxTokens", out.get("maxTokens")) }
+    x
+}
+/// A Codex selection without its reasoning effort, which changes neither the tokenizer nor the window.
+priv fn calm(sel: t3.V) -> str {
+    let v = t3.js("{}")
+    v.set("model", sel.get("model"))
+    let o = sel.get("options")
+    let kept = t3.js("[]")
+    for i in 0..o.len() { if o.item(i).str("id") != "reasoningEffort" { kept.push(o.item(i)) } }
+    v.set("options", kept)
+    v.json()
+}
+/// The window of the run's model as its agent knows it, 0 when it does not say.
+priv fn window(s: Start, session: str) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    if s.home.str("driver") != "claudeAgent" { return 0 }
+    let i = t3.js("{}")
+    i.set("modelSelection", s.run.get("modelSelection"))
+    try { ask(session, "getModelContextWindow", i)?.raw.as_i64() ?? 0 } catch { t3.effects.Failed { .. } => 0 }
+}
+/// Tokens a conversation that never said how full it is was given so far, at four bytes each.
+priv fn taken(home: str) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    // ponytail: counts what people and agents said, not tool output or files; the original's sum also skips what a handoff left out.
+    t3.orch.count("select coalesce(sum(length(cast(json_extract(payload_json,'$.text') as blob))),0) / 4 from orchestration_v2_projection_turn_items where type in ('user_message','assistant_message') and json_extract(payload_json,'$.providerThreadId') = ?", [.Text(home.clone())])?
+}
+
+/// Marks the run as running and gives the agent its prompt.
+priv fn prompt(s: Start, runs: Vec<t3.V>, session: str, cwd: str, paper: t3.V, l0: Loaded) needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    let l = l0
+    let thread = s.thread.str("id")
+    let id = s.run.str("id")
+    let node = s.node.str("id")
+    let driver = s.home.str("driver")
+    let inst = s.run.str("providerInstanceId")
+    let native = l.home.str("nativeThreadRef.nativeId")
+    let same = native.len > 0 && native == s.home.str("nativeThreadRef.nativeId")
+    // What goes along makes a prompt of the resume; without it these agents have nothing to go on with.
+    if s.resume && !(driver is "claudeAgent" | "codex" | "cursor" | "opencode") && s.message.get("attachments").len() == 0 {
+        let list = pending(s, native, l)?
+        if list.len() == 0 && missed(s, runs)?.len() == 0 && note(s, runs)?.len() == 0 && !beside(s, native, list)?.has("summaryText") {
+            refused(s, "resume-unsupported", "Native resume is unavailable", "This provider cannot resume without a new message. Send a message to continue.")?
+            return
+        }
+    }
+    let p = t3.orch.system(thread)
+    let home = l.home.clone()
+    // A restarted turn's agent is handed the stored conversation, which has every field.
+    if s.attempt.str("reason") == "steering_restart" { filled(mut home) }
+    home.set("contextUsage", if same { usage(s, session, runs, if l.home.has("contextUsage") { l.home.get("contextUsage") } else { s.home.get("contextUsage") })? } else { t3.js_null() })
+    for k in ["id", "ownerNodeId", "createdAt", "handoffIds", "forkedFrom"] { home.set(k, s.home.get(k)) }
+    if l.extra.len() > 0 && s.home.has("forkedFrom") && !l.over { home.setn("forkedFrom"); let ids = home.get("handoffIds"); for h in l.extra { ids.push(h.get("id")) }; home.set("handoffIds", ids) }
+    home.sets("driver", driver)
+    home.sets("providerInstanceId", inst)
+    home.sets("providerSessionId", session)
+    home.sets("appThreadId", thread)
+    home.seti("firstRunOrdinal", if s.home.has("firstRunOrdinal") { s.home.int("firstRunOrdinal") } else { s.run.int("ordinal") })
+    home.seti("lastRunOrdinal", s.run.int("ordinal"))
+    home.sets("status", "active")
+    home.sets("updatedAt", p.now)
+    let opened = paper.clone()
+    opened.setn("lastError") // the session as it was opened, not what went wrong since
+    p.emit("provider-session.updated", opened, "", "", driver, inst)
+    p.emit("provider-thread.updated", home, "", "", driver, inst)
+    if !l.forked.is_null() && native.len > 0 {
+        let x = l.forked.clone()
+        x.sets("targetProviderInstanceId", inst)
+        x.sets("targetRunId", id)
+        x.sets("status", "consumed")
+        let r = t3.js(r#"{"strategy":"native_fork"}"#)
+        r.set("providerThreadRef", home.get("nativeThreadRef"))
+        x.set("resolution", r)
+        x.setn("error")
+        x.sets("updatedAt", p.now)
+        x.sets("consumedAt", p.now)
+        p.emit("context-transfer.updated", x, id, "", driver, inst)
+    }
+    if !l.card.is_null() { p.run_event("turn-item.updated", l.card, s.run) }
+    let run = s.run.clone()
+    run.sets("status", "running")
+    t3.memory.Memory.put("run:tree:${run.str("id")}", std.bytes.of_str(s.thread.str("worktreePath")))
+    if !run.has("startedAt") { run.sets("startedAt", p.now) }
+    let attempt = s.attempt.clone()
+    if native.len > 0 { attempt.sets("nativeThreadId", native) }
+    attempt.sets("status", "running")
+    attempt.sets("startedAt", p.now)
+    let modes = t3.js("{}")
+    modes.set("runtimeMode", s.thread.get("runtimeMode"))
+    modes.set("interactionMode", s.thread.get("interactionMode"))
+    attempt.set("startedModes", modes)
+    let root = s.node.clone()
+    root.sets("status", "running")
+    root.sets("startedAt", p.now)
+    p.run_event("run.updated", run, run, node)
+    p.run_event("run-attempt.updated", attempt, run, node)
+    p.run_event("node.updated", root, run, node)
+    let list = pending(s, native, l)?
+    let miss = missed(s, runs)?
+    if miss.len() > 0 && !l.over {
+        let told = given(s, native)?
+        let h = t3.handoff.again(thread, s.run, s.home, miss, "delta_since_target_last_seen", "", false, told)?
+        if !h.is_null() { list.push(h) }
+    }
+    if !current(p, s, "starting")? { return }
+    t3.finish.kept(s.early)
+    let slash = t3.send.slash(s.message)
+    let m = said(s.message)
+    if driver == "codex" && attempt.str("reason") == "steering_restart" && !slash { carry(s, session, mut m)? }
+    let user = asked(s, slash, m.str("text"))
+    let notes = std.bytes.Bytes.new()
+    let mail = t3.js_null()
+    let failed = ""
+    let unsent = true
+    if list.len() > 0 && !(slash && driver != "codex") {
+        let used = home.get("contextUsage")
+        mail = t3.handoff.deliver(list, given(s, native)?, t3.handoff.budget(user, m.get("attachments"), used, window(s, session)?, if same && used.is_null() { taken(home.str("id"))? } else { 0 }))
+        if mail.bool("over") { failed = "The request leaves too little context for a provider handoff. Shorten the request or use a larger-context model; the current request has not been truncated." }
+        deliver(s, list, native, mail, "pending")?
+        let put = false
+        if driver == "codex" && failed.len == 0 {
+            let i = t3.js("{}")
+            i.set("providerThread", home)
+            i.set("messages", mail.get("messages"))
+            i.set("context", mail.get("lead"))
+            // An agent that refuses may still have read it, so the turn does not go on.
+            put = try { ask(session, "injectHistory", i)?.raw.as_bool() ?? false } catch { t3.effects.Failed { shown, .. } => { failed = shown; unsent = false; false } }
+        }
+        if put { deliver(s, list, native, mail, "injected")?; mail = t3.js_null() } else { notes.push_str(mail.str("context")) }
+    }
+    let near = if slash { t3.js_null() } else { beside(s, native, list)? }
+    if near.has("summaryText") { if notes.len() > 0 { notes.push_str("\n\n") }; notes.push_str(near.str("summaryText")) }
+    if !slash {
+        for n in note(s, runs)? { if notes.len() > 0 { notes.push_str("\n\n") }; notes.push_str(n) }
+        let files = t3.js("[]")
+        for r in unanswered(s, runs, miss, list)? {
+            for u in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where thread_id = ? and run_id = ? and type = 'user_message' order by ordinal", [.Text(thread.clone()), .Text(r.str("id"))])? {
+                let old = u.get("attachments")
+                for j in 0..old.len() { let seen = false; for q in 0..files.len() { if files.item(q).str("id") == old.item(j).str("id") { seen = true } }; if !seen { files.push(old.item(j)) } }
+            }
+        }
+        if files.len() > 0 { let own = m.get("attachments"); for j in 0..own.len() { files.push(own.item(j)) }; m.set("attachments", files) }
+    }
+    let context = std.text.from_utf8_lossy(notes.view_of())
+    // A resume that must be prompted still needs a request, or the agent has nothing to do.
+    let alone = s.resume && context.len == 0 && m.get("attachments").len() == 0
+    if s.resume && !alone && user.len == 0 { user = "Continue where you left off." }
+    if run.has("restartContinuationOfRunId") && user.len == 0 { user = "Continue where you left off." }
+    m.sets("text", if context.len > 0 && !slash { "$context\n\nUser message:\n$user" } else { user.clone() })
+    let i = t3.js("{}")
+    i.set("appThread", s.thread)
+    i.sets("threadId", thread)
+    i.sets("runId", id)
+    i.set("runOrdinal", run.get("ordinal"))
+    i.seti("providerTurnOrdinal", next_turn(home.str("id"), attempt.str("id"), run.str("threadId"))?)
+    i.setb("nativeThreadHasTurns", same && t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_run_attempts a on a.attempt_id = u.run_attempt_id where u.provider_thread_id = ? and coalesce(json_extract(u.payload_json,'$.promptDropped'),0) = 0 and coalesce(json_extract(a.payload_json,'$.nativeThreadId'), ?2) = ?2", [.Text(home.str("id")), .Text(native.clone())])? > 0)
+    if run.has("restartContinuationOfRunId") { i.set("restartContinuationOfRunId", run.get("restartContinuationOfRunId")) }
+    i.set("attemptId", attempt.get("id"))
+    i.sets("rootNodeId", node)
+    i.set("providerThread", home)
+    i.set("message", m)
+    i.set("modelSelection", run.get("modelSelection"))
+    i.set("runtimePolicy", policy(s.thread, cwd))
+    t3.apps.add_notes(mut i, thread)
+    if m.str("text").len > user.len { i.seti("inlineContextLength", units(m.str("text")) - units(user)) }
+    let what = std.text.ascii_lower_str(user.trim())
+    let op = if what == "/compact" && m.get("attachments").len() == 0 { "compactThread" } else if alone { "resumeTurn" } else { "turn" }
+    if alone { i.set("messageId", m.get("messageId")); i.del("message") }
+    // Stopped or deleted while all this was put together: nobody waits for an answer any more.
+    if !still(s, "running")? { return }
+    touch(session)
+    // An agent that goes while it is asked: the failed start says why, and `release` leaves the run to it.
+    let asks = "turn:asked:$id"
+    t3.memory.Memory.put(asks, [])
+    if failed.len == 0 { try { let _ = ask(session, op, i) catch { t3.effects.Failed { message, done, tag, shown, unsent, lost } => { unload(session, thread); fail t3.effects.Failed { message, done, tag, shown, unsent, lost } } } } catch {
+        t3.effects.Failed { shown, unsent: never, lost, .. } => {
+            failed = if shown.len > 0 { shown } else { "Provider turn failed." }
+            // Else the agent may have read it: the next turn opens a new conversation and tells it there.
+            if !never { unsent = false }
+            if lost && op == "turn" && !l.over {
+                if !mail.is_null() { untold(s, list)?; mail = t3.js_null() }
+                try { if anew(s, runs, session, cwd, i, user)? { failed = ""; near = t3.js_null() } } catch {
+                    t3.effects.Failed { shown, .. } => { if shown.len > 0 { failed = shown } }
+                    _ => ?
+                }
+            }
+        }
+    } }
+    let gone: Option<std.bytes.Bytes> = if t3.memory.Memory.remove(asks) { .None } else { t3.memory.Memory.take("turn:cut:$id") }
+    if failed.len == 0 && gone is .Some(why) {
+        let held = t3.orch.hold([thread.clone()])
+        let now = t3.orch.one("runs", "run_id", id)?
+        let on = now.str("status") == "running"
+        if on { try { cut(thread, now, driver, std.text.from_utf8_lossy(why.view_of()), true)? } catch { t3.sqlite.SqlError { code, message } => { t3.orch.release(held); fail t3.sqlite.SqlError { code, message } } } }
+        t3.orch.release(held)
+        if on { t3.finish.after(thread, id)? }
+        return
+    }
+    if failed.len == 0 {
+        if !mail.is_null() && !dropped(attempt.str("id"))? { deliver(s, list, native, mail, "inline")? }
+        if !dropped(attempt.str("id"))? { told(s, near, native)? }
+        return
+    }
+    if t3.jobs.Jobs.stopped() { return }
+    if !mail.is_null() && unsent { untold(s, list)? }
+    let e = t3.js(r#"{"type":"turn.terminal","status":"failed","threadDisposition":"reusable"}"#)
+    e.sets("driver", driver)
+    e.set("providerThreadId", home.get("id"))
+    e.sets("providerTurnId", if attempt.has("providerTurnId") { attempt.str("providerTurnId") } else { t3.ids.provider_turn(driver, "failed:${attempt.str("id")}") })
+    e.set("failure", t3.finish.failure("provider_error", failed))
+    {
+        let held = t3.orch.hold([thread.clone()])
+        defer t3.orch.release(held)
+        let _ = t3.finish.terminal(thread, run, e, false)?
+    }
+    t3.finish.after(thread, id)?
+}
+/// The run whose prompt "Resume" sends again because it never reached the agent; `null` when it did (`unsentManualContinuationSource`).
+priv fn unsent(run: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = run.clone()
+    for _ in 0..1000 {
+        if !r.has("manualContinuationOfRunId") { return r }
+        r = t3.orch.one("runs", "run_id", r.str("manualContinuationOfRunId"))?
+        if r.is_null() { return r }
+        let n = t3.orch.row("select json_object('sent', coalesce(max(case when exists(select 1 from orchestration_v2_projection_provider_turns u where u.run_attempt_id = a.attempt_id and coalesce(json_extract(u.payload_json,'$.promptDropped'),0) = 0) then a.attempt_ordinal end),0), 'again', coalesce(max(case when json_extract(a.payload_json,'$.reason') = 'steering_restart' then a.attempt_ordinal end),0)) from orchestration_v2_projection_run_attempts a where a.run_id = ?", [.Text(r.str("id"))])?
+        if n.int("again") > n.int("sent") { return r }
+        if n.int("sent") > 0 { return t3.js_null() }
+    }
+    t3.js_null()
+}
+/// UTF-16 length, as the web client counts.
+priv fn units(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len { let c = s.byte(i); if c & 0xc0 != 0x80 { n += if c >= 0xf0 { 2 } else { 1 } } }
+    n
+}
+priv fn dropped(attempt: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns where run_attempt_id = ? and json_extract(payload_json,'$.promptDropped') = 1", [.Text(attempt.clone())])? > 0
+}
+
+/// An agent that was started again could not load its conversation: a new one is told the history and gets the same prompt (`recoverLostNativeSession`).
+priv fn anew(s: Start, runs: Vec<t3.V>, session: str, cwd: str, i0: t3.V, user: str) -> bool needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    if !still(s, "running")? || works(session, i0.get("providerThread")) { return false }
+    let blank = s.home.clone()
+    blank.setn("nativeThreadRef")
+    let r = ask_loaded(session, "ensure", ensure_input(s, session, cwd, blank, true))?
+    let native = r.str("nativeThreadRef.nativeId")
+    if native.len == 0 || native == s.home.str("nativeThreadRef.nativeId") { return false }
+    let l = opened(r)
+    l.over = true
+    recovered(s, runs, mut l)?
+    let p = t3.orch.system(s.thread.str("id"))
+    let node = s.node.str("id")
+    let home = i0.get("providerThread")
+    home.del("nativeMetadata")
+    for k in ["nativeMetadata", "nativeThreadRef", "nativeConversationHeadRef"] { if r.defined(k) { home.set(k, r.get(k)) } }
+    home.setn("contextUsage")
+    home.sets("updatedAt", p.now)
+    let a = t3.orch.one("run_attempts", "attempt_id", s.attempt.str("id"))?
+    a.sets("nativeThreadId", native)
+    let d = home.str("driver")
+    let inst = s.run.str("providerInstanceId")
+    if !l.card.is_null() { p.emit("turn-item.updated", l.card, s.run.str("id"), node, d, inst) }
+    p.emit("provider-thread.updated", home, s.run.str("id"), node, d, inst)
+    p.emit("run-attempt.updated", a, s.run.str("id"), node, d, inst)
+    if !current(p, s, "running")? { return false }
+    let i = i0.clone()
+    i.set("providerThread", home)
+    i.setb("nativeThreadHasTurns", false)
+    let mail = t3.js_null()
+    let near = t3.js_null()
+    let list = pending(s, native, l)?
+    if list.len() > 0 && !t3.send.slash(s.message) {
+        mail = t3.handoff.deliver(list, t3.js("[]"), t3.handoff.budget(user, i.get("message.attachments"), t3.js_null(), window(s, session)?, 0))
+        deliver(s, list, native, mail, "pending")?
+        let m = i.get("message")
+        near = beside(s, native, list)?
+        let notes = std.bytes.Bytes.new()
+        for n in note(s, runs)? { notes.push_str("\n\n$n") }
+        m.sets("text", "${mail.str("context")}${if near.is_null() { "" } else { "\n\n${near.str("summaryText")}" }}${std.text.from_utf8_lossy(notes.view_of())}\n\nUser message:\n$user")
+        i.set("message", m)
+        i.seti("inlineContextLength", units(m.str("text")) - units(user))
+    }
+    try { let _ = ask(session, "turn", i)? } catch { t3.effects.Failed { message, done, tag, shown, unsent } => { if unsent && !mail.is_null() { untold(s, list)? }; fail t3.effects.Failed { message, done, tag, shown } } }
+    if !mail.is_null() { deliver(s, list, native, mail, "inline")? }
+    told(s, near, native)?
+    true
+}
+
+/// Takes a delivery back that never reached the agent.
+priv fn untold(s: Start, list: Vec<t3.V>) needs { t3.World } fails { t3.sqlite.SqlError } { for h in list { let e = h.clone(); e.del("delivery"); store(s, e)? } }
+/// Handoffs this conversation has not been given.
+priv fn pending(s: Start, native: str, l: Loaded) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.V> = []
+    for h in l.extra { out.push(h.clone()) }
+    for h in move t3.orch.rows("select payload_json from orchestration_v2_projection_context_handoffs where thread_id = ? and json_extract(payload_json,'$.toProviderThreadId') = ? and json_extract(payload_json,'$.status') <> 'superseded' order by rowid", [.Text(s.thread.str("id")), .Text(s.home.str("id"))])? {
+        if h.has("delivery") && h.str("delivery.nativeThreadId") == native && h.str("delivery.status") != "pending" { continue }
+        if side(s, h) || !t3.orch.find(out, h.str("id")).is_null() || !waits(s, h, true)? { continue }
+        out.push(h)
+    }
+    out
+}
+/// What a side chat is told about the thread beside it; it goes along on its own, after the history.
+priv fn side(s: Start, h: t3.V) -> bool { s.thread.bool("lineage.sideChat") && h.str("strategy") == "manual_context" && h.has("transferId") }
+/// Whether a handoff made for an earlier run still has to reach the agent.
+priv fn waits(s: Start, h: t3.V, own: bool) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    if h.str("targetRunId") == s.run.str("id") { return true }
+    if own && h.str("toProviderThreadId") != s.home.str("id") { return false }
+    let r = t3.orch.one("runs", "run_id", h.str("targetRunId"))?
+    let st = r.str("status")
+    if st == "completed" { return !h.has("delivery") && t3.send.slash(t3.orch.one("messages", "message_id", r.str("userMessageId"))?) }
+    if st == "rolled_back" { return !h.has("delivery") || h.str("delivery.status") == "pending" || s.thread.has("forkedFrom") }
+    if st != "failed" && st != "interrupted" && st != "cancelled" { return false }
+    let d = h.str("delivery.status")
+    if d != "injected" && d != "inline" { return true }
+    let from = h.get("fromProviderThreadIds")
+    if from.len() == 0 { return true }
+    for i in 0..from.len() { if t3.orch.one("provider_threads", "provider_thread_id", from.item(i).text())?.str("appThreadId") != s.thread.str("id") { return true } }
+    false
+}
+/// The side chat's own words for this turn; `null` when the agent has them.
+priv fn beside(s: Start, native: str, list: Vec<t3.V>) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    if s.run.bool("freshContext") || !s.thread.bool("lineage.sideChat") { return t3.js_null() }
+    let full = false
+    for h in list { if h.str("strategy") == "full_thread_summary" { full = true } }
+    let again = t3.js_null()
+    for h in move t3.orch.rows("select payload_json from orchestration_v2_projection_context_handoffs where thread_id = ? and json_extract(payload_json,'$.status') = 'ready' order by rowid", [.Text(s.thread.str("id"))])? {
+        if !side(s, h) { continue }
+        if !h.has("delivery") && waits(s, h, false)? { return h }
+        if full && again.is_null() && !(h.str("toProviderThreadId") == s.home.str("id") && h.has("delivery") && h.str("delivery.nativeThreadId") == native) { again = h }
+    }
+    again
+}
+priv fn told(s: Start, h: t3.V, native: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if h.is_null() || native.len == 0 { return }
+    let n = h.clone()
+    n.set("toProviderThreadId", s.home.get("id"))
+    n.set("delivery", t3.js("{\"nativeThreadId\":${t3.q(native)},\"status\":\"inline\",\"runId\":${t3.q(s.run.str("id"))},\"itemIds\":[]}"))
+    store(s, n)?
+}
+/// The items this conversation has been given in handoffs, or was told are left out.
+priv fn given(s: Start, native: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out = t3.js("[]")
+    for h in move t3.orch.rows("select payload_json from orchestration_v2_projection_context_handoffs where thread_id = ? and json_extract(payload_json,'$.delivery.nativeThreadId') = ? and json_extract(payload_json,'$.delivery.status') <> 'pending'", [.Text(s.thread.str("id")), .Text(native.clone())])? {
+        for k in ["delivery.itemIds", "delivery.omittedItemIds"] { let l = h.get(k); for i in 0..l.len() { out.push(l.item(i)) } }
+    }
+    out
+}
+priv fn store(s: Start, h0: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let p = t3.orch.system(s.thread.str("id"))
+    let h = h0.clone()
+    h.sets("updatedAt", p.now)
+    p.run_event("context-handoff.updated", h, s.run)
+    p.settle()?
+}
+priv fn deliver(s: Start, list: Vec<t3.V>, native: str, mail: t3.V, status: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let ids = mail.get("itemIds")
+    let gone = mail.get("omittedItemIds")
+    for h0 in list {
+        let h = h0.clone()
+        if native.len > 0 {
+            let d = t3.js("{}")
+            d.sets("nativeThreadId", native)
+            d.sets("status", status)
+            d.set("runId", s.run.get("id"))
+            let out = t3.js("[]")
+            let off = h.get("history.omittedItemIds")
+            for i in 0..off.len() { out.push(off.item(i)) }
+            let own = t3.js("[]")
+            let said = h.get("history.messages")
+            for i in 0..said.len() { let k = said.item(i).str("itemId"); if ids.holds(k) { own.push(t3.js_str(k)) } else if gone.holds(k) { out.push(t3.js_str(k)) } }
+            d.set("omittedItemIds", out)
+            d.set("itemIds", own)
+            h.set("delivery", d)
+        }
+        store(s, h)?
+    }
+}
+
+/// What an agent should know besides the person's words.
+priv fn note(s: Start, runs: Vec<t3.V>) -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<str> = []
+    let home = s.home.str("id")
+    let before = t3.js_null()
+    for r in runs { if r.str("id") != s.run.str("id") && r.str("providerThreadId") == home && r.has("startedAt") && r.str("status") != "rolled_back" { before = r.clone() } }
+    if before.str("status") == "failed" && t3.orch.row("select payload_json from orchestration_v2_projection_provider_turns where run_attempt_id = ? order by ordinal desc limit 1", [.Text(before.str("activeAttemptId"))])?.str("status") == "interrupted" {
+        out.push("Note: T3 Code stopped your previous turn because of a server error, not because of the user. A tool call reported as rejected or interrupted by the user in that turn was cut short by that error; no person asked you to stop.")
+    }
+    let lost = t3.recover.lost(s.run, runs)?
+    if lost.len > 0 { out.push(lost) }
+    let told = t3.orch.row("select json_object('at', max(r.requested_at)) from orchestration_v2_projection_runs r join orchestration_v2_projection_run_attempts a on a.run_id = r.run_id join orchestration_v2_projection_provider_turns u on u.run_attempt_id = a.attempt_id where r.provider_thread_id = ? and r.status <> 'rolled_back' and u.status = 'completed'", [.Text(home.clone())])?.str("at")
+    let b = std.bytes.Bytes.new()
+    let n: i64 = 0
+    for a in move t3.orch.rows("select s.payload_json from orchestration_v2_projection_subagents s join orchestration_v2_projection_runs r on r.run_id = s.run_id where r.provider_thread_id = ? and s.thread_id = ? and s.status = 'interrupted' and json_extract(s.payload_json,'$.origin') = 'app_owned' and json_extract(s.payload_json,'$.completionDelivery.state') = 'disposed' and json_extract(s.payload_json,'$.cancelledRunId') is null and (json_extract(r.payload_json,'$.delegatedCompletion.disposition') = 'stopped' or json_extract(r.payload_json,'$.delegatedCompletion.reopenedAfterStop') = 1)", [.Text(home.clone()), .Text(s.thread.str("id"))])? {
+        if !a.has("completedAt") || told > a.str("completedAt") { continue }
+        n += 1
+        if n <= 10 { b.push_str("\n- ${label(if a.str("title").trim().len > 0 { a.str("title") } else { a.str("prompt") }, "delegated task", " (task ${a.str("id")})")}") }
+    }
+    if n > 10 { b.push_str("\n- and ${n - 10} more") }
+    if n > 0 { out.push("Note: Stop on this thread also stopped these delegated tasks before they finished. They will not report back on their own, so check them with task_status and start again what you still need:${std.text.from_utf8_lossy(b.view_of())}") }
+    let links = s.thread.get("pullRequests")
+    let w = std.bytes.Bytes.new()
+    for i in 0..links.len() {
+        let x = links.item(i)
+        if x.has("watch") || x.str("source") == "stack-dismissed" || x.str("snapshot.state") == "merged" || x.str("snapshot.state") == "closed" || !x.has("endedWatch.stoppedAt") || told > x.str("endedWatch.stoppedAt") || before.is_null() { continue }
+        w.push_str("\n- #${x.int("number")} (${x.str("url")})")
+    }
+    if w.len() > 0 { out.push("Note: Stop on this thread also stopped watching these pull requests. T3 Code will not wake you on their changes unless you call watch_pull_request again:${std.text.from_utf8_lossy(w.view_of())}") }
+    out
+}
+/// One line of at most 200 characters that keeps its id.
+pub fn label(name: str, other: str, tail: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for w in std.text.split(name.trim(), " ") { for l in std.text.split(w, "\n") { let x = l.trim(); if x.len > 0 { if b.len() > 0 { b.push_byte(' ') }; b.push_str(x) } } }
+    let s = if b.len() == 0 { other.clone() } else { std.text.from_utf8_lossy(b.view_of()) }
+    let room = if tail.len < 198 { 200 - tail.len } else { 2 }
+    if s.len <= room { return "$s$tail" }
+    let end = room - 1
+    while end > 0 && s.byte(end) & 0xc0 == 0x80 { end -= 1 }
+    "${s[0..t3.cut.at(s, end)]}…$tail"
+}
+
+/// Ends the routes to other MCP servers of the key `session` holds for a thread; those of a newer session stay.
+priv fn unroute(session: str, thread: str) needs { t3.World } {
+    let id = t3.runs_mcp.alone(session, thread)
+    if id.len > 0 { t3.gateway.revoke(id) }
+}
+
+/// Takes a thread off a session, and ends the session when nobody is left on it. `hand` is the conversation another session
+/// goes on with: it is let go first, or this fails. With `keep` an agent that serves many threads stays for the next one,
+/// until it was idle for long enough.
+pub fn detach(session: str, thread: str, why: str, hand: Option<t3.V> = .None, keep: bool = false) needs { t3.World } fails { t3.effects.Failed, t3.sqlite.SqlError } {
+    if session.len == 0 { return }
+    unroute(session, thread)
+    let others = served(session)?.any({ t => t != thread })
+    let s = if keep && !others { t3.orch.one("provider_sessions", "provider_session_id", session)? } else { t3.js_null() }
+    let stays = !s.is_null() && t3.send.shares(s.str("driver"), s.str("providerInstanceId")) && t3.send.alive(session)
+    if stays { t3.memory.Memory.put("session:left:$session", std.bytes.of_str(thread)) }
+    if others || stays {
+        if t3.send.alive(session) {
+            let i = t3.js("{}")
+            // A turn that does not stop in time ends when its conversation is unloaded below.
+            for u in move t3.orch.rows("select json_object('turn', u.provider_turn_id, 'home', json(h.payload_json)) from orchestration_v2_projection_provider_turns u join orchestration_v2_projection_provider_threads h on h.provider_thread_id = u.provider_thread_id where u.thread_id = ? and u.status = 'running' and h.provider_session_id = ?", [.Text(thread.clone()), .Text(session.clone())])? {
+                i.set("providerThread", u.get("home"))
+                i.set("providerTurnId", u.get("turn"))
+                try { let _ = ask(session, "interrupt", i)? } catch { t3.effects.Failed { message, .. } => std.sys.Stdio.eprintln("detach: $message") }
+            }
+            unload(session, thread)
+            if hand is .Some(h) { i.set("providerThread", h); i.setb("awaitClosed", true); let _ = ask(session, "unloadThread", i)?; t3.idle_threads.helpers(session, thread, true, true, h.str("id"))?; return }
+            t3.idle_threads.helpers(session, thread, false, true)?
+        }
+    } else { release(session, "manual_shutdown", why, false, thread)? }
+}
+
+/// Ends a session and everything it still had open. `how` is `manual_shutdown`, `server_shutdown`, `idle` or `runtime_error`.
+/// `gone` says the agent's own job reports it, so it is not asked to close.
+/// `left0` is the thread that was just taken off it, when nobody else is on it.
+pub fn release(session: str, how: str, detail: str, gone: bool = false, left0: str = "") needs { t3.World } fails { t3.sqlite.SqlError } {
+    // Whoever comes first writes the end down; the agent's own last word finds it written. Who asks a second time waits
+    // until it is, as a deleted thread's rows go right after, and writes it for the thread it took off if the first found none.
+    let turn = t3.orch.hold(if gone { [] } else { ["release:$session"] })
+    defer t3.orch.release(turn)
+    if !t3.memory.Memory.claim("session:gone:$session", []) && (left0.len == 0 || t3.orch.one("provider_sessions", "provider_session_id", session)?.str("status") == "error") { return }
+    t3.ingest.over(session)?
+    if !gone { close(session) }
+    unload(session, "")
+    t3.runs_instances.done(session)
+    for k in ["used", "look"] { let _ = t3.memory.Memory.remove("session:$k:$session") }
+    let s = t3.orch.one("provider_sessions", "provider_session_id", session)?
+    if s.is_null() || (s.str("status") == "stopped" && !gone) { return }
+    let broke = how == "runtime_error"
+    let driver = s.str("driver")
+    let inst = s.str("providerInstanceId")
+    let ended: Vec<(str, str)> = []
+    let on = served(session)?
+    let last = if t3.memory.Memory.get("session:left:$session") is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+    let _ = t3.memory.Memory.remove("session:left:$session")
+    let left = left0.clone()
+    if left.len == 0 && on.len() == 0 { left = last }
+    if left.len > 0 { on = [left.clone()] }
+    // Not opened by this server: whoever is written down.
+    if on.len() == 0 { for b in move t3.orch.rows("select json_quote(thread_id) from orchestration_v2_projection_provider_session_bindings where provider_session_id = ?", [.Text(session.clone())])? { on.push(b.text()) } }
+    t3.runs_mcp.drop_all(session)
+    for t in on {
+        let thread = t.clone()
+        let held = t3.orch.hold([thread.clone()])
+        defer t3.orch.release(held)
+        // A run whose agent is gone cannot end by itself.
+        if how != "server_shutdown" { for r in move t3.orch.rows("select r.payload_json from orchestration_v2_projection_runs r join orchestration_v2_projection_provider_threads h on h.provider_thread_id = json_extract(r.payload_json,'$.providerThreadId') where r.thread_id = ? and r.status = 'running' and h.provider_session_id = ?", [.Text(thread.clone()), .Text(session.clone())])? {
+            let id = r.str("id")
+            let why = if !broke { t3.failures.shown(t3.js(r#"{"_tag":"ProviderAdapterEventStreamError"}"#)) } else if detail.len > 0 { detail.clone() } else { "Provider runtime failed." }
+            t3.memory.Memory.put("turn:cut:$id", std.bytes.of_str(why))
+            if t3.memory.Memory.remove("turn:asked:$id") { continue }
+            let _ = t3.memory.Memory.remove("turn:cut:$id")
+            ended.push((thread.clone(), id))
+            cut(thread, r, driver, why, false)?
+        } }
+        let p = t3.orch.system(thread)
+        let n = s.clone()
+        n.del("startupPhase")
+        n.del("startupPhaseThreadId")
+        n.sets("status", if broke { "error" } else { "stopped" })
+        if n.defined("extensionStatuses") { n.set("extensionStatuses", t3.js("[]")) }
+        n.sets("updatedAt", p.now)
+        n.setq("lastError", if broke { if detail.len > 0 { detail.clone() } else { "Provider runtime failed." } } else { "" })
+        p.emit("provider-session.updated", n, "", "", driver, inst)
+        if left.len > 0 { p.emit("provider-session.detached", t3.js("{\"providerSessionId\":${t3.q(session)},\"detachedAt\":${t3.q(p.now)},\"reason\":\"Idle thread unloaded from the shared provider session.\"}"), "", "", driver, inst) }
+        t3.recover.closed(mut p, session, how)?
+        p.settle()?
+    }
+    for (thread, run) in ended { t3.finish.after(thread, run)? }
+    if how == "server_shutdown" { return }
+    // Its background work ended with it, so a task that only waited for that is over.
+    for t in on { t3.delegate.child_ended(t)? }
+    for t in on { if t3.orch.thread(t)?.has("deletedAt") { t3.storage.wake() } }
+}
+
+/// Fails a run in the middle of a turn: its last turn is over and an error says why. One whose thread moved to another
+/// folder is complete instead. The thread is held by the caller. Its open tools are left to `recover.closed`, which tells the agent of them, but
+/// with `late` that came before them.
+priv fn cut(thread: str, run: t3.V, driver: str, why: str, late: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let p = t3.orch.system(thread)
+    let moved = t3.finish.moved(thread, run.str("id"))?
+    let u = t3.orch.row("select payload_json from orchestration_v2_projection_provider_turns where run_attempt_id = ? order by ordinal desc limit 1", [.Text(run.str("activeAttemptId"))])?
+    if t3.orch.unfinished(u.str("status")) {
+        // A Codex that is gone cannot say that it stopped, so its turn is written down as it was.
+        if moved || driver != "codex" {
+            u.sets("status", "interrupted")
+            u.sets("completedAt", p.now)
+        }
+        p.run_event("provider-turn.updated", u, run, u.str("nodeId"))
+    }
+    for i in move t3.orch.rows("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and status in ('pending','running','waiting') and json_extract(payload_json,'$.type') in ('command_execution','dynamic_tool','file_change','assistant_message','reasoning') order by ordinal", [.Text(run.str("id"))])? {
+        let said = i.str("type") == "assistant_message" || i.str("type") == "reasoning"
+        if if moved { said } else { !late && !said } { continue }
+        i.sets("status", if moved { "interrupted" } else { "failed" })
+        if i.defined("streaming") { i.setb("streaming", false) }
+        i.sets("completedAt", p.now)
+        i.sets("updatedAt", p.now)
+        p.run_event("turn-item.updated", i, run, i.str("nodeId"))
+    }
+    p.settle()?
+    let e = t3.js(r#"{"type":"turn.terminal","threadDisposition":"reusable"}"#)
+    e.sets("status", if moved { "interrupted" } else { "failed" })
+    e.sets("driver", driver)
+    e.set("providerThreadId", run.get("providerThreadId"))
+    e.sets("providerTurnId", if u.is_null() { t3.ids.provider_turn(driver, "failed:${run.str("activeAttemptId")}") } else { u.str("id") })
+    if !moved { e.set("failure", t3.finish.failure("unknown", why)) }
+    let _ = t3.finish.terminal(thread, run, e, false)?
+}

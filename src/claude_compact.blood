@@ -1,0 +1,383 @@
+/// Claude's compaction of a copy of its session while the thread goes on (`claudePreparedCompaction.ts`), and the move to
+/// it. It reads Claude Code's undocumented session file; whatever it does not recognize makes it give up, and Claude
+/// then compacts in the thread as it always does.
+namespace t3.claude
+
+priv const COPY: str = "T3 Code (background compaction)"
+/// Stands for the copy's id in the command line until there is one.
+priv const LATER: str = "%copy%"
+priv const PATIENCE: i64 = 1_200_000
+
+/// One entry of a session file.
+priv struct Row {
+    raw: str,
+    id: str,
+    up: str,
+    /// Whether it has no parent, which starts a chain.
+    top: bool,
+    /// A message, attachment or system entry of the conversation itself.
+    link: bool,
+    message: str = "",
+    calls: Vec<str>,
+    results: Vec<str>,
+    /// A tool result, or a message that ended without a tool call.
+    done: bool = false,
+    packed: bool = false,
+}
+
+priv fn row(l: str) -> Row {
+    let kind = text(l, "type")
+    let r = Row { raw: l.clone(), id: text(l, "uuid"), up: text(l, "parentUuid"), top: raw(l, "parentUuid") == "null", link: false, calls: [], results: [] }
+    r.link = r.id.len > 0 && one_of(kind, ["user", "assistant", "attachment", "system"])
+    r.packed = (kind == "system" && text(l, "subtype") == "compact_boundary") || flag(l, "isCompactSummary")
+    if kind == "assistant" {
+        r.message = text(l, "message.id")
+        let stop = text(l, "message.stop_reason")
+        r.done = stop.len > 0 && stop != "tool_use"
+    }
+    if kind == "assistant" || kind == "user" {
+        for b in items(raw(l, "message.content")) {
+            if text(b, "type") == "tool_use" && text(b, "id").len > 0 { r.calls.push(text(b, "id")) }
+            if text(b, "type") == "tool_result" { if kind == "user" { r.done = true }; if text(b, "tool_use_id").len > 0 { r.results.push(text(b, "tool_use_id")) } }
+        }
+    }
+    r
+}
+priv fn rows(ls: Vec<str>) -> Vec<Row> { let out: Vec<Row> = []; for l in ls { if !flag(l, "isSidechain") { out.push(row(l)) } }; out }
+
+/// The places of the branch Claude is on, from its first entry to the newest; `None` when it is broken.
+priv fn branch(rs: Vec<Row>) -> Option<Vec<u64>> {
+    let by: Map<str, u64> = Map.new()
+    let head: Option<u64> = .None
+    for i in 0..rs.len() { if rs[i].id.len > 0 { by.insert(rs[i].id.clone(), i); if rs[i].link { head = .Some(i) } } }
+    let out: Vec<u64> = []
+    let steps: u64 = 0
+    while head is .Some(i) {
+        if rs[i].link { out.push(i) }
+        steps += 1
+        if steps > by.len() { return .None }
+        if rs[i].top { break }
+        head = .Some(by.lookup(rs[i].up) ?? return .None)
+    }
+    out.reverse()
+    .Some(out)
+}
+
+priv fn packed_after(rs: Vec<Row>, i: u64) -> bool { for k in i + 1..rs.len() { if rs[k].packed { return true } }; false }
+
+/// The newest entry a copy can end at: every tool call before it has its result, even one on a branch beside it. "" for none.
+priv fn cut_point(rs: Vec<Row>) -> str {
+    let chain = branch(rs) ?? return ""
+    let mine: Vec<str> = []
+    for i in chain { if rs[i].message.len > 0 && !mine.contains(rs[i].message) { mine.push(rs[i].message.clone()) } }
+    let calls: Map<str, Vec<str>> = Map.new()
+    for r in rs { if r.message.len > 0 { let all = calls.lookup(r.message) ?? []; for c in r.calls { if !all.contains(c) { all.push(c.clone()) } }; calls.insert(r.message.clone(), all) } }
+    let parallel: Vec<str> = []
+    for all in calls.values() { if all.len() > 1 { for c in all { parallel.push(c.clone()) } } }
+    let open: Vec<str> = []
+    let answered: Vec<str> = []
+    let read: u64 = 0
+    let cut: Option<u64> = .None
+    for i in chain {
+        while read <= i {
+            let r = rs[read]
+            for c in r.results { answered.push(c.clone()) }
+            if r.message.len > 0 && mine.contains(r.message) { for c in r.calls { open.push(c.clone()) } }
+            read += 1
+        }
+        open.retain { c => !answered.contains(c) }
+        // Only the first result of parallel calls goes on with the chain; the next message is the cut instead.
+        let beside = false
+        for c in rs[i].results { if parallel.contains(c) { beside = true } }
+        if open.len() == 0 && rs[i].done && !beside { cut = .Some(i) }
+    }
+    let i = cut ?? return ""
+    if packed_after(rs, i) { "" } else { rs[i].id.clone() }
+}
+
+/// What the source said after `cut`, as places in order; parallel calls on branches beside it follow their message, then
+/// their results. `None` when the source was compacted or rolled back since, or a call has no answer.
+priv fn since(rs: Vec<Row>, cut: str) -> Option<Vec<u64>> {
+    let chain = branch(rs) ?? return .None
+    let at: Option<u64> = .None
+    for k in 0..chain.len() { if rs[chain[k]].id == cut { at = .Some(k) } }
+    let k = at ?? return .None
+    if packed_after(rs, chain[k]) { return .None }
+    let own: Vec<u64> = chain[k + 1..chain.len()].to_vec()
+    let last: Map<str, u64> = Map.new()
+    let whose: Map<str, str> = Map.new()
+    for i in own { if rs[i].message.len > 0 { last.insert(rs[i].message.clone(), i) } }
+    let beside: Vec<u64> = []
+    let seen: Vec<str> = []
+    for i in chain { seen.push(rs[i].id.clone()) }
+    for i in chain[k] + 1..rs.len() {
+        let r = rs[i]
+        if r.message.len > 0 { for c in r.calls { whose.insert(c.clone(), r.message.clone()) } }
+        if !r.link || seen.contains(r.id) { continue }
+        seen.push(r.id.clone())
+        if text(r.raw, "attachment.type") == "queued_command" || (text(r.raw, "type") == "assistant" && !last.contains(r.message)) { return .None }
+        if r.message.len > 0 || r.results.len() > 0 { beside.push(i) }
+    }
+    let out: Vec<u64> = []
+    let answered: Vec<str> = []
+    for i in chain { for c in rs[i].results { answered.push(c.clone()) } }
+    for i in own {
+        out.push(i)
+        if rs[i].message.len == 0 || last.lookup(rs[i].message) != .Some(i) { continue }
+        for b in beside { if rs[b].message == rs[i].message { out.push(b) } }
+        for b in beside {
+            if rs[b].results.len() == 0 || whose.lookup(rs[b].results[0]) != .Some(rs[i].message.clone()) || answered.contains(rs[b].results[0]) { continue }
+            for c in rs[b].results { answered.push(c.clone()) }
+            out.push(b)
+        }
+    }
+    // Every call has one answer after it, or Claude would not load it.
+    let asked: Vec<str> = []
+    let told: Vec<str> = []
+    for i in out {
+        for c in rs[i].calls { if asked.contains(c) { return .None }; asked.push(c.clone()) }
+        for c in rs[i].results { if !asked.contains(c) || told.contains(c) { return .None }; told.push(c.clone()) }
+    }
+    if asked.len() == told.len() { .Some(out) } else { .None }
+}
+
+/// Those entries as lines that go on from the copy's end, each naming the entry it was made from.
+priv fn moved(rs: Vec<Row>, tail: Vec<u64>, copy: Vec<str>, source: str, native: str) -> Option<Vec<str>> needs { std.sys.Random } {
+    let up = ""
+    let prompt = false
+    for l in copy { if text(l, "type") == "last-prompt" { prompt = true }; let r = row(l); if r.link && !flag(l, "isSidechain") { up = r.id.clone() } }
+    if up.len == 0 { return .None }
+    let ids: Map<str, str> = Map.new()
+    let out: Vec<str> = []
+    for i in tail {
+        if text(rs[i].raw, "sessionId") != source { return .None }
+        let id = t3.core.uuid()
+        ids.insert(rs[i].id.clone(), id.clone())
+        let from = ids.lookup(text(rs[i].raw, "sourceToolAssistantUUID")) ?? ""
+        out.push(with(without(rs[i].raw, ["logicalParentUuid", "sourceToolAssistantUUID"]), [("uuid", q(id)), ("parentUuid", q(up)), ("sessionId", q(native)), ("forkedFrom", o([("sessionId", q(source)), ("messageUuid", q(rs[i].id))])), ("sourceToolAssistantUUID", if from.len > 0 { q(from) } else { "" })]))
+        up = id
+    }
+    // Claude goes on from the newest of these when there is one.
+    if prompt && tail.len() > 0 { out.push(o([("type", "\"last-prompt\""), ("leafUuid", q(up)), ("sessionId", q(native))])) }
+    .Some(out)
+}
+
+/// What the kept messages take of the attachment budget; `None` when the copy does not say which it kept.
+priv fn kept_budget(copy: Vec<str>, tail: Vec<str>) -> Option<(i64, i64)> {
+    let mark = ""
+    for l in copy { if text(l, "type") == "system" && text(l, "subtype") == "compact_boundary" { mark = raw(l, "compactMetadata") } }
+    let ids = items(or(raw(mark, "preservedMessages.allUuids"), raw(mark, "preservedMessages.uuids")))
+    let all = tail.clone()
+    if ids.len() > 0 {
+        let n: u64 = 0
+        for l in copy { if ids.contains(raw(l, "uuid")) { n += 1; all.push(l.clone()) } }
+        if n != ids.len() { return .None }
+    } else if has(mark, "preservedMessages") || has(mark, "preservedSegment") { return .None }
+    let (bytes, pages) = (0i64, 0i64)
+    for l in all {
+        let said = if text(l, "attachment.type") == "queued_command" { raw(l, "attachment.prompt") } else if text(l, "type") == "user" { raw(l, "message.content") } else { "" }
+        if is_str(said) { bytes += said.len.to_i64() }
+        let blocks: Vec<str> = []
+        for b in items(said) {
+            if text(b, "type") == "tool_result" { continue }
+            blocks.push(b.clone())
+            if text(b, "type") == "document" { let n = pdf_pages((try std.enc.base64_decode_vec(text(b, "source.data"), .Standard)).ok() ?? []); pages += if n > 0 { n } else { MAX_PAGES } }
+        }
+        if blocks.len() > 0 { bytes += list(blocks).len.to_i64() }
+    }
+    .Some((bytes, pages))
+}
+
+// In the session.
+
+/// Reads where Claude compacts by itself, once it has left compacting ahead of time to T3.
+priv fn watch_limit(mut s: Sess) needs { t3.World } {
+    let on = t3.compaction.on()
+    if on && s.live.claimed.len == 0 {
+        s.live.claimed = "no"
+        if (ask_cli(mut s, "get_settings", [], 5000)) is .Ok(v) && raw(v, "effective.precomputeCompactionEnabled") != "false" {
+            let _ = ask_cli(mut s, "apply_flag_settings", [("settings", "{\"precomputeCompactionEnabled\":false}")], 5000)
+            if (ask_cli(mut s, "get_settings", [], 5000)) is .Ok(now) && raw(now, "effective.precomputeCompactionEnabled") == "false" { s.live.claimed = "yes" }
+        }
+    }
+    let n: i64 = 0
+    if on && s.live.claimed == "yes" { if (ask_cli(mut s, "get_context_usage", [("detail", "\"summary\"")], 15_000)) is .Ok(v) && flag(v, "isAutoCompactEnabled") { n = num(v, "autoCompactThreshold") ?? 0 } }
+    s.compact_at = n
+    t3.compaction.limit(s.id, if s.fresh == "" { n } else { 0 })
+}
+
+/// After a move the summary and what followed it may already be past the point: only growth asks for another copy.
+priv fn outgrown(mut s: Sess, input: i64, used: i64) needs { t3.World } {
+    if s.fresh.len == 0 { return }
+    if s.fresh == "?" { s.fresh = "$input" }
+    let base = num("[${s.fresh}]", "0") ?? 0
+    if s.compact_at > base && (used - base) * 100 >= 65 * (s.compact_at - base) { s.fresh = ""; t3.compaction.limit(s.id, s.compact_at) }
+}
+
+/// Answers the waiting request for a copy: how to run Claude on one, or `null` when there is nothing to copy.
+priv fn copy_plan(mut s: Sess, ok: bool) needs { t3.World } {
+    let reply = s.copying.clone()
+    if reply.len == 0 { return }
+    s.copying = ""
+    let native = s.live.native.clone()
+    let l = s.live.launch
+    let plan = "null"
+    if ok && l is .Some(l) && s.live.on && !s.live.stopping && s.live.pending is .None {
+        let off = false
+        for f in settings_files(s, text(l.turn, "runtimePolicy.cwd"), s.live.launch_settings) { let v = raw(f, "precomputeCompactionEnabled"); if v == "false" { off = true }; if v == "true" || v == "false" { break } }
+        if !off {
+            let c = l.clone()
+            c.native = LATER
+            c.resume = true
+            c.at = ""
+            c.choice = s.live.choice.clone()
+            c.settings = with(or(l.settings, "{}"), [("precomputeCompactionEnabled", "false")])
+            let args: Vec<str> = []
+            for a in argv(c) { args.push(q(a)) }
+            let env: Vec<str> = []
+            for v in launch_env(s.env, c, t3.core.uuid(), cache_ttl(s, text(l.turn, "runtimePolicy.cwd"))) { env.push(q(v)) }
+            plan = o([("native", q(native)), ("dir", q(s.dir)), ("cwd", q(text(l.turn, "runtimePolicy.cwd"))), ("thread", q(s.live.thread)), ("argv", list(args)), ("env", list(env)), ("prompt", q(s.live.told)), ("servers", nul(mcp_servers(l.mcp)))])
+        }
+    }
+    t3.adapter.answer(reply, true, std.bytes.of_str(plan))
+}
+
+/// Closing the process would drop what Claude still owes the thread.
+priv fn owes(s: Sess) -> bool { s.turn.on || holds_work(s) || holds_wake(s, s.wake) || owed(s).len() > 0 }
+
+/// Moves the conversation to its compacted copy. `null` when it cannot, and the thread stays where it is.
+priv fn take_copy(mut s: Sess, i: str) -> Result<str, str> needs { t3.World } {
+    let pt = raw(i, "providerThread")
+    let copy = raw(i, "prepared")
+    let native = text(pt, "nativeThreadRef.nativeId")
+    let to = text(copy, "nativeThreadId")
+    if native != text(copy, "sourceNativeThreadId") || has(pt, "nativeConversationHeadRef") || s.adopted.contains(native) || owes(s) { return .Ok("null") }
+    let path = transcript(s.dir, native)
+    let there = text(copy, "path")
+    let ls = entries(there) ?? return .Ok("null")
+    if digest(there) != text(copy, "digest") || since(rows(entries(path) ?? return .Ok("null")), text(copy, "cutPoint")) is .None { return .Ok("null") }
+    // Claude may still be writing the last entries; only a process that ended is done.
+    shut_live(mut s, native)
+    if owes(s) || s.live.on { return .Ok("null") }
+    let rs = rows(entries(path) ?? return .Ok("null"))
+    let tail = since(rs, text(copy, "cutPoint")) ?? return .Ok("null")
+    let lines = moved(rs, tail, ls, native, to) ?? return .Ok("null")
+    if lines.len() > 0 {
+        let b = std.sys.Fs.read(there) catch { std.sys.IoError { .. } => return .Ok("null") }
+        if std.enc.hex_str(std.crypto.sha256(b.view_of())) != text(copy, "digest") { return .Ok("null") }
+        if b.len() > 0 && b[b.len() - 1] != 10 { b.push_byte(10) }
+        for l in lines { b.push_str(l); b.push_byte(10) }
+        t3.settings.replace_file(there, std.text.from_utf8_lossy(b.view_of()), 0o600) catch { _ => return .Ok("null") }
+    }
+    s.opened.insert(to.clone(), "")
+    s.contexts.insert(to.clone(), "{}")
+    s.fresh = "?"
+    t3.compaction.limit(s.id, 0)
+    let own: Vec<str> = []
+    for k in tail { own.push(rs[k].raw.clone()) }
+    let meta = raw(pt, "nativeMetadata")
+    if is_obj(meta) { meta = without(meta, ["claudeDeliveredAppContext", "title"]) }
+    if kept_budget(ls, own) is .Some(b) {
+        s.budgets.insert(to.clone(), b)
+        meta = with(or(if is_obj(meta) { meta } else { "" }, "{}"), [("claudeAttachmentBudget", o([("bytesUsed", "${b.0}"), ("pagesUsed", "${b.1}")]))])
+    }
+    .Ok(with(pt, [("nativeThreadRef", with(raw(pt, "nativeThreadRef"), [("nativeId", q(to))])), ("nativeMetadata", nul(meta)), ("updatedAt", now_q())]))
+}
+
+// Beside the session.
+
+priv fn digest(path: str) -> str needs { t3.World } { let b = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }; std.enc.hex_str(std.crypto.sha256(b.view_of())) }
+
+priv fn remove_copy(path: str) needs { t3.World } {
+    let _ = try std.sys.Fs.remove(path)
+    let _ = try std.sys.Fs.remove_tree(path[0..t3.cut.at(path, path.len - ".jsonl".len)].clone())
+}
+/// Deletes a copy nobody used; one that changed belongs to whoever opened it.
+pub fn discard_copy(copy: t3.V) needs { t3.World } {
+    let path = copy.str("path")
+    if path.ends_with(".jsonl") && digest(path) == copy.str("digest") { remove_copy(path) }
+}
+
+/// Copies the session `plan` tells of up to its newest finished entry and has Claude compact the copy.
+/// `null` when there is no such entry.
+pub fn compact_copy(plan: t3.V, home: str, token: str) -> Result<t3.V, str> needs { t3.World } {
+    let p = plan.json()
+    let native = text(p, "native")
+    let cut = cut_point(rows(entries(transcript(text(p, "dir"), native)) ?? return .Err("Claude could not compact a copy of the session")))
+    if cut.len == 0 { return .Ok(t3.js_null()) }
+    let (id, _) = fork_transcript(text(p, "dir"), native, cut, COPY)?
+    let path = transcript(text(p, "dir"), id)
+    let r = pack(p, id, path, home, token)
+    if r is .Err(_) { remove_copy(path) }
+    let (after, before) = r?
+    let v = t3.js(o([("nativeThreadId", q(id)), ("sourceNativeThreadId", q(native)), ("cutPoint", q(cut)), ("path", q(path)), ("digest", q(digest(path))), ("afterTokenCount", "$after"), ("tokensAtCut", "$before")]))
+    .Ok(v)
+}
+
+priv fn asking(r: str) -> str needs { std.sys.Random } { o([("request_id", q(t3.core.uuid())), ("type", "\"control_request\""), ("request", r.clone())]) }
+
+/// Runs `/compact` on the copy; the sizes after and before.
+priv fn pack(p: str, id: str, path: str, home: str, token: str) -> Result<(i64, i64), str> needs { t3.World } {
+    // Tasks still running belong to the source alone; Claude would first report them in the copy.
+    let ls = entries(path) ?? return .Err("Claude could not compact a copy of the session")
+    let b = std.bytes.Bytes.new()
+    for l in ls {
+        let own = text(l, "type") == "user" && text(l, "toolUseResult.backgroundTaskId").len > 0
+        b.push_str(if own { with(l, [("toolUseResult", without(raw(l, "toolUseResult"), ["backgroundTaskId"]))]) } else { l })
+        b.push_byte(10)
+    }
+    t3.settings.replace_file(path, std.text.from_utf8_lossy(b.view_of()), 0o600) catch { _ => return .Err("Claude could not detach background tasks from the copy") }
+    let args: Vec<str> = []
+    for a in items(raw(p, "argv")) { args.push(std.text.replace(unq(a), LATER, id)) }
+    let env: Vec<str> = []
+    for v in items(raw(p, "env")) { env.push(unq(v)) }
+    let t = t3.talk.open(args, text(p, "cwd"), env, "claude") ?? return .Err("Claude could not compact a copy of the session")
+    t3.pressure.track(t.child.pid, "claude", text(p, "thread"))
+    let _ = t3.talk.say(t, asking(o([("subtype", "\"initialize\""), ("appendSystemPrompt", raw(p, "prompt")), ("promptSuggestions", "false")])))
+    if has(p, "servers") { let _ = t3.talk.say(t, asking(o([("subtype", "\"mcp_set_servers\""), ("servers", raw(p, "servers"))]))) }
+    let _ = t3.talk.say(t, o([("type", "\"user\""), ("message", "{\"role\":\"user\",\"content\":\"/compact\"}"), ("parent_tool_use_id", "null"), ("uuid", q(t3.core.uuid()))]))
+    let until = t3.core.now_ms() + PATIENCE
+    let (after, before) = (0i64, 0i64)
+    let (over, ok, noted) = (false, false, false)
+    while !over && !t3.jobs.Jobs.stopped() && t3.compaction.stands(home, token) && t3.core.now_ms() < until {
+        let step = t3.core.now_ms() + 500
+        let l = t3.talk.line(mut t, step) ?? if t3.core.now_ms() < step { break } else { continue }
+        let kind = text(l, "type")
+        if kind == "result" {
+            ok = text(l, "subtype") == "success" && !flag(l, "is_error")
+            // A copy that still knows a background task first answers its report; /compact comes after that.
+            over = !(noted && after == 0 && ok)
+            noted = false
+        } else if kind == "system" && text(l, "subtype") == "task_notification" { noted = true }
+        else if kind == "system" && text(l, "subtype") == "compact_boundary" { ok = false; after = num(l, "compact_metadata.post_tokens") ?? 0; before = num(l, "compact_metadata.pre_tokens") ?? 0 }
+    }
+    // It can still be writing the summary after its last word.
+    t3.child.close(t.child.stdin)
+    t.child.stdin = -1
+    let last = t3.core.now_ms() + 10_000
+    while over && t3.talk.line(mut t, last) is .Some(_) {}
+    let _ = t3.talk.finish(mut t)
+    if !over || !ok { return .Err("Claude did not compact the copy") }
+    // Without its size nobody knows whether the copy and what followed fit.
+    if after <= 0 || before <= 0 { return .Err("Claude did not report the copy's size") }
+    .Ok((after, before))
+}
+
+priv fn made(id: str, up: str, kind: str, body: str) -> str { "{\"uuid\":\"$id\",\"parentUuid\":${if up.len > 0 { "\"$up\"" } else { "null" }},\"type\":\"$kind\",\"sessionId\":\"s\",\"message\":$body}" }
+priv fn call(m: str, c: str) -> str { "{\"id\":\"$m\",\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"id\":\"$c\"}]}" }
+priv fn back(c: str) -> str { "{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$c\"}]}" }
+test "a copy ends where every call is answered, and what followed goes on from it" {
+    let ls: Vec<str> = [made("u1", "", "user", "{\"content\":\"hi\"}"), made("a1", "u1", "assistant", "{\"id\":\"m1\",\"stop_reason\":\"end_turn\",\"content\":[]}"), made("u2", "a1", "user", "{\"content\":\"go\"}"), made("a2", "u2", "assistant", call("m2", "c1")), made("a3", "a2", "assistant", call("m2", "c2"))]
+    assert cut_point(rows(ls)) == "a1" && since(rows(ls), "a1") is .None
+    ls.push(made("r1", "a2", "user", back("c1")))
+    ls.push(made("r2", "a3", "user", back("c2")))
+    assert cut_point(rows(ls)) == "a1"
+    ls.push(made("a4", "r2", "assistant", "{\"id\":\"m3\",\"stop_reason\":\"end_turn\",\"content\":[]}"))
+    let rs = rows(ls)
+    assert cut_point(rs) == "a4"
+    let names: Vec<str> = []
+    for i in since(rs, "a1") ?? [] { names.push(rs[i].id.clone()) }
+    assert join(names, " ") == "u2 a2 a3 r1 r2 a4"
+    ls.push("{\"uuid\":\"b\",\"parentUuid\":null,\"type\":\"system\",\"subtype\":\"compact_boundary\"}")
+    assert cut_point(rows(ls)) == "" && since(rows(ls), "a1") is .None
+}

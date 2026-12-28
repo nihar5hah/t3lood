@@ -1,0 +1,200 @@
+/// `/mcp/up/<name>`: passes an agent's MCP messages to the server a session was routed to, and the answers
+/// back as they arrive. The session's own token stops here; the server's is added here and goes nowhere else.
+namespace t3.gateway
+
+/// JSON-RPC requests are small; no MCP client sends a longer body.
+priv const MOST: u64 = 8 * 1024 * 1024
+const SESSION: str = "mcp-session-id"
+/// What `fetch` waits for an answer to begin, and for more of it.
+priv const PATIENCE: u64 = 300_000
+/// Calls open at once (98); three quarters may be the streams agents listen on, which MCP lets a server do without.
+/// ponytail: each holds three threads, since Blood's client can't end one request of several from outside, and with
+/// more everything else would stall. Raise it once it can.
+priv fn calls() -> u64 needs { std.tasks.Tasks } { t3.jobs.share(t3.jobs.CONNECTIONS) * 3 / 8 }
+/// Pieces of an answer, 64 KiB at most each, that wait for a slow agent before the server is left to wait too.
+priv const AHEAD: u64 = 32
+
+priv fn refuse(status: u16, code: str, message: str) -> t3.server.Response {
+    t3.server.Response { status, headers: "cache-control: no-store\r\n", body: t3.json.bytes("{\"error\":${t3.q(code)},\"message\":${t3.q(message)}}") }
+}
+
+priv fn gone() -> t3.server.Response { t3.auth.empty(404) }
+
+pub fn relay(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    let r = answer(req)
+    r.cors = false
+    r
+}
+
+priv fn answer(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    if req.header("origin") is .Some(_) { return t3.auth.empty(403) }
+    let name = req.path[t3.cut.at(req.path, PREFIX.len)..req.path.len].clone()
+    if name.len == 0 || name.contains("/") { return gone() }
+    if !(req.method is .Post || req.method is .Get || req.method is .Delete) { return t3.server.Response { status: 405, content_type: "", headers: "allow: GET, POST, DELETE\r\n", body: std.bytes.Bytes.new() } }
+    let given = req.header("authorization") ?? ""
+    let token = if std.text.ascii_lower_str(given).starts_with("bearer ") { given[t3.cut.at(given, 7)..given.len].trim().clone() } else { "" }
+    let who = t3.tools.holder(token) ?? {
+        let r = refuse(401, "invalid_mcp_credential", "A valid T3 Code MCP credential is required.")
+        r.headers.push("www-authenticate: Bearer error=\"invalid_token\"\r\n")
+        return r
+    }
+    let route = open(who, name) ?? return gone()
+    if !allows(who.thread, name) { return gone() }
+    let session = req.header(SESSION)
+    if session is .Some(s) { if !route.owns(s) { return gone() } }
+    let body = if req.method is .Post { req.body() } else { [] }
+    if body.len > MOST { return t3.auth.empty(413) }
+    let access = t3.mcp_oauth.token(route.server, "")
+    if !route.active() { return gone() }
+    let a = send(req, route, token, who, access ?? return sign_in(route, req, body)) ?? return gone()
+    if a.status == 401 {
+        // The server may have ended it early: renew once, then ask for a new sign-in.
+        t3.jobs.Jobs.close(a.box)
+        let next = t3.mcp_oauth.token(route.server, access ?? "")
+        if !route.active() { return gone() }
+        if next == access { return sign_in(route, req, body) }
+        a = send(req, route, token, who, next ?? return sign_in(route, req, body)) ?? return gone()
+        if a.status == 401 { t3.jobs.Jobs.close(a.box); return sign_in(route, req, body) }
+    }
+    if a.box == "" {
+        if req.method is .Get { return t3.server.Response { status: 405, content_type: "", headers: "allow: POST, DELETE\r\n", body: std.bytes.Bytes.new() } }
+        return refuse(503, "mcp_gateway_busy", "Too many calls to MCP servers are open.")
+    }
+    let ok = a.status >= 200 && a.status < 300
+    if a.status == 0 || (a.status >= 300 && a.status < 400) || !route.active() {
+        t3.jobs.Jobs.close(a.box)
+        if !route.active() { return gone() }
+        return if a.status == 0 { refuse(502, "mcp_upstream_unreachable", "The MCP server couldn't be reached.") } else { refuse(502, "mcp_upstream_redirect", "$name answered with a redirect.") }
+    }
+    if ok {
+        if a.session.len > 0 { route.claim(a.session) }
+        route.needs_sign_in(false)
+        if req.method is .Delete { if session is .Some(s) { route.release(s) } }
+    }
+    let kind = if a.kind.len > 0 { a.kind.clone() } else { "application/octet-stream" }
+    // Event streams must reach the agent as they arrive, not after compression gathered them.
+    let headers = "cache-control: no-store, no-transform\r\n${a.headers}"
+    if a.status == 204 || a.status == 205 || a.status == 304 { t3.jobs.Jobs.close(a.box); return t3.server.Response { status: a.status, content_type: kind, headers, body: std.bytes.Bytes.new() } }
+    t3.server.Response { status: a.status, content_type: kind, headers, body: std.bytes.Bytes.new(), stream: a.box }
+}
+
+priv fn sign_in(r: Route, req: t3.server.Request, body: [u8]) -> t3.server.Response needs { t3.World } {
+    if !r.active() { return gone() }
+    r.needs_sign_in(true)
+    // Failures at the start are in Settings; only a failed call in a turn needs a line in the timeline.
+    let method = t3.dom.text(t3.dom.parse(std.text.from_utf8_lossy(body)), "method")
+    if req.method is .Post && method != "initialize" && method != "server/discover" { announce(r.thread, r.server.name, false) }
+    refuse(401, "mcp_sign_in_required", "Sign in to ${r.server.name} in T3 Code, then try again.")
+}
+
+/// The start of a server's answer, 0 when it was not reached; the rest follows in the mailbox `box`, "" when too many calls are open.
+priv struct Reply { status: u16, kind: str, session: str, headers: str, box: str }
+
+/// `None` when the route ended first.
+priv fn send(req: t3.server.Request, r: Route, token: str, who: t3.tools.Caller, access: str) -> Option<Reply> needs { t3.World } {
+    // Anything may have changed while the sign-in was renewed.
+    let now = t3.tools.holder(token) ?? return .None
+    if now.session != who.session || now.thread != who.thread || !r.active() || !allows(r.thread, r.server.name) { return .None }
+    let headers: Vec<std.json.Value> = []
+    for h in t3.dom.items(r.server.transport, "headers") { if std.text.ascii_lower_str(t3.dom.text(h, "name")) != "authorization" { headers.push(pair(t3.dom.text(h, "name"), t3.dom.text(h, "value"))) } }
+    for (n, v) in forwarded(req) { headers.push(pair(n, v)) }
+    if req.method is .Post && req.header("content-type") is .None { headers.push(pair("content-type", "application/json")) }
+    headers.push(pair("authorization", "Bearer $access"))
+    let box = "gateway:relay:${t3.core.uuid()}"
+    let slot = ""
+    // From the other end than the streams, which may have only the first ones.
+    let most = calls()
+    for i in 0..(if req.method is .Get { most * 3 / 4 } else { most }) {
+        let k = "gateway:slot:${if req.method is .Get { i } else { most - 1 - i }}"
+        if t3.memory.Memory.claim(k, []) { slot = k; break }
+    }
+    if slot == "" { return .Some(Reply { status: 0, kind: "", session: "", headers: "", box: "" }) }
+    if !t3.jobs.Jobs.open(box) { let _ = t3.memory.Memory.remove(slot); return .Some(Reply { status: 0, kind: "", session: "", headers: "", box }) }
+    if req.method is .Post { t3.memory.Memory.put("$box:body", req.body()) }
+    let ask = t3.dom.of([("url", .Some(t3.dom.get(r.server.transport, "url"))), ("method", .Some(t3.dom.of_str(if req.method is .Post { "POST" } else if req.method is .Get { "GET" } else { "DELETE" }))), ("headers", .Some(t3.dom.of_list(headers))), ("thread", .Some(t3.dom.of_str(r.thread))), ("name", .Some(t3.dom.of_str(r.server.name))), ("mark", .Some(t3.dom.of_str(r.mark))), ("slot", .Some(t3.dom.of_str(slot)))])
+    t3.memory.Memory.put("$box:ask", t3.dom.bytes(ask).view_of())
+    t3.jobs.Jobs.start("apps.relay", box)
+    let first = loop {
+        if t3.jobs.Jobs.take_for(box, 500) is .Some(b) { break b }
+        // Nobody is left to answer; closing the mailbox ends the request to the server too.
+        if req.abandoned() { t3.jobs.Jobs.close(box); return .None }
+    }
+    let head = t3.dom.parse(std.text.from_utf8_lossy(first.view_of()))
+    let out = Reply { status: (t3.dom.num(head, "status") ?? 0.0).to_u16(), kind: "", session: "", headers: "", box: box.clone() }
+    for h in t3.dom.items(head, "headers") {
+        let (n, v) = (std.text.ascii_lower_str(t3.dom.text(h, "name")), t3.dom.text(h, "value"))
+        if n == "content-type" { out.kind = v; continue }
+        if n == SESSION { out.session = v.clone() }
+        if n.starts_with("mcp-") { out.headers.push("$n: $v\r\n") }
+    }
+    .Some(out)
+}
+
+priv fn pair(name: str, value: str) -> std.json.Value { t3.dom.of([("name", .Some(t3.dom.of_str(name))), ("value", .Some(t3.dom.of_str(value)))]) }
+
+/// The headers of an agent's request that go on to the server.
+priv fn forwarded(req: t3.server.Request) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in std.text.split(std.text.from_utf8_lossy(req.raw.view_of()[0..req.body_at]), "\r\n") {
+        let cut = line.find(":") ?? continue
+        let name = std.text.ascii_lower_str(line[0..t3.cut.at(line, cut)].trim())
+        if name == "accept" || name == "content-type" || name == "last-event-id" || name.starts_with("mcp-") { out.push((name, line[t3.cut.at(line, cut + 1)..line.len].trim().clone())) }
+    }
+    out
+}
+
+/// The job behind one relayed request: asks the server and hands its answer to the mailbox, first the head, then
+/// each piece, then an empty message. Ends when the route does or nobody listens any more.
+pub fn pump(box: str) needs { t3.World } {
+    let ask = t3.dom.parse(std.text.from_utf8_lossy((t3.memory.Memory.get("$box:ask") ?? return).view_of()))
+    defer { let _ = t3.memory.Memory.remove(t3.dom.text(ask, "slot")) }
+    let body = t3.memory.Memory.get("$box:body") ?? std.bytes.Bytes.new()
+    let _ = t3.memory.Memory.remove("$box:ask")
+    let _ = t3.memory.Memory.remove("$box:body")
+    let config = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 }
+    let over: Atomic<u64> = Atomic.new<u64>(0)
+    provide { http.DnsLookup, http.Client.Reactor(config) } {
+        scope {
+            let watcher = fork { guard(box, ask, over) }
+            let _: Option<()> = try pass(box, ask, body.view_of())
+            over.store(1, .Release)
+            std.tasks.Task.join_ok(move watcher)
+        }
+    }
+    let _ = t3.jobs.Jobs.post(box, [])
+}
+
+/// Ends the request once its route ended or its mailbox closed.
+/// ponytail: looks four times a second, per open call; wake it from `forget` and the like when there are hundreds.
+priv fn guard(box: str, ask: std.json.Value, over: Atomic<u64>) needs { t3.World, http.ClientReactorCtrl } {
+    let (thread, name, was) = (t3.dom.text(ask, "thread"), t3.dom.text(ask, "name"), t3.dom.text(ask, "mark"))
+    let n: u64 = 0
+    while over.load(.Acquire) == 0 {
+        std.sys.Clock.sleep(std.time.millis(10))
+        n += 1
+        if n % 25 != 0 { continue }
+        if t3.jobs.Jobs.stopped() || mark(t3.dom.text(binding(thread), "id"), name) != was || !t3.jobs.Jobs.names(box).contains(box) { http.ClientReactorCtrl.cancel_all() }
+    }
+}
+
+priv fn pass(box: str, ask: std.json.Value, body: [u8]) needs { t3.World, http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let method: http.Method = match t3.dom.text(ask, "method") { "POST" => .Post, "GET" => .Get, _ => .Delete }
+    let (to, host) = t3.web.route(t3.web.clean(t3.dom.text(ask, "url")))
+    let req = http.ClientRequest.new(method, to)
+    req.timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: PATIENCE, total_ms: 0, idle_ms: PATIENCE }
+    req.headers.set("user-agent", "t3code")?
+    if host.len > 0 { req.headers.set("x-lab-host", host)? }
+    for h in t3.dom.items(ask, "headers") { req.headers.set(t3.dom.text(h, "name"), t3.dom.text(h, "value"))? }
+    if body.len > 0 { req.body = .Bytes { data: body.to_vec() } }
+    let (status, headers, handle) = (http.Client.open(req)?).into_parts()
+    defer { let _ = try http.Client.close_body(move handle) }
+    let list: Vec<std.json.Value> = []
+    for h in headers.entries() { list.push(pair(h.name, std.text.from_utf8_lossy(h.value.view_of()))) }
+    if !t3.jobs.Jobs.post(box, t3.dom.bytes(t3.dom.of([("status", .Some(t3.dom.of_int(status.to_i64()))), ("headers", .Some(t3.dom.of_list(list)))])).view_of()) { return }
+    loop {
+        let part = http.Client.read_body(mut handle, 65536)?
+        while t3.jobs.Jobs.waiting(box) >= AHEAD && !t3.jobs.Jobs.stopped() { std.sys.Clock.sleep(std.time.millis(5)) }
+        if part.data.len() > 0 { if !t3.jobs.Jobs.post(box, part.data.view_of()) { return } }
+        if part.done { return }
+    }
+}

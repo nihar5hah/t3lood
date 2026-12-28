@@ -1,0 +1,9 @@
+// A program installed while the servers run: the user's profile puts its folder on PATH, a refresh of all agents finds it.
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"; import { connect, labs } from "./t3.mjs";
+const L = `${labs}/${process.env.LAB ?? "accounts"}`, late = `${L}/late`, rc = `${L}/home/.zprofile`, was = readFileSync(rc, "utf8"), wait = (ms) => new Promise((r) => setTimeout(r, ms)), out = {};
+mkdirSync(late, { recursive: true }); renameSync(`${L}/bin/pi`, `${late}/pi`); const S = {}; for (const w of ["orig", "blood"]) S[w] = await connect(process.env.LAB ?? "accounts", w);
+const save = (s, operation) => s.call("server.updateSettings", { patch: {}, providerInstanceMutation: { operation, instanceId: "latepi", ...(operation === "upsert" ? { instance: { driver: "pi", enabled: true, config: {} } } : {}) } });
+const look = async (s) => { const v = (await s.call("server.refreshProviders", { fresh: true })).value.providers; return Object.fromEntries(v.filter((x) => ["latepi", "claudeAgent", "codex"].includes(x.instanceId)).map((x) => [x.instanceId, [x.installed, x.status, x.version, x.message]])); };
+try { await Promise.all(Object.entries(S).map(async ([w, s]) => { await save(s, "upsert"); await wait(3000); out[w] = { before: await look(s) }; })); writeFileSync(rc, `${was}export PATH="$PATH:${late}"\n`); await wait(11000);
+  await Promise.all(Object.entries(S).map(async ([w, s]) => { out[w].after = await look(s); })); } finally { writeFileSync(rc, was); renameSync(`${late}/pi`, `${L}/bin/pi`); rmSync(late, { recursive: true }); for (const s of Object.values(S)) await save(s, "remove"); }
+const [a, b] = ["orig", "blood"].map((w) => JSON.stringify(out[w], (_, o) => o && typeof o === "object" && !Array.isArray(o) ? Object.fromEntries(Object.entries(o).sort()) : o)); console.log(a === b ? "same" : "DIFF", a, a === b ? "" : `\n     ${b}`); process.exit(0);

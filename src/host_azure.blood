@@ -1,0 +1,356 @@
+/// Azure DevOps as a code host, all of it through `az` and its Azure DevOps extension, as the original does. This file runs `az` and does the
+/// git side; change requests are in host_azure_pulls.blood, work items in host_azure_issues.blood. The original's `packages/source-control-azure-devops/src/server`.
+/// docs/notes/hosts.md says what each function gets and answers.
+namespace t3.host_azure
+
+const KIND: str = "azure-devops"
+
+/// Whether change requests can be browsed here and issues read.
+pub const READY: bool = true
+pub const CAPABILITIES: str = r#"{"diff":true,"comment":false,"actions":["merge","ready","draft","close","reopen","enable-auto-merge","disable-auto-merge"],"mergeMethods":["merge","squash"],"search":false,"reactions":false,"mentions":false,"referenceSigils":[],"review":{"inlineComment":false,"reply":false,"resolve":false,"verdicts":[]},"reviewers":{"request":true,"listCandidates":false,"searchCandidates":false},"edit":{"changeRequest":true,"comment":false},"viewedFiles":"environment"}"#
+/// What to do without the tool or credential, and with one the host refuses; "" tells the failure's own words.
+pub const MISSING: str = "Azure CLI (`az`) with the Azure DevOps extension is required. Install `az`, then run `az extension add --name azure-devops`."
+pub const REFUSED: str = "Azure CLI is not signed in. Run `az login` and retry."
+
+// Running `az`.
+
+fn bad(tag: str, detail: str, kind: str = "failed") -> t3.forge.Failed { t3.forge.Failed { tag: tag.clone(), detail: detail.clone(), kind: kind.clone() } }
+fn failed() -> t3.forge.Failed { bad("AzureDevOpsCommandFailedError", "Azure DevOps CLI command failed.") }
+fn gone() -> t3.forge.Failed { bad("AzureDevOpsPullRequestNotFoundError", "Pull request not found. Check the PR number or URL and try again.", "not-found") }
+
+/// What `az` failed of, by what it said.
+fn failure(err: str) -> t3.forge.Failed {
+    let l = std.text.lower(err)
+    if ["az devops login", "please run az login", "please run 'az login", "authentication failed", "not logged in", "no oauth token", "unauthorized"].any({ s => l.contains(s) }) { return bad("AzureDevOpsCliAuthenticationError", "Azure DevOps CLI is not authenticated. Run `az devops login` and retry.", "unauthenticated") }
+    // Azure's own throttling is TF400733, often without an HTTP status.
+    if ["tf400733", "api rate limit", "rate limit exceeded", "secondary rate limit", "too many requests", "http 429"].any({ s => l.contains(s) }) { return bad("AzureDevOpsCliRateLimitError", "Azure DevOps API rate limit exceeded.", "rate-limited") }
+    if l.contains("pull request") && (l.contains("not found") || l.contains("does not exist")) { gone() } else { failed() }
+}
+
+const SLOTS: str = "azure:slots"
+
+/// What `az` printed; `cut` when there was more than `max` bytes of it.
+struct Said { out: str, cut: bool }
+
+/// Runs `az` in `cwd`. `--detect true` would make it look at the checkout itself; `remote`, else the checkout's main remote, answers that here.
+/// `stdin` is the value an option names as `@-`.
+fn az(cwd: str, remote: str, args: Vec<str>, stdin: str = "", max: u64 = 1_000_000) -> Said needs { t3.World } fails { t3.forge.Failed } {
+    let line = args.clone()
+    if detects(args) { let url = if remote != "" { remote.clone() } else { main_remote(t3.git.ask(cwd, ["remote", "-v"])) }; if scope_of(url) is .Some(s) { line = scoped(args, s) } }
+    let program = t3.instances.which("az", t3.instances.shell_env()) ?? fail bad("AzureDevOpsCliUnavailableError", "Azure CLI (`az`) with the Azure DevOps extension is required but not available on PATH.", "missing-tool")
+    line = joined([program], line)
+    // Every run starts a Python: at most four at a time.
+    if t3.jobs.Jobs.open(SLOTS) { for _ in 0..4 { let _ = t3.jobs.Jobs.post(SLOTS, "1") } }
+    if t3.jobs.Jobs.take(SLOTS).len() == 0 { fail failed() }
+    let r = try t3.git.exec(line, cwd, t3.git.Options { any_exit: true, timeout_ms: 120_000, max, stdin: stdin.clone(), leaves: true }, { _, _ => () })
+    let _ = t3.jobs.Jobs.post(SLOTS, "1")
+    match r {
+        .Err(_) => fail failed()
+        .Ok(o) => {
+            if o.late { fail failed() }
+            if o.code != 0 { fail failure(std.text.from_utf8_lossy(o.err.view_of())) }
+            Said { out: t3.git.text(o).trim().clone(), cut: o.cut }
+        }
+    }
+}
+fn json_args(args: Vec<str>) -> Vec<str> { joined(args, ["--only-show-errors", "--output", "json"]) }
+fn joined(a: Vec<str>, b: Vec<str>) -> Vec<str> { let out = a.clone(); for x in b { out.push(x.clone()) }; out }
+
+/// `--option=value` for free text, and what goes to stdin: `az` reads a value that starts with `@` as a file's name, and `@-` as stdin.
+fn text(option: str, value: str) -> (str, str) { if value.starts_with("@") { ("$option=@-", value.clone()) } else { ("$option=$value", "") } }
+
+/// A private folder for what `az` only takes from files; whoever asks for one removes it.
+fn folder(prefix: str, unwritable: t3.forge.Failed) -> str needs { t3.World } fails { t3.forge.Failed } { t3.git.scratch(prefix) catch { _ => fail unwritable.clone() } }
+
+// Where a remote is.
+
+struct Scope { organization: str, project: str, repository: str }
+
+/// The organization's address, project and repository of an Azure remote; `None` for any other, a server of one's own among them.
+fn scope_of(remote: str) -> Option<Scope> {
+    let whole = remote.clone()
+    if !remote.contains("://") {
+        // user@host:path
+        let colon = remote.find(":") ?? return .None
+        let host = remote[0..t3.cut.at(remote, colon)].clone()
+        if (try host.find("@")) is .Ok(at) { host = host[t3.cut.at(host, at + 1)..host.len].clone() }
+        if host == "" || host.contains("/") || host.contains("@") || colon + 1 == remote.len { return .None }
+        whole = "ssh://$host/${remote[t3.cut.at(remote, colon + 1)..remote.len]}"
+    }
+    let u: Option<std.url.Url> = try std.url.parse(whole)
+    let u = u?
+    if (u.query ?? "") != "" || (u.fragment ?? "") != "" { return .None }
+    let parts: Vec<str> = []
+    let path = if u.path.starts_with("/") { u.path[t3.cut.at(u.path, 1)..u.path.len].clone() } else { u.path.clone() }
+    while path.ends_with("/") { path = path[0..t3.cut.at(path, t3.cut.less(path.len, 1))].clone() }
+    for p in std.text.split(path, "/") { let t = ""; let r = try std.enc.push_percent_decode(mut t, p); if r is .Err(_) { return .None }; parts.push(t) }
+    let legacy = u.host.ends_with(".visualstudio.com")
+    let organization = ""
+    if u.scheme == "ssh" && (u.host == "ssh.dev.azure.com" || u.host == "vs-ssh.visualstudio.com") {
+        if parts.len() != 4 || parts[0] != "v3" { return .None }
+        organization = parts[1].clone()
+        parts = [parts[2].clone(), parts[3].clone()]
+    } else if u.scheme == "https" && (u.host == "dev.azure.com" || legacy) {
+        if legacy { organization = u.host[0..t3.cut.at(u.host, t3.cut.less(u.host.len, 17))].clone() } else { organization = parts[0].clone() }
+        if !legacy || std.text.lower(parts[0]) == "defaultcollection" { let _ = try parts.remove(0) }
+        // A project named like its repository is left out.
+        if parts.len() == 2 && parts[0] == "_git" { parts = [parts[1].clone(), "_git", parts[1].clone()] }
+        if parts.len() != 3 || parts[1] != "_git" { return .None }
+        parts = [parts[0].clone(), parts[2].clone()]
+    } else { return .None }
+    for p in [organization.clone(), parts[0].clone(), parts[1].clone()] { if p == "" || p.starts_with("@") || t3.acp.matches("[\\p{Cc}/\\\\]", p) { return .None } }
+    if legacy && !t3.acp.matches("^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$", organization) { return .None }
+    // The extension keeps its sign-ins by the kind of address they were made with.
+    .Some(Scope { organization: if legacy { "https://$organization.visualstudio.com" } else { "https://dev.azure.com/${t3.media.component(organization)}" }, project: parts[0].clone(), repository: parts[1].clone() })
+}
+
+/// The remote that says where a checkout belongs, from `git remote -v`: `origin`, or the first one on Azure.
+fn main_remote(said: str) -> str {
+    let first = ""
+    let own = ""
+    for l in std.text.split(said, "\n") {
+        // A partial clone's line ends in its filter.
+        let g = t3.acp.rx("^(\\S+)\\t(\\S+(?: +\\S+)*?) \\((fetch|push)\\)(?: \\[[^\\[\\]]+\\])?$", l.trim())
+        if g.len() == 0 { if l.trim() == "" { continue } else { return "" } }
+        if t3.acp.group(g, 3) != "fetch" { continue }
+        let url = t3.acp.group(g, 2)
+        if t3.acp.group(g, 1) == "origin" { own = url.clone() }
+        if first == "" && scope_of(url) is .Some(_) { first = url }
+    }
+    if own != "" { own } else { first }
+}
+
+fn has_option(args: Vec<str>, name: str, short: str) -> bool { args.any({ a => a == name || a == short || a.starts_with("$name=") || a.starts_with("$short=") }) }
+fn detects(args: Vec<str>) -> bool {
+    if args[0] == "account" || has_option(args, "--organization", "--org") { return false }
+    for i in 1..args.len() { if args[i - 1] == "--detect" { return args[i] == "true" } }
+    false
+}
+/// `args` with the scope said instead of looked for. Only some commands take a project and a repository.
+fn scoped(args: Vec<str>, s: Scope) -> Vec<str> {
+    let out = joined(args, ["--organization", s.organization.clone()])
+    for i in 1..out.len() { if out[i - 1] == "--detect" { out[i] = "false"; break } }
+    let takes = args[0] == "repos" && (args[1] == "show" || args[1] == "create" || (args[1] == "pr" && (args[2] == "list" || args[2] == "create")))
+    if !takes { return out }
+    if !has_option(args, "--project", "-p") { out.push("--project=${s.project}") }
+    if args[1] != "create" && !has_option(args, "--repository", "-r") { out.push("--repository=${s.repository}") }
+    out
+}
+
+// The git side: `a` says the checkout and its remote.
+
+fn no(a: t3.source.At, op: str, e: t3.forge.Failed) -> t3.git.Failed { said_no(a, op, e.detail) }
+/// As the original's, it names the program.
+fn said_no(a: t3.source.At, op: str, detail: str) -> t3.git.Failed { let e = t3.source.no(a, op, detail); e.command = "az"; e }
+
+/// `raw` with the members every pull request must have, or `None`.
+fn sound(raw: t3.V, titled: bool) -> Option<t3.V> {
+    let ok = raw.int("pullRequestId") > 0 && (raw.get("title").raw.as_str() is .Some(_)) && (!titled || raw.str("title").trim() != "") && raw.str("sourceRefName").trim() != "" && raw.str("targetRefName").trim() != ""
+    if ok { .Some(raw.clone()) } else { .None }
+}
+fn branch_of(ref: str) -> str { let r = ref.trim().clone(); if r.starts_with("refs/heads/") { r[t3.cut.at(r, 11)..r.len].clone() } else { r } }
+fn state_of(status: str) -> str { match std.text.lower(status.trim()) { "completed" => "merged", "abandoned" => "closed", _ => "open" } }
+fn status_of(state: str) -> str { match state { "open" => "active", "closed" => "abandoned", "merged" => "completed", _ => "all" } }
+
+/// The page of a pull request, which is named only sometimes.
+fn page_of(raw: t3.V) -> str {
+    let n = raw.int("pullRequestId")
+    let web = raw.str("_links.web.href").trim().clone()
+    if web != "" { return web }
+    let home = raw.str("repository.webUrl").trim().clone()
+    if home != "" { while home.ends_with("/") { home = home[0..t3.cut.at(home, t3.cut.less(home.len, 1))].clone() }; return "$home/pullrequest/$n" }
+    let rest = raw.str("url").trim().clone()
+    let project = raw.str("repository.project.name").trim().clone()
+    let name = raw.str("repository.name").trim().clone()
+    let u: Option<std.url.Url> = try std.url.parse(rest)
+    if u is .Some(x) {
+        let segments: Vec<str> = []
+        for p in std.text.split(x.path, "/") { if p != "" { segments.push(p.clone()) } }
+        let at = "${x.scheme}://${x.host}${if x.port is .Some(p) { ":$p" } else { "" }}"
+        let base = if !segments.any({ s => std.text.lower(s) == "_apis" }) { "" } else if x.host == "dev.azure.com" { "$at/${segments[0]}" } else if x.host.ends_with(".visualstudio.com") { at } else { "" }
+        if base != "" && project != "" && name != "" { return "$base/${t3.media.component(project)}/_git/${t3.media.component(name)}/pullrequest/$n" }
+    }
+    rest
+}
+
+fn pull(raw: t3.V) -> t3.pulls.Pull {
+    let when = if raw.has("closedDate") { raw.str("closedDate") } else { raw.str("creationDate") }
+    t3.pulls.Pull { number: raw.int("pullRequestId"), title: raw.str("title").trim().clone(), url: page_of(raw), base: branch_of(raw.str("targetRefName")), head: branch_of(raw.str("sourceRefName")), sha: raw.str("lastMergeSourceCommit.commitId").trim().clone(), state: state_of(raw.str("status")), draft: raw.bool("isDraft"), updated: if when == "" { "" } else { t3.core.iso(t3.core.parse_iso(when)) }, cross: raw.has("forkSource") }
+}
+
+pub fn list(a: t3.source.At, select: str, state: str, limit: i64) -> Vec<t3.pulls.Pull> needs { t3.World } fails { t3.git.Failed } {
+    let branch = select[t3.cut.at(select, if (try select.find(":")) is .Ok(i) { i + 1 } else { 0 })..select.len].clone()
+    // `az` puts this into the address as it is, and looks for these beginnings before it adds its own.
+    let kept: u64 = 0
+    for p in ["refs/heads/", "refs/pull/", "refs/tags/"] { if branch.starts_with(p) { kept = p.len } }
+    let said = az(a.cwd, a.url, json_args(["repos", "pr", "list", "--detect", "true", "--source-branch=${branch[0..t3.cut.at(branch, kept)]}${t3.media.component(branch[t3.cut.at(branch, kept)..branch.len])}", "--status", status_of(state), "--top", "$limit"])) catch { e => fail no(a, "listChangeRequests", e) }
+    let out: Vec<t3.pulls.Pull> = []
+    if said.out == "" { return out }
+    let all = t3.js(said.out)
+    if !all.raw.is_array() { fail said_no(a, "listChangeRequests", "Azure DevOps CLI returned invalid PR list JSON.") }
+    for i in 0..all.len() { if sound(all.item(i), true) is .Some(raw) { out.push(pull(raw)) } }
+    out
+}
+
+/// The number in `42`, `#42` or a page's address; "" for anything else, which `az` would take for a file or an option.
+fn number_in(reference: str) -> str {
+    let r = reference.trim().clone()
+    if r.starts_with("#") { r = r[t3.cut.at(r, 1)..r.len].clone() }
+    let g = t3.acp.rx("(?i)(?:pullrequest|pull-request|pull|_pulls?)/(\\d+)(?:\\D.*)?$", r)
+    if g.len() > 0 { r = t3.acp.group(g, 1) }
+    if t3.acp.matches("^\\d+$", r) { r } else { "" }
+}
+
+fn found(a: t3.source.At, reference: str, op: str) -> t3.pulls.Pull needs { t3.World } fails { t3.git.Failed } {
+    let id = number_in(reference)
+    if id == "" { fail no(a, op, gone()) }
+    let said = az(a.cwd, a.url, json_args(["repos", "pr", "show", "--detect", "true", "--id", id])) catch { e => fail no(a, op, e) }
+    pull(sound(t3.js(said.out), true) ?? fail said_no(a, op, "Azure DevOps CLI returned invalid pull request JSON."))
+}
+pub fn view(a: t3.source.At, reference: str) -> t3.pulls.Pull needs { t3.World } fails { t3.git.Failed } { found(a, reference, "getChangeRequest")? }
+
+pub fn create(a: t3.source.At, m: t3.source.Make) needs { t3.World } fails { t3.git.Failed } {
+    // In full, a branch called `@...` is no file.
+    let base = if m.base.starts_with("@") { "refs/heads/${m.base}" } else { m.base.clone() }
+    let from = m.from[t3.cut.at(m.from, if (try m.from.find(":")) is .Ok(i) { i + 1 } else { 0 })..m.from.len].clone()
+    if from.starts_with("@") { from = "refs/heads/$from" }
+    let (title, stdin) = text("--title", m.title)
+    let r = try {
+        let dir = folder("t3-azure-pr-", failed())?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.write("$dir/body.md", std.bytes.of_str(m.text)) catch { _ => fail failed() }
+        let args: Vec<str> = ["repos", "pr", "create", "--only-show-errors", "--detect", "true", "--target-branch=$base", "--source-branch=$from", title.clone(), "--description=@$dir/body.md"]
+        if m.draft { args.push("--draft"); args.push("true") }
+        az(a.cwd, a.url, args, stdin)?
+    }
+    if r is .Err(e) { fail no(a, "createChangeRequest", e) }
+}
+
+/// Not `az repos pr checkout`: in a clone of one branch that merges the pull request into the branch one is on.
+pub fn checkout(a: t3.source.At, reference: str) needs { t3.World } fails { t3.git.Failed } {
+    let op = "checkoutChangeRequest"
+    let p = found(a, reference, op)?
+    if p.cross { fail t3.source.no(a, op, "Checking out an Azure DevOps pull request from a fork is not supported.") }
+    let remote = if a.remote == "" { "origin" } else { a.remote.clone() }
+    let far = "refs/remotes/$remote/${p.head}"
+    let had = t3.refs.has(a.cwd, "refs/heads/${p.head}")
+    let r = try {
+        let _ = t3.git.run("GitVcsDriver.fetchRemoteBranch.fetch", a.cwd, ["fetch", "--quiet", "--no-tags", "--", remote, "+refs/heads/${p.head}:$far"], t3.git.Options { timeout_ms: 120_000 })?
+        // One that is here already is only switched to: whoever asked brings it up to date without losing commits.
+        if !had {
+            let _ = t3.git.run("GitVcsDriver.fetchRemoteBranch.materialize", a.cwd, ["branch", "--no-track", "--", p.head.clone(), far.clone()], t3.git.Options { fallback: "git branch create failed" })?
+            let _: Option<t3.git.Out> = try t3.checkout.track("GitVcsDriver.fetchRemoteBranch.materialize.track", a.cwd, p.head, far)
+        }
+        t3.checkout.switch_ref(a.cwd, p.head)?
+    }
+    if r is .Err(e) { fail said_no(a, op, e.detail) }
+}
+
+// Repositories.
+
+/// The options that name `project/name` or a repository's address, and what goes to stdin.
+fn named(cwd: str, remote: str, wanted: str, option: str) -> (Vec<str>, str) needs { t3.World } fails { t3.forge.Failed } {
+    if scope_of(wanted.trim()) is .Some(s) { return (["$option=${s.repository}", "--project=${s.project}", "--organization", s.organization.clone()], "") }
+    let parts: Vec<str> = []
+    for p in std.text.split(wanted, "/") { if p.trim() != "" { parts.push(p.trim().clone()) } }
+    let (name, stdin) = text(option, if parts.len() > 0 { parts[parts.len() - 1] } else { "" })
+    if parts.len() < 2 { return ([name], stdin) }
+    let (project, second) = text("--project", parts[parts.len() - 2])
+    if stdin == "" || second == "" { return ([name, project], if stdin == "" { second } else { stdin }) }
+    // One stdin for two values: the project is asked for first, and goes by its id then.
+    let id = t3.js(az(cwd, remote, json_args(["devops", "project", "show", "--detect", "true", project]), second)?.out).str("id")
+    if !t3.acp.matches("^(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", id) { fail invalid() }
+    ([name, "--project=$id"], stdin)
+}
+fn invalid() -> t3.forge.Failed { bad("AzureDevOpsRepositoryDecodeError", "Azure DevOps CLI returned invalid repository JSON.") }
+
+fn repository(cwd: str, remote: str, verb: str, wanted: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let (options, stdin) = named(cwd, remote, wanted, if verb == "create" { "--name" } else { "--repository" })?
+    let v = t3.js(az(cwd, remote, json_args(joined(["repos", verb.clone(), "--detect", "true"], options)), stdin)?.out)
+    for k in ["name", "webUrl", "remoteUrl", "sshUrl"] { if v.str(k).trim() == "" { fail invalid() } }
+    v
+}
+fn urls(v: t3.V) -> t3.repositories.Urls {
+    let project = v.str("project.name").trim().clone()
+    let name = v.str("name").trim().clone()
+    t3.repositories.Urls { name: if project != "" { "$project/$name" } else { name }, url: v.str("remoteUrl").trim().clone(), ssh: v.str("sshUrl").trim().clone() }
+}
+pub fn clone_urls(a: t3.source.At, wanted: str) -> t3.repositories.Urls needs { t3.World } fails { t3.git.Failed } { urls(repository(a.cwd, a.url, "show", wanted) catch { e => fail no(a, "getRepositoryCloneUrls", e) }) }
+/// Who may see it is the project's to say, so nobody is asked.
+pub fn create_repository(a: t3.source.At, wanted: str, hidden: bool) -> t3.repositories.Urls needs { t3.World } fails { t3.git.Failed } { urls(repository(a.cwd, "", "create", wanted) catch { e => fail no(a, "createRepository", e) }) }
+pub fn default_branch(a: t3.source.At) -> str needs { t3.World } fails { t3.git.Failed } {
+    // The name as the remote ends in it; Azure adds no `.git`, so one is part of the name.
+    let path = a.url.trim().clone()
+    let u: Option<std.url.Url> = try std.url.parse(path)
+    if u is .Some(x) { path = x.path.clone() }
+    while path.ends_with("/") { path = path[0..t3.cut.at(path, t3.cut.less(path.len, 1))].clone() }
+    let cut = std.num.max(if (try path.rfind("/")) is .Ok(i) { i + 1 } else { 0 }, if (try path.rfind(":")) is .Ok(i) { i + 1 } else { 0 })
+    let name = t3.forge.unescaped(path[t3.cut.at(path, cut)..path.len].clone())
+    if name == "" || name.starts_with("@") { return "" }
+    let v = repository(a.cwd, a.url, "show", name) catch { e => fail no(a, "getDefaultBranch", e) }
+    branch_of(v.str("defaultBranch"))
+}
+
+/// The description's template: always the default branch's, as Azure has it, so `tree` does not matter. "" without one.
+pub fn template(a: t3.source.At, tree: str) -> str needs { t3.World } {
+    let head = t3.git.ask(a.cwd, ["symbolic-ref", "refs/remotes/${t3.refs.primary(t3.refs.remotes(a.cwd))}/HEAD"])
+    if head == "" { return "" }
+    let root = entries(a.cwd, head) ?? return ""
+    for folder in [".azuredevops", ".vsts", "docs", ""] {
+        let inside: Vec<(str, str, str)> = []
+        if folder == "" { inside = root.clone() } else {
+            for (mode, id, name) in root { if mode == "040000" && std.text.lower(name) == folder { for e in entries(a.cwd, id) ?? return "" { inside.push(e.clone()) } } }
+        }
+        for (mode, id, name) in inside {
+            let n = std.text.lower(name)
+            // Links are no templates: they could lead out of the repository.
+            if (mode != "100644" && mode != "100755") || (n != "pull_request_template.md" && n != "pull_request_template.txt") { continue }
+            let o: Option<t3.git.Out> = try t3.git.run("azureDevOpsChangeRequestTemplate.readTemplate", a.cwd, ["cat-file", "blob", id.clone()], t3.git.Options { max: 8_000, cut: true })
+            let t = t3.git.text(o ?? return "").trim().clone()
+            if t != "" { return t }
+        }
+    }
+    ""
+}
+/// Mode, id and name of what is in a tree itself; `None` when there is too much of it.
+fn entries(cwd: str, tree: str) -> Option<Vec<(str, str, str)>> needs { t3.World } {
+    let o: Option<t3.git.Out> = try t3.git.run("azureDevOpsChangeRequestTemplate.listTemplates", cwd, ["ls-tree", "-z", "--full-tree", tree.clone()], t3.git.Options { max: 100_000 })
+    let out: Vec<(str, str, str)> = []
+    let tree = o?
+    for e in t3.git.split0(tree.out.view_of()) { let tab = e.find("\t") ?? continue; let left = e[0..t3.cut.at(e, tab)].clone(); let w = std.text.split(left, " "); if w.len() == 3 { out.push((w[0].clone(), w[2].clone(), e[t3.cut.at(e, tab + 1)..e.len].clone())) } }
+    .Some(out)
+}
+
+/// This host's entry of `server.discoverSourceControl`.
+pub fn discover() -> t3.V needs { t3.World } {
+    // `az --version` asks the network for a newer one.
+    t3.discovery.tool(t3.discovery.Tool { kind: KIND, label: "Azure DevOps", program: "az", args: ["version", "--output", "yaml"], auth: ["account", "show", "--query", "user.name", "-o", "tsv"], seconds: 120, hint: "Install the Azure command-line tools (`az`), then enable Azure DevOps support with `az extension add --name azure-devops`." }, { code, out, err => {
+        let account = std.text.split(out.trim(), "\n")[0].trim().clone()
+        let line = t3.discovery.safe_line("$out\n$err")
+        if code != 0 { t3.discovery.auth("unauthenticated", "", "", if line != "" { line } else { "Run `az login` to authenticate Azure CLI." }) }
+        else if account != "" { t3.discovery.auth("authenticated", account, "dev.azure.com", "") }
+        else { t3.discovery.auth("unknown", "", "dev.azure.com", "Azure CLI account status could not be parsed.") }
+    } })
+}
+
+fn at(url: str) -> str { if scope_of(url) is .Some(s) { "${s.organization} ${s.project} ${s.repository}" } else { "" } }
+
+test "azure: where a remote is, and what az is told of it" {
+    for (url, want) in [
+        ("git@ssh.dev.azure.com:v3/acme/My%20Project/web", "https://dev.azure.com/acme My Project web"), ("https://acme@dev.azure.com/acme/Widgets/_git/web", "https://dev.azure.com/acme Widgets web"),
+        ("https://dev.azure.com/acme/_git/web", "https://dev.azure.com/acme web web"), ("https://acme.visualstudio.com/DefaultCollection/Widgets/_git/web", "https://acme.visualstudio.com Widgets web"),
+        ("acme@vs-ssh.visualstudio.com:v3/acme/Widgets/web", "https://acme.visualstudio.com Widgets web"), ("https://tfs.example.invalid/tfs/Coll/Widgets/_git/web", ""), ("https://a.b.visualstudio.com/Widgets/_git/web", ""),
+        ("https://dev.azure.com/acme/Widgets/_git/@x", ""), ("https://dev.azure.com/acme/Wid%2Fgets/_git/web", ""), ("https://dev.azure.com", ""), ("git@github.com:a/b.git", ""), ("/srv/git/web", ""),
+    ] { assert at(url) == want }
+    let s = scope_of("https://dev.azure.com/acme/Widgets/_git/web") ?? Scope { organization: "", project: "", repository: "" }
+    assert std.text.join(scoped(["repos", "pr", "list", "--detect", "true"], s), " ") == "repos pr list --detect false --organization https://dev.azure.com/acme --project=Widgets --repository=web"
+    assert std.text.join(scoped(["repos", "pr", "show", "--detect", "true"], s), " ") == "repos pr show --detect false --organization https://dev.azure.com/acme"
+    assert main_remote("up\thttps://dev.azure.com/a/b/_git/c (fetch)\nup\thttps://dev.azure.com/a/b/_git/c (push)") == "https://dev.azure.com/a/b/_git/c"
+    assert main_remote("up\thttps://dev.azure.com/a/b/_git/c (fetch)\norigin\tgit@github.com:a/b.git (fetch) [blob:none]") == "git@github.com:a/b.git"
+}
+
+test "azure: references, free text and failures" {
+    for (said, want) in [("42", "42"), (" #42 ", "42"), ("https://dev.azure.com/a/b/_git/c/pullrequest/7?_a=files", "7"), ("@/etc/hosts", ""), ("--help", ""), ("feature/x", "")] { assert number_in(said) == want }
+    assert text("--title", "@file") == ("--title=@-", "@file") && text("--title", "-x") == ("--title=-x", "")
+    for (said, want) in [("ERROR: Please run 'az login' to setup account.", "unauthenticated"), ("TF400733: The request has been canceled", "rate-limited"), ("TF401180: The requested pull request was not found.", "not-found"), ("No such file", "failed")] { assert failure(said).kind == want }
+}

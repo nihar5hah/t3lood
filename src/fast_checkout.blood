@@ -1,0 +1,532 @@
+/// Fast worktree checkouts (`vcs/worktreeCheckoutCache.ts`): keeps up to three checkouts of a repository that Git wrote,
+/// clones one into a new worktree with APFS copy-on-write, and rewrites the index so that Git trusts the clones without
+/// reading them. An older checkout is moved to the wanted tree with `read-tree -m -u`. macOS only.
+/// On disk `<repository>/<tree>-<settings>` holds `files/`, their `index` and the times of all `directories`.
+namespace t3.fast_checkout
+
+priv const KEEP: u64 = 3
+/// Moving a checkout costs a new worktree little per changed file; writing another one slows the next clone.
+priv const REBUILD: u64 = 500
+priv const DAY: i64 = 86_400_000
+/// Settings that change what a checkout writes. Read in the new worktree, so conditional includes apply.
+priv const SETTINGS: str = "^(core\\.(autocrlf|eol|symlinks|safecrlf|checkroundtripencoding|precomposeunicode|ignorecase|filemode|attributesfile|sparsecheckout)|filter\\.|lfs\\.|extensions\\.)"
+/// The one index format `restat` reads, and none of the repository's hooks.
+priv const PLAIN: [str; 8] = ["index.version=2", "index.skipHash=false", "core.splitIndex=false", "core.untrackedCache=false", "core.fsmonitor=false", "core.sparseCheckout=false", "core.hooksPath=/dev/null", "submodule.recurse=false"]
+/// A `Memory` key nobody sets: a command that watches it ends with the server.
+priv const NEVER: str = "checkout:never"
+
+struct No { why: str }
+
+/// How to run Git: its environment and the `Memory` key that stops it.
+pub struct How { env: Vec<(str, str)> = [], stop: str = NEVER }
+
+priv fn root() -> str needs { t3.core.Cfg } { "${t3.core.Cfg.get().base}/caches/worktree-checkouts" }
+priv fn there(path: str) -> bool needs { t3.World } { (try std.sys.Fs.exists(path)) is .Ok(true) }
+priv fn touch(path: str) needs { t3.World } { let _: Option<()> = try std.sys.Fs.set_times(path, .Now, .Now) }
+priv fn age(path: str) -> i64 needs { t3.World } { let s: Option<std.sys.Stat> = try std.sys.Fs.stat(path); if s is .Some(x) { t3.core.now_ms() - x.modified.ns / 1_000_000 } else { 0 } }
+
+priv fn git(cwd: str, args: Vec<str>, how: How, stdin: str = "") -> Option<str> needs { t3.World } {
+    let o: Option<t3.git.Out> = try t3.git.run("WorktreeCheckoutCache.git", cwd, args, t3.git.Options { timeout_ms: 0, max: 256 << 20, env: how.env.clone(), stop: how.stop.clone(), stdin: stdin.clone() })
+    if o is .Some(x) { .Some(t3.git.text(x)) } else { .None }
+}
+
+/// What Git says about itself, asked once per server; "" when it cannot say.
+priv fn about(args: Vec<str>) -> str needs { t3.World } {
+    let key = "checkout:git:${args[0]}"
+    if t3.memory.Memory.get(key) is .Some(b) { return std.text.from_utf8_lossy(b.view_of()) }
+    let said = git(t3.core.Cfg.get().home, args, How {}) ?? return ""
+    t3.memory.Memory.put(key, std.bytes.of_str(said.trim()))
+    said.trim().clone()
+}
+
+/// 2.42 names its system attributes file, which the fingerprint needs.
+priv fn recent(version: str) -> bool {
+    let w = std.text.split(version.trim(), " ")
+    if w.len() < 3 { return false }
+    let n = std.text.split(w[2], ".")
+    if n.len() < 2 { return false }
+    let (a, b) = (std.text.parse_u64(n[0]) ?? 0, std.text.parse_u64(n[1]) ?? 0)
+    a > 2 || (a == 2 && b >= 42)
+}
+
+priv struct Target { common: str, commit: str, tree: str, hook: str, bucket: str }
+
+priv fn describe(cwd: str, rev: str, how: How) -> Option<Target> needs { t3.World } {
+    let l = std.text.split((git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-object-format", "--git-path", "hooks/post-index-change", "$rev^{commit}", "$rev^{tree}"], how) ?? return .None).trim(), "\n")
+    if l.len() != 5 || l[1] != "sha1" || l[4].len != 40 { return .None }
+    let real: Option<str> = try std.sys.Fs.resolve(l[0])
+    .Some(Target { common: l[0].clone(), hook: l[2].clone(), commit: l[3].clone(), tree: l[4].clone(), bucket: "${root()}/${t3.git.sha(std.bytes.of_str(real ?? l[0].clone()))[0..16]}" })
+}
+
+/// What else decides the files of a checkout: Git's settings and the attributes outside the repository. `None` for what
+/// cannot be repeated: a sparse checkout, or attributes that each checkout looks for in another place.
+priv fn fingerprint(cwd: str, common: str, how: How) -> Option<str> needs { t3.World } {
+    let home = t3.core.Cfg.get().home
+    let config = git(cwd, ["config", "--null", "--get-regexp", SETTINGS], how) ?? ""
+    let xdg = t3.git.env("XDG_CONFIG_HOME")
+    let attributes = "${if xdg.len > 0 { xdg } else { "$home/.config" }}/git/attributes"
+    let sparse = false
+    for pair in t3.git.split0(std.bytes.of_str(config)) {
+        let i = pair.find("\n") ?? pair.len
+        let (key, value) = (pair[0..t3.cut.at(pair, i)].clone(), if i < pair.len { pair[t3.cut.at(pair, i + 1)..pair.len].clone() } else { "" })
+        if key == "core.sparsecheckout" { let v = std.text.ascii_lower_str(value); sparse = !(v == "false" || v == "no" || v == "off" || v == "0") }
+        if key == "core.attributesfile" { attributes = if value == "~" || value.starts_with("~/") { "$home${value[t3.cut.at(value, 1)..value.len]}" } else { value.clone() } }
+    }
+    if sparse || !attributes.starts_with("/") { return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_str(config)
+    let system = about(["var", "GIT_ATTR_SYSTEM"])
+    let files: Vec<str> = if system.len > 0 { [system] } else { [] }
+    files.push("$common/info/attributes")
+    files.push(attributes)
+    for f in files { let t: Option<str> = try std.sys.Fs.read_text(f); b.push_byte(0); b.push_str(t ?? "") }
+    .Some(t3.git.sha(b.view_of())[0..16].clone())
+}
+
+priv struct Entry { path: str, tree: str, print: str, at: i64 }
+
+priv fn is_entry(name: str) -> bool {
+    if name.len != 57 || name.byte(40) != 45 { return false }
+    for i in 0..57 { let c = name.byte(i); if i != 40 && !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false } }
+    true
+}
+
+/// The checkouts of one repository, the one used last first.
+priv fn entries(bucket: str) -> Vec<Entry> needs { t3.World } {
+    let out: Vec<Entry> = []
+    for e in (try std.sys.Fs.list(bucket)).ok() ?? [] {
+        if !is_entry(e.name) { continue }
+        let s: Option<std.sys.Stat> = try std.sys.Fs.stat("$bucket/${e.name}")
+        if s is .Some(x) { out.push(Entry { path: "$bucket/${e.name}", tree: e.name[0..40].clone(), print: e.name[41..57].clone(), at: x.modified.ns }) }
+    }
+    out.sort_by(|a, b| b.at.cmp(a.at))
+    out
+}
+
+/// Renamed first, so that nothing clones a checkout that is half gone.
+priv fn discard(path: str) needs { t3.World } {
+    let away = "$path.trash-${t3.core.uuid()}"
+    let moved: Option<()> = try std.sys.Fs.rename(path, away)
+    if moved is .Some(_) { let _: Option<()> = try std.sys.Fs.remove_tree(away) }
+}
+
+// The index.
+
+priv fn be(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64() }
+priv fn put(mut b: std.bytes.Bytes, at: u64, v: u64) { for i in 0..4 { b.set(at + i, ((v >> (24 - 8 * i)) & 0xff).to_u8()) } }
+
+/// The paths of an index in Git's format 2 or 3 and where their entries begin. `None` for conflicts, for entries Git is
+/// told not to look at, and for extensions that let it trust a file unseen or point at another index.
+fn parse(b: [u8]) -> Option<Vec<(u64, str)>> {
+    if b.len < 32 || b[0..4] != std.bytes.of_str("DIRC") { return .None }
+    let version = be(b, 4)
+    let end = b.len - 20
+    if version != 2 && version != 3 { return .None }
+    let sum = std.crypto.sha1(b[0..end])
+    if sum[0..20] != b[end..b.len] { return .None }
+    let out: Vec<(u64, str)> = []
+    let at: u64 = 12
+    for _ in 0..be(b, 8) {
+        if at + 62 > end { return .None }
+        let flags = (b[at + 60].to_u64() << 8) | b[at + 61].to_u64()
+        if flags & 0xb000 != 0 { return .None }
+        let name = at + 62
+        if flags & 0x4000 != 0 {
+            if version < 3 || name + 2 > end || b[name].to_u64() & 0x40 != 0 { return .None }
+            name += 2
+        }
+        let stop = name + (flags & 0xfff)
+        if flags & 0xfff == 0xfff { stop = name; while stop < end && b[stop] != 0 { stop += 1 } }
+        if stop >= end || b[stop] != 0 { return .None }
+        out.push((at, std.text.from_utf8_lossy(b[name..stop])))
+        at += (stop - at + 8) & ~7
+    }
+    while at < end {
+        if at + 8 > end || b[at] < 65 || b[at] > 90 { return .None }
+        for x in ["link", "FSMN", "sdir", "UNTR"] { if b[at..at + 4] == std.bytes.of_str(x) { return .None } }
+        at += 8 + be(b, at + 4)
+    }
+    if at == end { .Some(out) } else { .None }
+}
+
+/// Git's words for what an entry or a file is: 0 for a folder, which is a submodule.
+priv fn kind(mode: u64) -> u64 { match mode & 0o170000 { 0o100000 => if mode & 0o111 != 0 { 2 } else { 1 }, 0o120000 => 3, 0o160000 | 0o040000 => 0, _ => 9 } }
+
+priv struct Told { paths: Vec<str>, modules: Vec<str> }
+
+/// Writes `to` from the index `from` with what the kernel says about the files under `top`. `None` when either cannot be
+/// trusted: with `verify` also when a file is no longer the one Git wrote.
+fn restat(from: str, to: str, top: str, verify: bool) -> Option<Told> needs { t3.World } fails { std.sys.IoError } {
+    let v = std.sys.Fs.read(from)?
+    let list = parse(v.view_of()) ?? return .None
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(v.view_of())
+    let told = Told { paths: [], modules: [] }
+    // Two paths can be one file where letter case does not count.
+    let files: Set<u64> = Set.new<u64>()
+    for (at, path) in list {
+        told.paths.push(path.clone())
+        let want = kind(be(v.view_of(), at + 24))
+        let .Some(s) = t3.procs.node("$top/$path") else { if want == 0 { continue }; return .None }
+        if kind(s.mode) != want { return .None }
+        if want == 0 { told.modules.push(path.clone()) } else {
+            if files.contains(s.ino) { return .None }
+            files.insert(s.ino)
+            if verify && (be(v.view_of(), at + 8) != s.mtime & 0xffff_ffff || be(v.view_of(), at + 12) != s.mtime_ns || be(v.view_of(), at + 36) != s.size & 0xffff_ffff) { return .None }
+        }
+        put(mut b, at, s.ctime & 0xffff_ffff)
+        put(mut b, at + 4, s.ctime_ns)
+        put(mut b, at + 8, s.mtime & 0xffff_ffff)
+        put(mut b, at + 12, s.mtime_ns)
+        put(mut b, at + 16, s.dev)
+        put(mut b, at + 20, s.ino & 0xffff_ffff)
+        put(mut b, at + 28, s.uid)
+        put(mut b, at + 32, s.gid)
+        put(mut b, at + 36, s.size & 0xffff_ffff)
+    }
+    let end = b.len() - 20
+    let sum = std.crypto.sha1(b.view_of()[0..end])
+    for i in 0..20 { b.set(end + i, sum[i]) }
+    let part = "$to.t3-${t3.core.uuid()}"
+    std.sys.Fs.write_atomic(part, b.view_of())?
+    std.sys.Fs.rename(part, to)?
+    .Some(told)
+}
+
+// Folders.
+
+/// Every folder that holds one of `paths`, the root as "".
+fn parents(paths: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<str> = [""]
+    for p in paths {
+        let d = p.clone()
+        loop {
+            let n = d.rfind("/") ?? break
+            d = d[0..t3.cut.at(d, n)].clone()
+            if seen.contains(d) { break }
+            seen.insert(d.clone())
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Whether all of `paths` are files or folders of their own: names that differ only in case can share one.
+priv fn apart(top: str, paths: Vec<str>) -> bool needs { t3.World } {
+    let seen: Set<u64> = Set.new<u64>()
+    for p in paths { if t3.procs.node("$top/$p") is .Some(s) { if seen.contains(s.ino) { return false }; seen.insert(s.ino) } }
+    true
+}
+
+/// A file that comes or goes changes the time of its folder, which finds files the index does not name.
+priv fn record(entry: str, told: Told) needs { t3.World } fails { No, std.sys.IoError } {
+    let dirs = parents(told.paths)
+    for m in told.modules { dirs.push(m.clone()) }
+    if !apart("$entry/files", dirs) { fail No { why: "folder names differ only in case" } }
+    // Long ago, so that any change moves it.
+    let past = std.time.Timestamp { ns: 1_000_000_000_000_000 }
+    let b = std.bytes.Bytes.new()
+    for d in dirs { std.sys.Fs.set_times("$entry/files/$d", .At { value: past }, .At { value: past })? }
+    for d in dirs { b.push_str("${stamp("$entry/files/$d")}"); b.push_byte(0); b.push_str(d); b.push_byte(0) }
+    std.sys.Fs.write_atomic("$entry/directories", b.view_of())?
+}
+
+priv fn stamp(path: str) -> str needs { t3.World } { if t3.procs.node(path) is .Some(s) { "${s.mtime.to_i64() * 1_000_000_000 + s.mtime_ns.to_i64()}" } else { "missing" } }
+
+priv fn unchanged(e: Entry) -> bool needs { t3.World } {
+    let t: Option<str> = try std.sys.Fs.read_text("${e.path}/directories")
+    let l = std.text.split(t ?? "", "\0")
+    let i: u64 = 0
+    while i + 1 < l.len() { if stamp("${e.path}/files/${l[i + 1]}") != l[i] { return false }; i += 2 }
+    i > 0
+}
+
+// What changes between two trees.
+
+priv struct Changes { count: u64 = 0, attributes: bool = false, added: Vec<str> = [], deleted: Vec<str> = [], written: Vec<str> = [] }
+
+priv fn changes(cwd: str, from: str, to: str, how: How) -> Option<Changes> needs { t3.World } {
+    let l = std.text.split(git(cwd, ["diff-tree", "-r", "-z", "--name-status", "--no-renames", from.clone(), to.clone()], how) ?? return .None, "\0")
+    let c = Changes {}
+    let i: u64 = 0
+    while i + 1 < l.len() {
+        let (status, file) = (l[i].clone(), l[i + 1].clone())
+        i += 2
+        c.count += 1
+        // `read-tree -m -u` leaves the other files alone, even when their attributes changed.
+        if file == ".gitattributes" || file.ends_with("/.gitattributes") { c.attributes = true }
+        if status == "A" { c.added.push(file.clone()) }
+        if status == "D" { c.deleted.push(file) } else { c.written.push(file) }
+    }
+    .Some(c)
+}
+
+/// Whether `check-attr --all -z` names a filter: what one writes can depend on the network, as with Git LFS.
+fn filters(out: str) -> bool {
+    let l = std.text.split(out, "\0")
+    let i: u64 = 1
+    while i < l.len() { if l[i] == "filter" { return true }; i += 3 }
+    false
+}
+
+priv fn flat(more: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in PLAIN { out.push("-c"); out.push(s.clone()) }
+    for m in more { out.push(m.clone()) }
+    out
+}
+
+/// Whether a filter writes any file of `tree`; `true` when that cannot be told.
+priv fn uses_filter(cwd: str, bucket: str, tree: str) -> bool needs { t3.World } {
+    let index = "$bucket/.attributes-${t3.core.uuid()}"
+    defer { let _: Option<()> = try std.sys.Fs.remove(index) }
+    let how = How { env: [("GIT_INDEX_FILE", index.clone())] }
+    let _ = git(cwd, flat(["read-tree", tree.clone()]), how) ?? return true
+    let files = git(cwd, ["ls-files", "-z"], how) ?? return true
+    filters(git(cwd, ["check-attr", "--cached", "--all", "-z", "--stdin"], how, files) ?? return true)
+}
+
+// Making a worktree.
+
+pub struct Ask {
+    cwd: str,
+    path: str,
+    ref: str,
+    workers: str,
+    how: How,
+}
+
+priv fn failure(e: t3.git.Out, cwd: str) -> t3.git.Failed { t3.git.Failed { op: "GitVcsDriver.createWorktree", command: "git worktree add", cwd: cwd.clone(), code: e.code, err_len: e.err.len(), detail: "git worktree add failed: the post-checkout hook failed" } }
+
+/// Whether new worktrees should come from here.
+pub fn on() -> bool needs { t3.World } { !std.os.linux() && t3.settings.flag("fastWorktreeCheckout") }
+
+/// Makes the worktree. `false` leaves nothing behind: the caller runs `git worktree add`.
+pub fn create(a: Ask) -> bool needs { t3.World } fails { t3.git.Failed } {
+    if !recent(about(["version"])) { return false }
+    let want = describe(a.cwd, a.ref, a.how) ?? return false
+    let list = entries(want.bucket)
+    if list.len() == 0 { return false }
+    // A clone only works within one volume.
+    let above = std.path.normalize("${a.path}/..")
+    let volumes: Option<(u64, u64)> = try { std.sys.Fs.make_dir_all(above)?; (std.sys.Fs.stat(want.bucket)?.dev, std.sys.Fs.stat(above)?.dev) }
+    let .Some((x, y)) = volumes else { return false }
+    if x != y || git(a.cwd, ["worktree", "add", "--no-checkout", "--", a.path.clone(), a.ref.clone()], a.how) is .None { return false }
+    let made: Result<Target, No> = try fill(a, list, want.bucket)
+    match made {
+        .Err(e) => {
+            if e.why.len > 0 { t3.cli.log("WARN", "worktree checkout cache failed; using git worktree add: ${e.why}") }
+            // Without the key that may just have stopped it.
+            if git(a.cwd, ["worktree", "remove", "--force", "--", a.path.clone()], How { env: a.how.env.clone(), stop: "" }) is .None { t3.cli.log("WARN", "could not remove a partially created worktree") }
+            false
+        }
+        .Ok(t) => {
+            // `--no-checkout` skips this hook.
+            let env = a.how.env.clone()
+            let o = t3.git.run("GitVcsDriver.createWorktree.postCheckout", a.path, ["hook", "run", "--ignore-missing", "post-checkout", "--", "0".repeat(40), t.commit.clone(), "1"], t3.git.Options { any_exit: true, timeout_ms: 0, cut: true, env, stop: a.how.stop.clone() })?
+            if o.code != 0 { fail failure(o, a.cwd) }
+            true
+        }
+    }
+}
+
+/// Puts the files of a cached checkout into the empty worktree. `No` without a reason when there is none that fits.
+priv fn fill(a: Ask, list: Vec<Entry>, bucket: str) -> Target needs { t3.World } fails { No } {
+    let none = No { why: "" }
+    // What Git checked out, which is not what was asked for when a tag has the name of the branch.
+    let t = describe(a.path, "HEAD", a.how) ?? fail none
+    if there(t.hook) { fail none }
+    let print = fingerprint(a.path, t.common, a.how) ?? fail none
+    let base: Option<Entry> = .None
+    let moves = Changes {}
+    for e in list { if e.print == print && e.tree == t.tree { base = .Some(e.clone()) } }
+    for e in list {
+        if base is .Some(_) { break }
+        if e.print != print { continue }
+        if changes(a.path, e.tree, t.tree, a.how) is .Some(c) { if !c.attributes { base = .Some(e.clone()); moves = c } }
+    }
+    let from = base ?? fail none
+    let told = clone_from(from, a.path, bucket) catch { std.sys.IoError { path, .. } => fail No { why: "cannot use $path" }, _ => ? }
+    if from.tree == t.tree { return t }
+    if there(t.hook) { fail none }
+    // A filter would see the cached index, not the one Git builds from nothing.
+    let stdin = std.bytes.Bytes.new()
+    for f in moves.written { stdin.push_str(f); stdin.push_byte(0) }
+    if stdin.len() > 0 && filters(git(a.path, ["check-attr", "--all", "-z", "--stdin"], a.how, std.text.from_utf8_lossy(stdin.view_of())) ?? fail none) { fail none }
+    // Without hooks: one that the move brings along would have run in Git's own checkout.
+    let _ = git(a.path, ["-c", "checkout.workers=${a.workers}", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false", "read-tree", "-m", "-u", from.tree.clone(), t.tree.clone()], a.how) ?? fail none
+    if there(t.hook) { fail none }
+    if moves.added.len() > 0 {
+        // Where case does not count, a new path can land on a file or in a folder with another spelling.
+        let gone: Set<str> = Set.new<str>()
+        for d in moves.deleted { gone.insert(d.clone()) }
+        let now = moves.added.clone()
+        for p in told.paths { if !gone.contains(p) { now.push(p.clone()) } }
+        for d in parents(now) { if d.len > 0 { now.push(d.clone()) } }
+        if !apart(a.path, now) { fail none }
+    }
+    t
+}
+
+priv fn clone_from(e: Entry, path: str, bucket: str) -> Told needs { t3.World } fails { No, std.sys.IoError } {
+    // A cached file that changed after Git wrote it is never handed out.
+    let bad = No { why: "an entry changed; discarding it" }
+    if !unchanged(e) { discard(e.path); fail bad }
+    touch(e.path)
+    touch(bucket)
+    // The worktree already has its `.git` file, so its contents are cloned one by one.
+    for f in std.sys.Fs.list("${e.path}/files")? { if !t3.procs.clone("${e.path}/files/${f.name}", "$path/${f.name}") { fail No { why: "cannot clone ${f.name}" } } }
+    // Again: a file added meanwhile would have come along unnoticed.
+    if !unchanged(e) { discard(e.path); fail bad }
+    let link = std.text.from_utf8_lossy(std.sys.Fs.read("$path/.git")?.view_of())
+    if !link.starts_with("gitdir: ") { fail No { why: "not a linked worktree" } }
+    let dir = link[t3.cut.at(link, 8)..link.len].trim_end().clone()
+    if !dir.starts_with("/") { dir = std.path.normalize("$path/$dir") }
+    let told = restat("${e.path}/index", "$dir/index", path, true)?
+    let .Some(x) = told else { discard(e.path); fail bad }
+    x
+}
+
+// Building the cache.
+
+/// To be passed to `schedule` from before the checkout, so that a `clear` meanwhile counts.
+pub fn generation() -> i64 needs { t3.World } { t3.memory.Memory.add("checkout:generation", 0) }
+
+/// Keeps the checkout of a new worktree in the background, for the next one to clone.
+pub fn schedule(path: str, since: i64, workers: str) needs { t3.World } {
+    if t3.memory.Memory.claim("checkout:pending:$path", []) { t3.jobs.Jobs.start("checkout.build", "$since\n$workers\n$path") }
+}
+
+/// Forgets all checkouts when the setting is off.
+pub fn settings_changed() needs { t3.World } {
+    if std.os.linux() || t3.settings.flag("fastWorktreeCheckout") { return }
+    let _ = t3.memory.Memory.add("checkout:generation", 1)
+    if kept().len() > 0 { t3.jobs.Jobs.start("checkout.clear", "") }
+}
+
+/// The cache, and what a server that was stopped left of one it was deleting.
+priv fn kept() -> Vec<str> needs { t3.World } {
+    let out: Vec<str> = []
+    let above = std.path.normalize("${root()}/..")
+    for e in (try std.sys.Fs.list(above)).ok() ?? [] { if e.name.starts_with("worktree-checkouts") { out.push("$above/${e.name}") } }
+    out
+}
+
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    if kind != "checkout.build" && kind != "checkout.clear" { return false }
+    t3.git.lock("checkout:build")
+    if kind == "checkout.clear" { for k in kept() { if k.contains(".trash-") { let _: Option<()> = try std.sys.Fs.remove_tree(k) } else { discard(k) } } } else {
+        let w = std.text.split(arg, "\n")
+        let path = arg[t3.cut.at(arg, w[0].len + w[1].len + 2)..arg.len].clone()
+        if !t3.jobs.Jobs.stopped() {
+            build(path, std.text.parse_i64(w[0]) ?? 0, w[1]) catch {
+                No { why } => t3.cli.log("WARN", "worktree checkout cache: $why")
+                std.sys.IoError { path, .. } => t3.cli.log("WARN", "worktree checkout cache: cannot use $path")
+            }
+        }
+        let _ = t3.memory.Memory.remove("checkout:pending:$path")
+    }
+    t3.git.unlock("checkout:build")
+    true
+}
+
+/// Keeps the tree checked out at `path`, unless a checkout close to it is there.
+priv fn build(path: str, since: i64, workers: str) needs { t3.World } fails { No, std.sys.IoError } {
+    let how = How {}
+    if !recent(about(["version"])) { return }
+    let t = describe(path, "HEAD", how) ?? return
+    let print = fingerprint(path, t.common, how) ?? return
+    std.sys.Fs.make_dir_all(t.bucket)?
+    let base: Option<Entry> = .None
+    let list = entries(t.bucket)
+    for e in list { if e.print == print && e.tree == t.tree { return } }
+    for e in list {
+        if e.print != print { continue }
+        let c = changes(path, e.tree, t.tree, how) ?? continue
+        if c.attributes { continue }
+        if c.count < REBUILD { return }
+        if base is .None { base = .Some(e.clone()) }
+    }
+    if uses_filter(path, t.bucket, t.tree) { return }
+    // What a crash left: a build of a huge repository takes minutes, deleting does not.
+    for e in std.sys.Fs.list(t.bucket)? {
+        if !is_entry(e.name) && age("${t.bucket}/${e.name}") > (if e.name.contains(".trash-") { 600_000 } else { DAY }) { let _: Option<()> = try std.sys.Fs.remove_tree("${t.bucket}/${e.name}") }
+    }
+    let part = "${t.bucket}/.staging-${t3.core.uuid()}"
+    std.sys.Fs.create_dir(part)?
+    let r: Result<(), No> = try { stage(part, path, t, base, workers) catch { std.sys.IoError { path, .. } => fail No { why: "cannot use $path" }, _ => ? } }
+    if r is .Ok(_) { if generation() != since { r = .Err(No { why: "the cache was cleared" }) } else { std.sys.Fs.rename(part, "${t.bucket}/${t.tree}-$print")? } }
+    if r is .Err(e) {
+        // A server that stops does not wait for this; the next build takes it away.
+        if t3.jobs.Jobs.stopped() { return }
+        discard(part)
+        fail No { why: e.why.clone() }
+    }
+    touch(t.bucket)
+    let n: u64 = 0
+    for e in entries(t.bucket) { n += 1; if n > KEEP { discard(e.path) } }
+    for e in std.sys.Fs.list(root())? {
+        let at = "${root()}/${e.name}"
+        if at == t.bucket { continue }
+        if e.name.contains(".trash-") { if age(at) > 600_000 { let _: Option<()> = try std.sys.Fs.remove_tree(at) } } else if age(at) > 30 * DAY { discard(at) }
+    }
+}
+
+priv fn stage(part: str, cwd: str, t: Target, base: Option<Entry>, workers: str) needs { t3.World } fails { No, std.sys.IoError } {
+    let (files, index) = ("$part/files", "$part/index")
+    let how = How { env: [("GIT_INDEX_FILE", index.clone())] }
+    let write = flat(["-c", "checkout.workers=$workers", "--work-tree=$files", "read-tree"])
+    let built = false
+    if base is .Some(e) {
+        if unchanged(e) && t3.procs.clone("${e.path}/files", files) && unchanged(e) {
+            let told: Option<Told> = (try restat("${e.path}/index", index, files, true)).ok() ?? .None
+            if told is .Some(_) {
+                let args = write.clone()
+                for w in ["-m", "-u", e.tree.clone(), t.tree.clone()] { args.push(w.clone()) }
+                built = git(cwd, args, how) is .Some(_)
+            }
+        }
+        if !built { let _: Option<()> = try std.sys.Fs.remove_tree(files); let _: Option<()> = try std.sys.Fs.remove(index) }
+    }
+    if !built {
+        std.sys.Fs.create_dir(files)?
+        for w in ["--reset", "-u", t.tree.clone()] { write.push(w.clone()) }
+        let _ = git(cwd, write, how) ?? fail No { why: "git read-tree failed" }
+    }
+    // Git leaves files written in the second of the index for a later look.
+    let told = restat(index, index, files, false)? ?? fail No { why: "the cache index has an unsupported format or colliding paths" }
+    record(part, told)?
+}
+
+fn index_of(paths: Vec<str>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("DIRC")
+    for n in [2u64, paths.len()] { for i in 0..4 { b.push_byte(((n >> (24 - 8 * i)) & 0xff).to_u8()) } }
+    for p in paths {
+        for _ in 0..61 { b.push_byte(0) }
+        b.push_byte(p.len.to_u8())
+        b.push_str(p)
+        for _ in 0..(8 - (62 + p.len) % 8) { b.push_byte(0) }
+    }
+    let sum = std.crypto.sha1(b.view_of())
+    b.push_bytes(sum[0..20])
+    b
+}
+
+test "an index is read whole or not at all" {
+    let b = index_of(["a", "src/deep/b.txt"])
+    let l = parse(b.view_of()) ?? []
+    assert l.len() == 2 && l[0].1 == "a" && l[1].1 == "src/deep/b.txt" && l[1].0 == 12 + 64
+    b.set(20, 1)
+    assert parse(b.view_of()) is .None
+    assert parse(std.bytes.of_str("DIRC")) is .None
+}
+
+test "folders, filters, entry names and versions" {
+    let p = parents(["a", "src/deep/b", "src/c"])
+    assert p.len() == 3 && p.contains("") && p.contains("src") && p.contains("src/deep")
+    assert filters("a.bin\0filter\0lfs\0") && !filters("filter\0text\0set\0")
+    assert is_entry("${"0a".repeat(20)}-${"f0".repeat(8)}") && !is_entry("${"0A".repeat(20)}-${"f0".repeat(8)}") && !is_entry(".staging-x")
+    assert recent("git version 2.50.1 (Apple Git-155)") && recent("git version 3.0") && !recent("git version 2.41.9") && !recent("")
+}

@@ -1,0 +1,139 @@
+/// T3 Connect, the relay, the boot service and self update.
+namespace t3.cloud
+
+/// Why this machine's administrator does not allow T3 Connect, `None` when they do.
+pub fn forbidden() -> Option<str> needs { t3.memory.Memory } { t3.policy.denial("connect") }
+
+/// The tunnel's public name while its connector runs, "" otherwise.
+pub fn hostname() -> str needs { t3.World } { if inspect() is .Some(c) { c.hostname.clone() } else { "" } }
+
+/// Answers this module's RPC methods; `.Unknown` for any other.
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let _ = p
+    match c.tag {
+        "cloud.getRelayClientStatus" => .Ok(t3.json.bytes(client_json(client())))
+        "cloud.installRelayClient" => {
+            let r = t3.rpc.stream(c, "cloud:install", "")
+            t3.jobs.Jobs.start("cloud.install", "${c.slot} ${c.rid}")
+            r
+        }
+        _ => .Unknown
+    }
+}
+
+/// Answers this module's HTTP paths; `None` for any other.
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    if !req.path.starts_with("/api/connect/") && !req.path.starts_with("/api/t3-connect/") { return .None }
+    let get = req.path == "/api/connect/link-state"
+    let (scope, ty) = match req.path {
+        "/api/connect/link-proof" => ("relay:configure", "(challenge:s,relayIssuer:s,endpoint:$ENDPOINT,origin:$PLACE)")
+        "/api/connect/relay-config" => ("relay:configure", "(relayUrl:s,relayIssuer?:null|s,cloudUserId:s,environmentCredential:s,cloudMintPublicKey:s,endpointRuntime:null|$RUNTIME)")
+        "/api/connect/link-state" | "/api/connect/reachability" => ("relay:read", "")
+        "/api/connect/unlink" => ("relay:write", "")
+        "/api/connect/preferences" => ("relay:write", "(publishAgentActivity:bool,holdWebhooksWhileOffline?:null|bool)")
+        "/api/connect/live-activity-preference" => ("relay:write", "(liveActivitiesEnabled:bool)")
+        "/api/t3-connect/health" | "/api/t3-connect/mint-credential" => ("", "(proof:n)")
+        _ => return .None
+    }
+    if get { if !(req.method is .Get | .Head) { return .None } } else if !(req.method is .Post) { return .None }
+    let scopes = ""
+    if scope.len > 0 {
+        match t3.auth.authenticated(req) { .Ok(v) => scopes = v.scopes.clone(), .Err(r) => return .Some(r) }
+    }
+    let p = std.json.Value.Null
+    if ty.len > 0 {
+        if t3.auth.wrong_type(req, "application/json") is .Some(r) { return .Some(r) }
+        if req.body().len > 1 << 20 { return .Some(t3.auth.empty(413)) }
+        p = t3.shape.decode(ty, t3.shape.parse(std.text.from_utf8_lossy(req.body()))) catch { t3.shape.Mismatch { .. } => return .Some(t3.auth.empty(400)) }
+    }
+    if scope.len > 0 && !t3.auth.has(scopes, scope) { return .Some(t3.auth.forbidden(scope)) }
+    let r = try answer(req.path, p, scopes)
+    .Some(match move r { .Ok(res) => res, .Err(e) => refused(e, req.path) })
+}
+
+priv fn json(v: std.json.Value, private: bool = false) -> t3.server.Response {
+    let r = t3.server.Response { status: 200, body: t3.dom.bytes(v) }
+    if private { r.headers = "cache-control: no-store\r\npragma: no-cache\r\n" }
+    r
+}
+
+priv fn answer(path: str, p: std.json.Value, scopes: str) -> t3.server.Response needs { t3.World } fails { Refused } {
+    match path {
+        "/api/connect/link-proof" => { allowed()?; json(words(link_proof(text_of(p, "challenge"), text_of(p, "relayIssuer"), t3.shape.at(p, "endpoint"))?), true) }
+        "/api/connect/relay-config" => json(relay_config(p)?)
+        "/api/connect/link-state" => json(t3.shape.put(link_state(), "linkableHere", t3.dom.of_bool(t3.auth.has(scopes, "relay:configure") && t3.auth.has(scopes, "relay:write"))))
+        "/api/connect/reachability" => json(check_reach(true))
+        "/api/connect/unlink" => json(unlink()?)
+        "/api/connect/preferences" => { save_preferences(t3.shape.bool_at(p, "publishAgentActivity"), t3.shape.at(p, "holdWebhooksWhileOffline").as_bool())?; json(link_state()) }
+        "/api/connect/live-activity-preference" => json(live_activities(t3.shape.bool_at(p, "liveActivitiesEnabled"))?)
+        "/api/t3-connect/health" => json(answer_health(text_of(p, "proof"))?, true)
+        _ => json(mint_credential(text_of(p, "proof"))?, true)
+    }
+}
+
+/// A refusal as clients get it.
+priv fn refused(e: Refused, path: str) -> t3.server.Response {
+    let message = if e.kind != "store" { e.message.clone() } else {
+        match path {
+            "/api/connect/link-proof" => "Could not generate environment link proof."
+            "/api/connect/relay-config" => "Could not persist environment relay configuration."
+            "/api/connect/unlink" => "Could not remove environment relay configuration."
+            _ => "Could not read environment relay configuration."
+        }
+    }
+    if e.kind == "endpoint" { return t3.server.Response { status: 503, body: t3.dom.bytes(t3.dom.of([("_tag", .Some(words("EnvironmentCloudEndpointUnavailableError"))), ("message", .Some(words(message))), ("endpointRuntimeStatus", .Some(e.status.clone()))])) } }
+    let (status, tag) = match e.kind {
+        "invalid" | "not_linked" | "rejected" => (400u16, "BadRequest")
+        "no_token" | "proof" | "unauthorized" => (401u16, "Unauthorized")
+        "policy" | "forbidden" => (403u16, "Forbidden")
+        "conflict" => (409u16, "Conflict")
+        _ => (500u16, "InternalServer")
+    }
+    t3.server.Response { status, body: t3.dom.bytes(t3.dom.of([("_tag", .Some(words("EnvironmentHttp${tag}Error"))), ("message", .Some(words(message)))])) }
+}
+
+/// Runs this module's background job; `false` when `kind` is not its own.
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    let a = std.text.split(arg, " ")
+    match kind {
+        "cloud.install" => install_for(std.text.parse_u64(a[0]) ?? 0, arg[t3.cut.at(arg, a[0].len + 1)..arg.len].clone())
+        "cloud.connector" => watch_connector(number_of(a[0]), number_of(a[1]).to_i32(), number_of(a[2]).to_i32())
+        "cloud.http2" => switch_to_http2(number_of(a[0]), a[1] == "1")
+        "cloud.pin" => pin()
+        "cloud.recover" => recovery()
+        "cloud.startup" => startup()
+        "cloud.stop" => wait_for_stop()
+        "cloud.requests" => watch_host_requests()
+        "cloud.origin" => watch_origin()
+        "cloud.check" => { let _ = check_reach(true) }
+        "cloud.recheck" => if t3.memory.Memory.add("cloud:checks", 0) == number_of(mem("cloud:recheck")) { let _ = check_reach(false) }
+        "cloud.confirm" => if number_of(mem("cloud:dead-pid")) > 0 && mem("cloud:dead-order") == mem("cloud:confirm") { let _ = check_reach(true) }
+        "cloud.regular" => { let _ = check_reach(true); later("cloud.regular", 300_000) }
+        "cloud.hooks" => t3.relay.wake_hooks()
+        "cloud.activity" => t3.relay.work()
+        _ => return false
+    }
+    true
+}
+
+/// Runs once before the server accepts connections.
+pub fn start() needs { t3.World } {
+    if (try own_pair()) is .Err(e) { std.sys.Stdio.eprintln("T3 Connect key: ${e.reason}") }
+    recall_http2()
+    reap_clients()
+    later("cloud.regular", 300_000)
+    if forbidden() is .Some(_) { let _ = try unlink(); return }
+    for job in ["cloud.startup", "cloud.requests", "cloud.stop", "cloud.activity"] { t3.jobs.Jobs.start(job, "") }
+    later("cloud.origin", 60_000)
+}
+
+/// Runs once a second, on one shared task: start a job for anything slow.
+pub fn tick(now: i64) needs { t3.World } {
+    let _ = now
+    let ms = t3.core.now_ms()
+    for k in t3.memory.Memory.keys("cloud:at:") {
+        if number_of(mem(k)) > ms { continue }
+        drop_key(k)
+        t3.jobs.Jobs.start(k[t3.cut.at(k, "cloud:at:".len)..k.len].clone(), "")
+    }
+}

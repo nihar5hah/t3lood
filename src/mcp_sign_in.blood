@@ -1,0 +1,394 @@
+/// Tools and MCP servers as clients see them, and signing in to servers: through the running agent
+/// for a thread, or as T3 itself for the servers in the settings.
+namespace t3.mcp_sign_in
+
+priv fn text(s: str) -> Option<std.json.Value> { .Some(t3.dom.of_str(s)) }
+
+priv fn failed(server: str, detail: str) -> t3.rpc.Reply { .Fail(t3.dom.bytes(t3.dom.of([("_tag", text("ProviderMcpSignInError")), ("server", text(server)), ("detail", text(detail))]))) }
+
+priv fn signed_in() -> t3.rpc.Reply needs { t3.World } { .Ok(t3.dom.bytes(t3.dom.of([("signedInAt", text(t3.core.now_iso()))]))) }
+
+priv fn row(sql: str, args: [t3.sqlite.Val]) -> str needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.text(t3.store.Store.reader(), sql, args)? ?? "" }
+
+/// The request with its words trimmed, or why it is refused. A field ends in `?` when it may be missing, in `~` when it may be null as well.
+pub fn checked(p: std.json.Value, fields: [str]) -> Result<std.json.Value, str> {
+    if !p.is_object() { return .Err("Expected object") }
+    let out = p.clone()
+    for f in fields {
+        let (spare, empty) = (f.ends_with("?") || f.ends_with("~"), f.ends_with("~"))
+        let k = if spare { f[0..t3.cut.at(f, t3.cut.less(f.len, 1))] } else { f }
+        let at = "\n  at [\"$k\"]"
+        if !t3.dom.has(p, k) { if spare { continue }; return .Err("Missing key$at") }
+        let v = t3.dom.get(p, k)
+        if empty && v.is_null() { continue }
+        let words = v.as_str() ?? return .Err("Expected string${if empty { " | null" } else { "" }}$at")
+        if t3.shape.trim(words).len == 0 { return .Err("Expected a non-blank string$at") }
+        let most: u64 = match k { "server" => 256, "callbackUrl" => 16_384, _ => 0 }
+        if most > 0 && t3.wire.units(t3.shape.trim(words)) > most { return .Err("Expected a value with a length of at most $most$at") }
+        t3.dom.set(mut out, k, t3.dom.of_str(t3.shape.trim(words)))
+    }
+    .Ok(out)
+}
+
+/// Answers `mcpGateway.*` and `provider.mcpSignIn.*`.
+pub fn rpc(tag: str, p: std.json.Value) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    if tag == "mcpGateway.serverIcons" { return if p.is_null() { .Die("Expected object | array") } else { icons() } }
+    let q = match checked(p, match tag {
+        "mcpGateway.servers" => ["projectId?"].to_vec()
+        "mcpGateway.signIn.start" => ["server", "projectId?"].to_vec()
+        "mcpGateway.signIn.complete" => ["server", "projectId?", "callbackUrl"].to_vec()
+        "mcpGateway.signOut" => ["server", "projectId?", "removingFrom~"].to_vec()
+        "provider.mcpSignIn.start" => ["threadId", "providerThreadId", "server"].to_vec()
+        _ => ["threadId", "providerThreadId", "server", "callbackUrl"].to_vec()
+    }) { .Ok(x) => x, .Err(why) => return .Die(why) }
+    let (server, project, url) = (t3.dom.text(q, "server"), t3.dom.text(q, "projectId"), if tag.ends_with("complete") { t3.dom.text(q, "callbackUrl") } else { "" })
+    match tag {
+        "mcpGateway.servers" => servers(project)
+        "mcpGateway.signIn.start" => start(server, project)
+        "mcpGateway.signIn.complete" => complete(server, project, url)
+        "mcpGateway.signOut" => sign_out(server, project, if t3.dom.has(q, "removingFrom") { .Some(t3.dom.text(q, "removingFrom")) } else { .None })
+        _ => thread(q, url)?
+    }
+}
+
+pub fn tools(p: std.json.Value) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = t3.dom.text(p, "threadId")
+    let thread: std.json.Value = .Null
+    if id.len > 0 {
+        thread = t3.dom.parse(row("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?", [.Text(id.clone())])?)
+        if !thread.is_object() {
+            let inner = t3.dom.of([("name", text("ProjectionStoreThreadNotFoundError")), ("message", text("No orchestration projection exists for thread $id."))])
+            let cause = t3.dom.of([("name", text("OrchestratorProjectionError")), ("message", text("Failed to load orchestration projection for thread $id.")), ("cause", .Some(inner))])
+            return .Fail(t3.dom.bytes(t3.dom.of([("_tag", text("AgentToolsListError")), ("message", text("Couldn't read thread $id.")), ("cause", .Some(cause.clone()))])))
+        }
+    }
+    let project = t3.dom.opt(thread, "projectId") ?? t3.dom.text(p, "projectId")
+    let cwd = t3.dom.opt(thread, "worktreePath") ?? if project.len == 0 { "" } else { row("SELECT workspace_root FROM projection_projects WHERE project_id = ? AND deleted_at IS NULL", [.Text(project.clone())])? }
+    if cwd.len > 0 { for s in t3.provider_store.all() { if t3.dom.flag(s, "enabled") { t3.provider_store.refresh_directory(t3.dom.text(s, "instanceId"), cwd, false) } } }
+    .Ok(t3.dom.bytes(t3.mcp_servers.listed(t3.instances.settings(), project, t3.dom.get(thread, "toolOverrides"), t3.provider_store.all(), cwd)))
+}
+
+/// The servers of the environment or one project, by name, each with its transport filled in.
+priv fn own(settings: std.json.Value, project: str) -> Vec<t3.mcp_servers.Server> needs { t3.World } {
+    let all = t3.dom.get(if project.len > 0 { t3.mcp_servers.overrides(settings, project) } else { settings }, "mcpServers")
+    let out: Vec<t3.mcp_servers.Server> = []
+    for name in t3.mcp_servers.sorted(t3.dom.keys(all)) {
+        let t = t3.dom.get(t3.dom.get(all, name), "transport")
+        if t.is_object() { out.push(t3.mcp_servers.ready(name, t, project) ?? t3.mcp_servers.Server { name: name.clone(), transport: t }) }
+    }
+    out
+}
+
+/// Why T3 cannot hold a sign-in for the server, "" when it can.
+priv fn unavailable(settings: std.json.Value, project: str, s: t3.mcp_servers.Server) -> str {
+    let at = t3.mcp_oauth.url(s)
+    if at.len == 0 { return "runs-locally" }
+    if !t3.mcp_servers.on(t3.dom.get(t3.mcp_servers.merged(settings, project), s.name)) { return "turned-off" }
+    if t3.web.trusted(at) is .None { return "insecure-address" }
+    if t3.dom.flag(settings, "mcpGatewayEnabled") { "" } else { "labs-off" }
+}
+
+priv fn icon(s: t3.mcp_servers.Server, holds: bool) -> Option<str> needs { t3.World } {
+    let at = t3.mcp_oauth.url(s)
+    if at.len == 0 { return .None }
+    let headers: std.json.Value = .Null
+    if holds {
+        if t3.mcp_oauth.token(s, "") is .Some(t) {
+            let list: Vec<std.json.Value> = []
+            for h in t3.dom.items(s.transport, "headers") { list.push(h.clone()) }
+            list.push(t3.dom.of([("name", text("authorization")), ("value", text("Bearer $t"))]))
+            headers = t3.dom.of_list(list)
+        }
+    }
+    t3.mcp_icons.icon(at, headers)
+}
+
+priv fn icons() -> t3.rpc.Reply needs { t3.World } {
+    let out = t3.dom.parse("{}")
+    let mine = own(t3.instances.settings(), "")
+    // One that stalls takes four seconds, so sixteen are asked at a time.
+    for from in 0..(mine.len() + 15) / 16 {
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<Option<str>, std.tasks.NoError>>()
+            for k in from * 16..std.num.min(from * 16 + 16, mine.len()) { tasks.push_linear(fork { icon(mine[k], t3.mcp_oauth.holds(mine[k])) }) }
+            let k = from * 16
+            std.Vec.drain_with(move tasks) { move t => { if std.tasks.Task.join_ok(move t) is .Some(i) { t3.dom.set(mut out, mine[k].name, t3.dom.of_str(i)) }; k += 1 } }
+        }
+    }
+    .Ok(t3.dom.bytes(t3.dom.of([("icons", .Some(out))])))
+}
+
+priv fn servers(project: str) -> t3.rpc.Reply needs { t3.World } {
+    let settings = t3.instances.settings()
+    let raw = t3.dom.get(if project.len > 0 { t3.mcp_servers.overrides(settings, project) } else { settings }, "mcpServers")
+    let mine = own(settings, project)
+    let out: Vec<std.json.Value> = []
+    for _ in 0..mine.len() { out.push(.Null) }
+    // Four are asked side by side; a slow one holds up only its own place.
+    let next: Atomic<u64> = Atomic.new<u64>(0)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Vec<(u64, std.json.Value)>, std.tasks.NoError>>()
+        for _ in 0..std.num.min(4u64, mine.len()) {
+            tasks.push_linear(fork {
+                let done: Vec<(u64, std.json.Value)> = []
+                loop {
+                    let k = next.fetch_add(1, .AcqRel)
+                    if k >= mine.len() { break }
+                    done.push((k, described(settings, project, raw, mine[k])))
+                }
+                done
+            })
+        }
+        std.Vec.drain_with(move tasks) { move t => for (k, v) in std.tasks.Task.join_ok(move t) { out[k] = v.clone() } }
+    }
+    .Ok(t3.dom.bytes(t3.dom.of([("enabled", .Some(t3.dom.of_bool(t3.dom.flag(settings, "mcpGatewayEnabled")))), ("servers", .Some(t3.dom.of_list(out))), ("projectId", if project.len > 0 { text(project) } else { .None })])))
+}
+
+priv fn described(settings: std.json.Value, project: str, raw: std.json.Value, s: t3.mcp_servers.Server) -> std.json.Value needs { t3.World } {
+    let why = unavailable(settings, project, s)
+    let holds = t3.mcp_oauth.holds(s)
+    let state = if holds { "signed-in" } else if why == "runs-locally" || why == "insecure-address" { "no-sign-in" } else { t3.mcp_oauth.status(s) }
+    let picture = icon(s, holds)
+    t3.dom.of([
+        ("name", text(s.name)), ("summary", text(t3.mcp_servers.summary(t3.dom.get(t3.dom.get(raw, s.name), "transport")))),
+        ("unavailable", if why.len > 0 { text(why) } else { .None }), ("icon", t3.dom.some_str(picture)), ("signIn", text(if holds && !t3.mcp_oauth.holds(s) { "signed-out" } else { state })),
+    ])
+}
+
+priv fn target(name: str, project: str) -> Result<t3.mcp_servers.Server, t3.rpc.Reply> needs { t3.World } {
+    let settings = t3.instances.settings()
+    for s in own(settings, project) {
+        if s.name != name { continue }
+        return match unavailable(settings, project, s) {
+            "" => .Ok(s.clone())
+            "labs-off" => .Err(failed(name, "Turn on Labs \u{2192} MCP gateway to sign servers in here."))
+            _ => .Err(failed(name, "T3 Code can't sign $name in for the gateway."))
+        }
+    }
+    .Err(failed(name, "$name isn't one of this ${if project.len > 0 { "project" } else { "environment" }}'s servers."))
+}
+
+priv fn start(name: str, project: str) -> t3.rpc.Reply needs { t3.World } {
+    let s = match target(name, project) { .Ok(x) => x, .Err(r) => return r }
+    match t3.mcp_oauth.start(s) {
+        .Ok(url) => .Ok(t3.dom.bytes(t3.dom.of([("authorizationUrl", text(url))])))
+        .Err((why, _)) => failed(name, why)
+    }
+}
+
+priv fn complete(name: str, project: str, url: str) -> t3.rpc.Reply needs { t3.World } {
+    let s = match target(name, project) { .Ok(x) => x, .Err(r) => return r }
+    if t3.mcp_oauth.complete(s, url) is .Err(why) { return failed(name, why) }
+    settled(name, { f => t3.dom.text(f, "definedBy") == (if project.len > 0 { "project" } else { "settings" }) && (project.len == 0 || t3.dom.text(f, "projectId") == project) })
+    // Agents at work that have the server connect it now; one that cannot does when it next opens.
+    for id in t3.gateway.threads_offering(name) {
+        let _: Option<()> = try {
+            for a in move t3.orch.rows("SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE thread_id = ? AND json_extract(payload_json,'$.providerSessionId') IS NOT NULL ORDER BY rowid", [.Text(id.clone())])? {
+                if t3.gateway.candidate(id, a.str("providerInstanceId"), name) is .Some(c) { if t3.mcp_oauth.holds(c) { let _ = connect(id, a.str("id"), name)? } }
+            }
+        }
+    }
+    signed_in()
+}
+
+/// Forgets the server's failures that `fits`, and that its sign-in notices were dismissed.
+priv fn settled(name: str, fits: |std.json.Value| -> bool) needs { t3.World } {
+    t3.gateway.clear_failures({ f => t3.dom.text(f, "name") == name && fits(f) })
+    let left: Vec<str> = []
+    let was = t3.dom.items(t3.instances.settings(), "dismissedMcpSignIns")
+    for x in was { if x.as_str() is .Some(n) { if n != name { left.push(n.clone()) } } }
+    if left.len() == was.len() { return }
+    let _: Option<()> = try t3.settings.update(t3.dom.of([("dismissedMcpSignIns", .Some(t3.agent_launch.strings(left)))]), .Null)
+    t3.config.settings_changed()
+}
+
+/// `removing` is set when a configuration goes away: `Some("")` for the environment's own. The sign-in stays when another one uses it.
+priv fn sign_out(name: str, project: str, removing: Option<str>) -> t3.rpc.Reply needs { t3.World } {
+    let settings = t3.instances.settings()
+    let at = removing ?? project
+    let find = t3.dom.get(t3.dom.get(t3.dom.get(if at.len > 0 { t3.mcp_servers.overrides(settings, at) } else { settings }, "mcpServers"), name), "transport")
+    if !find.is_object() { return failed(name, "$name isn't configured here.") }
+    let s = t3.mcp_servers.ready(name, find, at) ?? t3.mcp_servers.Server { name: name.clone(), transport: find }
+    if removing is .Some(_) { if used_elsewhere(settings, s, at) { return .Done } }
+    if !t3.mcp_oauth.sign_out(s) { return failed(name, "Couldn't sign out of $name.") }
+    // Calls under way end, so each agent's next one finds no sign-in and asks for it.
+    t3.gateway.server_changed(name)
+    .Done
+}
+
+/// Whether a server of the same name and address, set up outside `home` ("" for the environment), uses the sign-in too.
+priv fn used_elsewhere(settings: std.json.Value, s: t3.mcp_servers.Server, home: str) -> bool needs { t3.World } {
+    let homes: Vec<str> = [""]
+    for p in t3.dom.keys(t3.dom.get(settings, "projectSettingsOverrides")) { homes.push(p.clone()) }
+    for h in homes {
+        if h == home { continue }
+        for o in own(settings, h) { if o.name == s.name && t3.mcp_oauth.url(o).len > 0 && t3.mcp_oauth.url(o) == t3.mcp_oauth.url(s) && t3.mcp_oauth.holds(o) { return true } }
+    }
+    false
+}
+
+/// Saves one of the environment's servers for an agent (`t3_mcp_server_update`), `Null` removing it. `thread` is the agent's, "" for none.
+/// A sign-in left at an address the server newly takes goes first; the one at an address it leaves goes after, and a
+/// server that wants a sign-in asks for it in the thread. `Err` is the error to pass on.
+pub fn save_server(thread: str, name: str, config: std.json.Value) -> Result<bool, t3.rpc.Reply> needs { t3.World } {
+    let settings = t3.instances.settings()
+    let before = t3.dom.get(t3.dom.get(t3.dom.get(settings, "mcpServers"), name), "transport")
+    let after = t3.dom.get(config, "transport")
+    let old: Option<t3.mcp_servers.Server> = if t3.dom.text(before, "type") == "http" { t3.mcp_servers.ready(name, before, "") } else { .None }
+    let new: Option<t3.mcp_servers.Server> = if t3.dom.text(after, "type") == "http" { t3.mcp_servers.ready(name, after, "") } else { .None }
+    let moved = (if old is .Some(o) { t3.mcp_oauth.url(o) } else { "" }) != (if new is .Some(n) { t3.mcp_oauth.url(n) } else { "" })
+    if new is .Some(n) { if moved && !used_elsewhere(settings, n, "") && t3.mcp_oauth.holds(n) && !t3.mcp_oauth.sign_out(n) { return .Err(failed(name, "Couldn't clear an old sign-in for this address: Couldn't sign out of $name.")) } }
+    let servers = t3.dom.parse("{}")
+    t3.dom.set(mut servers, name, config)
+    let saved = try t3.settings.update(t3.dom.of([("mcpServers", .Some(servers))]), .Null)
+    if saved is .Err(e) { return .Err(t3.settings.refusal(e)) }
+    t3.config.settings_changed()
+    if old is .Some(o) {
+        if moved {
+            if !used_elsewhere(settings, o, "") && !t3.mcp_oauth.sign_out(o) { return .Err(failed(name, "Saved, but T3 Code couldn't sign out of the old address: Couldn't sign out of $name.")) }
+            t3.gateway.server_changed(name)
+        }
+    }
+    if thread.len == 0 || new is .None { return .Ok(true) }
+    let mine: Option<t3.mcp_servers.Server> = (try t3.gateway.configured(thread, name)).ok() ?? .None
+    if mine is .Some(m) {
+        if new is .Some(n) { if t3.mcp_oauth.url(m) == t3.mcp_oauth.url(n) && t3.web.trusted(t3.mcp_oauth.url(m)) is .Some(_) && !t3.mcp_oauth.holds(m) && t3.mcp_oauth.status(m) == "signed-out" { t3.gateway.announce(thread, name, true) } }
+    }
+    .Ok(true)
+}
+
+// Through the running agent
+
+/// The thread's agent thread and its live session, or what to tell the user.
+priv fn live(thread: str, wanted: str) -> Result<(std.json.Value, str), bool> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let v = t3.dom.parse(if wanted.len > 0 { row("SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE thread_id = ? AND provider_thread_id = ?", [.Text(thread.clone()), .Text(wanted.clone())])? } else {
+        row("SELECT p.payload_json FROM orchestration_v2_projection_provider_threads p JOIN orchestration_v2_projection_threads t USING (thread_id) WHERE p.thread_id = ? ORDER BY p.provider_thread_id = t.active_provider_thread_id DESC, p.rowid DESC LIMIT 1", [.Text(thread.clone())])?
+    })
+    let session = t3.dom.text(v, "providerSessionId")
+    if session.len == 0 { return .Err(false) }
+    if t3.jobs.Jobs.names("session:$session").contains("session:$session") { .Ok((v, session)) } else { .Err(true) }
+}
+
+/// The server when T3 signs it in for the thread's agent, `None` when the agent does that itself.
+priv fn ours(thread: str, provider: str, name: str) -> Option<t3.mcp_servers.Server> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let a = agent_thread(thread, provider)?
+    if a.is_null() || !t3.dom.flag(t3.instances.settings(), "mcpGatewayEnabled") { return .None }
+    if t3.gateway.candidate(thread, a.str("providerInstanceId"), name) is .Some(s) { if t3.gateway.allows(thread, name) { return .Some(s) } }
+    // One added or changed since the session opened is not routed yet; signed in, the session opens again with it.
+    let s = t3.gateway.configured(thread, name)? ?? return .None
+    if t3.web.trusted(t3.mcp_oauth.url(s)) is .Some(_) { .Some(s) } else { .None }
+}
+
+priv fn agent_thread(thread: str, provider: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.row("SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE thread_id = ? AND provider_thread_id = ?", [.Text(thread.clone()), .Text(provider.clone())])?
+}
+
+/// After T3 signed a server in: an agent that reaches it through T3 connects it again, any other starts again with it.
+/// `Some` is the error to pass on.
+priv fn connect(thread: str, provider: str, name: str) -> Option<t3.rpc.Reply> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let a = agent_thread(thread, provider)?
+    let session = a.str("providerSessionId")
+    let current = if t3.gateway.candidate(thread, a.str("providerInstanceId"), name) is .Some(_) { t3.gateway.allows(thread, name) } else { false }
+    if !t3.gateway.routes(thread, name) || !current { reopen(thread, session)?; return .None }
+    if !t3.send.alive(session) { return .None }
+    let input = t3.js("{}")
+    input.set("providerThread", a)
+    input.sets("server", name)
+    match t3.adapter.call(session, "mcpSignIn.reconnect", input.bytes().view_of()) {
+        .Ok(_) => .None
+        .Err(e) => .Some(refused(e.view_of(), name, "Couldn't finish the sign-in to $name."))
+    }
+}
+
+/// Ends an agent that has nothing to do, so the next message starts it with the server. A busy one gets it when it next starts.
+priv fn reopen(thread: str, session: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if !t3.send.alive(session) || t3.background.session_busy(session)? { return }
+    let runs = t3.orch.count("SELECT count(*) FROM orchestration_v2_projection_provider_threads h JOIN orchestration_v2_projection_runs r ON json_extract(r.payload_json,'$.providerThreadId') = h.provider_thread_id WHERE h.provider_session_id = ? AND r.status IN ('starting','running','waiting')", [.Text(session.clone())])?
+    let asked = t3.orch.count("SELECT count(*) FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ? AND status = 'pending' AND json_extract(payload_json,'$.responseCapability.type') = 'live' AND json_extract(payload_json,'$.responseCapability.providerSessionId') = ?", [.Text(thread.clone()), .Text(session.clone())])?
+    if runs == 0 && asked == 0 { t3.turns.release(session, "manual_shutdown", "")? }
+}
+
+/// What the user reads of an adapter's error: its own words when it wrote them for that, else `generic`.
+priv fn refused(e: [u8], server: str, generic: str) -> t3.rpc.Reply {
+    let v = t3.dom.parse(std.text.from_utf8_lossy(e))
+    match t3.dom.text(v, "_tag") {
+        "ProviderAdapterSessionStoppedError" => failed(server, "The agent session has ended. Send a message, then sign in again.")
+        "ProviderAdapterUnsupportedError" => failed(server, "This agent can't sign MCP servers in from T3 Code.")
+        "ProviderMcpSignInError" => failed(server, t3.dom.text(v, "detail"))
+        _ => failed(server, generic)
+    }
+}
+
+/// Starts (`url` "") or finishes a sign-in to a thread's server: T3's own when it passes the agent's calls on, else the agent's.
+priv fn thread(p: std.json.Value, url: str) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let server = t3.dom.text(p, "server")
+    let (id, provider) = (t3.dom.text(p, "threadId"), t3.dom.text(p, "providerThreadId"))
+    // Who runs it is fixed when it starts: "t3" or "agent".
+    let started = "providers:mcp-start:$id\n$provider\n$server"
+    let again = "Start the sign-in to $server again."
+    let generic = if url.len > 0 { "Couldn't finish the sign-in to $server." } else { "Couldn't start the sign-in to $server." }
+    let owner = if url.len > 0 { std.text.from_utf8_lossy((t3.memory.Memory.get(started) ?? return failed(server, again)).view_of()) } else { "" }
+    if !exists(id)? { return failed(server, generic) }
+    let mine: Option<t3.mcp_servers.Server> = if owner == "agent" { .None } else { ours(id, provider, server)? }
+    let refusal = ""
+    if owner == "t3" {
+        let s = mine ?? { let _ = t3.memory.Memory.remove(started); return failed(server, again) }
+        if t3.mcp_oauth.complete(s, url) is .Err(why) { return failed(server, why) }
+        let _ = t3.memory.Memory.remove(started)
+        settled(server, { f => let to = t3.dom.get(f, "signIn"); t3.dom.text(to, "threadId") == id && t3.dom.text(to, "providerThreadId") == provider })
+        return connect(id, provider, server)? ?? signed_in()
+    }
+    if mine is .Some(s) {
+        match t3.mcp_oauth.start(s) {
+            .Ok(at) => { t3.memory.Memory.put(started, std.bytes.of_str("t3")); return address(.Some(at)) }
+            .Err((why, distrusted)) => { if distrusted { return failed(server, why) }; refusal = why.clone() }
+        }
+    }
+    let (agent, session) = match live(id, provider)? { .Ok(x) => x, .Err(_) => return failed(server, if refusal.len > 0 { refusal } else { "The agent session has ended. Send a message, then sign in again." }) }
+    let input = t3.dom.of([("providerThread", .Some(agent)), ("server", text(server)), ("callbackUrl", if url.len > 0 { text(url) } else { .None })])
+    let got = match t3.adapter.call(session, if url.len > 0 { "mcpSignIn.complete" } else { "mcpSignIn.start" }, t3.dom.bytes(input).view_of()) { .Ok(v) => v, .Err(e) => return refused(e.view_of(), server, generic) }
+    let at: Option<str> = if url.len > 0 { .None } else { t3.dom.opt(t3.dom.parse(std.text.from_utf8_lossy(got.view_of())), "authorizationUrl") }
+    if url.len == 0 { t3.memory.Memory.put(started, std.bytes.of_str("agent")) }
+    if at is .None { settled(server, { f => let to = t3.dom.get(f, "signIn"); t3.dom.text(to, "threadId") == id && t3.dom.text(to, "providerThreadId") == provider }) }
+    if url.len > 0 { signed_in() } else { address(at) }
+}
+
+priv fn address(at: Option<str>) -> t3.rpc.Reply needs { t3.World } {
+    .Ok(t3.dom.bytes(t3.dom.of([("authorizationUrl", .Some(if at is .Some(a) { t3.dom.of_str(a) } else { std.json.Value.Null })), ("signedInAt", .Some(if at is .Some(_) { std.json.Value.Null } else { t3.dom.of_str(t3.core.now_iso()) }))])))
+}
+
+priv fn exists(thread: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.store.int(t3.store.Store.reader(), "SELECT count(*) FROM orchestration_v2_projection_threads WHERE thread_id = ?", [.Text(thread.clone())])? > 0
+}
+
+pub fn feedback(p: std.json.Value) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = t3.dom.text(p, "threadId")
+    if !exists(id)? {
+        let inner = t3.dom.of([("name", text("ProjectionStoreThreadNotFoundError")), ("message", text("No orchestration projection exists for thread $id."))])
+        return unsent(id, t3.dom.of([("name", text("OrchestratorProjectionError")), ("message", text("Failed to load orchestration projection for thread $id.")), ("cause", .Some(inner))]))
+    }
+    let (agent, session) = match live(id, "")? {
+        .Ok(x) => x
+        .Err(ended) => return unsent(id, t3.dom.of_str(if ended { "The provider session is no longer running. Send a message first." } else { "No provider session has run in this thread yet." }))
+    }
+    let driver = t3.dom.text(agent, "driver")
+    if driver != "codex" { return unsent(id, t3.dom.of_str("Provider '$driver' does not support feedback uploads.")) }
+    match t3.adapter.call(session, "uploadFeedback", t3.dom.bytes(t3.dom.of([("providerThread", .Some(agent)), ("reason", t3.dom.some_str(t3.dom.opt(p, "reason")))])).view_of()) {
+        .Ok(v) => .Ok(v)
+        .Err(e) => unsent(id, t3.dom.parse(std.text.from_utf8_lossy(e.view_of())))
+    }
+}
+
+priv fn unsent(id: str, cause: std.json.Value) -> t3.rpc.Reply { .Fail(t3.dom.bytes(t3.dom.of([("_tag", text("ProviderUploadFeedbackError")), ("threadId", text(id)), ("cause", .Some(cause.clone()))]))) }
+
+priv fn ask(text: str) -> str { match checked(t3.dom.parse(text), ["server", "projectId?", "removingFrom~"]) { .Ok(v) => v.encode(), .Err(e) => e } }
+
+test "a request that names nothing is refused" {
+    assert ask("{\"server\":\" docs \"}") == "{\"server\":\"docs\"}"
+    assert ask("{\"server\":\"docs\",\"removingFrom\":null}") == "{\"server\":\"docs\",\"removingFrom\":null}"
+    assert ask("[]") == "Expected object" && ask("{}") == "Missing key\n  at [\"server\"]"
+    assert ask("{\"server\":\"docs\",\"projectId\":3}") == "Expected string\n  at [\"projectId\"]"
+    assert ask("{\"server\":\"docs\",\"projectId\":\" \"}") == "Expected a non-blank string\n  at [\"projectId\"]"
+    assert ask("{\"server\":\"docs\",\"removingFrom\":1}") == "Expected string | null\n  at [\"removingFrom\"]"
+    assert ask("{\"server\":\"${"é".repeat(257)}\"}") == "Expected a value with a length of at most 256\n  at [\"server\"]"
+}

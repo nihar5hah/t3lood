@@ -1,0 +1,143 @@
+/// Decides what a read of watched pull requests stores and says. The original's `dispatchPullRequestWatchSync`.
+namespace t3.reviews_wake
+
+fn stamps(m: t3.V) -> Vec<t3.V> {
+    let s = m.get("notification.source")
+    let out: Vec<t3.V> = []
+    if s.str("kind") != "monitor" || !s.has("pullRequest") { return out }
+    out.push(s.get("pullRequest"))
+    let l = s.get("otherPullRequests")
+    for i in 0..l.len() { out.push(l.item(i)) }
+    out
+}
+
+fn link_of(links: t3.V, k: t3.V) -> t3.V {
+    for i in 0..links.len() { if links.item(i).str("source") != "stack-dismissed" && t3.links.key(links.item(i)) == t3.links.key(k) { return links.item(i) } }
+    t3.js_null()
+}
+
+/// Whether the pull request ended a watch from `since`. A watch started again can still see a snapshot from before it reopened.
+fn over(l: t3.V, since: str) -> bool { l.str("snapshot.state") == "merged" || (l.str("snapshot.state") == "closed" && t3.core.parse_iso(l.str("snapshot.syncedAt")) >= t3.core.parse_iso(since)) }
+
+fn outdated(t: t3.V, s: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let l = link_of(t3.links.of(t), s)
+    if l.is_null() { return true }
+    let since = s.str("watchStartedAt")
+    // The last notice outlives its watch, but not a new one in its place.
+    if s.bool("watchEnded") { return (if l.has("watch") { l.str("watch.startedAt") } else { l.str("endedWatch.startedAt") }) != since }
+    if l.has("watch") { return l.str("watch.startedAt") != since || (s.has("headSha") && l.str("watch.headSha") != s.str("headSha")) || over(l, since) }
+    // A watch that ended with a notice still owes the wakes it queued before it.
+    let told = false
+    for m in move t3.orch.rows("select payload_json from orchestration_v2_projection_messages where thread_id = ? and json_extract(payload_json,'$$.notification.source.kind') = 'monitor'", [.Text(t.str("id"))])? {
+        for e in stamps(m) { if e.bool("watchEnded") && e.str("watchStartedAt") == since && t3.links.key(e) == t3.links.key(s) { told = true } }
+    }
+    !told || l.str("endedWatch.startedAt") != since || over(l, since)
+}
+
+/// Whether a queued wake has nothing left to tell.
+pub fn stale(t: t3.V, m: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let l = stamps(m)
+    for s in l { if !outdated(t, s)? { return false } }
+    l.len() > 0
+}
+
+/// Whether a push cleared every watch a queued wake names and none has read its new head: it waits for those reads,
+/// which start the queue again.
+pub fn awaits(t: t3.V, m: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let some = false
+    for s in stamps(m) {
+        if outdated(t, s)? { continue }
+        some = true
+        // One with remarks has no head: a push does not make those old.
+        let l = link_of(t3.links.of(t), s)
+        if !s.has("headSha") || s.bool("watchEnded") || !l.has("watch") || l.get("watch").defined("checksPending") { return false }
+    }
+    some
+}
+
+/// A queued wake about several pull requests with only the current ones, or `null` when nothing changes.
+pub fn current(t: t3.V, m: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let all = stamps(m)
+    let left: Vec<t3.V> = []
+    if all.len() > 1 { for s in all { if !outdated(t, s)? { left.push(s.clone()) } } }
+    if left.len() == 0 || left.len() == all.len() { return t3.js_null() }
+    let wakes: Vec<t3.V> = []
+    for s in left { if !s.has("section") { return t3.js_null() }; wakes.push(t3.reviews_watch.wake(s.str("section.text"), s.str("section.outcome"), s.str("section.summary"))) }
+    let w = t3.reviews_watch.together(wakes)
+    let n = w.get("notification")
+    n.set("source", source(left))
+    let out = m.clone()
+    out.set("text", w.get("text"))
+    out.set("notification", n)
+    out
+}
+
+/// A wake's source; one pull request needs no section of its own.
+fn source(l: Vec<t3.V>) -> t3.V {
+    let s = t3.js(r#"{"kind":"monitor"}"#)
+    let first = l[0].clone()
+    if l.len() == 1 { first.del("section") }
+    s.set("pullRequest", first)
+    if l.len() > 1 { let more = t3.js("[]"); for i in 1..l.len() { more.push(l[i]) }; s.set("otherPullRequests", more) }
+    s
+}
+
+/// Decides `thread.pull-request-watch.sync`: every entry's watch first, so that the wake's events carry it.
+pub fn decide(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let t = p.live()?
+    let wake = c.get("wake")
+    let links = t3.links.of(t)
+    let first = c.clone()
+    first.del("others")
+    first.del("wake")
+    first.setb("includesRemarks", wake.bool("includesRemarks"))
+    let entries: Vec<t3.V> = [first]
+    let others = c.get("others")
+    for i in 0..others.len() { let e = others.item(i); e.set("type", c.get("type")); e.set("commandId", c.get("commandId")); e.set("threadId", c.get("threadId")); entries.push(e) }
+    let state = t.str("handoff.state")
+    let bad = !wake.is_null() && (t.has("archivedAt") || t.str("settledOverride") == "settled" || t.has("settledAt") || state == "departing" || state == "departed" || t.str("lineage.relationshipToParent") == "subagent")
+    let old = false
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let l = link_of(links, e)
+        let w = l.get("watch")
+        if w.is_null() || w.str("startedAt") != e.str("startedAt") { bad = true }
+        if !e.has("watch") { continue }
+        if e.str("pushedAtBefore") != w.str("pushedAt") { bad = true }
+        // A push or rerun during the read makes its news the replaced head's. The read after it reports it instead.
+        if !wake.is_null() && !e.bool("includesRemarks") && e.defined("checksPendingBefore") && !w.defined("checksPending") { bad = true }
+        // An idle thread would start at once, without the checks a waiting wake gets.
+        let done = wake.str("notification.source.kind") == "monitor" && over(l, e.str("startedAt"))
+        if done && i == 0 { old = true }
+        // One wake cannot drop the news of just some of its pull requests; the sender splits it.
+        if done && entries.len() > 1 { bad = true }
+    }
+    if bad { fail p.no("The pull request watch ended, its thread settled or a push replaced its head while it was read.") }
+    for e in entries { p.cmd = e.clone(); let _ = t3.links.decide(mut p)?; }
+    p.cmd = c.clone()
+    if wake.is_null() || old { return }
+    let named: Vec<t3.V> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let s = t3.js("{}")
+        s.sets("host", std.text.ascii_lower_str(e.str("host").trim()))
+        s.sets("repository", std.text.ascii_lower_str(e.str("repository").trim()))
+        s.set("number", e.get("number"))
+        s.set("watchStartedAt", e.get("startedAt"))
+        s.set("headSha", if e.bool("includesRemarks") { t3.js_null() } else { e.get("watch.headSha") })
+        if !e.has("watch") { s.setb("watchEnded", true) }
+        if entries.len() > 1 && !wake.get("sections").item(i).is_null() { s.set("section", wake.get("sections").item(i)) }
+        named.push(s)
+    }
+    let m = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"queue_after_active"},"createdBy":"agent","creationSource":"server"}"#)
+    for k in ["commandId", "threadId"] { m.set(k, c.get(k)) }
+    for k in ["messageId", "text"] { m.set(k, wake.get(k)) }
+    let n = wake.get("notification")
+    if n.str("source.kind") == "monitor" { n.set("source", source(named)) }
+    m.set("notification", n)
+    p.cmd = m
+    t3.send.message(mut p)?
+    t3.delegate.follow(mut p)?
+    p.cmd = c
+}

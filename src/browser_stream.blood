@@ -1,0 +1,710 @@
+/// `/api/preview-stream/*` and `/api/preview/tunnel`: people watching a tab of this server's browser, the files they
+/// give and take, and raw connections to this machine's own ports.
+/// A viewer has one session with the page. The connection's own task sends frames, a second one reads, and
+/// `t3.browser_input` carries out what the viewer does. `browser:viewer:KEY\0ID` in memory is the viewer for the others.
+namespace t3.browser_stream
+
+priv const PREFIX: str = "/api/preview-stream/"
+priv const TUNNEL: str = "/api/preview/tunnel"
+/// Chromium sends its next frame once one is acknowledged, so the space between acks caps the rate.
+priv const FRAME_MS: i64 = 33
+priv const SETTLE_MS: i64 = 200
+priv const STALE_MS: i64 = 2000
+priv const CHUNK: u64 = 256 * 1024
+
+pub fn takes(req: t3.server.Request) -> bool {
+    let look = req.method is .Get || req.method is .Head
+    (look && (req.path.starts_with(PREFIX) || req.path == TUNNEL)) || (req.method is .Post && req.path == "${PREFIX}upload")
+}
+
+pub fn serve(req: t3.server.Request, fd: std.os.Fd, rest: [u8]) -> Option<t3.server.Response> needs { t3.World } {
+    let socket = std.text.ascii_lower_str(req.header("upgrade") ?? "") == "websocket"
+    if req.path == TUNNEL { return tunnel(req, fd, rest, socket) }
+    match req.path[t3.cut.at(req.path, PREFIX.len)..req.path.len] {
+        "download" => .Some(download(req))
+        "upload" => .Some(if req.method is .Post { upload(req) } else { t3.assets.plain(405, "Method Not Allowed") })
+        "ws" => if socket { watch(req, fd, rest) } else { .Some(missing()) }
+        _ => .Some(missing())
+    }
+}
+
+priv fn missing() -> t3.server.Response { t3.assets.plain(404, "Not Found") }
+priv fn asked(req: t3.server.Request, name: str) -> str { t3.core.query(req.query, name) ?? "" }
+
+/// Whether the session a stream was opened with is over, or this server is.
+priv fn over(session: str) -> bool needs { t3.World } {
+    let n: Option<i64> = try t3.store.int(t3.store.Store.reader(), "select count(*) from auth_sessions where session_id = ?1 and (revoked_at is not null or expires_at <= ?2)", [.Text(session.clone()), .Text(t3.core.now_iso())])
+    (n ?? 0) > 0 || t3.jobs.Jobs.stopped()
+}
+
+// ---- files
+
+priv fn download(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    if t3.auth.require_media(req, "orchestration:read") is .Err(no) { return no }
+    let t = t3.browser.get(t3.browser.key(asked(req, "threadId"), asked(req, "tabId"))) ?? return missing()
+    let all = t.get("downloads")
+    for i in 0..all.len() {
+        let d = all.item(i)
+        if d.str("id") == asked(req, "id") { return t3.media.saved(d.str("path"), d.str("fileName")) }
+    }
+    missing()
+}
+
+/// A part of a form that is a file.
+struct Sent { name: str, mime: str, from: u64, to: u64 }
+
+/// The value of `name=...` in a header, in quotes or not.
+priv fn param(line: str, name: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(line.clone())
+    let from = (low.find("; $name=") catch { std.NotFound { .. } => low.find(";$name=") ?? return .None }) + name.len + 2
+    let value = line[t3.cut.at(line, from)..line.len].trim().clone()
+    if value.starts_with("=") { value = value[t3.cut.at(value, 1)..value.len].trim().clone() }
+    if !value.starts_with("\"") { return .Some(value[0..t3.cut.at(value, value.find(";") ?? value.len)].trim().clone()) }
+    let end = value[t3.cut.at(value, 1)..value.len].find("\"") ?? return .None
+    .Some(value[t3.cut.from(value, 1, end + 1)..t3.cut.at(value, end + 1)].clone().replace("%22", "\"").replace("%0D", "\r").replace("%0A", "\n"))
+}
+
+/// The files of a `multipart/form-data` body, or the status that refuses it.
+priv fn files(body: [u8], boundary: str) -> Result<Vec<Sent>, u16> {
+    let mark: [u8] = std.bytes.of_str("\r\n--$boundary")
+    let first: [u8] = std.bytes.of_str("--$boundary")
+    if boundary == "" || body.len < first.len { return .Err(400) }
+    let out: Vec<Sent> = []
+    let at = first.len
+    if body[0..first.len] != first { at = std.bytes.find(body, 0, body.len, mark) + mark.len; if at > body.len { return .Err(400) } }
+    let parts: u64 = 0
+    loop {
+        if at + 2 <= body.len && body[at..at + 2] == b"--" { return .Ok(out) }
+        parts += 1
+        if parts > 20 { return .Err(413) }
+        let head = std.bytes.find(body, at, body.len, b"\r\n\r\n")
+        if head + 4 > body.len { return .Err(400) }
+        let end = std.bytes.find(body, head + 2, body.len, mark)
+        if end + mark.len > body.len { return .Err(400) }
+        let (name, mime): (Option<str>, str) = (.None, "application/octet-stream")
+        let known = false
+        for line in std.text.split(std.text.from_utf8_lossy(body[at..head]), "\r\n") {
+            let low = std.text.ascii_lower_str(line.clone())
+            if low.starts_with("content-disposition:") { name = param(line, "filename"); known = !low.contains("form-data") || param(line, "name") is .Some(_) }
+            if low.starts_with("content-type:") { mime = line[t3.cut.at(line, 13)..line.len].trim().clone() }
+        }
+        if !known { return .Err(400) }
+        if name is .Some(n) { let base = n.rfind("/") catch { std.NotFound { .. } => 0 }; out.push(Sent { name: if base > 0 { n[t3.cut.at(n, base + 1)..n.len].clone() } else { n }, mime, from: head + 4, to: if end < head + 4 { head + 4 } else { end } }) }
+        at = end + mark.len
+    }
+}
+
+priv fn upload(req: t3.server.Request) -> t3.server.Response needs { t3.World } {
+    if t3.auth.require_media(req, "preview:operate") is .Err(no) { return no }
+    let kind = req.header("content-type") ?? ""
+    let boundary = param(kind, "boundary") ?? return t3.auth.empty(400)
+    let sent = match files(req.body(), boundary) { .Ok(all) => all, .Err(status) => return t3.auth.empty(status) }
+    let k = t3.browser.key(asked(req, "threadId"), asked(req, "tabId"))
+    let given: Vec<str> = []
+    for s in sent { if s.name != "" { given.push("{\"name\":${t3.q(s.name)},\"mimeType\":${t3.q(s.mime)},\"buffer\":\"${std.enc.base64_str(req.body()[s.from..s.to], .Standard)}\"}") } }
+    if t3.browser.give(k, asked(req, "chooser"), given) { t3.auth.empty(204) } else { t3.assets.plain(409, "The page's file picker is no longer open.") }
+}
+
+// ---- bytes on the connection
+
+priv fn blocked(e: std.sys.IoError) -> bool { e.kind is .WouldBlock || e.is_interrupted() }
+
+/// A poller that wakes for `fd`, and for `far` too.
+priv fn listen(mut p: std.sys.Poller, fd: std.os.Fd, token: u64, how: std.sys.Interest) -> bool needs { std.sys.Poll } { (try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: token }, how)) is .Ok(_) }
+
+/// Sends all of `b` and empties it; `false` when the client is gone, or took nothing for a minute.
+priv fn put(fd: std.os.Fd, mut b: std.bytes.Bytes) -> bool needs { t3.World } {
+    let at: u64 = 0
+    let until = t3.core.now_ms() + 60_000
+    while at < b.len() {
+        let n = std.sys.Net.send_from(fd, b, at) catch { e => if blocked(e) { 0 } else { return false } }
+        at += n
+        if n > 0 { until = t3.core.now_ms() + 60_000; continue }
+        if t3.core.now_ms() > until || t3.jobs.Jobs.stopped() { return false }
+        let p = std.sys.Poll.open() catch { _ => return false }
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let events: Vec<std.sys.PollEvent> = []
+        if !listen(mut p, fd, 0, std.sys.Interest.of(.Writable)) { return false }
+        let _ = try std.sys.Poll.wait(mut p, mut events, .Some(1_000_000_000))
+    }
+    b.clear()
+    true
+}
+
+priv fn text(mut out: std.bytes.Bytes, s: [u8]) { http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, s, .None) }
+priv fn goodbye(mut out: std.bytes.Bytes, code: u16, why: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_byte((code / 256).to_u8())
+    b.push_byte((code % 256).to_u8())
+    b.push_str(why)
+    http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_CLOSE, b.view_of(), .None)
+}
+
+/// Answers a client's own goodbye with the code it gave.
+priv fn echo(mut out: std.bytes.Bytes, said: [u8]) {
+    let end: u64 = if said.len < 2 { 0 } else { 2 }
+    http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_CLOSE, said[0..end], .None)
+}
+
+priv fn accept(req: t3.server.Request, fd: std.os.Fd) -> Option<std.bytes.Bytes> needs { t3.World } {
+    let out = std.bytes.Bytes.new()
+    if !http.write_websocket_upgrade(mut out, req.header("sec-websocket-key") ?? "", "", "") { return .None }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { return .None }
+    .Some(out)
+}
+
+// ---- how fast a viewer's link is
+
+/// A link is fast when a frame takes less time on it than passes between frames; then several may be on their
+/// way. An empty message ahead of a frame on an idle link comes back in the link's own latency.
+pub struct Window {
+    acked_at: i64 = -1,
+    /// -1 when not known.
+    latency: i64 = -1,
+    quick: bool = false,
+    contrary: i64 = 0,
+    /// When each unanswered message was sent, and whether it was an empty one.
+    sent: Vec<(i64, bool)> = [],
+}
+
+priv fn Window.forget(mut w: Window, now: i64) { if w.acked_at < 0 || now - w.acked_at > STALE_MS { w.latency = -1; w.quick = false; w.contrary = 0 } }
+pub fn Window.open(mut w: Window, now: i64) -> bool {
+    w.forget(now)
+    if w.sent.len() == 0 { return true }
+    let frames: i64 = 0
+    for (_, empty) in w.sent { if !empty { frames += 1 } }
+    w.quick && frames < 6
+}
+/// Whether the message the client answers was a frame; `None` when none was waiting.
+pub fn Window.ack(mut w: Window, now: i64) -> Option<bool> {
+    if w.sent.len() == 0 { return .None }
+    let (at, empty) = w.sent[0]
+    let _ = try w.sent.remove(0)
+    w.forget(now)
+    w.acked_at = now
+    if empty { w.latency = now - at; return .Some(false) }
+    if w.latency < 0 { return .Some(true) }
+    // One frame does not decide it.
+    if (now - at - w.latency <= FRAME_MS) == w.quick { w.contrary = 0 } else { w.contrary += 1; if w.contrary >= 2 { w.quick = !w.quick; w.contrary = 0 } }
+    .Some(true)
+}
+
+// ---- one viewer
+
+struct Frame {
+    data: std.bytes.Bytes,
+    /// What Chromium waits to have acknowledged; -1 for a still.
+    ack: i64,
+}
+
+struct View {
+    id: str,
+    key: str,
+    browser: str,
+    target: str,
+    session: str,
+    quality: i64,
+    w: i64,
+    h: i64,
+    paused: bool,
+    window: Window = Window {},
+    /// The acks Chromium gets once the client has the frame, oldest first; -1 for one it has already.
+    held: Vec<i64> = [],
+    /// The newest frame, while the link is busy.
+    waiting: Option<Frame> = .None,
+    /// Acks whose time comes later: `(when, which)`.
+    due: Vec<(i64, i64)> = [],
+    next_ack: i64 = 0,
+    /// Frames Chromium still waits for.
+    flying: i64 = 0,
+    dropped: bool = false,
+    motion: bool = false,
+    recent: Vec<i64> = [],
+    last: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// While a snapshot is taken.
+    still: bool = false,
+    half: bool = false,
+    scrolled: i64 = 0,
+    /// Counts pauses, and frames: an answer from before either is too old.
+    turn: i64 = 0,
+    frames: i64 = 0,
+    settle: i64 = 0,
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn View.tell(v: View, method: str, params: str = "") needs { t3.World } { t3.browser_cdp.tell(v.browser, v.session, method, params) }
+
+pub fn View.ack(mut v: View, id: i64, now: i64) needs { t3.World } {
+    if id < 0 { return }
+    let at = if v.next_ack > now { v.next_ack } else { now }
+    v.next_ack = at + FRAME_MS
+    v.due.push((at, id))
+    v.pay(now)
+}
+/// Sends the acks whose time has come.
+pub fn View.pay(mut v: View, now: i64) needs { t3.World } {
+    while v.due.len() > 0 {
+        let (at, id) = v.due[0]
+        if at > now { return }
+        let _ = try v.due.remove(0)
+        v.flying -= 1
+        v.tell("Page.screencastFrameAck", "{\"sessionId\":$id}")
+    }
+}
+
+pub fn View.start(mut v: View, half: bool) needs { t3.World } {
+    v.half = half
+    if v.still || v.paused { return }
+    v.tell("Page.stopScreencast")
+    let by = if half { 2 } else { 1 }
+    let q = if half && v.quality > 50 { 50 } else { v.quality }
+    let _ = t3.browser_cdp.call(v.browser, v.session, "Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":$q,\"maxWidth\":${(v.w + by - 1) / by},\"maxHeight\":${(v.h + by - 1) / by}}", 2000) catch { t3.browser_cdp.Failed { .. } => t3.js("{}") }
+}
+
+/// Asks for a full picture; it comes back as a message. `crisp` insists on one, however many frames pass.
+pub fn View.shoot(v: View, crisp: bool) needs { t3.World } { t3.jobs.Jobs.start("browser.still", "{\"id\":\"${v.id}\",\"key\":${t3.q(v.key)},\"browser\":\"${v.browser}\",\"session\":\"${v.session}\",\"target\":\"${v.target}\",\"quality\":${v.quality},\"w\":${v.w},\"h\":${v.h},\"crisp\":$crisp,\"turn\":${v.turn},\"frames\":${v.frames}}") }
+
+pub fn View.rest(mut v: View, now: i64) { if !v.paused { v.settle = now + SETTLE_MS } }
+
+/// Puts a frame on the wire.
+pub fn View.send(mut v: View, move f: Frame, now: i64) needs { t3.World } {
+    if v.window.sent.len() == 0 {
+        v.window.sent.push((now, true))
+        http.ws_encode_frame_into(mut v.out, true, http.WS_OPCODE_BINARY, [], .None)
+    }
+    v.window.sent.push((now, false))
+    let free = v.window.quick
+    v.held.push(if free { -1 } else { f.ack })
+    http.ws_encode_frame_into(mut v.out, true, http.WS_OPCODE_BINARY, f.data.view_of(), .None)
+    if free { v.ack(f.ack, now) }
+}
+
+/// Sends a new frame, or keeps it as the newest while the link is busy.
+pub fn View.show(mut v: View, move f: Frame, now: i64) needs { t3.World } {
+    v.last.clear()
+    v.last.push_bytes(f.data.view_of())
+    let old = std.mem.replace(mut v.waiting, .None)
+    if v.window.open(now) { v.send(move f, now) } else { v.waiting = .Some(move f) }
+    if old is .Some(o) { v.ack(o.ack, now) }
+}
+
+priv fn picture(v: t3.V, path: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes((std.enc.base64_decode_vec(v.str(path), .Standard) ?? []).view_of())
+    b
+}
+
+/// A frame from Chromium.
+pub fn View.frame(mut v: View, m: t3.V, now: i64) needs { t3.World } {
+    let id = m.int("params.sessionId")
+    if v.paused { v.tell("Page.screencastFrameAck", "{\"sessionId\":$id}"); return }
+    // Chromium may drop the last frame of a burst; a still follows once the page rests.
+    if v.flying > 0 { v.dropped = true }
+    v.flying += 1
+    v.frames += 1
+    let data = picture(m, "params.data")
+    if data.view_of() == v.last.view_of() { v.ack(id, now); if !v.motion || v.settle == 0 { v.rest(now) }; return }
+    v.recent.push(now)
+    while v.recent[0] < now - 300 { let _ = try v.recent.remove(0) }
+    if !v.motion && v.recent.len() >= 4 { v.motion = true; v.start(true) }
+    else if v.motion && v.recent.len() <= 2 && now - v.scrolled > SETTLE_MS { v.motion = false; v.dropped = true; v.recent.clear(); v.start(false) }
+    v.show(Frame { data: move data, ack: id }, now)
+    v.rest(now)
+}
+
+/// The page rested: a sharp picture replaces whatever the last frame was.
+pub fn View.settled(mut v: View) needs { t3.World } {
+    v.settle = 0
+    if v.paused || (!v.motion && !v.dropped) { return }
+    v.dropped = false
+    if v.motion { v.motion = false; v.recent.clear(); v.start(false) }
+    v.shoot(true)
+}
+
+pub fn View.pause(mut v: View, on: bool, now: i64) needs { t3.World } {
+    if v.paused == on { return }
+    v.paused = on
+    v.turn += 1
+    v.last.clear()
+    change(v.key, v.id, t3.js("{\"paused\":$on}"))
+    if !on { v.start(false); v.shoot(false); return }
+    v.settle = 0
+    v.motion = false
+    v.dropped = false
+    v.half = false
+    v.recent.clear()
+    let old = std.mem.replace(mut v.waiting, .None)
+    if old is .Some(o) { v.ack(o.ack, now) }
+    v.tell("Page.stopScreencast")
+    let _ = t3.jobs.Jobs.post("viewer-in:${v.id}", std.bytes.of_str("{\"type\":\"t3.release\"}"))
+}
+
+/// Carries out one message of this viewer's mailbox; `false` ends the stream.
+pub fn View.hear(mut v: View, m: std.bytes.Bytes) -> bool needs { t3.World } {
+    let now = t3.core.now_ms()
+    let j = t3.js_bytes(m.view_of())
+    if j.str("method") == "Page.screencastFrame" { v.frame(j, now); return true }
+    let kind = j.str("type")
+    match kind {
+        "" => {}
+        "t3.gone" => { goodbye(mut v.out, 4404, "tab closed"); return false }
+        "t3.reconnect" => { goodbye(mut v.out, 1012, "reconnect"); return false }
+        "t3.bye" => { let said = picture(j, "data"); echo(mut v.out, said.view_of()); return false }
+        // Only for this server's own workers.
+        "t3.document" => {}
+        "t3.ping" => http.ws_encode_frame_into(mut v.out, true, http.WS_OPCODE_PONG, picture(j, "data").view_of(), .None)
+        "t3.scrolled" => v.scrolled = now
+        "t3.pause" => v.pause(true, now)
+        "t3.resume" => v.pause(false, now)
+        "t3.hold" => { v.still = true; let _ = t3.browser_cdp.call(v.browser, v.session, "Page.stopScreencast", "", 2000) catch { t3.browser_cdp.Failed { .. } => t3.js("{}") }; let _ = t3.memory.Memory.claim("browser:held:${v.id}", []) }
+        "t3.let" => { v.still = false; let half = v.half; v.start(half) }
+        "t3.cap" => {
+            if j.int("w") == v.w && j.int("h") == v.h { return true }
+            v.w = j.int("w")
+            v.h = j.int("h")
+            if v.paused { return true }
+            let half = v.half
+            v.start(half)
+            v.shoot(false)
+        }
+        "t3.ack" => {
+            if v.window.ack(now) is .Some(frame) { if frame && v.held.len() > 0 { let id = v.held[0]; let _ = try v.held.remove(0); v.ack(id, now) } }
+            if !v.paused && v.waiting is .Some(_) && v.window.open(now) {
+                let next = std.mem.replace(mut v.waiting, .None)
+                if move next is .Some(f) { v.send(move f, now) }
+            }
+        }
+        "t3.still" => {
+            if v.paused || j.int("turn") != v.turn { return true }
+            if j.int("frames") != v.frames { if j.bool("crisp") { if v.settle > 0 { v.dropped = true } else { v.shoot(true) } }; return true }
+            let data = picture(j, "data")
+            if data.view_of() != v.last.view_of() { v.show(Frame { data: move data, ack: -1 }, now) }
+        }
+        // The rest is for the client as it is.
+        _ => text(mut v.out, m.view_of())
+    }
+    true
+}
+
+/// Takes a still for a viewer, no larger than it asked for.
+priv fn still(a: t3.V) needs { t3.World } {
+    let (w, h, q) = (a.int("w"), a.int("h"), a.int("quality"))
+    let end = t3.core.now_ms() + 2000
+    let data = t3.browser_page.picture(a, q, 2000) catch { t3.browser_cdp.Failed { .. } => return }
+    let (pw, ph) = t3.browser_page.jpeg_size(data)
+    let left = end - t3.core.now_ms()
+    // The page's own script does the shrinking, and a dialog holds that up.
+    if (pw > w || ph > h) && pw > 0 && ph > 0 && left > 0 && !t3.browser.asking(a.str("key")) {
+        let (x, y) = (w.to_f64() / pw.to_f64(), h.to_f64() / ph.to_f64())
+        let by = if x < y { x } else { y }
+        let small = t3.browser_page.shrink(a, data, "image/jpeg", side(pw, by), side(ph, by), "${q.to_f64() / 100.0}", if left < 500 { left.to_u64() } else { 500 }) catch { t3.browser_cdp.Failed { .. } => "" }
+        if small != "" { data = small }
+    }
+    let _ = t3.jobs.Jobs.post("viewer:${a.str("id")}", std.bytes.of_str("{\"type\":\"t3.still\",\"crisp\":${a.bool("crisp")},\"turn\":${a.int("turn")},\"frames\":${a.int("frames")},\"data\":\"$data\"}"))
+}
+priv fn side(n: i64, by: f64) -> i64 { let v = (n.to_f64() * by + 0.5).floor().to_i64(); if v < 1 { 1 } else { v } }
+
+/// Changes what the others know of a viewer.
+pub fn change(key: str, id: str, fields: t3.V) needs { t3.World } {
+    let lock = "browser:viewing:$id"
+    while !t3.memory.Memory.claim(lock, []) { std.sys.Clock.sleep(std.time.millis(1)) }
+    defer { let _ = t3.memory.Memory.remove(lock) }
+    let k = "browser:viewer:$key\0$id"
+    let v = t3.js_bytes((t3.memory.Memory.get(k) ?? return).view_of())
+    v.merge(fields)
+    t3.memory.Memory.put(k, v.bytes().view_of())
+}
+
+/// Stops every viewer's frames while a snapshot is taken, waiting up to two seconds, or lets them come again.
+pub fn hold(key: str, on: bool) needs { t3.World } {
+    let all = t3.browser.viewers(key)
+    if all.len() == 0 { return }
+    t3.browser.push(key, if on { "{\"type\":\"t3.hold\"}" } else { "{\"type\":\"t3.let\"}" })
+    let end = t3.core.now_ms() + STALE_MS
+    for v in all {
+        let k = "browser:held:${v.str("id")}"
+        while on && t3.memory.Memory.get(k) is .None && t3.core.now_ms() < end { std.sys.Clock.sleep(std.time.millis(2)) }
+        if !on { let _ = t3.memory.Memory.remove(k) }
+    }
+}
+
+priv fn whole(req: t3.server.Request, name: str, other: i64, max: i64) -> i64 { sized(std.num.parse_f64(asked(req, name).trim()) ?? 0.0, other, max) }
+priv fn sized(v: f64, other: i64, max: i64) -> i64 { if !(v > 0.0) { other } else if v >= max.to_f64() { max } else { (v + 0.5).floor().to_i64() } }
+
+/// Opens the stream of a tab for one viewer and stays until either leaves.
+priv fn watch(req: t3.server.Request, fd: std.os.Fd, rest: [u8]) -> Option<t3.server.Response> needs { t3.World } {
+    let who = match t3.auth.require_media(req, "orchestration:read") { .Ok(v) => v, .Err(no) => return .Some(no) }
+    let can = t3.auth.has(who.scopes, "preview:operate") && asked(req, "interactive") != "false"
+    let (thread, tab) = (asked(req, "threadId"), asked(req, "tabId"))
+    if thread == "" || tab == "" { return .Some(missing()) }
+    let k = t3.browser.key(thread, tab)
+    let v = View { id: t3.core.uuid(), key: k.clone(), browser: "", target: "", session: "", quality: whole(req, "quality", 70, 100), w: whole(req, "maxWidth", 1280, 7680), h: whole(req, "maxHeight", 800, 4320), paused: asked(req, "paused") == "true" }
+    let shown = t3.preview.get(thread, tab)
+    let there = t3.browser.get(k) is .Some(_)
+    let refused = ""
+    if !there && shown is .Some(s) && s.str("runtime") == "server" {
+        there = true
+        let _ = t3.browser.ensure(s) catch { t3.browser_cdp.Failed { message, .. } => {
+            if message == t3.browser.missing_tab().message { there = false } else if t3.browser_install.missing(message) || t3.browser_host.need(message, false) is .Some(_) { refused = message.clone() } else { return .Some(t3.assets.plain(503, "Service Unavailable")) }
+            ""
+        } }
+    }
+    if !there || refused != "" {
+        let out = accept(req, fd) ?? return .Some(t3.auth.empty(400))
+        if t3.browser_host.need(refused, false) is .Some(setup) {
+            text(mut out, std.bytes.of_str("{\"type\":\"hostSetup\",${setup[1..setup.len]}"))
+            goodbye(mut out, 4503, t3.browser_host.need(refused, true) ?? "")
+        } else if refused != "" {
+            text(mut out, std.bytes.of_str("{\"type\":\"unavailable\",\"message\":${t3.q(refused)}}"))
+            goodbye(mut out, 4500, if refused.len <= 123 { refused } else { "T3's headless browser is not available." })
+        } else { goodbye(mut out, 4404, "tab closed") }
+        let _ = put(fd, mut out)
+        return .None
+    }
+    let t = t3.browser.get(k) ?? return .Some(t3.assets.plain(503, "Service Unavailable"))
+    v.browser = t.str("browser")
+    v.target = t.str("target")
+    let s = t3.browser_cdp.call(v.browser, "", "Target.attachToTarget", "{\"targetId\":\"${v.target}\",\"flatten\":true}") catch { t3.browser_cdp.Failed { .. } => return .Some(t3.assets.plain(503, "Service Unavailable")) }
+    v.session = s.str("sessionId")
+    let box = "viewer:${v.id}"
+    let hello = accept(req, fd)
+    if hello is .None || !t3.jobs.Jobs.open(box) { t3.browser_cdp.tell(v.browser, "", "Target.detachFromTarget", "{\"sessionId\":\"${v.session}\"}"); return .Some(t3.auth.empty(400)) }
+    defer t3.jobs.Jobs.close(box)
+    v.out = hello ?? std.bytes.Bytes.new()
+    text(mut v.out, b"{\"type\":\"frameCapSupported\"}")
+    t3.browser_cdp.route(v.browser, v.session, box)
+    let me = t3.js("{\"width\":0,\"height\":0,\"order\":0}")
+    me.sets("id", v.id)
+    me.setb("can", can)
+    me.setb("paused", v.paused)
+    me.seti("since", t3.memory.Memory.add("browser:orders", 1))
+    t3.memory.Memory.put("browser:viewer:$k\0${v.id}", me.bytes().view_of())
+    let hands = "viewer-in:${v.id}"
+    let job = t3.js("{}")
+    job.sets("id", v.id)
+    job.sets("key", k)
+    job.sets("browser", v.browser)
+    job.sets("session", v.session)
+    t3.jobs.Jobs.start("browser.hands", job.json())
+    if !t3.browser.listening(hands) {
+        let _ = t3.memory.Memory.remove("browser:viewer:$k\0${v.id}")
+        t3.browser_cdp.tell(v.browser, "", "Target.detachFromTarget", "{\"sessionId\":\"${v.session}\"}")
+        return .None
+    }
+    if t3.browser.get(k) is .None { let _ = t3.jobs.Jobs.post(box, b"{\"type\":\"t3.gone\"}") }
+    // Whoever comes first to a tab no agent has may use it.
+    if can && t.str("agent") == "" && t.str("controller") == "" { t3.browser.control(k, v.id); let _ = t3.jobs.Jobs.post(hands, b"{\"type\":\"t3.taken\"}") }
+    t3.browser.broadcast(k)
+    t3.browser.tell_size(k)
+    v.start(false)
+    if !v.paused { v.shoot(false) }
+    let done: Atomic<u64> = Atomic.new<u64>(0)
+    let (id, key) = (v.id.clone(), k.clone())
+    scope {
+        let reader = fork { listen_to(fd, rest, key, id, can, done) }
+        run(mut v, fd, box, who.id)
+        done.store(1, .Release)
+        // The client may be waiting for this server to hang up first.
+        let _ = try std.sys.Net.shutdown_write(fd)
+        std.tasks.Task.join_ok(move reader)
+    }
+    let _ = t3.jobs.Jobs.post(hands, b"{\"type\":\"t3.end\"}")
+    .None
+}
+
+priv fn run(mut v: View, fd: std.os.Fd, box: str, session: str) needs { t3.World } {
+    let look = t3.core.now_ms() + 1000
+    loop {
+        if !put(fd, mut v.out) { return }
+        let now = t3.core.now_ms()
+        if now >= look { if over(session) { return }; look = now + 1000 }
+        v.pay(now)
+        if v.settle > 0 && now >= v.settle { v.settled() }
+        let until = look
+        if v.settle > 0 && v.settle < until { until = v.settle }
+        if v.due.len() > 0 { let (at, _) = v.due[0]; if at < until { until = at } }
+        let m = t3.jobs.Jobs.take_for(box, if until > now { (until - now).to_u64() } else { 0 }) ?? continue
+        // An empty message: the page's session is gone, or this server stops.
+        if m.len() == 0 { if t3.jobs.Jobs.stopped() { return }; continue }
+        if !v.hear(m) { let _ = put(fd, mut v.out); return }
+    }
+}
+
+/// Reads what the client sends until it leaves or `done` is set.
+priv fn listen_to(fd: std.os.Fd, rest: [u8], key: str, id: str, can: bool, done: Atomic<u64>) needs { t3.World } {
+    let box = "viewer:$id"
+    let p = std.sys.Poll.open() catch { _ => return }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let _ = listen(mut p, fd, 0, std.sys.Interest.of(.Readable))
+    let events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(rest)
+    let whole = std.bytes.Bytes.new()
+    let said = ""
+    while done.load(.Acquire) == 0 {
+        match http.ws_decode_frame(rx.view_of(), 1024 * 1024) {
+            .Incomplete => {
+                let n = std.sys.Net.recv_upto(fd, mut rx, CHUNK) catch { e => if blocked(e) { let _ = try std.sys.Poll.wait(mut p, mut events, .Some(200_000_000)); continue } else { 0 } }
+                if n == 0 { break }
+            }
+            .Frame { frame, consumed } => {
+                rx.consume(consumed)
+                if !frame.masked { break }
+                if frame.opcode == http.WS_OPCODE_CLOSE { said = std.enc.base64_str(frame.payload.view_of(), .Standard); break }
+                if frame.opcode == http.WS_OPCODE_PONG { continue }
+                if frame.opcode == http.WS_OPCODE_PING { let _ = t3.jobs.Jobs.post(box, std.bytes.of_str("{\"type\":\"t3.ping\",\"data\":\"${std.enc.base64_str(frame.payload.view_of(), .Standard)}\"}")); continue }
+                whole.push_bytes(frame.payload.view_of())
+                if whole.len() > 1024 * 1024 { break }
+                if !frame.fin { continue }
+                let m = t3.js_bytes(whole.view_of())
+                whole.clear()
+                take(box, key, id, can, m)
+            }
+            _ => break
+        }
+    }
+    let _ = t3.jobs.Jobs.post(box, std.bytes.of_str("{\"type\":\"t3.bye\",\"data\":\"$said\"}"))
+}
+
+priv fn take(box: str, key: str, id: str, can: bool, m: t3.V) needs { t3.World } {
+    match m.str("type") {
+        "ack" | "pause" | "resume" => { let _ = t3.jobs.Jobs.post(box, std.bytes.of_str("{\"type\":\"t3.${m.str("type")}\"}")) }
+        "frameCap" => {
+            if !m.has("maxWidth") || !m.has("maxHeight") { return }
+            let w = sized(m.get("maxWidth").raw.as_f64() ?? 0.0, 0, 7680)
+            let h = sized(m.get("maxHeight").raw.as_f64() ?? 0.0, 0, 4320)
+            if w > 0 && h > 0 { let _ = t3.jobs.Jobs.post(box, std.bytes.of_str("{\"type\":\"t3.cap\",\"w\":$w,\"h\":$h}")) }
+        }
+        _ => { if can { t3.browser_input.take(key, id, m) } }
+    }
+}
+
+// ---- tunnels
+
+priv fn refusal(status: u16, header: str, why: str) -> Option<t3.server.Response> {
+    let r = t3.assets.plain(status, why)
+    r.headers = "$header: 1\r\n"
+    .Some(r)
+}
+
+priv fn dial(port: u16) -> Option<std.os.Fd> needs { t3.World } {
+    let wait = std.os.Timespec { sec: 5, nsec: 0 }
+    if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(wait))) is .Ok(fd) { return .Some(move fd) }
+    if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(port), .Some(wait))) is .Ok(fd) { return .Some(move fd) }
+    .None
+}
+
+/// Whether the settings and the machine's policy let devices reach this machine's ports.
+priv fn tunnels() -> bool needs { t3.World } { t3.settings.flag("enablePreviewTunnel") && !t3.policy.denied("previewTunnel") }
+
+/// Joins a client's WebSocket to a port of this machine, byte for byte.
+priv fn tunnel(req: t3.server.Request, fd: std.os.Fd, rest: [u8], socket: bool) -> Option<t3.server.Response> needs { t3.World } {
+    let n = std.num.parse_f64(asked(req, "port").trim()) ?? 0.0
+    if !socket || n < 1.0 || n > 65535.0 || n.floor() != n { return .Some(t3.assets.plain(400, "Bad Request")) }
+    let port = n.to_i64().to_u16()
+    let who = match t3.auth.require_media(req, "terminal:operate") { .Ok(v) => v.id.clone(), .Err(no) => return .Some(no) }
+    if !tunnels() { return refusal(403, "x-t3-tunnel-disabled", "The preview tunnel is turned off on this T3 Code server.") }
+    // A page let in here would be a client nobody checked.
+    if port == (std.sys.Net.local_port(fd) catch { _ => 0 }) { return refusal(403, "x-t3-tunnel-port-refused", "Port $port is this T3 Code server's own port.") }
+    match move dial(port) {
+        .None => refusal(404, "x-t3-tunnel-port-refused", "Nothing accepted a connection on loopback port $port.")
+        .Some(far) => {
+            defer std.sys.Net.close_quiet(move far)
+            let hello = accept(req, fd) ?? return .Some(t3.auth.empty(400))
+            if (try std.sys.Net.set_nonblocking(far, true)) is .Ok(_) && put(fd, mut hello) { join(fd, far, rest, who) }
+            .None
+        }
+    }
+}
+
+/// Sends what fits and drops it from `b`: how much went, `None` when the connection is gone.
+priv fn push(fd: std.os.Fd, mut b: std.bytes.Bytes) -> Option<u64> needs { t3.World } {
+    if b.len() == 0 { return .Some(0) }
+    let n = std.sys.Net.send_from(fd, b, 0) catch { e => if blocked(e) { 0 } else { return .None } }
+    b.consume(n)
+    .Some(n)
+}
+
+/// Moves bytes both ways until either end closes, the session ends or tunnels are turned off.
+priv fn join(fd: std.os.Fd, far: std.os.Fd, rest: [u8], who: str) needs { t3.World } {
+    let p = std.sys.Poll.open() catch { _ => return }
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let both = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+    if !listen(mut p, fd, 0, both) || !listen(mut p, far, 1, both) { return }
+    let events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(rest)
+    let (up, down, raw) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let look = t3.core.now_ms() + 250
+    loop {
+        let moved = false
+        while up.len() == 0 && rx.len() > 0 {
+            match http.ws_decode_frame(rx.view_of(), 64 * 1024 * 1024) {
+                .Incomplete => break
+                .Frame { frame, consumed } => {
+                    rx.consume(consumed)
+                    if !frame.masked { return }
+                    if frame.opcode == http.WS_OPCODE_CLOSE { echo(mut down, frame.payload.view_of()); let _ = put(fd, mut down); return }
+                    if frame.opcode == http.WS_OPCODE_PING { http.ws_encode_frame_into(mut down, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None) }
+                    else if frame.opcode != http.WS_OPCODE_PONG { up.push_bytes(frame.payload.view_of()) }
+                }
+                _ => return
+            }
+        }
+        // A client that pings without reading must not fill the memory.
+        if up.len() == 0 && down.len() < 4 * CHUNK {
+            let n: i64 = std.sys.Net.recv_upto(fd, mut rx, CHUNK).to_i64() catch { e => if blocked(e) { -1 } else { return } }
+            if n == 0 { return }
+            if n > 0 { moved = true }
+        }
+        if down.len() == 0 {
+            raw.clear()
+            let n: i64 = std.sys.Net.recv_upto(far, mut raw, CHUNK).to_i64() catch { e => if blocked(e) { -1 } else { 0 } }
+            if n == 0 { let _ = push(far, mut up); goodbye(mut down, 1000, ""); let _ = put(fd, mut down); return }
+            if n > 0 { moved = true; http.ws_encode_frame_into(mut down, true, http.WS_OPCODE_BINARY, raw.view_of(), .None) }
+        }
+        if (push(far, mut up) ?? return) > 0 { moved = true }
+        if (push(fd, mut down) ?? return) > 0 { moved = true }
+        let now = t3.core.now_ms()
+        if now > look { if over(who) || !tunnels() { goodbye(mut down, 1000, ""); let _ = put(fd, mut down); return }; look = now + 250 }
+        if !moved { let _ = try std.sys.Poll.wait(mut p, mut events, .Some(250_000_000)) }
+    }
+}
+
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    if kind != "browser.still" { return false }
+    still(t3.js(arg))
+    true
+}
+
+test "a link that carries frames quickly may have several on their way" {
+    let w = Window {}
+    let now: i64 = 1000
+    for _ in 0..2 {
+        assert w.open(now)
+        w.sent.push((now, true))
+        w.sent.push((now, false))
+        assert !w.open(now)
+        assert w.ack(now + 5) == .Some(false)
+        assert w.ack(now + 15) == .Some(true)
+        now += 40
+    }
+    assert w.quick
+    for _ in 0..5 { w.sent.push((now, false)); assert w.open(now) }
+    w.sent.push((now, false))
+    assert !w.open(now)
+    // A client that said nothing for two seconds is measured again.
+    assert !w.open(now + 2100)
+}
+
+test "a form's files come out whole" {
+    let body = b"--X\r\nContent-Disposition: form-data; name=\"a\"; filename=\"q%22.json\"\r\nContent-Type: application/json\r\n\r\n{}\r\n\r\n--X\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\nplain\r\n--X--\r\n"
+    let all: Vec<Sent> = files(body, "X").ok() ?? []
+    assert all.len() == 1 && all[0].name == "q\".json" && all[0].mime == "application/json"
+    assert body[all[0].from..all[0].to] == b"{}\r\n"
+    assert (param("form-data; name=a;Filename=b c ; x=1", "filename") ?? "") == "b c"
+    assert (param(";boundary=\"X y\"", "boundary") ?? "") == "X y" && param("; boundary=\"", "boundary") is .None
+    assert (files(b"before\r\n--X\r\ncontent-disposition: form-data; name=a; filename=b\r\n\r\nhi\r\n--X--", "X").ok() ?? []).len() == 1
+    assert files(b"--X\r\n\r\nhi\r\n--X--", "X") is .Err(400)
+    assert files(body, "Y") is .Err(400) && files(b"--X\r\nabc", "X") is .Err(400)
+}

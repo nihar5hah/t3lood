@@ -1,0 +1,134 @@
+/// Replays what the original server asked its Codex adapter, against `harness/fake-codex.mjs`, and compares the reports.
+namespace t3.codex
+
+/// The next report of the session, noted in `got`; "" when none comes in time.
+priv fn report(box: str, ms: u64, mut got: std.bytes.Bytes) -> str needs { t3.World } {
+    let m = t3.jobs.Jobs.take_for(box, ms) ?? return ""
+    let text = std.text.from_utf8_lossy(m.view_of())
+    got.push_str("{\"event\":$text}\n")
+    text
+}
+
+/// Sends `lines` to a session, taking its reports meanwhile. An `open` among them ends the session and starts the one it names.
+pub fn replay(first: str, lines: Vec<str>, mut got: std.bytes.Bytes) needs { t3.World } {
+    let session = first.clone()
+    let box = "ingest:$session"
+    if first.len > 0 { let _ = t3.jobs.Jobs.open(box) }
+    let asked_ids: Vec<str> = []
+    let seen: u64 = 0
+    let due: u64 = 0
+    let ends: u64 = 0
+    let ended: u64 = 0
+    let wait: i64 = 500
+    for l in lines { if peek(peek_raw(l, "event"), "type") == "turn.terminal" { ends += 1 }; wait = int_of(l, "wait") ?? wait }
+    for l in lines {
+        let op = peek(l, "op")
+        if op.len == 0 { due += 1; continue }
+        let responds = op == "respondToRuntimeRequest"
+        // Requests that depend on what the agent did wait until as much of it was seen as when the original got them.
+        let until = t3.core.now_ms() + 4_000
+        while t3.core.now_ms() < until && (if responds { asked_ids.len() == 0 } else { seen < due }) {
+            let e = report(box, 1_200, mut got)
+            if e.len == 0 { if !responds && seen + 6 > due { break }; continue }
+            seen += 1
+            let r = peek_raw(e, "runtimeRequest")
+            if peek(e, "type") == "runtime_request.updated" && peek(r, "status") == "pending" { asked_ids.push(peek(r, "id")) }
+            if peek(e, "type") == "turn.terminal" { ended += 1 }
+        }
+        if !responds { std.sys.Clock.sleep(std.time.millis(int_of(l, "after") ?? 0)) }
+        let input = peek_raw(l, "input")
+        if op == "open" {
+            if session.len > 0 { let _ = t3.adapter.call(session, "close", std.bytes.of_str("null")); t3.jobs.Jobs.close(box) }
+            session = peek(input, "providerSessionId")
+            box = "ingest:$session"
+            let _ = t3.jobs.Jobs.open(box)
+            assert t3.adapter.start(peek(l, "driver"), session)
+        }
+        if responds && asked_ids.len() > 0 { input = t3.wire.with(input, [("requestId", t3.wire.q(asked_ids[0]))]); let _ = try asked_ids.remove(0) }
+        let r = t3.adapter.call(session, op, std.bytes.of_str(input))
+        match move r {
+            .Ok(v) => got.push_str("{\"op\":\"$op\",\"reply\":${std.text.from_utf8_lossy(v.view_of())}}\n")
+            .Err(v) => got.push_str("{\"op\":\"$op\",\"fail\":${std.text.from_utf8_lossy(v.view_of())}}\n")
+        }
+    }
+    let until = t3.core.now_ms() + 12_000
+    while ended < ends && t3.core.now_ms() < until { if peek(report(box, 200, mut got), "type") == "turn.terminal" { ended += 1 } }
+    let quiet = t3.core.now_ms() + wait
+    while t3.core.now_ms() < quiet { let _ = report(box, 50, mut got) }
+    let _ = t3.adapter.call(session, "close", std.bytes.of_str("null"))
+    t3.jobs.Jobs.close(box)
+}
+
+priv fn each(dir: str, tmp: str, open: str) needs { t3.World } fails { std.sys.IoError, std.Malformed } {
+    for f in std.sys.Fs.list(dir)? {
+        if !f.name.ends_with(".jsonl") { continue }
+        let text = std.sys.Fs.read_text("$dir/${f.name}")?
+        let lines: Vec<str> = []
+        for l in std.text.split(text, "\n") { if l.len > 0 { lines.push(l.clone()) } }
+        let session = "provider-session:provider-instance:codex:shared"
+        t3.memory.Memory.put("mcp-session:${peek(peek_raw(lines[0], "input"), "threadId")}", std.bytes.of_str("{\"endpoint\":\"http://127.0.0.1:14832/mcp\",\"authorizationHeader\":\"Bearer test\",\"browserToolsAvailable\":true,\"capabilities\":[]}"))
+        assert t3.adapter.start("codex", session)
+        // Another thread's request that comes first finds no session, and leaves this one its start.
+        assert t3.adapter.call(session, "interrupt", std.bytes.of_str("{}")) is .Err(_)
+        let opened = t3.adapter.call(session, "open", std.bytes.of_str(open))
+        assert opened is .Ok(_)
+        let got = std.bytes.Bytes.new()
+        replay(session, lines, mut got)
+        std.sys.Fs.write_atomic("$tmp/got/${f.name}", got.view_of())?
+    }
+}
+
+priv fn golden(dir: str, tmp: str, open: str) -> bool needs { std.sys.Host, std.tasks.Tasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } fails { std.sys.IoError, std.Malformed, t3.sqlite.SqlError } {
+    let conns = t3.store.Connections.open("$tmp/state.sqlite")?
+    defer conns.close()
+    let cfg = t3.core.Config { base: tmp.clone(), state: tmp.clone(), client: "", cwd: "/", home: tmp.clone(), environment_id: "test", label: "test", machine: "laptop", started: t3.core.now_iso(), env: ["PATH=$tmp/bin:/usr/bin:/bin", "HOME=$tmp", "FAKE_CODEX_LOG=$tmp/wire.log"] }
+    provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live(std.bytes.of_str("test")), t3.app.App.Live } {
+        t3.memory.Memory.put("providers:snap:codex", std.bytes.of_str("{\"models\":[{\"slug\":\"gpt-5.4\",\"capabilities\":{\"optionDescriptors\":[{\"id\":\"reasoningEffort\",\"type\":\"select\",\"currentValue\":\"medium\"}]}}]}"))
+        let whole = false
+        scope {
+            let jobs = fork { t3.jobs.supervise() }
+            let r: Option<()> = try each(dir, tmp, open)
+            whole = r is .Some(_)
+            t3.jobs.Jobs.stop()
+            std.tasks.Task.join_ok(move jobs)
+        }
+        whole
+    }
+}
+
+pub fn run(argv: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    let c = std.sys.command(argv[0])
+    for i in 1..argv.len() { c.args.push(argv[i].clone()) }
+    try {
+        let o = std.sys.Process.run(c)?
+        (true, "${o.stdout}${o.stderr}")
+    } catch {
+        std.sys.Nonzero { output } => (false, "${output.stdout}${output.stderr}"),
+        std.sys.IoError { .. } => (false, "${argv[0]} did not run"),
+    }
+}
+
+const OPEN: str = "{\"threadId\":\"t\",\"providerSessionId\":\"provider-session:provider-instance:codex:shared\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"gpt-5.4\"},\"runtimePolicy\":{\"runtimeMode\":\"approval-required\",\"interactionMode\":\"default\",\"cwd\":\"/tmp\"}}"
+
+test "the adapter reports what the original's reports for the same requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let dir = std.sys.Env.var("T3B_GOLDEN") ?? "harness/golden/codex"
+        let tmp = std.sys.Env.var("T3B_OUT") ?? "/tmp/t3b-codex-${std.sys.Clock.wall().ns}"
+        let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        for d in ["bin", "got"] { std.sys.Fs.make_dir_all("$tmp/$d")? }
+        let here = std.sys.Env.var("PWD") ?? "."
+        // Only the stand-in may ever run here: the real Codex would use a real account.
+        let _ = run(["ln", "-s", "$here/harness/fake-codex.mjs", "$tmp/bin/codex"])
+        let _ = run(["ln", "-s", t3.program.located("node", ["PATH=$path"]), "$tmp/bin/node"])
+        assert t3.program.located("codex", ["PATH=$tmp/bin:/usr/bin:/bin"]) == "$tmp/bin/codex"
+        assert golden(dir, tmp, OPEN)?
+        let bad: u64 = 0
+        for f in std.sys.Fs.list(dir)? {
+            if !f.name.ends_with(".jsonl") { continue }
+            let (ok, text) = run(["node", "harness/replay.mjs", "compare", "$dir/${f.name}", "$tmp/got/${f.name}"])
+            if !ok { bad += 1; std.sys.Stdio.eprintln("=== ${f.name}\n$text") }
+        }
+        assert bad == 0
+        if std.sys.Env.var("T3B_OUT") is .None { std.sys.Fs.remove_tree(tmp)? }
+    }
+}

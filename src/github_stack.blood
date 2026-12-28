@@ -1,0 +1,230 @@
+/// Acting on a whole stack of pull requests: merging it, arming its auto-merge and rebasing its branches.
+/// The original's `githubStackActions` and `githubStackRebase`.
+namespace t3.github_stack
+
+fn no(name: str, detail: str) -> t3.forge.Failed { t3.forge.Failed { tag: "GitHubStack${name}Error", detail: detail.clone() } }
+fn stale() -> t3.forge.Failed { no("Changed", "The stack changed. Refresh it before trying again.") }
+fn unsupported() -> t3.forge.Failed { no("Unsupported", "This operation is not supported for this stack.") }
+fn unreadable() -> t3.forge.Failed { no("ResponseInvalid", "GitHub returned an unreadable stack operation response.") }
+
+fn rest(v: t3.forge.Via, move method: http.Method, path: str, body: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let r = t3.forge.rest(t3.forge.Ask { host: v.host.clone(), method, path: "/repos/${v.repository}$path", body: body.clone(), via: .Some(v.clone()) })?
+    t3.js(std.text.from_utf8_lossy(r.body.view_of()))
+}
+
+/// Carries `act` out on the stack `i` names; the pull request the host answered with or `null`.
+pub fn run(v: t3.forge.Via, i: t3.V, act: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let number = i.int("number")
+    if act == "disable-auto-merge" {
+        return t3.github_write.ask(v, "DisableStackAutoMerge", "{\"pullRequestId\":${t3.q(t3.github_write.node(v, number)?)}}")?.get("disablePullRequestAutoMerge.pullRequest")
+    }
+    if act != "enable-auto-merge" { let _ = step(v, i, act)?; return t3.js_null() }
+    let r: Result<t3.V, t3.forge.Failed> = try {
+        let method = step(v, i, act)?
+        let input = t3.js("{}")
+        let l = i.get("expectedStackHeads")
+        for j in 0..l.len() { if l.item(j).int("number") == number { input.set("expectedHeadOid", l.item(j).get("headSha")); break } }
+        input.setb("includeStack", true)
+        input.sets("mergeMethod", std.text.ascii_upper_str(method))
+        input.sets("pullRequestId", t3.github_write.node(v, number)?)
+        t3.github_write.ask(v, "EnablePullRequestAutoMerge", "{\"input\":${input.json()}}")?.get("enablePullRequestAutoMerge.pullRequest")
+    }
+    match r {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            // Like `gh pr merge --auto`: a stack that can merge now merges.
+            if e.tag != "GitHubApiResponseError" || !e.said.any({ s => s.contains("already mergeable") }) { fail e.clone() }
+            let _ = step(v, i, "merge")?
+            t3.js_null()
+        }
+    }
+}
+
+/// Checks that the stack is still the one the caller saw, then merges or rebases it. The merge method when arming.
+fn step(v: t3.forge.Via, i: t3.V, act: str) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let number = i.int("number")
+    let rebase = act == "update-branch"
+    let all = rest(v, .Get, "/stacks?pull_request=$number", "")?
+    if !all.raw.is_array() { fail unreadable() }
+    let s = all.item(0)
+    if s.int("number") != i.int("stackNumber") || s.is_null() { fail stale() }
+    let layers = s.get("pull_requests")
+    let at: Option<u64> = .None
+    for j in 0..layers.len() { if layers.item(j).int("number") == number { at = .Some(j); break } }
+    let t = at ?? fail stale()
+    if rebase && t != layers.len() - 1 { fail stale() }
+    let open: Vec<t3.V> = []
+    let below = ""
+    for j in 0..(if rebase { layers.len() } else { t + 1 }) {
+        let l = layers.item(j)
+        if state(l) != "merged" { open.push(l) } else if open.len() == 0 { below = l.str("head.sha") }
+    }
+    if !rebase && state(layers.item(t)) != "open" { fail unsupported() }
+    let seen = i.get("expectedStackHeads")
+    if seen.len() != open.len() { fail stale() }
+    for l in open {
+        let same = false
+        for j in 0..seen.len() { if seen.item(j).int("number") == l.int("number") && l.str("head.sha").len > 0 && seen.item(j).str("headSha") == l.str("head.sha") { same = true } }
+        if !same { fail stale() }
+    }
+    if open.len() == 0 { fail unsupported() }
+    for l in open { if state(l) != "open" || (!rebase && l.bool("draft")) { fail unsupported() } }
+    let base = if s.has("base.ref") { s.str("base.ref") } else { s.str("base") }
+    if rebase {
+        let each: Vec<str> = []
+        for l in open { each.push(t3.github_write.at(v, l.int("number"))) }
+        let d = t3.forge.strict(v, t3.github.aliased(t3.reviews_docs.text("PullRequestBranchAccess"), each.len()), t3.github.aliased_vars(each), 8388608)?.data
+        for j in 0..open.len() {
+            let pr = d.get("_${j}_repository.pullRequest")
+            let level = pr.str("headRepository.viewerPermission")
+            if !pr.has("headRepository") || (!pr.bool("maintainerCanModify") && level != "ADMIN" && level != "MAINTAIN" && level != "WRITE") { fail no("Permission", "You cannot update every branch in this stack. Check write access and fork maintainer permissions before retrying.") }
+        }
+        cascade(v, base, open, below)?
+        return ""
+    }
+    let method = t3.github_write.method_for(base, t3.github_write.methods_into(v, base, t3.js_null())?, i.str("mergeMethod"))?
+    if act == "enable-auto-merge" { return method }
+    let r = rest(v, .Put, "/pulls/$number/merge-async", "{\"merge_method\":\"$method\",\"merge_action\":\"default\",\"sha\":${layers.item(t).get("head.sha").json()}}")?
+    let deadline = t3.core.now_ms() + 300000
+    let wait: i64 = 1000
+    while r.str("status") == "pending" && t3.core.now_ms() < deadline {
+        let id = r.str("details.uuid")
+        if id.len == 0 { fail unreadable() }
+        std.sys.Clock.sleep(std.time.millis(wait))
+        wait = if wait * 2 > 10000 { 10000 } else { wait * 2 }
+        r = rest(v, .Get, "/pulls/$number/merge-async/${t3.media.component(id)}", "")?
+    }
+    match r.str("status") {
+        "merged" | "enqueued" => method
+        "pending" => fail no("MergePending", "The merge is still running on GitHub. Check its status there before submitting another request.")
+        "failed" => fail no("MergeRejected", "GitHub refused the stack merge. Check the stack's branch rules and merge requirements.")
+        _ => fail unreadable()
+    }
+}
+
+fn state(l: t3.V) -> str { if l.str("merged_at").trim().len > 0 || std.text.ascii_upper_str(l.str("state")) == "MERGED" { "merged" } else if std.text.ascii_upper_str(l.str("state")) == "CLOSED" { "closed" } else { "open" } }
+
+/// Rebases every open branch onto the one below it in a scratch repository, pushing each while it is still what was reviewed.
+fn cascade(v: t3.forge.Via, base: str, open: Vec<t3.V>, below: str) needs { t3.World } fails { t3.forge.Failed } {
+    let remote = "https://${v.host}/${v.repository}.git"
+    let token = t3.forge.choose(v)?.token
+    let first = open[0].int("number")
+    let dir = t3.git.scratch("t3-stack-rebase-") catch { _ => fail stopped("preparing", first, 0) }
+    // The token only travels in git's environment, never in an address, an argument or a file.
+    let env: Vec<(str, str)> = [("GIT_TERMINAL_PROMPT", "0"), ("GIT_CONFIG_COUNT", "4"), ("GIT_CONFIG_KEY_0", "http.$remote.extraheader"), ("GIT_CONFIG_VALUE_0", "AUTHORIZATION: basic ${std.enc.base64_str(std.bytes.of_str("x-access-token:$token"), .Standard)}"), ("GIT_CONFIG_KEY_1", "user.name"), ("GIT_CONFIG_VALUE_1", "T3 Code"), ("GIT_CONFIG_KEY_2", "user.email"), ("GIT_CONFIG_VALUE_2", "noreply@t3.codes"), ("GIT_CONFIG_KEY_3", "commit.gpgsign"), ("GIT_CONFIG_VALUE_3", "false")]
+    let r: Result<(), t3.forge.Failed> = try rebased(dir, env, remote, base, open, below)
+    std.sys.Fs.remove_tree(dir) catch { _ => {} }
+    if r is .Err(e) { fail e.clone() }
+}
+
+fn stopped(doing: str, number: i64, done: u64) -> t3.forge.Failed { no("RebaseFailed", "Stack rebase stopped at PR #$number while $doing. $done layers were rebased.") }
+
+/// One git command there; `None` when it could not run or, without `any`, when it failed.
+fn git(dir: str, env: Vec<(str, str)>, args: Vec<str>, any: bool) -> Option<t3.git.Out> needs { t3.World } {
+    let e: Vec<(str, str)> = []
+    for (k, v) in env { e.push((k.clone(), v.clone())) }
+    (try t3.git.run("cascadeRebaseStack", dir, args, t3.git.Options { any_exit: any, timeout_ms: 120000, env: e })).ok()
+}
+
+fn rebased(dir: str, env: Vec<(str, str)>, remote: str, base: str, open: Vec<t3.V>, below: str) needs { t3.World } fails { t3.forge.Failed } {
+    let first = open[0].int("number")
+    if git(dir, env, ["init", "--quiet"], false) is .None { fail stopped("preparing", first, 0) }
+    if git(dir, env, ["remote", "add", "origin", remote.clone()], false) is .None { fail stopped("preparing", first, 0) }
+    let fetch: Vec<str> = ["fetch", "--quiet", "--no-tags", "origin", "+refs/heads/$base:refs/remotes/origin/$base"]
+    for l in open { let b = l.str("head.ref"); fetch.push("+refs/heads/$b:refs/remotes/origin/$b") }
+    if git(dir, env, fetch, false) is .None { fail stopped("fetching", first, 0) }
+    let old = "origin/$base"
+    let new = old.clone()
+    // A squashed or rebased merge leaves the merged layer's commits outside the base's history.
+    let from = ""
+    if below.len > 0 {
+        let r = git(dir, env, ["merge-base", "--is-ancestor", below.clone(), open[0].str("head.sha")], true) ?? fail stopped("reading the fork point", first, 0)
+        if r.code == 0 { from = below.clone() }
+    }
+    for n in 0..open.len() {
+        let l = open[n].clone()
+        let number = l.int("number")
+        let sha = l.str("head.sha")
+        if n > 0 { from = old.clone() } else if from.len == 0 { from = t3.git.text(git(dir, env, ["merge-base", old.clone(), sha.clone()], false) ?? fail stopped("reading the fork point", number, n)).trim().clone() }
+        if git(dir, env, ["checkout", "--quiet", "--detach", sha.clone()], false) is .None { fail stopped("checking out", number, n) }
+        let r = git(dir, env, ["rebase", "--quiet", "--onto", new.clone(), from.clone()], true) ?? fail stopped("rebasing", number, n)
+        if r.code != 0 {
+            let unmerged = if git(dir, env, ["ls-files", "--unmerged"], true) is .Some(o) { t3.git.text(o).trim().len > 0 } else { false }
+            let _ = git(dir, env, ["rebase", "--abort"], true)
+            if unmerged { fail no("RebaseFailed", "PR #$number conflicts with the layer below it. $n layers were rebased; resolve #$number with `gh stack rebase` and push.") }
+            fail stopped("rebasing", number, n)
+        }
+        let head = t3.git.text(git(dir, env, ["rev-parse", "HEAD"], false) ?? fail stopped("rebasing", number, n)).trim().clone()
+        let branch = l.str("head.ref")
+        if head != sha && git(dir, env, ["push", "--quiet", "--force-with-lease=refs/heads/$branch:$sha", "origin", "$head:refs/heads/$branch"], false) is .None { fail stopped("pushing", number, n) }
+        old = sha
+        new = head
+    }
+}
+
+/// A stack as the host reports it, in `PullRequestStack`'s words; `null` without one.
+fn shown(s: t3.V, url: str) -> t3.V {
+    if s.is_null() { return t3.js_null() }
+    let o = t3.js("{}")
+    o.sets("id", if s.has("id") { if s.str("id").len > 0 { s.str("id") } else { "${s.int("id")}" } } else if s.str("node_id").trim().len > 0 { s.str("node_id").trim().clone() } else { "${s.int("number")}" })
+    o.set("number", s.get("number"))
+    o.sets("url", url)
+    o.sets("base", if s.str("base").len > 0 { s.str("base") } else { s.str("base.ref") })
+    let l = s.get("pull_requests")
+    let out = t3.js("[]")
+    for j in 0..l.len() {
+        let x = l.item(j)
+        let y = t3.js("{}")
+        for (k, f) in [("title", "title"), ("isDraft", "draft")] { if x.defined(f) { y.set(k, x.get(f)) } }
+        if x.has("head.sha") { y.set("headSha", x.get("head.sha")) }
+        y.set("number", x.get("number"))
+        y.set("headBranch", x.get("head.ref"))
+        y.sets("state", state(x))
+        out.push(y)
+    }
+    o.set("layers", out)
+    o
+}
+
+/// Puts a pull request on a native stack with the open ones below it, which its base branches name:
+/// adds it to the stack the one below is the top of, or makes one. `null` when there is none below it
+/// or the host has no stacks.
+pub fn link(v: t3.forge.Via, number: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let s = grown(v, number) catch { e => { if e.tag == "GitHubApiNotFoundError" { return t3.js_null() }; fail e } }
+    shown(s, "https://${v.host}/${v.repository}/stack/${s.int("number")}")
+}
+
+fn grown(v: t3.forge.Via, number: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let own = rest(v, .Get, "/stacks?pull_request=$number", "")?.item(0)
+    if !own.is_null() { return own }
+    let owner = v.repository[0..t3.cut.at(v.repository, v.repository.find("/") ?? 0)].clone()
+    let at = rest(v, .Get, "/pulls/$number", "")?
+    // The top first: turned round when sent.
+    let above: Vec<i64> = [number]
+    while true {
+        if !at.has("number") || !at.has("base.ref") || !at.has("base.repo.default_branch") { fail unreadable() }
+        if at.str("base.ref") == at.str("base.repo.default_branch") { break }
+        let below = rest(v, .Get, "/pulls?state=open&head=${t3.media.component("$owner:${at.str("base.ref")}")}&per_page=1", "")?.item(0)
+        if below.is_null() { break }
+        let n = below.int("number")
+        let s = rest(v, .Get, "/stacks?pull_request=$n", "")?.item(0)
+        if !s.is_null() {
+            let l = s.get("pull_requests")
+            let top = l.item(l.len() - 1).int("number")
+            if top != n { fail no("Branched", "PR #$n already has PR #$top above it in stack #${s.int("number")}, so PR #$number cannot join that stack.") }
+            return rest(v, .Post, "/stacks/${s.int("number")}/add", order(above))?
+        }
+        if above.len() == 30 { fail no("TooTall", "PR #$number sits on more than 30 open PRs, so it was not stacked.") }
+        above.push(n)
+        at = below
+    }
+    if above.len() < 2 { return t3.js_null() }
+    rest(v, .Post, "/stacks", order(above))?
+}
+
+fn order(above: Vec<i64>) -> str {
+    let l = t3.js("[]")
+    let j = above.len()
+    while j > 0 { j -= 1; l.push(t3.js_int(above[j])) }
+    "{\"pull_requests\":${l.json()}}"
+}

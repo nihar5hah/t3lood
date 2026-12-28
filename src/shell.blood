@@ -1,0 +1,706 @@
+/// The thread list every client keeps open.
+/// One background job builds the rows, so a change costs one read however many clients watch.
+namespace t3.shell
+
+const BOX: str = "shell"
+const NEWEST_SETTLED_KEPT: u64 = 25
+const RESUME_EVENTS: i64 = 1000
+const RESUME_BYTES: i64 = 8388608
+const RESUME_CHANGES: u64 = 50
+/// An unchanged row goes out again after this long, so its client's cursor moves on.
+const RESEND_MS: i64 = 5000
+const PATCH_FIELDS: u64 = 12
+const TRACKED: u64 = 2048
+
+const FAILED: str = "OrchestrationV2GetShellSnapshotError"
+
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    match c.tag {
+        "orchestration.subscribeShell" => subscribe(c, p)?
+        "orchestration.getArchivedShellSnapshot" => .Ok(archived(p.bool_or("compactShell", false)?, p.bool_or("compactIds", false)?)?)
+        "orchestration.getThreadFamily" => family(p)?
+        "orchestration.getOlderSettledThreads" => older(p)?
+        "orchestration.getThreadTitles" => .Ok(named(p, "title")?)
+        "orchestration.getThreadLinkMetadata" => .Ok(named(p, "json_object('title', title, 'projectId', project_id)")?)
+        "orchestration.getWorktreeThreadIds" => .Ok(in_worktree(p.field("worktreePath")?.as_str()?.trim())?)
+        _ => .Unknown
+    }
+}
+
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    if req.method != .Get || (req.path != "/api/orchestration/shell" && req.path != "/api/projects") { return .None }
+    if t3.auth.require(req, "orchestration:read") is .Err(r) { return .Some(r) }
+    if req.path != "/api/projects" && (req.header("x-t3-orchestration-protocol") ?? "") != "2" { return .Some(t3.server.Response { status: 400, body: std.bytes.Bytes.new() }) }
+    let body: Option<std.bytes.Bytes> = try { if req.path == "/api/projects" { project_list()? } else { snapshot_page(req.query)? } }
+    match move body {
+        .Some(b) => .Some(t3.server.Response { body: move b })
+        .None => .Some(t3.threads.refused(500, "EnvironmentInternalError", "internal_error", if req.path == "/api/projects" { "project_snapshot_failed" } else { "orchestration_snapshot_failed" }))
+    }
+}
+
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    match kind {
+        "shell.live" => live()
+        "shell.repo" => t3.shell_repo.work(arg)
+        _ => return false
+    }
+    true
+}
+
+pub fn start() needs { t3.World } { t3.jobs.Jobs.start("shell.live", "") }
+
+pub fn tick(now: i64) needs { t3.World } { let _ = now }
+
+/// Tells the list that events were stored. Called under the writer's lock, in order.
+pub fn changed(events: Vec<t3.events.Stored>) needs { t3.events.Writing } {
+    let _ = events
+    let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("c"))
+}
+
+pub fn project_changed(project: str, seq: i64) needs { t3.events.Writing } {
+    let _ = project
+    let _ = seq
+    let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("c"))
+}
+
+/// Records which repository the folder `root` is, as the `repositoryIdentity` JSON or `null` when it
+/// is none, and shows it to every client. Whoever probes repositories calls this with each result.
+pub fn identity(root: str, json: str) needs { t3.World } {
+    t3.memory.Memory.put("shell:identity:$root", std.bytes.of_str(json))
+    let _ = t3.jobs.Jobs.post(BOX, std.bytes.of_str("i$root"))
+}
+
+// ---- Reading the list
+
+struct Loaded {
+    seq: i64,
+    projects: Vec<t3.shell_rows.Project>,
+    rows: Vec<t3.shell_rows.Row>,
+    before: str = "",
+    counts: Option<Vec<t3.shell_wire.Count>>,
+}
+
+/// What the trims ask about a thread.
+struct Entry {
+    id: str,
+    project: str,
+    subagent: bool,
+    listed: bool,
+    parent: str,
+    root: str,
+    settled: str,
+    /// Stays although it is old and settled.
+    kept: bool,
+    live: bool,
+    remote: bool,
+}
+
+fn old(e: Entry, before: str) -> bool { e.listed && e.settled != "" && std.text.cmp(e.settled, before) is .Less }
+
+/// Subagents that work or have remote tasks, and every subagent above them.
+fn chain(all: Vec<Entry>, every: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in all {
+        if !e.subagent || !(every || e.live || e.remote) { continue }
+        let at = e.clone()
+        while at.subagent && !t3.shell_rows.holds(out, at.id) {
+            out.push(at.id.clone())
+            let next: Option<Entry> = .None
+            for p in all { if p.id == at.parent { next = .Some(p.clone()); break } }
+            at = next ?? break
+        }
+    }
+    out
+}
+
+/// The parents and roots of threads that have no place of their own in the list.
+fn above(all: Vec<Entry>, kept: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in all {
+        if e.listed || e.subagent && !t3.shell_rows.holds(kept, e.id) { continue }
+        if e.parent != "" { out.push(e.parent.clone()) }
+        out.push(e.root.clone())
+    }
+    out
+}
+
+fn load(db: t3.sqlite.Db, idle: bool, settled: bool) -> Loaded needs { t3.World } fails { t3.sqlite.SqlError } {
+    let seq = t3.events.sequence(db)?
+    let projects = t3.shell_rows.projects(db, "", [])?
+    if !idle && !settled {
+        return Loaded { seq, projects, rows: t3.shell_rows.read(db, " AND t.archived_at IS NULL", [])?, counts: .None }
+    }
+    let now = t3.core.now_iso()
+    let index: Vec<Entry> = []
+    for r in t3.shell_rows.table(db, t3.shell_sql.INDEX, [], 16)? {
+        let subagent = r[2] == "subagent"
+        index.push(Entry {
+            id: r[0].clone(), project: r[1].clone(), subagent, listed: !subagent && r[5] != "1", parent: r[3].clone(), root: r[4].clone(),
+            settled: if r[9] == "settled" && (r[6] == "" || r[7] == "") { r[10].clone() } else { "" },
+            kept: r[11] != "" || r[13] != "" || r[0].starts_with("thread:import:"), live: r[14] == "1", remote: r[15] == "1",
+        })
+    }
+    // Delegated threads count towards the newest settled ones, though they are never older.
+    let times: Vec<str> = t3.shell_rows.column(db, "select json_extract(payload_json, '$.settledAt') from orchestration_v2_projection_threads where deleted_at is null and archived_at is null and json_extract(payload_json, '$.settledOverride') = 'settled' and json_extract(payload_json, '$.settledAt') is not null and json_extract(payload_json, '$.lineage.relationshipToParent') is not 'subagent' and json_extract(payload_json, '$.lineage.sideChat') is not 1 order by 1 desc limit $NEWEST_SETTLED_KEPT", [])?
+    let before = if times.len() == 0 { "" } else { times[times.len() - 1].clone() }
+    let nested: Vec<str> = []
+    let counts: Vec<t3.shell_wire.Count> = []
+    for e in index {
+        if old(e, before) {
+            let raw = std.json.encode(e.project)
+            let known = false
+            for i in 0..counts.len() { if counts[i].project == raw { counts[i].n += 1; known = true } }
+            if !known { counts.push(t3.shell_wire.Count { project: raw, n: 1 }) }
+        }
+        if e.subagent {
+            for c in index { if c.subagent && c.parent == e.id { if e.parent != "" { nested.push(e.parent.clone()) }; nested.push(e.root.clone()); break } }
+        }
+    }
+    let helpers = chain(index, !idle)
+    let ancestors = above(index, helpers)
+    let ids: Vec<str> = []
+    for e in index {
+        let take = if e.subagent { t3.shell_rows.holds(helpers, e.id) } else { !settled || !old(e, before) || e.kept || e.live || e.remote || t3.shell_rows.holds(ancestors, e.id) || t3.shell_rows.holds(nested, e.id) }
+        if take { ids.push(e.id.clone()) }
+    }
+    let rows = t3.shell_rows.read(db, " AND t.archived_at IS NULL AND t.thread_id IN (SELECT value FROM json_each(?1))", [t3.sqlite.Val.Text(t3.shell_rows.list_of(ids))])?
+    // The index only guesses what works; the rows know.
+    let exact: Vec<Entry> = []
+    for r in rows {
+        let remote = false
+        for e in index { if e.id == r.id { remote = e.remote; break } }
+        let until = t3.doc.unquote(t3.doc.get(r.fields, "snoozedUntil"))
+        exact.push(Entry {
+            id: r.id.clone(), project: "", subagent: r.subagent, listed: r.listed, parent: r.parent.clone(), root: r.root.clone(),
+            settled: if t3.doc.get(r.fields, "settledOverride") == "\"settled\"" && !t3.doc.has(r.fields, "delegatedFrom") { t3.doc.unquote(t3.doc.get(r.fields, "settledAt")) } else { "" },
+            kept: t3.doc.get(r.fields, "pinnedAt") != "null" || r.id.starts_with("thread:import:") || until != "" && std.text.cmp(until, now) is .Greater,
+            live: r.live, remote,
+        })
+    }
+    let working = chain(exact, !idle)
+    let parents = above(exact, working)
+    let out: Vec<t3.shell_rows.Row> = []
+    for i in 0..rows.len() {
+        let e = exact[i].clone()
+        let keep = if e.subagent { t3.shell_rows.holds(working, e.id) } else { !settled || !old(e, before) || e.kept || e.live || e.remote || t3.shell_rows.holds(parents, e.id) || t3.shell_rows.holds(nested, e.id) }
+        if keep { out.push(rows[i].clone()) }
+    }
+    Loaded { seq, projects, rows: out, before: if !settled { "" } else if before == "" { now } else { before }, counts: if settled { .Some(counts) } else { .None } }
+}
+
+fn head(seq: i64) -> Vec<t3.doc.Field> { [t3.doc.Field { key: "schemaVersion", raw: "2" }, t3.doc.Field { key: "snapshotSequence", raw: "$seq" }] }
+
+fn project_fields(v: Vec<t3.shell_rows.Project>) -> Vec<Vec<t3.doc.Field>> {
+    let out: Vec<Vec<t3.doc.Field>> = []
+    for p in v { out.push(p.fields.clone()) }
+    out
+}
+
+fn row_fields(v: Vec<t3.shell_rows.Row>) -> Vec<Vec<t3.doc.Field>> {
+    let out: Vec<Vec<t3.doc.Field>> = []
+    for r in v { out.push(r.fields.clone()) }
+    out
+}
+
+fn list(l: Loaded) -> t3.shell_wire.List {
+    t3.shell_wire.List { head: head(l.seq), projects: .Some(project_fields(l.projects)), threads: row_fields(l.rows), archived: true, before: l.before.clone(), seq: l.seq, counts: l.counts.clone(), tail: [] }
+}
+
+/// Names the repositories a list of projects carries; a client that sends it back has them already.
+fn digest(v: Vec<t3.shell_rows.Project>) -> str {
+    let b = std.bytes.Bytes.new()
+    for p in v {
+        t3.json.arr(mut b)
+        t3.json.str(mut b, p.id)
+        t3.json.raw(mut b, std.bytes.of_str(t3.doc.get(p.fields, "repositoryIdentity")))
+        t3.json.end_arr(mut b)
+    }
+    // Commas separate values inside a document, not the documents.
+    let s = std.text.replace(std.bytes.Bytes.into_str_lossy(move b), "],[", "][")
+    std.enc.base64_str(std.crypto.sha256(s), .UrlNoPad)
+}
+
+fn flag(query: str, name: str) -> bool { (t3.core.query(query, name) ?? "") == "1" }
+
+/// Every reader of the list has the repositories looked up that it could not see yet, or saw long ago.
+fn probe(all: Vec<t3.shell_rows.Project>) needs { t3.World } {
+    let roots: Vec<str> = []
+    for p in all { roots.push(p.root.clone()) }
+    t3.shell_repo.ask(roots)
+}
+
+fn snapshot_page(query: str) -> std.bytes.Bytes needs { t3.World } fails { t3.sqlite.SqlError } {
+    let after: i64 = std.text.parse_i64(t3.core.query(query, "resumeFrom") ?? "") ?? -1
+    let db = t3.store.Store.reader()
+    if after >= 0 && resumable(db, after, t3.events.sequence(db)?)? { return t3.json.bytes("{\"resumable\":true}") }
+    let l = t3.read.view { db => load(db, flag(query, "omitIdleSubagents"), flag(query, "omitOlderSettled"))? }?
+    probe(l.projects)
+    let out = list(l)
+    out.tail.push(t3.doc.Field { key: "projectIdentities", raw: std.json.encode(digest(l.projects)) })
+    t3.shell_wire.encode(out, flag(query, "compactShell"), flag(query, "compactIds"), false)
+}
+
+fn archived(compact: bool, ids: bool) -> std.bytes.Bytes needs { t3.World } fails { t3.sqlite.SqlError } {
+    let l = t3.read.view { db =>
+        Loaded { seq: t3.events.sequence(db)?, projects: t3.shell_rows.projects(db, "", [])?, rows: t3.shell_rows.read(db, " AND t.archived_at IS NOT NULL", [])?, counts: .None }
+    }?
+    let out = list(l)
+    out.archived = false
+    t3.shell_wire.encode(out, compact, ids, false)
+}
+
+fn sequence_only(seq: i64) -> Vec<t3.doc.Field> { [t3.doc.Field { key: "snapshotSequence", raw: "$seq" }] }
+
+fn family(p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let id = p.field("threadId")?.as_str()?
+    let l = t3.read.view { db =>
+        Loaded { seq: t3.events.sequence(db)?, projects: [], counts: .None, rows: t3.shell_rows.read(db, " AND t.archived_at IS NULL AND CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END = (SELECT json_extract(member.payload_json, '$.lineage.rootThreadId') FROM orchestration_v2_projection_threads member WHERE member.thread_id = ?1)", [t3.sqlite.Val.Text(id.clone())])? }
+    }?
+    .Ok(t3.shell_wire.encode(t3.shell_wire.List { head: sequence_only(l.seq), projects: .None, threads: row_fields(l.rows), counts: .None, tail: [] }, p.bool_or("compactShell", false)?, p.bool_or("compactIds", false)?, false))
+}
+
+const OLDER: str = "from orchestration_v2_projection_threads t where t.deleted_at is null and t.archived_at is null and json_extract(t.payload_json, '$.lineage.relationshipToParent') is not 'subagent' and json_extract(t.payload_json, '$.lineage.sideChat') is not 1 and json_extract(t.payload_json, '$.settledOverride') = 'settled' and (json_extract(t.payload_json, '$.delegatedFrom.environmentId') is null or json_extract(t.payload_json, '$.delegatedFrom.threadId') is null) and (?3 is null or t.project_id in (select value from json_each(?3))) and (json_extract(t.payload_json, '$.settledAt') < ?1 or ?2 is not null and json_extract(t.payload_json, '$.settledAt') = ?1 and t.thread_id > ?2)"
+
+/// The rows of these threads, in this order.
+fn in_order(db: t3.sqlite.Db, ids: Vec<str>) -> Vec<t3.shell_rows.Row> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let out: Vec<t3.shell_rows.Row> = []
+    if ids.len() == 0 { return out }
+    let found = t3.shell_rows.read(db, " AND t.archived_at IS NULL AND t.thread_id IN (SELECT value FROM json_each(?1))", [t3.sqlite.Val.Text(t3.shell_rows.list_of(ids))])?
+    for i in ids { for r in found { if r.id == i { out.push(r.clone()) } } }
+    out
+}
+
+/// These threads' rows as `{"snapshotSequence":…,"threads":[…]}`, for search.
+pub fn page_of(ids: Vec<str>) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let seq: i64 = 0
+    let rows = t3.read.view { db =>
+        seq = t3.events.sequence(db)?
+        in_order(db, ids)?
+    }?
+    std.text.from_utf8_lossy(t3.shell_wire.encode(t3.shell_wire.List { head: sequence_only(seq), projects: .None, threads: row_fields(rows), counts: .None, tail: [] }, false, false, false).view_of())
+}
+
+/// A page of settled threads older than a cursor, or with a limit of 0 how many each project has.
+fn older(p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let limit = p.field("limit")?.as_i64()?
+    let ms = t3.core.parse_iso(p.field("before")?.field("settledAt")?.as_str()?)
+    if limit < 0 || limit > 50 || ms == 0 { return .Die("The page is not valid.") }
+    let args: Vec<t3.sqlite.Val> = [t3.sqlite.Val.Text(t3.core.iso(ms)), text_or_null(p.field("before")?.opt_str("threadId")?), t3.sqlite.Val.Null]
+    if p.get_field("projectIds")? is .Some(v) { args[2] = t3.sqlite.Val.Text(std.text.from_utf8_lossy(v.raw()?)) }
+    let counts: Vec<t3.shell_wire.Count> = []
+    let seq: i64 = 0
+    let rows = t3.read.view { db =>
+        seq = t3.events.sequence(db)?
+        let out: Vec<t3.shell_rows.Row> = []
+        if limit == 0 {
+            for r in t3.shell_rows.table(db, "select t.project_id, count(*) $OLDER group by t.project_id", args.view_of(), 2)? { counts.push(t3.shell_wire.Count { project: std.json.encode(r[0]), n: std.text.parse_i64(r[1]) ?? 0 }) }
+            return out
+        }
+        let ids = t3.shell_rows.column(db, "select t.thread_id $OLDER order by json_extract(t.payload_json, '$.settledAt') desc, t.thread_id limit $limit", args.view_of())?
+        in_order(db, ids)?
+    }?
+    .Ok(t3.shell_wire.encode(t3.shell_wire.List { head: sequence_only(seq), projects: .None, threads: row_fields(rows), counts: .Some(counts), tail: [] }, p.bool_or("compactShell", false)?, p.bool_or("compactIds", false)?, false))
+}
+
+pub fn text_or_null(v: Option<str>) -> t3.sqlite.Val { if v is .Some(s) { t3.sqlite.Val.Text(s.clone()) } else { t3.sqlite.Val.Null } }
+
+/// One value for each of the asked threads that exists, as an object by id.
+fn named(p: std.json.Cursor, value: str) -> std.bytes.Bytes needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    let ids = std.text.from_utf8_lossy(p.field("threadIds")?.raw()?)
+    let made = if value == "title" { "title" } else { "json($value)" }
+    t3.json.bytes(t3.store.text(t3.store.Store.reader(), "select json_group_object(thread_id, $made) from orchestration_v2_projection_threads where deleted_at is null and thread_id in (select value from json_each(?1))", [t3.sqlite.Val.Text(ids)])? ?? "{}")
+}
+
+// ponytail: compares paths as written, where the original also resolves symbolic links; needs a realpath in t3.child.
+fn in_worktree(path: str) -> std.bytes.Bytes needs { t3.World } fails { t3.sqlite.SqlError } {
+    let root = if path == "/" { path } else { path.trim_bytes(|b| b == 47) }
+    let want = if path.starts_with("/") && root != "/" { "/$root" } else { root }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"threadIds\":[")
+    let _ = t3.store.json_rows(t3.store.Store.reader(), "select json_quote(thread_id) from (select thread_id, rtrim(trim(json_extract(payload_json, '$.worktreePath')), '/') as at from orchestration_v2_projection_threads where deleted_at is null and json_extract(payload_json, '$.worktreePath') is not null) where at = ?1 or substr(at, 1, length(?1) + 1) = ?1 || '/'", [t3.sqlite.Val.Text(want)], mut b)?
+    b.push_str("]}")
+    b
+}
+
+pub fn project_list() -> std.bytes.Bytes needs { t3.World } fails { t3.sqlite.SqlError } {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.key(mut b, "projects")
+    t3.json.arr(mut b)
+    let all = t3.shell_rows.projects(t3.store.Store.reader(), "", [])?
+    probe(all)
+    for p in all {
+        let f = p.fields.clone()
+        t3.doc.drop(mut f, "hasCustomTitle")
+        t3.doc.set(mut f, "deletedAt", "null")
+        t3.doc.put(mut b, f)
+    }
+    t3.json.end_arr(mut b)
+    t3.json.kstr(mut b, "updatedAt", t3.core.now_iso())
+    t3.json.end_obj(mut b)
+    b
+}
+
+// ---- Following the list
+
+struct Sent {
+    row: t3.shell_rows.Row,
+    at: i64,
+}
+
+struct Watcher {
+    slot: u64,
+    rid: str,
+    idle: bool,
+    settled: bool,
+    compact: bool,
+    ids: bool,
+    deltas: bool,
+    marker: bool,
+    /// Everything up to here has been sent.
+    after: i64 = 0,
+    sent: Vec<Sent>,
+    /// The rows the client holds, each with the parent a walk from it goes to next.
+    held: Vec<(str, str)>,
+    /// Whether `held` is all it holds, as after a snapshot.
+    complete: bool = false,
+    /// Ancestors the last snapshot could not include either.
+    absent: Vec<str>,
+    /// The project rows last sent for each folder whose repository became known.
+    roots: Vec<t3.doc.Field>,
+}
+
+/// The last event of one project or thread in a range.
+struct Change {
+    project: bool,
+    id: str,
+    seq: i64,
+    /// The last one that changes a subagent's row: its transcript does not.
+    lifecycle: i64,
+    /// Whether a command in the range waits to see its result, even if nothing changed.
+    acknowledged: bool,
+}
+
+const CHANGES: str = "select aggregate_kind = 'project', stream_id, max(sequence), max(case when event_type in ('provider-turn.updated', 'message.updated') or event_type = 'turn-item.updated' and json_extract(payload_json, '$.type') not in ('secret_request', 'link_request', 'user_message') or event_type = 'node.updated' and (json_extract(payload_json, '$.kind') <> 'root_turn' or json_extract(payload_json, '$.runId') is not null) then 0 else sequence end), max(event_type in ('thread.settled', 'thread.unsettled', 'thread.snoozed', 'thread.unsnoozed', 'thread.auto-settle-set', 'thread.pinned', 'thread.unpinned', 'thread.pin-reordered', 'thread.active-reordered', 'thread.model-selection-updated', 'thread.provider-switched')) from orchestration_events where application_event_version = 2 and sequence > ?1 and sequence <= ?2 group by 1, 2 order by 3"
+
+fn changes(db: t3.sqlite.Db, after: i64, through: i64) -> Vec<Change> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<Change> = []
+    for r in t3.shell_rows.table(db, CHANGES, [t3.sqlite.Val.Int(after), t3.sqlite.Val.Int(through)], 5)? {
+        out.push(Change { project: r[0] == "1", id: r[1].clone(), seq: std.text.parse_i64(r[2]) ?? 0, lifecycle: std.text.parse_i64(r[3]) ?? 0, acknowledged: r[4] == "1" })
+    }
+    out
+}
+
+/// Whether what changed after a cursor can still be sent instead of the whole list.
+fn resumable(db: t3.sqlite.Db, after: i64, head: i64) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    if after == head { return true }
+    if after > head || after < t3.store.int(db, "select max(last_sequence) from orchestration_v2_projection_metadata where projection_name = 'event-log-pruned-through'", [])? { return false }
+    let range = [t3.sqlite.Val.Int(after)]
+    if head - after <= RESUME_EVENTS && t3.store.int(db, "select total(length(payload_json)) from orchestration_events where sequence > ?1", range)? <= RESUME_BYTES { return true }
+    changes(db, after, head)?.len() <= RESUME_CHANGES
+}
+
+fn subscribe(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad } {
+    if (p.opt_i64("afterSequence")? ?? 0) < 0 { return .Die("afterSequence is not valid.") }
+    let b = std.bytes.Bytes.new()
+    b.push_str("o${c.slot} {")
+    t3.json.kstr(mut b, "rid", c.rid)
+    for k in ["afterSequence", "httpSnapshotFallback", "knownProjectIdentities", "requestCompletionMarker", "omitIdleSubagents", "omitOlderSettled", "compactShell", "compactIds", "acceptShellDeltas"] {
+        if p.get_field(k)? is .Some(v) { t3.json.kraw(mut b, k, v.raw()?) }
+    }
+    t3.json.end_obj(mut b)
+    t3.hub.Hub.hold(c.slot, c.rid, "shell")
+    t3.hub.Hub.release(c.slot, c.rid, [], 0)
+    if !t3.jobs.Jobs.post(BOX, b.view_of()) {
+        let _ = t3.hub.Hub.unsubscribe(c.slot, c.rid)
+        return t3.rpc.failed(FAILED, "Failed to prepare the application shell stream")
+    }
+    .Stream
+}
+
+fn live() needs { t3.World } {
+    if !t3.jobs.Jobs.open(BOX) { return }
+    defer t3.jobs.Jobs.close(BOX)
+    let all: Vec<Watcher> = []
+    let at: i64 = 0
+    while !t3.jobs.Jobs.stopped() {
+        let first = t3.jobs.Jobs.take(BOX)
+        if first.len() == 0 { return }
+        let batch: Vec<str> = [std.bytes.Bytes.into_str_lossy(move first)]
+        if batch[0] == "c" {
+            if all.len() == 0 { continue }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        while t3.jobs.Jobs.try_take(BOX) is .Some(m) { let s = std.text.from_utf8_lossy(m.view_of()); if s != "c" || batch[batch.len() - 1] != "c" { batch.push(s) } }
+        let open = t3.hub.Hub.subs("shell")
+        let still: Vec<Watcher> = []
+        for w in all { for o in open { if o.topic == "shell" && o.slot == w.slot && o.rid == w.rid { still.push(w.clone()); break } } }
+        all = still
+        let step = try {
+            if all.len() > 0 { at = follow(mut all, at)? }
+            let roots: Vec<str> = []
+            for m in batch {
+                if m.starts_with("i") { roots.push(m[t3.cut.at(m, 1)..m.len].clone()) }
+                if m.starts_with("o") {
+                    let w = welcome(m)?
+                    // A reloaded page gets the slot and number of the one before it.
+                    all.retain({ o => o.slot != w.slot || o.rid != w.rid })
+                    if all.len() == 0 || w.after < at { at = w.after }
+                    all.push(w)
+                }
+            }
+            if roots.len() > 0 { repositories(mut all, roots)? }
+        }
+        if step is .Err(e) { std.sys.Stdio.eprintln("thread list: ${e.message}") }
+    }
+}
+
+/// Sends every watcher what changed after `at`; returns the new end.
+fn follow(mut all: Vec<Watcher>, at: i64) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    let end = t3.events.sequence(db)?
+    if end <= at { return at }
+    let c = changes(db, at, end)?
+    let rows = rows_of(db, c)?
+    for i in 0..all.len() {
+        let b = std.bytes.Bytes.new()
+        deliver(mut all[i], c, rows, all[i].after, mut b)?
+        all[i].after = end
+        if b.len() > 0 { t3.hub.Hub.push(all[i].slot, all[i].rid, b.view_of()) }
+    }
+    end
+}
+
+fn rows_of(db: t3.sqlite.Db, c: Vec<Change>) -> Vec<t3.shell_rows.Row> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let ids: Vec<str> = []
+    for x in c { if !x.project { ids.push(x.id.clone()) } }
+    if ids.len() == 0 { return [] }
+    t3.shell_rows.read(db, " AND t.thread_id IN (SELECT value FROM json_each(?1))", [t3.sqlite.Val.Text(t3.shell_rows.list_of(ids))])?
+}
+
+/// Appends to `b` what `w` needs to see of the changes after `after`.
+fn deliver(mut w: Watcher, all: Vec<Change>, rows: Vec<t3.shell_rows.Row>, after: i64, mut b: std.bytes.Bytes) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let now = t3.core.now_ms()
+    let covered = after
+    for c in all {
+        if c.project {
+            if c.seq <= covered { continue }
+            w.roots.clear()
+            let found = t3.shell_rows.projects(t3.store.Store.reader(), " and project_id = ?1", [t3.sqlite.Val.Text(c.id.clone())])?
+            item(mut b, if found.len() == 0 { "project.removed" } else { "project.updated" }, c.seq)
+            if found.len() == 0 { t3.json.kstr(mut b, "projectId", c.id) } else {
+                t3.json.key(mut b, "project")
+                t3.doc.put(mut b, if w.compact { t3.shell_wire.project(found[0].fields) } else { found[0].fields })
+                if w.compact { t3.json.kbool(mut b, "compactShell", true) }
+            }
+            t3.json.end_obj(mut b)
+            continue
+        }
+        let row: Option<t3.shell_rows.Row> = .None
+        for r in rows { if r.id == c.id { row = .Some(r.clone()); break } }
+        let r = row ?? t3.shell_rows.Row { id: c.id.clone(), fields: [], archived: true }
+        let seq = if r.subagent { c.lifecycle } else { c.seq }
+        if seq <= covered { continue }
+        if r.archived {
+            forget(mut w, r.id)
+            item(mut b, "thread.removed", seq)
+            t3.json.kstr(mut b, "location", "active")
+            t3.json.kstr(mut b, "threadId", r.id)
+            t3.json.end_obj(mut b)
+            continue
+        }
+        if (w.idle || w.settled) && broken(w, r) {
+            // A child woke under a parent the client never got: give it the whole list again.
+            let fresh = snapshot(mut w, mut b)?
+            if seq <= fresh { covered = fresh; continue }
+        }
+        hold(mut w, r)
+        update(mut w, r, seq, c.acknowledged, now, mut b)
+    }
+}
+
+fn item(mut b: std.bytes.Bytes, kind: str, seq: i64) {
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "kind", kind)
+    t3.json.kint(mut b, "sequence", seq)
+}
+
+fn update(mut w: Watcher, r: t3.shell_rows.Row, seq: i64, acknowledged: bool, now: i64, mut b: std.bytes.Bytes) {
+    let at: Option<u64> = .None
+    for i in 0..w.sent.len() { if w.sent[i].row.id == r.id { at = .Some(i); break } }
+    let patch: Option<Vec<t3.doc.Field>> = .None
+    if at is .Some(i) {
+        patch = difference(w.sent[i].row.fields, r.fields)
+        if patch is .Some(p) {
+            let same = p.len() == 0 || p.len() == 1 && p[0].key == "updatedAt"
+            if same && !acknowledged && now - w.sent[i].at < RESEND_MS { return }
+        }
+        let _ = try w.sent.remove(i)
+    }
+    w.sent.push(Sent { row: r.clone(), at: now })
+    if w.sent.len() > TRACKED { let _ = try w.sent.remove(0) }
+    if w.deltas {
+        if patch is .Some(p) {
+            item(mut b, if p.len() == 0 { "cursor" } else { "thread.patched" }, seq)
+            if p.len() > 0 {
+                t3.json.kstr(mut b, "location", "active")
+                t3.json.kstr(mut b, "threadId", r.id)
+                t3.json.key(mut b, "patch")
+                t3.doc.put(mut b, p)
+            }
+            t3.json.end_obj(mut b)
+            return
+        }
+    }
+    item(mut b, "thread.updated", seq)
+    t3.json.kstr(mut b, "location", "active")
+    t3.json.key(mut b, "thread")
+    t3.doc.put(mut b, if w.compact { t3.shell_wire.thread(r.fields) } else { r.fields })
+    if w.compact { t3.json.kbool(mut b, "compactShell", true) }
+    t3.json.end_obj(mut b)
+}
+
+/// The fields that changed, or `None` when one went away or a whole row is shorter.
+fn difference(a: Vec<t3.doc.Field>, b: Vec<t3.doc.Field>) -> Option<Vec<t3.doc.Field>> {
+    let out: Vec<t3.doc.Field> = []
+    for f in a { if !t3.doc.has(b, f.key) { return .None } }
+    for f in b {
+        if t3.doc.get(a, f.key) == f.raw { continue }
+        if out.len() == PATCH_FIELDS { return .None }
+        out.push(f.clone())
+    }
+    .Some(out)
+}
+
+fn forget(mut w: Watcher, id: str) {
+    for i in 0..w.held.len() { if w.held[i].0 == id { let _ = try w.held.remove(i); break } }
+    for i in 0..w.sent.len() { if w.sent[i].row.id == id { let _ = try w.sent.remove(i); break } }
+}
+
+fn hold(mut w: Watcher, r: t3.shell_rows.Row) {
+    let next = if r.listed { "" } else { r.parent.clone() }
+    for i in 0..w.held.len() { if w.held[i].0 == r.id { w.held[i] = (r.id.clone(), next); return } }
+    w.held.push((r.id.clone(), next))
+}
+
+/// The first row above `r` the client does not hold, "" when the walk reaches a listed thread.
+fn gap(w: Watcher, r: t3.shell_rows.Row) -> str {
+    if r.listed || !r.live { return "" }
+    let id = r.parent.clone()
+    for _ in 0..w.held.len() + 1 {
+        if id == "" { return "" }
+        let next: Option<str> = .None
+        for h in w.held { if h.0 == id { next = .Some(h.1.clone()); break } }
+        id = next ?? return id
+    }
+    ""
+}
+
+fn broken(w: Watcher, r: t3.shell_rows.Row) -> bool {
+    let missing = gap(w, r)
+    missing != "" && !t3.shell_rows.holds(w.absent, missing) && (w.complete || missing != r.root)
+}
+
+/// Appends the whole list and starts `w` over from it; returns its sequence.
+fn snapshot(mut w: Watcher, mut b: std.bytes.Bytes) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let idle = w.idle
+    let settled = w.settled
+    let l = t3.read.view { db => load(db, idle, settled)? }?
+    w.sent.clear()
+    w.held.clear()
+    w.absent.clear()
+    w.roots.clear()
+    w.complete = true
+    let now = t3.core.now_ms()
+    for r in l.rows {
+        if w.deltas { w.sent.push(Sent { row: r.clone(), at: now }) }
+        hold(mut w, r)
+    }
+    for r in l.rows { let g = gap(w, r); if g != "" { w.absent.push(g) } }
+    t3.json.raw(mut b, t3.shell_wire.encode(list(l), w.compact, w.ids, true).view_of())
+    // The client keeps a repository it knew unless told that there is none now.
+    let gone: Vec<str> = []
+    for p in l.projects { if p.resolved && t3.doc.get(p.fields, "repositoryIdentity") == "null" { gone.push(p.root.clone()) } }
+    if gone.len() > 0 { marked(mut w, l.projects, gone, list(l), mut b) }
+    probe(l.projects)
+    l.seq
+}
+
+fn plain(seq: i64) -> t3.shell_wire.List { t3.shell_wire.List { head: head(seq), projects: .None, threads: [], archived: true, counts: .None, tail: [] } }
+
+/// Appends the projects at `roots`, whose repositories are now known, in a copy of `base`.
+fn marked(mut w: Watcher, all: Vec<t3.shell_rows.Project>, roots: Vec<str>, base: t3.shell_wire.List, mut b: std.bytes.Bytes) {
+    let shown: Vec<t3.shell_rows.Project> = []
+    let same = true
+    for r in roots {
+        let mine: Vec<t3.shell_rows.Project> = []
+        for p in all { if p.root == r { mine.push(p.clone()) } }
+        let text = std.bytes.Bytes.new()
+        for p in mine { t3.doc.put(mut text, p.fields) }
+        let now = std.bytes.Bytes.into_str_lossy(move text)
+        if !t3.doc.has(w.roots, r) || t3.doc.get(w.roots, r) != now { same = false }
+        t3.doc.set(mut w.roots, r, now)
+        for p in mine { shown.push(p.clone()) }
+    }
+    if same { return }
+    let l = base.clone()
+    l.projects = .Some(project_fields(shown))
+    l.threads = []
+    l.tail = [t3.doc.Field { key: "resolvedRepositoryIdentityRoots", raw: t3.shell_rows.list_of(roots) }]
+    t3.json.raw(mut b, t3.shell_wire.encode(l, w.compact, w.ids, true).view_of())
+}
+
+fn repositories(mut all: Vec<Watcher>, roots: Vec<str>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    let seq = t3.events.sequence(db)?
+    let found = t3.shell_rows.projects(db, " and workspace_root in (select value from json_each(?1))", [t3.sqlite.Val.Text(t3.shell_rows.list_of(roots))])?
+    let once: Vec<str> = []
+    for r in roots { if !t3.shell_rows.holds(once, r) { once.push(r.clone()) } }
+    for i in 0..all.len() {
+        let b = std.bytes.Bytes.new()
+        marked(mut all[i], found, once, plain(seq), mut b)
+        if b.len() > 0 { t3.hub.Hub.push(all[i].slot, all[i].rid, b.view_of()) }
+    }
+}
+
+/// Answers a new subscriber: the whole list, or what changed after its cursor.
+fn on(p: Vec<t3.doc.Field>, key: str) -> bool { t3.doc.get(p, key) == "true" }
+
+fn welcome(message: str) -> Watcher needs { t3.World } fails { t3.sqlite.SqlError } {
+    let space = message.find(" ") ?? message.len - 1
+    let p = t3.doc.fields(message[t3.cut.at(message, space + 1)..message.len])
+    let w = Watcher {
+        slot: std.text.parse_u64(message[t3.cut.from(message, 1, space)..t3.cut.at(message, space)]) ?? 0, rid: t3.doc.unquote(t3.doc.get(p, "rid")),
+        idle: on(p, "omitIdleSubagents"), settled: on(p, "omitOlderSettled"), compact: on(p, "compactShell"), ids: on(p, "compactIds"), deltas: on(p, "acceptShellDeltas"), marker: on(p, "requestCompletionMarker"),
+        sent: [], held: [], absent: [], roots: [],
+    }
+    let b = std.bytes.Bytes.new()
+    let after: i64 = std.text.parse_i64(t3.doc.get(p, "afterSequence")) ?? -1
+    let db = t3.store.Store.reader()
+    let end = t3.events.sequence(db)?
+    let marker = "{\"kind\":\"synchronized\"}"
+    if after >= 0 && resumable(db, after, end)? {
+        let projects = t3.shell_rows.projects(db, "", [])?
+        probe(projects)
+        let known = t3.doc.unquote(t3.doc.get(p, "knownProjectIdentities")) == digest(projects)
+        let roots: Vec<str> = []
+        for x in projects { if x.resolved && !t3.shell_rows.holds(roots, x.root) && (!known || t3.doc.get(x.fields, "repositoryIdentity") == "null") { roots.push(x.root.clone()) } }
+        if roots.len() > 0 { marked(mut w, projects, roots, plain(end), mut b) }
+        w.after = end
+        if after < end {
+            let c = changes(db, after, end)?
+            deliver(mut w, c, rows_of(db, c)?, after, mut b)?
+            marker = "{\"kind\":\"synchronized\",\"throughSequence\":$end}"
+        }
+    } else if after >= 0 && on(p, "httpSnapshotFallback") {
+        // The client fetches the list over HTTP and subscribes again.
+        t3.hub.Hub.push(w.slot, w.rid, std.bytes.of_str("{\"kind\":\"snapshot-required\"}"))
+        if t3.hub.Hub.unsubscribe(w.slot, w.rid) { t3.rpc.answer(w.slot, w.rid, t3.rpc.Reply.Done) }
+        return w
+    } else {
+        w.after = snapshot(mut w, mut b)?
+    }
+    if w.marker { t3.json.raw(mut b, std.bytes.of_str(marker)) }
+    if b.len() > 0 { t3.hub.Hub.push(w.slot, w.rid, b.view_of()) }
+    w
+}

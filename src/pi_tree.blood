@@ -1,0 +1,203 @@
+/// Pi's conversation is a tree of entries in a file: walking it, and where a rollback or fork cuts it. Also how Pi is started.
+namespace t3.agents
+
+priv const PI_NEVER: i64 = 9_000_000_000_000_000
+
+priv struct PiEntry { id: str, parent: Option<str>, user: bool, label: bool, at: Option<i64> }
+priv struct PiTree { entries: Vec<PiEntry> = [], at: Map<str, u64> = Map.new(), leaf: Option<str> = .None }
+/// The entries from a leaf back to where the walk stopped, the user's messages newest first.
+priv struct PiWalk { count: u64, users: Vec<str>, reached: bool }
+
+priv fn pi_entry(e: str) -> Option<PiEntry> {
+    let id = peek(e, "id")
+    let parent = t3.acp.given(e, "parentId")
+    if id.len == 0 || (parent != "null" && !t3.acp.is_string(parent)) { return .None }
+    let at = pi_ms(peek(e, "timestamp"))
+    .Some(PiEntry { id, parent: t3.wire.plain(parent), user: peek(e, "type") == "message" && dig(e, "message.role") == "user", label: peek(e, "type") == "label", at })
+}
+
+priv fn pi_ms(iso: str) -> Option<i64> { let n = t3.core.parse_iso(iso); if n == 0 { .None } else { .Some(n) } }
+
+fn PiTree.add(mut t: PiTree, e: PiEntry) { let _ = t.at.insert(e.id.clone(), t.entries.len()); t.leaf = .Some(e.id.clone()); t.entries.push(e.clone()) }
+priv fn pi_node(t: PiTree, id: str) -> Option<PiEntry> { let i = t.at.get_cloned(id) ?? return .None; .Some(t.entries[i].clone()) }
+
+/// The answer to `get_entries`; `None` when it is not one.
+priv fn pi_listing(data: str) -> Option<PiTree> {
+    let leaf = t3.acp.given(data, "leafId")
+    if !t3.acp.is_array(raw(data, "entries")) || (leaf != "null" && !t3.acp.is_string(leaf)) { return .None }
+    let t = PiTree {}
+    for v in rows(data, "entries") {
+        let e = pi_entry(v) ?? return .None
+        if t.at.get_cloned(e.id) is .Some(_) { return .None }
+        t.add(e)
+    }
+    t.leaf = t3.wire.plain(leaf)
+    .Some(t)
+}
+
+/// A session file as it is on disk.
+priv fn pi_file(path: str) -> Option<PiTree> needs { t3.World } {
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    let t = PiTree {}
+    for line in std.text.split(text, "\n") { if pi_entry(line) is .Some(e) { t.add(e) } }
+    .Some(t)
+}
+
+priv fn pi_walk(t: PiTree, leaf: Option<str>, stop: Option<str>) -> Option<PiWalk> {
+    let w = PiWalk { count: 0, users: [], reached: false }
+    let seen: Set<str> = Set.new()
+    let at = leaf.clone()
+    while at != .None && at != stop {
+        let e = pi_node(t, at ?? "") ?? break
+        if !seen.insert(e.id.clone()) { return .None }
+        w.count += 1
+        if e.user { w.users.push(e.id.clone()) }
+        at = e.parent.clone()
+    }
+    w.reached = at == stop
+    .Some(w)
+}
+priv fn pi_reaches(t: PiTree, leaf: Option<str>, stop: Option<str>) -> bool { if pi_walk(t, leaf, stop) is .Some(w) { w.reached } else { false } }
+
+/// Where a finished turn's history ends in a tree that went on, and the entry to fork before.
+priv struct PiKept { head: str, fork: str = "" }
+
+/// `piRetainedCheckpoint`.
+priv fn pi_kept(t: PiTree, target: str, done: Option<i64>) -> Option<PiKept> {
+    let leaf = t.leaf ?? return .None
+    let w = pi_walk(t, .Some(leaf.clone()), .Some(target.clone())) ?? return .None
+    if !w.reached || pi_node(t, target) is .None { return .None }
+    let i = w.users.len()
+    while i > 0 {
+        i -= 1
+        let e = pi_node(t, w.users[i]) ?? return .None
+        let at = e.at ?? return .None
+        let end = done ?? return .None
+        if at >= end { let p = e.parent ?? return .None; return .Some(PiKept { head: p, fork: e.id.clone() }) }
+    }
+    .Some(PiKept { head: leaf.clone() })
+}
+
+priv fn pi_path(t: PiTree, head: Option<str>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let at = head.clone()
+    while at is .Some(id) {
+        let e = pi_node(t, id) ?? return .None
+        if !seen.insert(e.id.clone()) { return .None }
+        if !e.label { out.push(e.id.clone()) }
+        at = e.parent.clone()
+    }
+    .Some(out)
+}
+/// Whether two histories hold the same entries, labels aside.
+priv fn pi_same(a: PiTree, a_head: Option<str>, b: PiTree, b_head: Option<str>) -> bool {
+    let x = pi_path(a, a_head) ?? return false
+    let y = pi_path(b, b_head) ?? return false
+    x == y
+}
+
+/// The entry a turn began with, when Pi named it.
+priv fn pi_turn_entry(turn: str) -> str { let r = raw(turn, "nativeTurnRef"); if peek(r, "strength") == "strong" { peek(r, "nativeId") } else { "" } }
+priv fn pi_turn_file(turn: str) -> str { dig(turn, "nativeThreadRef.nativeId") }
+priv fn pi_turn_at(turn: str, key: str) -> Option<i64> { pi_ms(peek(turn, key)) }
+
+/// `PiForkBoundary`: `turn` is the first one to drop, "" for none; `entry` where it began, "" when Pi never said; `target` is the turn to keep, "" for none.
+priv struct PiCut { turn: str = "", entry: str = "", target: str = "" }
+
+priv fn pi_cut(target: str, turns: Vec<str>, file: str) -> PiCut {
+    let from = num(target, "ordinal") ?? 0
+    let first = ""
+    let least: i64 = PI_NEVER
+    for t in turns {
+        let n = num(t, "ordinal") ?? 0
+        if n <= from || !present(t, "nativeTurnRef") || (file.len > 0 && pi_turn_file(t) != file) || n >= least { continue }
+        first = t.clone()
+        least = n
+    }
+    if first.len == 0 { return PiCut {} }
+    PiCut { entry: pi_turn_entry(first), turn: first, target: target.clone() }
+}
+
+/// `piUncapturedForkEntry`: the user's message a turn without a name began with, by when it ran.
+priv fn pi_guess(t: PiTree, c: PiCut, created: str) -> str {
+    let start = pi_turn_at(c.turn, "startedAt") ?? return ""
+    let from = if c.target.len == 0 { std.num.min(pi_ms(created) ?? start, start) } else { pi_turn_at(c.target, "completedAt") ?? start }
+    let to = pi_turn_at(c.turn, "completedAt") ?? PI_NEVER
+    let own = pi_turn_entry(c.target)
+    let stop: Option<str> = if own.len > 0 { .Some(own.clone()) } else { .None }
+    if own.len > 0 && pi_node(t, own) is .None { return "" }
+    let w = pi_walk(t, t.leaf, stop) ?? return ""
+    if !w.reached { return "" }
+    let out = ""
+    for id in w.users {
+        let e = pi_node(t, id) ?? return ""
+        let at = e.at ?? return ""
+        if at >= from && at <= to { out = id.clone() }
+    }
+    out
+}
+
+priv fn pi_within(t: PiTree, id: str, from: i64, to: i64) -> bool {
+    let e = pi_node(t, id) ?? return false
+    let at = e.at ?? return false
+    e.user && at >= from && at <= to
+}
+
+// ---- starting Pi
+
+priv const PI_RESERVED: [str; 17] = ["--continue", "-c", "--export", "--fork", "--help", "-h", "--list-models", "--mode", "--no-session", "--print", "-p", "--resume", "-r", "--session", "--session-id", "--version", "-v"]
+priv const PI_VALUED: [str; 21] = ["--api-key", "--append-system-prompt", "--exclude-tools", "-xt", "--extension", "-e", "--model", "--models", "--name", "-n", "--prompt-template", "--provider", "--session-dir", "--skill", "--system-prompt", "--theme", "--thinking", "--tools", "-t", "--tui-mode", "--use-theme"]
+priv const PI_FLAGS: [str; 18] = ["--approve", "-a", "--no-approve", "-na", "--no-builtin-tools", "-nbt", "--no-context-files", "-nc", "--no-extensions", "-ne", "--no-mcp", "--no-prompt-templates", "-np", "--no-skills", "-ns", "--no-themes", "--no-tools", "-nt"]
+
+priv fn pi_in(v: [str], k: str) -> bool { for x in v { if x == k { return true } }; false }
+
+/// `resolvePiLaunchArgs`: the arguments, or why they cannot be used.
+priv fn pi_arguments(given: Vec<str>) -> Result<Vec<str>, str> {
+    let args: Vec<str> = []
+    for a in given {
+        let at = a.find("=") ?? 0
+        if at > 0 && pi_in(PI_VALUED, a[0..t3.cut.at(a, at)]) { args.push(a[0..t3.cut.at(a, at)].clone()); args.push(a[t3.cut.at(a, at + 1)..a.len].clone()) } else { args.push(a.clone()) }
+    }
+    let (provider, model) = (false, false)
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        for r in PI_RESERVED { if a == r || (r.starts_with("--") && a.starts_with("$r=")) { return .Err("Pi launch argument '$r' is controlled by T3 Code and cannot be overridden.") } }
+        if a == "--" { return .Err("Pi launch arguments cannot include positional prompts.") }
+        i += 1
+        if pi_in(PI_VALUED, a) {
+            if i >= args.len() { return .Err("Pi launch argument '$a' requires a value.") }
+            if a == "--provider" { provider = true }
+            if a == "--model" { model = true }
+            i += 1
+        } else if pi_in(PI_FLAGS, a) || a == "--offline" || a == "--verbose" || (a.starts_with("--") && a.contains("=")) {
+        } else if a.starts_with("--") { if i < args.len() && !next.starts_with("-") && !next.starts_with("@") { i += 1 } }
+        else if a.starts_with("-") { return .Err("Pi launch argument '$a' is not supported by T3 Code.") }
+        else { return .Err("Pi launch arguments cannot include positional prompt '$a'.") }
+    }
+    if provider && !model { return .Err("Pi launch argument '--provider' requires '--model'.") }
+    .Ok(args)
+}
+
+/// The arguments without extensions and without a choice of tools.
+priv fn pi_bare(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if pi_in(["--extension", "-e", "--tools", "-t", "--exclude-tools", "-xt"], a) { i += 1; continue }
+        if pi_in(["--no-tools", "-nt", "--no-builtin-tools", "-nbt"], a) || matches("^(--extension|-e|--tools|-t|--exclude-tools|-xt)=", a) { continue }
+        out.push(a.clone())
+    }
+    out
+}
+
+/// `parsePiCompactCommand`: what to compact by, `None` for another message.
+priv fn pi_compacts(text: str) -> Option<str> {
+    let t = text.trim()
+    if t == "/compact" { return .Some("") }
+    if matches("^/compact\\s", t) { .Some(t[t3.cut.at(t, 8)..t.len].trim().clone()) } else { .None }
+}

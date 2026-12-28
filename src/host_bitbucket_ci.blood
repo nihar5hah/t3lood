@@ -1,0 +1,165 @@
+/// Bitbucket Pipelines behind a change request's checks: the logs of their failed steps, and starting one again.
+namespace t3.host_bitbucket
+
+priv const NOT_A_PIPELINE: str = "This check does not link to a Bitbucket Pipelines run in this repository."
+priv const NO_LOG: str = "Bitbucket holds no log for this step."
+priv const READ_DENIED: str = "Your Bitbucket token can't read Pipelines. Use an API token with the read:pipeline:bitbucket scope, or an access token with Pipelines read access."
+priv const WRITE_DENIED: str = "Your Bitbucket token can't run Pipelines. Use an API token with the write:pipeline:bitbucket scope, or an access token with Pipelines write access."
+
+/// The number of the pipeline a check links to; "" unless it is one of this repository and Bitbucket told the check's commit.
+priv fn build(c: t3.V, r: Repo) -> str {
+    let url = c.str("url")
+    if !c.has("nativeId") || origin(url) != "https://bitbucket.org" { return "" }
+    let rest = url[t3.cut.at(url, 8)..url.len].clone()
+    rest = rest[t3.cut.at(rest, rest.find("/") ?? rest.len)..rest.len].clone()
+    // `/W/R/pipelines/results/N`, or behind the `#!` of `/W/R/addon/pipelines/home`.
+    if (try rest.find("?")) is .Ok(q) { let h = rest.find("#") ?? rest.len; if q < h { rest = "${rest[0..t3.cut.at(rest, q)]}${rest[t3.cut.at(rest, h)..rest.len]}" } }
+    let p = std.text.split(rest, "/")
+    let from: u64 = if p.len() > 5 && p[3] == "pipelines" && p[4] == "results" { 5 } else if p.len() > 7 && p[3] == "addon" && p[4] == "pipelines" && p[5] == "home#!" && p[6] == "results" { 7 } else { return "" }
+    if std.text.lower(p[1]) != std.text.lower(r.workspace) || std.text.lower(p[2]) != std.text.lower(r.slug) { return "" }
+    let n = p[from][0..t3.cut.at(p[from], p[from].find("#") ?? p[from].len)].clone()
+    if n == "" || n.starts_with("0") || !t3.schemas.all(n, { x => std.text.is_ascii_digit(x) }) { "" } else { n }
+}
+
+/// What a request says of one check when it fails; a missing sign-in and a limit fail all of them.
+priv fn excuse(e: t3.forge.Failed, denied: str, missing: str) -> str fails { t3.forge.Failed } {
+    if e.kind == "forbidden" { return denied.clone() }
+    if e.status == 429 || !["BitbucketResponseError", "BitbucketRequestError", "BitbucketUntrustedUrlError", "BitbucketPullRequestReadError"].any({ x => x == e.tag }) { fail e.clone() }
+    if e.status == 404 { missing.clone() } else { e.detail.clone() }
+}
+
+/// The pipeline of a check, or why there is none to use: a status's address is its poster's word, so it must have built the status's commit.
+priv fn pipeline(w: Wait, r: Repo, n: str, commit: str) -> Result<t3.V, str> needs { t3.World } fails { t3.forge.Failed } {
+    let read = try {
+        let v = t3.js(send(w, .Get, "${r.path}/pipelines/$n")?.0)
+        if t3.github.trimmed(v, "uuid") == "" { fail unreadable("getPipeline") }
+        v
+    }
+    match read {
+        .Err(e) => .Err(excuse(e, READ_DENIED, "Bitbucket has no pipeline $n in this repository.")?)
+        .Ok(v) => if std.text.lower(t3.github.trimmed(v, "target.commit.hash")) == std.text.lower(commit) { .Ok(v.clone()) } else { .Err("This check links to a pipeline that built another commit.") }
+    }
+}
+
+priv fn logs(w: Wait, r: Repo, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let all = t3.github.items_of(i.get("checks"))
+    let lines = i.int("tailLines")
+    let out = t3.js("[]")
+    let read: Vec<Result<t3.V, t3.forge.Failed>> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Result<t3.V, t3.forge.Failed>, std.tasks.NoError>>()
+        for n in 0..all.len() { tasks.push_linear(fork { try log(w, r, all[n], lines) }) }
+        std.Vec.drain_with(move tasks) { move t => read.push(std.tasks.Task.join_ok(move t)) }
+    }
+    for x in read { out.push(x.clone()?) }
+    out
+}
+
+/// The end of the logs of the steps that failed, or of the last one that ran.
+priv fn log(w: Wait, r: Repo, c: t3.V, lines: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let n = build(c, r)
+    if n == "" { return t3.reviews_ci.row(c, .None, false, NOT_A_PIPELINE) }
+    let p = match pipeline(w, r, n, c.str("nativeId"))? { .Ok(v) => v.clone(), .Err(why) => return t3.reviews_ci.row(c, .None, false, why) }
+    let at = "${r.path}/pipelines/${part(t3.github.trimmed(p, "uuid"))}/steps"
+    let listed = try pages(w, "listPipelineSteps", "$at?pagelen=100")
+    let (ran, failed): (Vec<t3.V>, Vec<t3.V>) = ([], [])
+    match listed {
+        .Err(e) => return t3.reviews_ci.row(c, .None, false, excuse(e, READ_DENIED, "Bitbucket has no steps for this pipeline.")?)
+        .Ok((l, _)) => for some in l { for s in some {
+            if t3.github.trimmed(s, "uuid") == "" { continue }
+            // Bitbucket dates steps it passed over too.
+            let end = std.text.upper(t3.github.trimmed(s, "state.result.name"))
+            if t3.github.trimmed(s, "started_on") == "" || end == "NOT_RUN" || end == "SKIPPED" { continue }
+            ran.push(s.clone())
+            if end == "FAILED" || end == "ERROR" { failed.push(s.clone()) }
+        } }
+    }
+    // Without a failed step the last one stands for the check. A failed one is shown while there is a line for it.
+    let most = std.num.min(3, lines).to_u64()
+    let shown: Vec<t3.V> = if failed.len() == 0 { if ran.len() == 0 { [] } else { [ran[ran.len() - 1].clone()] } } else { failed[0..std.num.min(failed.len(), most)].to_vec() }
+    if shown.len() == 0 { return t3.reviews_ci.row(c, .None, false, "No step of this pipeline has run.") }
+    let (texts, notes): (Vec<str>, Vec<str>) = ([], [])
+    let cut = false
+    for s in shown {
+        let read = try send(w, .Get, "$at/${part(t3.github.trimmed(s, "uuid"))}/log", "", 16777216)
+        match read {
+            // Without a credential Bitbucket says a log is gone rather than closed.
+            .Err(e) => { if e.status == 404 && key()?.header == "" { fail refused(401, false, 0) }; notes.push("${step(s)}: ${excuse(e, READ_DENIED, NO_LOG)?}") }
+            .Ok((text, short)) => {
+                if text == "" { notes.push("${step(s)}: $NO_LOG"); continue }
+                // It ends in an empty line, which would take one of the few.
+                let (end, more) = t3.reviews_ci.tail(text.trim_end(), lines / shown.len().to_i64())
+                texts.push("Step: ${step(s)}\n$end")
+                cut = cut || more || short
+                if short { notes.push("${step(s)}: The log is too large; this is from its start.") }
+            }
+        }
+    }
+    let rest: Vec<str> = []
+    if failed.len() > shown.len() { for s in failed[shown.len()..failed.len()] { rest.push(step(s)) } }
+    if rest.len() > 0 { notes.push("Failed steps not shown: ${std.text.join(rest, ", ")}.") }
+    t3.reviews_ci.row(c, if texts.len() == 0 { .None } else { .Some(std.text.join(texts, "\n\n")) }, cut, std.text.join(notes, " "))
+}
+priv fn step(s: t3.V) -> str { let n = t3.github.trimmed(s, "name"); if n == "" { "Unnamed step" } else { n } }
+
+/// Bitbucket has no way to run only what failed: each pipeline starts again whole, and once for all checks that share it.
+priv fn rerun(w: Wait, r: Repo, checks: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let done: Map<str, str> = Map.new()
+    let out = t3.js("[]")
+    for c in t3.github.items_of(checks) {
+        let n = build(c, r)
+        let id = "$n:${c.str("nativeId")}"
+        if n != "" && !done.contains(id) { done.insert(id.clone(), again(w, r, n, c.str("nativeId"))?) }
+        let why = if n == "" { NOT_A_PIPELINE } else { done.get(id) ?? "" }
+        out.push(t3.js("{\"name\":${c.get("name").json()},\"rerun\":${why == ""},\"detail\":${t3.qn(why)}}"))
+    }
+    out
+}
+/// "" once it has started again, else why not.
+priv fn again(w: Wait, r: Repo, n: str, commit: str) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let p = match pipeline(w, r, n, commit)? { .Ok(v) => v.clone(), .Err(why) => return why.clone() }
+    if std.text.upper(p.str("state.name").trim()) != "COMPLETED" { return "This pipeline has not finished, so there is nothing to re-run." }
+    // A secret variable reads back empty, so a run that had any cannot be repeated.
+    let to = if p.bool("has_variables") { t3.js_null() } else { target(p.get("target")) }
+    if to.is_null() { return "Bitbucket's API cannot repeat this pipeline as it ran. Re-run it in Bitbucket." }
+    let r2 = try send(w, .Post, "${r.path}/pipelines/", "{\"target\":${to.json()}}")
+    match r2 { .Ok(_) => "", .Err(e) => excuse(e, WRITE_DENIED, "Bitbucket has no Pipelines for this repository.")? }
+}
+/// What to ask for so that the same runs again; null when Bitbucket cannot be told. It picks a branch's own pipeline by itself: only a custom one is named.
+priv fn target(t: t3.V) -> t3.V {
+    let (sha, kind, pattern) = (t3.github.trimmed(t, "commit.hash"), t3.github.trimmed(t, "selector.type"), t3.github.trimmed(t, "selector.pattern"))
+    if sha == "" { return t3.js_null() }
+    let custom = kind == "custom" && pattern != ""
+    let chosen = "{\"type\":${t3.q(kind)}${if pattern == "" { "" } else { ",\"pattern\":${t3.q(pattern)}" }}}"
+    let o = t3.js("{\"type\":${t3.q(t.str("type"))},\"commit\":{\"type\":\"commit\",\"hash\":${t3.q(sha)}}}")
+    match t.str("type") {
+        "pipeline_pullrequest_target" => {
+            if t3.github.trimmed(t, "source") == "" || t3.github.trimmed(t, "destination") == "" || t3.github.trimmed(t, "destination_commit.hash") == "" || !t.has("pullrequest.id") || kind == "" { return t3.js_null() }
+            o.set("commit", t3.js("{\"hash\":${t3.q(sha)}}"))
+            for n in ["source", "destination"] { o.sets(n, t3.github.trimmed(t, n)) }
+            o.set("destination_commit", t3.js("{\"hash\":${t3.q(t3.github.trimmed(t, "destination_commit.hash"))}}"))
+            o.set("pullrequest", t3.js("{\"id\":\"${t.int("pullrequest.id")}\"}"))
+            o.set("selector", t3.js(chosen))
+        }
+        "pipeline_ref_target" => {
+            if t3.github.trimmed(t, "ref_type") == "" || t3.github.trimmed(t, "ref_name") == "" { return t3.js_null() }
+            for n in ["ref_type", "ref_name"] { o.sets(n, t3.github.trimmed(t, n)) }
+            if custom { o.set("selector", t3.js(chosen)) }
+        }
+        "pipeline_commit_target" => { if !custom { return t3.js_null() }; o.set("selector", t3.js(chosen)) }
+        _ => return t3.js_null()
+    }
+    o
+}
+
+priv fn linked(url: str, r: Repo) -> str { build(t3.js("{\"url\":${t3.q(url)},\"nativeId\":\"abcdef1\"}"), r) }
+test "the pipeline of a check, and how to run it again" {
+    let r = repo("Acme", "gadgets")
+    assert linked("https://bitbucket.org/acme/gadgets/pipelines/results/12", r) == "12" && linked("https://bitbucket.org/acme/Gadgets/pipelines/results/12?x=1#y", r) == "12"
+    assert linked("https://bitbucket.org/acme/gadgets/addon/pipelines/home#!/results/7/steps", r) == "7"
+    for url in ["https://bitbucket.org.evil.invalid/acme/gadgets/pipelines/results/12", "http://bitbucket.org/acme/gadgets/pipelines/results/12", "https://bitbucket.org/other/gadgets/pipelines/results/12", "https://bitbucket.org/acme/gadgets/pipelines/results/0", "https://bitbucket.org/acme/gadgets/pipelines/results/1x", ""] { assert linked(url, r) == "" }
+    assert build(t3.js(r#"{"url":"https://bitbucket.org/acme/gadgets/pipelines/results/12"}"#), r) == ""
+    assert target(t3.js(r#"{"type":"pipeline_ref_target","ref_type":"branch","ref_name":"main","commit":{"hash":"abc"},"selector":{"type":"branches","pattern":"main"}}"#)).json() == r#"{"type":"pipeline_ref_target","commit":{"type":"commit","hash":"abc"},"ref_type":"branch","ref_name":"main"}"#
+    assert target(t3.js(r#"{"type":"pipeline_commit_target","commit":{"hash":"abc"}}"#)).is_null() && target(t3.js(r#"{"type":"pipeline_commit_target"}"#)).is_null()
+    assert target(t3.js(r#"{"type":"pipeline_pullrequest_target","source":"a","destination":"main","destination_commit":{"hash":"d"},"commit":{"hash":"c"},"pullrequest":{"id":4},"selector":{"type":"pull-requests","pattern":"**"}}"#)).json() == r#"{"type":"pipeline_pullrequest_target","commit":{"hash":"c"},"source":"a","destination":"main","destination_commit":{"hash":"d"},"pullrequest":{"id":"4"},"selector":{"type":"pull-requests","pattern":"**"}}"#
+}

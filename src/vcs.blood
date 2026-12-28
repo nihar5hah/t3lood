@@ -1,0 +1,252 @@
+/// Git status, branches, worktrees, stacked actions and diffs.
+namespace t3.vcs
+
+/// Answers this module's RPC methods; `.Unknown` for any other.
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    match c.tag {
+        "subscribeVcsStatus" => t3.vcs_status.subscribe(c, p)?
+        "subscribeVcsBranch" => t3.vcs_status.subscribe_branch(c, p)?
+        "vcs.refreshStatus" => t3.vcs_status.refresh(p)?
+        "vcs.refreshBranch" => {
+            let r: Result<std.bytes.Bytes, t3.git.Failed> = try t3.vcs_status.refresh_branch(t3.vcs_status.real(p.field("cwd")?.as_str()?))
+            if r is .Err(e) { .Fail(t3.git.encode(e)) } else { .Done }
+        }
+        "vcs.listRefs" => {
+            let limit = p.i64_or("limit", 100)?
+            let q = t3.refs.Query { text: p.str_or("query", "")?.trim(), cursor: p.u64_or("cursor", 0)?, limit: if limit < 1 { 1 } else if limit > 200 { 200 } else { limit.to_u64() }, kind: p.str_or("refKind", "all")?, matching: p.bool_or("includeMatchingRemoteRefs", false)? }
+            say(try t3.refs.list(p.field("cwd")?.as_str()?, q))
+        }
+        "vcs.pull" => {
+            let cwd = p.field("cwd")?.as_str()?
+            if missing("GitWorkflowService.pullCurrentBranch", cwd) is .Some(r) { return r }
+            let key = hold(cwd)
+            let r: Result<t3.checkout.Pulled, t3.git.Failed> = try t3.checkout.pull(cwd)
+            t3.git.unlock(key)
+            match r {
+                .Err(e) => .Fail(t3.git.encode(e))
+                .Ok(x) => {
+                    t3.vcs_status.moved(cwd)
+                    let b = std.bytes.Bytes.new()
+                    t3.json.obj(mut b)
+                    t3.json.kstr(mut b, "status", if x.moved { "pulled" } else { "skipped_up_to_date" })
+                    t3.json.kstr(mut b, "refName", x.branch)
+                    t3.json.kstr(mut b, "upstreamRef", x.upstream)
+                    t3.json.end_obj(mut b)
+                    .Ok(b)
+                }
+            }
+        }
+        "vcs.createRef" => {
+            let cwd = p.field("cwd")?.as_str()?
+            let name = p.field("refName")?.as_str()?
+            let go = p.bool_or("switchRef", false)?
+            if missing("GitWorkflowService.createRef", cwd) is .Some(r) { return r }
+            let key = hold(cwd)
+            let r: Result<(), t3.git.Failed> = if go { try t3.checkout.idle("GitWorkflowService.createRef", cwd) } else { .Ok(()) }
+            if r is .Ok(_) { r = try t3.checkout.create_ref(cwd, name, go) }
+            t3.git.unlock(key)
+            if r is .Err(e) { return .Fail(t3.git.encode(e)) }
+            t3.vcs_status.moved(cwd)
+            named("refName", name)
+        }
+        "vcs.switchRef" => {
+            let cwd = p.field("cwd")?.as_str()?
+            let name = p.field("refName")?.as_str()?
+            if missing("GitWorkflowService.switchRef", cwd) is .Some(r) { return r }
+            let key = hold(cwd)
+            let r: Result<str, t3.git.Failed> = .Ok("")
+            let free: Result<(), t3.git.Failed> = try t3.checkout.idle("GitWorkflowService.switchRef", cwd)
+            if free is .Err(e) { r = .Err(e.clone()) } else { r = try t3.checkout.switch_ref(cwd, name) }
+            t3.git.unlock(key)
+            match r {
+                .Err(e) => .Fail(t3.git.encode(e))
+                .Ok(now) => {
+                    t3.vcs_status.moved(cwd)
+                    named("refName", now)
+                }
+            }
+        }
+        "vcs.createWorktree" => {
+            let w = t3.worktrees.Create { cwd: p.field("cwd")?.as_str()?, ref: p.field("refName")?.as_str()?, new: p.str_or("newRefName", "")?, base: p.str_or("baseRefName", "")? }
+            // Clients never choose the folder.
+            p.field("path")?.as_null()?
+            if missing("GitWorkflowService.createWorktree", w.cwd) is .Some(r) { return r }
+            // A project that tracks repositories gets a task folder, as its new worktree threads do.
+            let folder = t3.task_layout.for_project(w, commands(c)) catch { t3.task_folders.Refused { detail, .. } => return .Fail(t3.git.encode(t3.git.Failed { op: "TaskFolders.create", command: "git worktree add", cwd: w.cwd.clone(), detail })), _ => ? }
+            let r: Result<t3.worktrees.Tree, t3.git.Failed> = if folder is .Some(m) { .Ok(t3.worktrees.Tree { path: m.folder.project_path.clone(), branch: m.branch.clone() }) } else { try t3.worktrees.create(w, { _, _ => () }) }
+            match r {
+                .Err(e) => .Fail(t3.git.encode(e))
+                .Ok(t) => {
+                    t3.vcs_status.moved(w.cwd)
+                    let b = std.bytes.Bytes.new()
+                    t3.json.obj(mut b)
+                    t3.json.key(mut b, "worktree")
+                    t3.json.obj(mut b)
+                    t3.json.kstr(mut b, "path", t.path)
+                    t3.json.kstr(mut b, "refName", t.branch)
+                    t3.json.end_obj(mut b)
+                    t3.json.end_obj(mut b)
+                    .Ok(b)
+                }
+            }
+        }
+        "vcs.removeWorktree" => {
+            let cwd = p.field("cwd")?.as_str()?
+            let path = p.field("path")?.as_str()?
+            let force = p.bool_or("force", false)?
+            if missing("GitWorkflowService.removeWorktree", cwd) is .Some(r) { return r }
+            t3.task_layout.remove_worktree(cwd, path, force, commands(c)) catch {
+                t3.task_folders.Refused { detail, .. } => return .Fail(t3.git.encode(t3.git.Failed { op: "TaskFolders.remove", command: "git worktree remove", cwd: cwd.clone(), detail })),
+                t3.git.Failed { op, detail, tag, cwd, reason, argc, code, out_len, err_len, no_len, provider, kind, command } => return .Fail(t3.git.encode(t3.git.Failed { op, detail, tag, cwd, reason, argc, code, out_len, err_len, no_len, provider, kind, command })),
+                _ => ?
+            }
+            t3.vcs_status.moved(path)
+            .Done
+        }
+        "vcs.init" => {
+            let cwd = p.field("cwd")?.as_str()?
+            let kind = p.str_or("kind", "git")?
+            let e = t3.git.Failed { tag: "VcsUnsupportedOperationError", op: "VcsProvisioningService.resolveRequestedKind", kind: kind.clone(), detail: "A concrete VCS driver kind is required for repository provisioning." }
+            if kind != "git" && kind != "unknown" { e.op = "VcsDriverRegistry.get"; e.detail = "No $kind VCS driver is registered." }
+            if kind != "git" { return .Fail(t3.git.encode(e)) }
+            let r: Result<(), t3.git.Failed> = try t3.checkout.init(cwd)
+            if r is .Err(x) { return .Fail(t3.git.encode(x)) }
+            t3.vcs_status.moved(cwd)
+            .Done
+        }
+        "server.runStorageCleanup" => .Ok(t3.storage.sweep(true))
+        "server.getStorageCleanupReport" => t3.storage.subscribe(c)
+        "git.runStackedAction" => t3.actions.begin(c, p)?
+        "git.resolvePullRequest" => {
+            let i = t3.schemas.payload(c.tag, p)?
+            let cwd = i.str("cwd")
+            let ref = i.str("reference")
+            if unmanaged("GitWorkflowService.resolvePullRequest", cwd) is .Some(r) { return r }
+            say(try t3.pull_threads.resolve(cwd, ref))
+        }
+        "git.preparePullRequestThread" => {
+            let i = t3.schemas.payload(c.tag, p)?
+            let cwd = i.str("cwd")
+            let ref = i.str("reference")
+            let here = i.str("mode") == "local"
+            let thread = i.str("threadId")
+            let op = "GitWorkflowService.preparePullRequestThread"
+            if unmanaged(op, cwd) is .Some(r) { return r }
+            let r: Result<std.bytes.Bytes, t3.git.Failed> = .Ok(std.bytes.Bytes.new())
+            if here {
+                let key = hold(cwd)
+                let free: Result<(), t3.git.Failed> = try t3.checkout.idle(op, cwd)
+                if free is .Err(e) { r = .Err(e.clone()) } else { r = try t3.pull_threads.prepare(cwd, ref, true, thread) }
+                t3.git.unlock(key)
+            } else { r = try t3.pull_threads.prepare(cwd, ref, false, thread) }
+            t3.vcs_status.moved(cwd)
+            say(move r)
+        }
+        "subscribeWorktreeSetup" => t3.worktree_setup.subscribe(c, p)?
+        "worktreeSetup.cancel" => {
+            let b = std.bytes.Bytes.new()
+            t3.json.obj(mut b)
+            t3.json.kbool(mut b, "cancelled", t3.worktree_setup.cancel(p.field("threadId")?.as_str()?))
+            t3.json.end_obj(mut b)
+            .Ok(b)
+        }
+        "orchestration.getTurnDiff" => t3.turn_files.diff(p, false)?
+        "orchestration.getFullThreadDiff" => t3.turn_files.diff(p, true)?
+        "review.getBranchCommits" => say(try t3.review.commits(p.field("cwd")?.as_str()?, p.str_or("baseRef", "")?))
+        "review.getDiffPreview" => say(try t3.review.preview(t3.review.parse(p)?))
+        "review.getDiffFileContents" => say(try t3.review.contents(t3.review.parse_file(p)?))
+        _ => .Unknown
+    }
+}
+
+fn say(move r: Result<std.bytes.Bytes, t3.git.Failed>) -> t3.rpc.Reply {
+    match r {
+        .Ok(b) => .Ok(b)
+        .Err(e) => .Fail(t3.git.encode(e))
+    }
+}
+
+/// Locks the checkout `cwd` is in; the key unlocks it.
+pub fn hold(cwd: str) -> str needs { t3.World } {
+    let key = "checkout:${t3.checkout.top(cwd)}"
+    t3.git.lock(key)
+    key
+}
+
+fn named(key: str, value: str) -> t3.rpc.Reply {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.key(mut b, key)
+    if value.len > 0 { t3.json.str(mut b, value) } else { t3.json.null(mut b) }
+    t3.json.end_obj(mut b)
+    .Ok(b)
+}
+
+/// The answer to a change asked for outside a repository.
+fn missing(op: str, cwd: str) -> Option<t3.rpc.Reply> needs { t3.World } {
+    let r: Result<Option<t3.refs.Repo>, t3.git.Failed> = try t3.refs.repo(cwd)
+    match r {
+        .Ok(x) => if x is .Some(_) { .None } else { .Some(.Fail(t3.git.encode(t3.git.Failed { op: op.clone(), command: "vcs-route", cwd: cwd.clone(), detail: "Failed to resolve the VCS driver for this Git command." }))) }
+        .Err(e) => .Some(.Fail(t3.git.encode(e)))
+    }
+}
+
+/// `missing`, for the calls that answer with a manager's error.
+fn unmanaged(op: str, cwd: str) -> Option<t3.rpc.Reply> needs { t3.World } {
+    let r: Result<Option<t3.refs.Repo>, t3.git.Failed> = try t3.refs.repo(cwd)
+    match r {
+        .Ok(x) => if x is .Some(_) { .None } else { .Some(.Fail(t3.git.encode(t3.git.unrouted(op, cwd)))) }
+        .Err(e) => .Some(.Fail(t3.git.encode(e)))
+    }
+}
+
+/// Fast-forwards a default branch that fell behind, when its project is set to do so. `far` is
+/// the remote side just read. `true` when the status was read again.
+pub fn auto_pull(cwd: str, far: [u8]) -> bool needs { t3.World } {
+    let text = std.text.from_utf8_lossy(far)
+    if !text.contains("\"aheadCount\":0,") || text.contains("\"behindCount\":0,") || !text.contains("\"hasUpstream\":true") { return false }
+    let id: Option<str> = t3.store.text(t3.store.Store.reader(), "select project_id from projection_projects where workspace_root = ? and deleted_at is null", [t3.sqlite.Val.Text(cwd.clone())]) catch { t3.sqlite.SqlError { .. } => .None }
+    let .Some(project) = id else { return false }
+    let own = t3.git.setting("$.projectSettingsOverrides.\"$project\".defaultAutoPull")
+    if (if own.len > 0 { own } else { t3.git.setting("$.defaultAutoPull") }) != "1" { return false }
+    let key = hold(cwd)
+    let l: Option<t3.vcs_status.Local> = try t3.vcs_status.local(cwd, false)
+    let done = false
+    if l is .Some(x) {
+        if x.is_default && !x.changed {
+            let r: Option<t3.checkout.Pulled> = try t3.checkout.pull(cwd)
+            done = r is .Some(_)
+        }
+    }
+    t3.git.unlock(key)
+    if !done { return false }
+    let _: Option<std.bytes.Bytes> = try t3.vcs_status.refresh_local(cwd, true)
+    let _: Option<std.bytes.Bytes> = try t3.vcs_status.refresh_remote(cwd, false)
+    true
+}
+
+/// Whether a session may have the project's own layout command run (`projectCommandsForScopes`).
+priv fn commands(c: t3.rpc.Call) -> bool { t3.auth.has(c.session.scopes, "orchestration:operate") || t3.auth.has(c.session.scopes, "terminal:operate") }
+
+/// Answers this module's HTTP paths; `None` for any other.
+pub fn http(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.World } {
+    let _ = req
+    .None
+}
+
+/// Runs this module's background job; `false` when `kind` is not its own.
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    match kind {
+        "vcs.action" => { t3.actions.work(arg); true }
+        "vcs.branch" => { t3.branch_sync.background(arg); true }
+        "vcs.cleanup" => { t3.storage.background(); true }
+        "vcs.setup-script" => { t3.worktree_setup.background(arg); true }
+        _ => t3.vcs_status.background(kind, arg)
+    }
+}
+
+/// Runs once before the server accepts connections.
+pub fn start() needs { t3.World } {}
+
+/// Runs once a second, on one shared task: start a job for anything slow.
+pub fn tick(now: i64) needs { t3.World } { t3.worktree_setup.tick(now); t3.storage.tick(now); t3.actions.tick() }

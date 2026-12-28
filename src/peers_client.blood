@@ -1,0 +1,261 @@
+/// Runs agent tools in a linked environment (`peer/PeerMcpClient.ts`, `peer/PeerForwarding.ts`). The
+/// link is an MCP session on the other server; every call carries the calling agent's limits, so that
+/// server enforces the narrower of those and the link's own access.
+namespace t3.peers_client
+
+const PROTOCOL: str = "2025-06-18"
+const NOT_RUN: str = "The call did not run there. Retry once in a moment; if it fails again, tell the user instead of retrying."
+const UNKNOWN: str = "The call may still have run there. Retry a read once. Do not repeat a send or launch unless reading there shows it did not arrive; if you cannot tell, tell the user the outcome is unknown."
+const REVOKED: str = "The linked environment no longer accepts this link. It may have been revoked there; link it again."
+/// A forwarded call may wait for minutes there.
+const PATIENCE: u64 = 900
+const WAIT_MAX: i64 = 45_000
+
+/// An `OrchestratorMcpFailure`.
+pub struct Refused {
+    code: str,
+    message: str,
+}
+
+pub fn Refused.answer(r: Refused) -> t3.tools.Answer { t3.tools.failed(r.code, r.message) }
+pub fn no(code: str, message: str) -> Refused { Refused { code: code.clone(), message: message.clone() } }
+priv fn broken(message: str) -> Refused { no("orchestration_error", message) }
+
+/// What an agent hears when it names another machine while a managed policy turns links off.
+pub fn off() -> Refused { no("capability_denied", "Linked environments is turned off on this machine by its organization's policy, so no tool can act on another machine. Leave out environmentId to work here.") }
+
+priv fn of_link(f: t3.peers_links.Failed) -> Refused {
+    match f.reason {
+        "unreachable" => broken("${f.message} It may be offline or asleep, or its address may have changed, and the call did not run there. Retrying right away rarely helps: go on with other work and try again later, or tell the user it is unreachable.")
+        "unknown_link" => no("invalid_request", f.message)
+        "expired" | "incompatible" => no("capability_denied", f.message)
+        _ => broken(f.message)
+    }
+}
+
+// Who asks
+
+pub fn rank(mode: str) -> i64 { match mode { "auto-accept-edits" => 1, "auto" => 2, "full-access" => 3, _ => 0 } }
+
+/// The calling agent as a forwarded call carries it.
+pub struct Asker {
+    /// The calling thread, `null` for an outside client.
+    thread: t3.V,
+    /// What the ids a caller gives are told apart by.
+    space: str,
+    runtime: str,
+    interaction: str,
+}
+
+/// Who calls, with the modes nothing it starts may exceed (`readCaller`).
+pub fn asker(who: t3.tools.Caller) -> Asker needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    if !t3.tools.has(who.capabilities, "orchestration") { fail no("capability_denied", "This credential cannot control threads.") }
+    if who.thread.len == 0 {
+        let most = if who.access.len == 0 || who.access == "read-only" { "approval-required" } else { who.access.clone() }
+        let runtime = if who.runtime.len > 0 && rank(who.runtime) < rank(most) { who.runtime.clone() } else { most }
+        return Asker { thread: t3.js_null(), space: "client:${who.client}", runtime, interaction: if who.interaction == "plan" { "plan" } else { "default" } }
+    }
+    let t = t3.orch.thread(who.thread)?
+    if t.is_null() || t.has("deletedAt") { fail no("thread_not_found", "The calling thread was not found.") }
+    let (runtime, interaction) = (t.str("runtimeMode"), t.str("interactionMode"))
+    Asker { thread: t, space: who.session.clone(), runtime, interaction }
+}
+
+/// The link that fences a caller, `null` when none does: one paired below full access changes only what it started.
+pub fn fence(who: t3.tools.Caller, a: Asker) -> t3.V {
+    let o = a.thread.get("linkOrigin")
+    if o.is_null() {
+        if !who.linked { return o }
+        o = t3.js("{}")
+        o.sets("sessionId", who.client)
+        o.sets("label", who.label)
+        o.sets("access", who.access)
+    }
+    if o.str("access") == "full-access" || o.bool("adopted") { t3.js_null() } else { o }
+}
+
+/// Refuses a caller some link fences.
+pub fn unfenced(who: t3.tools.Caller, a: Asker, what: str) fails { Refused } {
+    let o = fence(who, a)
+    if !o.is_null() { fail no("capability_denied", "This work was started from ${o.str("label")} through a linked environment, so it cannot $what. A link paired with full access is not limited this way.") }
+}
+
+/// Who a forwarded call is made for. A linked session's work never uses this environment's links: the
+/// other server would see this one instead of that link, whose fence could not hold.
+priv fn forwarding(who: t3.tools.Caller) -> Asker needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let a = asker(who)?
+    unfenced(who, a, "use this environment's links")?
+    a
+}
+
+// One call
+
+priv struct Post { status: u16, body: t3.V, session: str }
+
+/// One message to the other server; `None` when no answer came back.
+priv fn post(r: t3.peers_links.Resolved, id: str, body: str, more: Vec<(str, str)>, seconds: u64) -> Option<Post> needs { t3.World } {
+    let headers: Vec<(str, str)> = [("content-type", "application/json"), ("accept", "application/json, text/event-stream"), ("authorization", "Bearer ${r.token}")]
+    for (k, v) in more { headers.push((k.clone(), v.clone())) }
+    let a = t3.web.ask(.Post, "${r.url}/mcp", headers, body, seconds, 64 << 20) ?? return .None
+    // The token goes to the address that was checked and no further, so an answer that sends it on is none.
+    if a.status >= 300 && a.status < 400 { return .None }
+    // A peer that renews a used link says when it now ends.
+    if a.status == 200 { if a.headers.get("t3-link-expires-at") is .Some(until) { if until != r.link.str("expiresAt") { t3.peers_links.renewed(id, until) } } }
+    let text = std.text.from_utf8_lossy(a.body.view_of())
+    if (a.headers.get("content-type") ?? "").contains("text/event-stream") {
+        let data = ""
+        for line in std.text.split(text, "\n") { if line.starts_with("data:") { data.push(line[t3.cut.at(line, "data:".len)..line.len].trim()) } }
+        text = data
+    }
+    .Some(Post { status: a.status, body: t3.js(text), session: (a.headers.get("mcp-session-id") ?? "").clone() })
+}
+
+/// `quiet` failures say nothing lasting about the link, so they are not kept beside it.
+priv struct Lost { why: Refused, quiet: bool }
+
+priv fn answered(status: u16, sent: bool) -> Option<Lost> {
+    if status == 401 { return .Some(Lost { why: no("capability_denied", REVOKED), quiet: false }) }
+    if status == 403 { return .Some(Lost { why: broken("The linked environment has linked environments turned off, by its organization's policy or, on an older version, in its Settings → Labs."), quiet: false }) }
+    if status >= 500 { return .Some(Lost { why: broken("The linked environment's address answered HTTP $status instead of T3 Code. That is usually a tunnel or proxy in front of it reporting that T3 Code there is down, restarting, or took too long. ${if sent { UNKNOWN } else { NOT_RUN }}"), quiet: true }) }
+    .None
+}
+
+/// Starts an MCP session there, and keeps it for the next call.
+priv fn open(r: t3.peers_links.Resolved, id: str, limit: str) -> str needs { t3.World } fails { Lost } {
+    let silent = Lost { why: broken("The linked environment answered a reachability check, then did not start a session. It may be waking up or restarting. $NOT_RUN"), quiet: true }
+    let first = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$PROTOCOL\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t3code-peer\",\"version\":\"1\"}}}"
+    let a = post(r, id, first, [("t3-mode-limit", limit.clone())], t3.peers_links.patience(r.url)) ?? fail silent
+    if a.status != 401 { if answered(a.status, false) is .Some(l) { fail l } }
+    if a.status == 401 { fail Lost { why: no("capability_denied", REVOKED), quiet: false } }
+    if a.status != 200 || a.session.len == 0 { fail Lost { why: broken("The linked environment refused to start an MCP session (HTTP ${a.status})."), quiet: false } }
+    let b = post(r, id, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", [("t3-mode-limit", limit.clone()), ("mcp-session-id", a.session.clone()), ("mcp-protocol-version", PROTOCOL.clone())], t3.peers_links.patience(r.url)) ?? fail silent
+    if b.status >= 500 { if answered(b.status, false) is .Some(l) { fail l } }
+    t3.memory.Memory.put("peer-session:$id ${r.url}", std.bytes.of_str(a.session))
+    a.session
+}
+
+/// A call's result there, or its refusal, which is an answer too.
+priv fn exchange(r: t3.peers_links.Resolved, id: str, tool: str, args: t3.V, limit: str, more: Vec<(str, str)>) -> Result<t3.V, Refused> needs { t3.World } fails { Lost } {
+    let p = t3.js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}")
+    let params = t3.js("{}")
+    params.sets("name", tool)
+    params.set("arguments", args)
+    p.set("params", params)
+    let body = p.json()
+    let session = if t3.memory.Memory.get("peer-session:$id ${r.url}") is .Some(s) { std.text.from_utf8_lossy(s.view_of()) } else { open(r, id, limit)? }
+    let a = once(r, id, body, session, more)?
+    // The other server keeps sessions in memory: after a restart it knows none of them.
+    if a.status == 404 { a = once(r, id, body, open(r, id, limit)?, more)? }
+    if answered(a.status, true) is .Some(l) { fail l }
+    if a.status != 200 { fail Lost { why: broken("The linked environment answered HTTP ${a.status}."), quiet: false } }
+    if a.body.has("error") { return .Err(no("invalid_request", a.body.str("error.message"))) }
+    if !(a.body.raw is .Object { .. }) { fail Lost { why: broken("The linked environment answered in an unexpected shape."), quiet: false } }
+    let result = a.body.get("result")
+    if result.is_null() { fail Lost { why: broken("The linked environment returned no result."), quiet: false } }
+    let text = ""
+    let parts = result.get("content")
+    for i in 0..parts.len() { text.push(parts.item(i).str("text")) }
+    let v = t3.js(text)
+    if result.bool("isError") {
+        // A refusal keeps the other server's own code, so the agent sees why it was refused.
+        if v.has("code") && v.has("message") { return .Err(no(v.str("code"), v.str("message"))) }
+        return .Err(broken(if text.len > 0 { text } else { "The linked environment refused the call." }))
+    }
+    if !(v.raw is .Object { .. }) { fail Lost { why: broken("The linked environment's answer did not match this version. Update both environments."), quiet: false } }
+    .Ok(v)
+}
+
+priv fn once(r: t3.peers_links.Resolved, id: str, body: str, session: str, more: Vec<(str, str)>) -> Post needs { t3.World } fails { Lost } {
+    let headers: Vec<(str, str)> = [("mcp-session-id", session.clone()), ("mcp-protocol-version", PROTOCOL.clone())]
+    for (k, v) in more { headers.push((k.clone(), v.clone())) }
+    post(r, id, body, headers, PATIENCE) ?? fail Lost { why: broken("The connection to the linked environment dropped before its reply arrived. $UNKNOWN"), quiet: true }
+}
+
+/// Calls `tool` in the linked environment `id` for `a`, and keeps beside the link how it went.
+/// `questions` is the digest of the questions already known there, "" to send none.
+pub fn call(id: str, tool: str, args: t3.V, a: Asker, questions: str = "") -> t3.V needs { t3.World } fails { Refused } {
+    let r = t3.peers_links.resolve(id) catch { t3.peers_links.Failed { reason, message, answered_as } => {
+        if reason != "unreachable" { t3.peers_links.outcome(id, message) }
+        fail of_link(t3.peers_links.Failed { reason, message, answered_as })
+    } }
+    let limit = "${a.runtime}/${a.interaction}"
+    let more: Vec<(str, str)> = [("t3-mode-limit", limit.clone()), ("t3-link-label", t3.ids.enc("${t3.peers_links.PREFIX}${t3.environment.label()}"))]
+    if !a.thread.is_null() { more.push(("t3-sender-thread", "${t3.ids.enc(t3.core.Cfg.get().environment_id)}/${t3.ids.enc(a.thread.str("id"))}/${t3.ids.enc(t3.peers_pairing.cut(a.thread.str("title"), 200))}")) }
+    if questions.len > 0 { more.push(("t3-question-cursor", questions.clone())) }
+    let got = exchange(r, id, tool, args, limit, more) catch { Lost { why, quiet } => {
+        if !quiet { t3.peers_links.outcome(id, why.message) }
+        fail why
+    } }
+    // A refusal is still an answer: the link works, so only this call fails.
+    t3.peers_links.outcome(id, "")
+    match got { .Ok(v) => v, .Err(e) => fail e }
+}
+
+// Forwarding
+
+/// A mode above the link's access is refused here: there it would read as above this thread's own.
+priv fn within(id: str, asked: str) needs { t3.World } fails { Refused } {
+    if asked != "approval-required" && rank(asked) == 0 { return }
+    let link = t3.peers_links.get(id) catch { t3.peers_links.Failed { message, .. } => fail broken(message) }
+    if link.is_null() || t3.peers_links.expired(link) { return }
+    let (label, access) = (link.str("label"), link.str("access"))
+    if access == "read-only" || rank(asked) <= rank(access) { return }
+    fail no("runtime_mode_escalation_denied", "Linked environment \"$label\" was linked with $access access, so work there cannot run in $asked. Omit runtimeMode to run it at a mode up to $access, or link it again with broader access.")
+}
+
+/// `tool` in the linked environment, whatever a policy says: a task already running there still finishes.
+pub fn send(who: t3.tools.Caller, id: str, tool: str, given: t3.V, questions: str = "") -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let a = forwarding(who)?
+    let args = given.clone()
+    args.del("environmentId")
+    within(id, args.str("runtimeMode"))?
+    // A pending upload lives here, so it cannot go with the call.
+    if args.get("attachments").len() > 0 { fail no("invalid_request", "A launch in a linked environment cannot carry attachments yet.") }
+    // Every caller here is the one link session there, so a retry key says which caller it is from.
+    if args.has("clientRequestId") { args.sets("clientRequestId", "fwd:${std.enc.hex_str(std.crypto.sha256("${a.space}\n${args.str("clientRequestId")}"))}") }
+    if tool == "t3_thread_wait" { args.seti("timeoutMs", if args.has("timeoutMs") { std.num.min(WAIT_MAX, std.num.max(1, args.int("timeoutMs"))) } else { 30_000 }) }
+    call(id, tool, args, a, questions)?
+}
+
+/// An agent's call with `environmentId`, run in that linked environment. The caller's own checks for
+/// the tool come first; `args` are its checked arguments.
+pub fn forward(who: t3.tools.Caller, id: str, tool: str, args: t3.V) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    if t3.peers_links.disabled().len > 0 { fail off() }
+    if tool == "t3_thread_wait" && args.has("timeoutMs") {
+        let (ms, said) = (args.int("timeoutMs"), args.get("timeoutMs").json())
+        if ms < 1 { fail no("invalid_request", "timeoutMs ($said) must be between 1 and $WAIT_MAX ms for t3_thread_wait (default 30000).") }
+        if ms > WAIT_MAX { fail no("invalid_request", "timeoutMs ($said) exceeds the $WAIT_MAX ms maximum for t3_thread_wait. Pass timeoutMs <= $WAIT_MAX (default 30000) and call again on timeout.") }
+    }
+    if tool == "t3_thread_read" && !args.has("afterPosition") && !args.has("beforePosition") {
+        // An older server pages such a read forward; ask for the newest page, as a read here gets, unless it knows no such argument.
+        let newest = args.clone()
+        newest.seti("beforePosition", 9_007_199_254_740_991)
+        return send(who, id, tool, newest) catch { Refused { code, message } => {
+            if code != "invalid_request" || !message.starts_with("Invalid parameters for tool 't3_thread_read': Unknown argument") || !message.contains("\"beforePosition\"") || !message.contains(". Accepted arguments: ") { fail no(code, message) }
+            send(who, id, tool, args)?
+        }, _ => ? }
+    }
+    send(who, id, tool, args)?
+}
+
+/// `t3_environment_links`.
+pub fn links(who: t3.tools.Caller) -> t3.V needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let _ = forwarding(who)?
+    if t3.peers_links.disabled().len > 0 { fail off() }
+    let all = t3.peers_links.list() catch { t3.peers_links.Failed { message, .. } => fail broken(message) }
+    let list = t3.js("[]")
+    for i in 0..all.len() {
+        let l = t3.js("{}")
+        for k in ["environmentId", "label", "status", "access", "expiresAt", "lastError"] { l.set(k, all.item(i).get(k)) }
+        list.push(l)
+    }
+    let out = t3.js("{}")
+    out.sets("environmentId", t3.core.Cfg.get().environment_id)
+    out.set("links", list)
+    out.sets("notListed", "Not listed: not linked yet. Call t3_environment_link with a hint from the user's words.")
+    out
+}
+
+test "a caller is held to the narrower of its access and what it asked for" {
+    assert rank("full-access") > rank("auto") && rank("auto") > rank("auto-accept-edits") && rank("read-only") == 0
+}

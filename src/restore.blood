@@ -1,0 +1,150 @@
+/// Makes a thread's worktree again when its folder is gone (`restoreMissingWorktree.ts`): the branch
+/// outlives it. What setup a new checkout still needs is noted on disk until it succeeds.
+// ponytail: a checkout stopped between its files and its submodules is not finished.
+namespace t3.restore
+
+pub struct Failed { message: str }
+
+/// The folder a thread's removed worktree gets back, made ready for it. `true` when it was made now.
+/// A folder that is there, or that the server did not make, is left alone. Holds the checkout.
+pub fn worktree(t: t3.V) -> bool needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let path = t.str("worktreePath")
+    if path.len == 0 { return false }
+    let key = "checkout:${t3.projects.real(path)}"
+    t3.git.lock(key)
+    defer t3.git.unlock(key)
+    let root = t3.projects.root(t.str("projectId"))?
+    if root.len == 0 { return false }
+    if !t.has("branch") { scratch(path, root); return false }
+    let there = std.sys.Fs.exists(path) ?? true
+    // A task folder can miss one repository's worktree while the thread's own folder is there.
+    if t3.task_folders.find(path)? is .Some(f) {
+        let gone = !there || f.is_worktree && leftover(path)
+        t3.task_layout.restore(f, t.str("branch"), t3.task_layout.Who { thread: t.str("id") }) catch { Failed { message } => {
+            if gone && (std.sys.Fs.exists("$path/.git") ?? false) { note(path) }
+            fail Failed { message }
+        }, t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message } }
+        // Setup ran in the thread's own folder, so only that one coming back needs it again.
+        if gone { note(path) }
+        return gone
+    }
+    if (there && !leftover(path)) || !managed(path) { return false }
+    let r: Result<(), Failed> = try recreate(root, path, t.str("branch"))
+    // A hook that failed can still leave a usable checkout, which then needs its setup.
+    if r is .Ok(_) || (std.sys.Fs.exists("$path/.git") ?? false) { note(path) }
+    r?
+    true
+}
+
+/// Gives thread `t` its folder back before command `c` puts a message on it, or says why it cannot: the turn would
+/// fail on its own after the sender heard "sent". A joined turn, a compaction and a repeated command need none.
+pub fn unsendable(t: t3.V, c: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    if c.str("dispatchMode.type") == "steer_active" || c.get("attachments").len() == 0 && std.text.ascii_lower_str(c.str("text").trim()) == "/compact" { return "" }
+    try { let _ = worktree(t)?; "" } catch {
+        Failed { message } => if t3.orch.count("select count(*) from orchestration_command_receipts where command_id = ?", [.Text(c.str("commandId"))])? > 0 { "" } else { "Couldn't recreate the missing workspace of thread ${t.str("id")}, so the message was not sent. $message" }
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+    }
+}
+
+/// Checks a thread's branch out again at `path`, where nothing but leftovers may be.
+pub fn recreate(root: str, path: str, branch: str) needs { t3.World } fails { Failed } {
+    std.sys.Stdio.eprintln("recreating a missing worktree")
+    if leftover(path) { for e in std.sys.Fs.list(path) ?? [] { let _: Option<()> = try std.sys.Fs.remove_tree("$path/${e.name}") } }
+    let _ = t3.git.holds(root, ["worktree", "prune"])
+    let w = t3.worktrees.Create { cwd: root.clone(), ref: branch.clone(), path: path.clone() }
+    // Only a repository that answers can say that the branch is gone.
+    if ((try t3.checkpoints.is_repository(root)).ok() ?? false) && !t3.refs.has(root, "refs/heads/$branch") {
+        w.new = branch.clone()
+        let far = published(root, branch)
+        if far.len > 0 { w.ref = far } else {
+            let now = t3.git.ask(root, ["branch", "--show-current"])
+            let main = "refs/remotes/${t3.refs.primary(t3.refs.remotes(root))}/HEAD"
+            if now.len > 0 && commit(root, "refs/heads/$now").len > 0 { w.ref = "refs/heads/$now"; w.base = w.ref.clone() }
+            else if commit(root, main).len > 0 { w.ref = commit(root, main); w.base = main }
+            else if commit(root, "HEAD").len > 0 { w.ref = "HEAD" }
+            else { fail Failed { message: "Could not recreate branch '$branch' at $path: the project workspace has no commit to start it from." } }
+        }
+    }
+    let r: Result<t3.worktrees.Tree, t3.git.Failed> = try t3.worktrees.create(w) { _, _ => }
+    if r is .Err(_) { fail Failed { message: "Could not recreate the worktree for branch '$branch' at $path." } }
+}
+
+/// Runs the project's setup script in a worktree that was made again, once for all its threads.
+/// One that is waited for and fails is asked for again by the next turn.
+pub fn setup(t: t3.V) needs { t3.World } fails { Failed, t3.sqlite.SqlError } {
+    let path = t.str("worktreePath")
+    if path.len == 0 || !(std.sys.Fs.exists(marker(path)) ?? false) || !t3.memory.Memory.claim("restore:setup:$path", []) { return }
+    defer { let _ = t3.memory.Memory.remove("restore:setup:$path") }
+    let code = t3.worktree_setup.again(t.str("id"), t.str("projectId"), path)
+    if code != 0 { fail Failed { message: "Setup script exited with ${if code < 0 { "no exit code" } else { "$code" }} in '$path'." } }
+    let _: Option<()> = try std.sys.Fs.remove(marker(path))
+}
+
+priv fn marker(path: str) -> str needs { t3.World } { "${t3.core.Cfg.get().state}/pending-worktree-setup/${t3.git.sha(std.bytes.of_str(std.path.normalize(path)))}" }
+priv fn note(path: str) needs { t3.World } {
+    let m = marker(path)
+    let _: Option<()> = try { std.sys.Fs.make_dir_all(t3.paths.dir(m))?; std.sys.Fs.write(m, [])? }
+}
+priv fn commit(root: str, ref: str) -> str needs { t3.World } { t3.git.ask(root, ["rev-parse", "--verify", "--quiet", "$ref^{commit}"]) }
+
+/// Where the branch was pushed: the newest of its remotes' copies, the push remote's when they disagree.
+priv fn published(root: str, branch: str) -> str needs { t3.World } {
+    let names = t3.refs.remotes(root)
+    let push = t3.git.config(root, "branch.$branch.pushRemote")
+    if push.len == 0 { push = t3.git.config(root, "remote.pushDefault") }
+    if push.len == 0 { push = t3.git.config(root, "branch.$branch.remote") }
+    let order: Vec<str> = [push, t3.refs.primary(names)]
+    for n in names { order.push(n.clone()) }
+    let best = ""
+    for n in order {
+        if !names.contains(n) { continue }
+        for b in [branch.clone(), if branch.starts_with("$n/") { branch[t3.cut.at(branch, n.len + 1)..branch.len].clone() } else { branch.clone() }] {
+            let ref = "refs/remotes/$n/$b"
+            if ref == best || commit(root, ref).len == 0 { continue }
+            if best.len == 0 || (!t3.git.holds(root, ["merge-base", "--is-ancestor", ref.clone(), best.clone()]) && t3.git.holds(root, ["merge-base", "--is-ancestor", best.clone(), ref.clone()])) { best = ref }
+        }
+    }
+    best
+}
+
+/// A folder without a checkout that holds nothing but what tools leave behind.
+priv fn leftover(path: str) -> bool needs { t3.World } {
+    if std.sys.Fs.exists("$path/.git") ?? true { return false }
+    let list: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
+    let .Some(all) = list else { return false }
+    for e in all { if !(e.name is "node_modules" | ".next") || !t3.projects.is_dir("$path/${e.name}") { return false } }
+    true
+}
+
+/// Whether the server put this worktree there: `<worktrees folder>/<project>/<name>`.
+pub fn managed(path: str) -> bool needs { t3.World } {
+    if !path.starts_with("/") || std.path.normalize(path) != path { return false }
+    let c = t3.core.Cfg.get()
+    let s = t3.orch.settings()
+    let roots: Vec<str> = ["${c.base}/worktrees", s.str("worktreesDirectory")]
+    let old = s.get("previousWorktreesDirectories")
+    for i in 0..old.len() { roots.push(old.item(i).text()) }
+    let at = settled(path)
+    for r in roots {
+        let d = if r == "~" || r.starts_with("~/") { "${c.home}${r[t3.cut.at(r, 1)..r.len]}" } else { r.clone() }
+        if !d.starts_with("/") || std.path.normalize(d) == "/" { continue }
+        let top = settled(std.path.normalize(d))
+        if at.starts_with("$top/") && std.text.split(at[t3.cut.at(at, top.len + 1)..at.len].clone(), "/").len() == 2 { return true }
+    }
+    false
+}
+/// The path with links followed as far as it exists.
+priv fn settled(path: str) -> str needs { t3.World } {
+    let up = path.clone()
+    let rest = ""
+    while up != "/" && !(std.sys.Fs.exists(up) ?? false) { rest = "/${t3.paths.base(up)}$rest"; up = t3.paths.dir(up) }
+    "${t3.projects.real(up)}$rest"
+}
+
+/// A folder of the "No project" home that cleaning up removed: an empty one lets the thread run again.
+priv fn scratch(path: str, root: str) needs { t3.World } {
+    let home = "${t3.core.Cfg.get().base}/scratch"
+    let up = t3.paths.dir(path)
+    if std.path.normalize(path) != path || (std.sys.Fs.exists(path) ?? true) || up != root || (up != home && up != t3.projects.real(home)) { return }
+    let _: Option<()> = try std.sys.Fs.make_dir_all(path)
+}

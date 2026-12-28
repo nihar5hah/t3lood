@@ -1,0 +1,186 @@
+/// Stopping a Codex turn: with everything it started, and only reported once Codex confirms it.
+namespace t3.codex
+
+const CONFIRM: i64 = 10_000
+
+/// A stop under way. `roots` is the run itself, `targets` also its subagents and earlier turns with background work.
+priv struct Stop { roots: Vec<u64>, targets: Vec<u64>, ended: Vec<str> = [] }
+
+priv fn holds(v: Vec<u64>, n: u64) -> bool { for a in v { if a == n { return true } }; false }
+priv fn include(mut v: Vec<u64>, n: u64) { if !holds(v, n) { v.push(n) } }
+
+priv fn interrupt(mut s: Session, input: str) needs { t3.World } fails { Refused } {
+    let thread = native_of(peek_raw(input, "providerThread"))
+    if thread.len > 0 { s.goal_stops.push(thread.clone()) }
+    let r: Result<(), Refused> = try stop_run(mut s, input, thread)
+    let stops = s.goal_stops.clone()
+    let _ = drop(mut stops, thread)
+    s.goal_stops = stops
+    r?
+}
+
+priv fn stop_run(mut s: Session, input: str, thread: str) needs { t3.World } fails { Refused } {
+    let provider = peek(peek_raw(input, "providerThread"), "id")
+    let asked_for = peek(input, "providerTurnId")
+    let restart = peek_raw(input, "requestRuntimeRestart") == "true"
+    let roots: Vec<u64> = []
+    if thread.len > 0 {
+        if latest(s, asked_for) is .Some(i) { for k in chain_of(s, i) { if k != i || s.turns[i].chain is .Some(_) { include(mut roots, k) } } }
+        for k in 0..s.activations.len() { if s.activations[k].0 == thread { s.activations[k].1 = true } }
+        if goal_status(s, thread) == "active" {
+            let paused: Option<str> = try set_status(mut s, thread, "paused", 1_000)
+            if paused is .Some(g) { set_goal(mut s, thread, g) }
+        }
+        if latest(s, asked_for) is .Some(i) {
+            if s.turns[i].chain is .Some(_) { for k in chain_of(s, i) { include(mut roots, k) } }
+            if hold_of(s, thread) is .Some(k) && s.goal_hold[k].turn == i {
+                let h = s.goal_hold[k].clone()
+                let _ = try s.goal_hold.remove(k)
+                include(mut roots, i)
+                settle_hold(mut s, h, "interrupted")
+                restart = true
+            }
+        }
+    }
+    let active: Option<u64> = .None
+    if latest(s, asked_for) is .Some(i) && s.turns[i].live { active = .Some(i) }
+    if active is .None && restart { for i in 0..s.turns.len() { if s.turns[i].settled && s.turns[i].provider_id == provider && active is .None { active = .Some(i) } } }
+    if active is .Some(i) { include(mut roots, i) }
+    let targets: Vec<u64> = []
+    if active is .Some(i) { targets.push(i) }
+    for i in 0..s.turns.len() { if s.turns[i].live && in_lineage(s, i, roots) { include(mut targets, i) } }
+    for i in 0..s.turns.len() { if s.turns[i].settled && ((restart && s.turns[i].provider_id == provider) || in_lineage(s, i, roots)) { include(mut targets, i) } }
+    if targets.len() == 0 {
+        if restart { return }
+        fail Refused { cause: protocol("Provider turn $asked_for is not active and cannot be interrupted.") }
+    }
+    let joined = false
+    for i in targets { if s.turns[i].interrupting { joined = true }; s.turns[i].interrupting = true }
+    let waits = active is .Some(a) && s.turns[a].waiting
+    let stop = Stop { roots, targets }
+    let r: Result<bool, Refused> = try deliver(mut s, mut stop)
+    if r is .Ok(done) {
+        if done { stopped(mut s, stop); return }
+        s.late.push(stop.clone())
+        fail Refused { cause: t3.wire.ob([
+            ("_tag", "\"ProviderAdapterInterruptTimeoutError\""), ("driver", "\"codex\""), ("providerThreadId", t3.wire.q(provider)), ("providerTurnId", peek_raw(input, "providerTurnId")), ("timeoutMs", "$CONFIRM"),
+        ]) }
+    }
+    if (joined || waits) && roots_live(s, stop) { s.late.push(stop.clone()) } else { finish_lineage(mut s, mut stop); stopped(mut s, stop) }
+    if r is .Err(e) { fail Refused { cause: e.cause.clone() } }
+}
+
+priv fn in_lineage(s: Session, i: u64, roots: Vec<u64>) -> bool {
+    for r in roots { if i == r || descends(s, i, r) { return true } }
+    false
+}
+
+priv fn roots_live(s: Session, stop: Stop) -> bool { for i in stop.targets { if holds(stop.roots, i) && s.turns[i].live { return true } }; false }
+
+/// Interrupts every target and waits for them. `false` when the run itself has not confirmed in time.
+priv fn deliver(mut s: Session, mut stop: Stop) -> bool needs { t3.World } fails { Refused } {
+    let until = t3.core.now_ms() + CONFIRM
+    for i in stop.targets.clone() {
+        if !s.turns[i].live { continue }
+        if s.turns[i].retrying { finish(mut s, End { turn: i, status: "interrupted", at: t3.core.now_iso() }); continue }
+        while s.turns[i].waiting && s.turns[i].live && t3.core.now_ms() < until { if !pump(mut s, until) { fail Refused { cause: s.over.clone() } } }
+        if !s.turns[i].live { continue }
+        let waited = s.turns[i].waiting
+        if waited { break }
+        let _ = call(mut s, "turn/interrupt", t3.wire.ob([("threadId", t3.wire.q(s.turns[i].native_thread)), ("turnId", t3.wire.q(s.turns[i].native))]), SLOW)?
+    }
+    let _ = end_terminals(mut s, mut stop)
+    let end = t3.core.now_ms() + CONFIRM
+    loop {
+        let open = false
+        for i in stop.targets { if s.turns[i].live { open = true } }
+        if !open { break }
+        if t3.core.now_ms() >= end { if roots_live(s, stop) { return false }; break }
+        if !pump(mut s, end) { fail Refused { cause: s.over.clone() } }
+    }
+    settle(mut s, mut stop)?
+    true
+}
+
+/// Closes what a stopped run left: subagents that began late, terminals, and the items still shown as running.
+priv fn settle(mut s: Session, mut stop: Stop) needs { t3.World } fails { Refused } {
+    for i in 0..s.turns.len() {
+        if !s.turns[i].live || holds(stop.targets, i) || !in_lineage(s, i, stop.roots) { continue }
+        s.turns[i].interrupting = true
+        stop.targets.push(i)
+        let _ = call(mut s, "turn/interrupt", t3.wire.ob([("threadId", t3.wire.q(s.turns[i].native_thread)), ("turnId", t3.wire.q(s.turns[i].native))]), CONFIRM)?
+    }
+    finish_lineage(mut s, mut stop)
+    let bad = end_terminals(mut s, mut stop)
+    if bad.len > 0 { fail Refused { cause: bad } }
+    let now = t3.core.now_iso()
+    for i in stop.targets {
+        if !s.turns[i].settled { continue }
+        end_commands(mut s, i, "interrupted", now, .None)
+        end_tools(mut s, i, "interrupted", now, true)
+        end_captures(mut s, i)
+        s.turns[i].commands = []
+        clear_images(mut s, i)
+        release(mut s, i)
+    }
+}
+
+/// Ends every turn of the run that is still open, whatever Codex says.
+priv fn finish_lineage(mut s: Session, mut stop: Stop) needs { t3.World } {
+    for i in 0..s.turns.len() {
+        if !s.turns[i].live || !in_lineage(s, i, stop.roots) { continue }
+        if !holds(stop.targets, i) { s.turns[i].interrupting = true; stop.targets.push(i); stop_native(mut s, s.turns[i].native_thread.clone(), s.turns[i].native.clone()) }
+        finish(mut s, End { turn: i, status: "interrupted", at: t3.core.now_iso() })
+    }
+}
+
+/// Ends the terminals of the targets' commands. Answers the first refusal, or "".
+priv fn end_terminals(mut s: Session, mut stop: Stop) -> str needs { t3.World } {
+    let bad = ""
+    let open: Vec<(str, str)> = []
+    for i in stop.targets { for c in s.turns[i].commands { if c.process.len > 0 { open.push((s.turns[i].native_thread.clone(), c.process.clone())) } } }
+    for (thread, process) in open {
+        let key = "$thread:$process"
+        if has(stop.ended, key) { continue }
+        let r: Result<(), Refused> = try end_terminal(mut s, thread, process)
+        if r is .Err(e) { if bad.len == 0 { bad = e.cause.clone() } } else { stop.ended.push(key) }
+    }
+    bad
+}
+
+priv fn end_terminal(mut s: Session, thread: str, process: str) needs { t3.World } fails { Refused } {
+    let r: Result<str, Refused> = try call(mut s, "thread/backgroundTerminals/terminate", t3.wire.ob([("threadId", t3.wire.q(thread)), ("processId", t3.wire.q(process))]), CONFIRM)
+    if r is .Err(e) {
+        if thread_lost(e.cause) || s.pid_gone { return }
+        fail Refused { cause: e.cause.clone() }
+    }
+    if r is .Ok(v) && peek_raw(v, "terminated") == "true" { return }
+    let cursor = ""
+    for _ in 0..1000 {
+        let page = call(mut s, "thread/backgroundTerminals/list", t3.wire.ob([("threadId", t3.wire.q(thread)), ("cursor", if cursor.len > 0 { t3.wire.q(cursor) } else { "" })]), CONFIRM)?
+        let b = t3.wire.own(page)
+        for t in t3.wire.items(over(b), "data") { if peek(t, "processId") == process { fail Refused { cause: protocol("Codex background terminal $process remained active after termination.") } } }
+        cursor = peek(page, "nextCursor")
+        if cursor.len == 0 { return }
+    }
+}
+
+/// The stop is over: its turns are ordinary ones again.
+priv fn stopped(mut s: Session, stop: Stop) {
+    for i in stop.targets {
+        s.turns[i].interrupting = false
+        if !s.turns[i].settled { s.turns[i].commands = []; s.turns[i].tools = [] }
+    }
+}
+
+/// Finishes the stops Codex confirmed only after the wait for them ended.
+priv fn settle_late(mut s: Session) needs { t3.World } {
+    let k: u64 = 0
+    while k < s.late.len() {
+        if roots_live(s, s.late[k]) { k += 1; continue }
+        let stop = s.late[k].clone()
+        let _ = try s.late.remove(k)
+        let _: Result<(), Refused> = try settle(mut s, mut stop)
+        stopped(mut s, stop)
+    }
+}

@@ -1,0 +1,214 @@
+/// The only way out for the browser that draws previews: a SOCKS5 proxy on loopback that connects to public addresses
+/// and to nothing on this machine or its networks.
+namespace t3.chrome
+
+priv const EARLY_MAX: u64 = 65536
+/// What Chrome opens to one proxy, but for WebSockets.
+priv const MOST: i64 = 32
+
+/// Ranges no page may reach, as the original lists them.
+priv fn closed_v4(ip: [u8; 4]) -> bool {
+    ip[0] == 0 || ip[0] == 10 || ip[0] == 127 || ip[0] >= 224 || (ip[0] == 100 && (ip[1] & 0xc0) == 64) || (ip[0] == 169 && ip[1] == 254)
+        || (ip[0] == 172 && (ip[1] & 0xf0) == 16) || (ip[0] == 192 && ip[1] == 168) || (ip[0] == 198 && (ip[1] & 0xfe) == 18)
+}
+
+priv fn begins(ip: [u8; 16], with: [u8]) -> bool { for i in 0..with.len { if ip[i] != with[i] { return false } }; true }
+
+/// Whether an address is this machine, its networks, or an IPv6 form of one of those.
+priv fn local(address: str, own: Vec<str>) -> bool {
+    if own.contains(address) { return true }
+    let four: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(address)
+    if four is .Some(ip) { return closed_v4(ip.octets()) }
+    let six: Option<std.sys.Ipv6Addr> = try std.sys.Ipv6Addr.parse(address)
+    let ip = (six ?? return true).octets()
+    if begins(ip, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) || begins(ip, [0, 0x64, 0xff, 0x9b, 0, 1]) || begins(ip, [0x20, 1, 0, 0]) || (ip[0] & 0xfe) == 0xfc || (ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80) || ip[0] == 0xff { return true }
+    // An IPv4 address mapped into IPv6 is judged by the ranges of both.
+    let at: u64 = if begins(ip, [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]) || begins(ip, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]) { 12 } else if begins(ip, [0x20, 2]) { 2 } else { return false }
+    local("${ip[at]}.${ip[at + 1]}.${ip[at + 2]}.${ip[at + 3]}", own)
+}
+
+/// Runs until the memory key `chrome:<port>` is gone. More than `MOST` connections wait to be taken, so a page cannot use up the server's threads.
+priv fn proxy(listener: std.os.Fd, port: u16) needs { t3.World } {
+    let own: Vec<str> = []
+    for i in t3.environment.near() { for a in i.addresses { own.push(a.clone()) } }
+    let taken = std.sync.Channel.unbounded<std.os.Fd>()
+    defer std.sync.Channel.close_drain(move taken) { move fd => std.sys.Net.close_quiet(move fd) }
+    let live: Atomic<i64> = Atomic.new<i64>(0)
+    scope {
+        let open = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while running(port) {
+            if live.load(.Acquire) >= MOST { std.sys.Clock.sleep(std.time.millis(20)); continue }
+            let p = std.os.poll_batch(listener.borrow().raw_fd(), std.os.POLLIN)
+            if t3.child.ready(mut p, 1, 200) <= 0 { continue }
+            let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => continue }
+            match taken.send(move fd) { .Ok(_) => (), .Err(.Closed { item } | .Full { item }) => { std.sys.Net.close_quiet(move item); continue } }
+            let _ = live.fetch_add(1, .AcqRel)
+            open.push_linear(fork { client(taken, port, own); let _ = live.fetch_sub(1, .AcqRel) })
+        }
+        std.Vec.drain_with(move open) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn running(port: u16) -> bool needs { t3.World } { t3.memory.Memory.get("chrome:$port") is .Some(_) && !t3.jobs.Jobs.stopped() }
+
+priv fn client(taken: std.sync.Channel<std.os.Fd>, port: u16, own: Vec<str>) needs { t3.World } {
+    let fd = taken.recv() catch { std.sync.ChannelClosed { .. } => return }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let _ = try serve(fd, port, own)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// More bytes from `fd`; `false` at its end or when the proxy stops.
+priv fn more(fd: std.os.Fd, port: u16, mut into: std.bytes.Bytes) -> bool needs { t3.World } fails { std.sys.IoError } {
+    while running(port) {
+        let p = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
+        if t3.child.ready(mut p, 1, 250) > 0 { return std.sys.Net.recv_upto(fd, mut into, EARLY_MAX)? > 0 }
+    }
+    false
+}
+
+priv fn pass(fd: std.os.Fd, port: u16, bytes: [u8]) -> bool needs { t3.World } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let n = std.os.Libc.write(fd.borrow().raw_fd(), bytes[at..bytes.len]) catch { std.os.Errno { code } => { if code == std.os.EAGAIN || code == 4 { 0 } else { return false } } }
+        at += n.to_u64()
+        if n == 0 {
+            if !running(port) { return false }
+            let p = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLOUT)
+            let _ = t3.child.ready(mut p, 1, 250)
+        }
+    }
+    true
+}
+
+priv fn reply(code: u8) -> [u8; 10] { [5, code, 0, 1, 0, 0, 0, 0, 0, 0] }
+
+/// One SOCKS5 conversation (RFC 1928): only CONNECT, without a password.
+priv fn serve(fd: std.os.Fd, port: u16, own: Vec<str>) needs { t3.World } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < 2 || b.len() < 2 + b.view_of()[1].to_u64() { if !more(fd, port, mut b)? { return } }
+    let methods = b.view_of()[1].to_u64()
+    let plain = false
+    for i in 0..methods { if b.view_of()[2 + i] == 0 { plain = true } }
+    if b.view_of()[0] != 5 || !plain { let _ = pass(fd, port, [5, 0xff])?; return }
+    if !pass(fd, port, [5, 0])? { return }
+    let at = 2 + methods
+    while b.len() < at + 5 { if !more(fd, port, mut b)? { return } }
+    let size: u64 = match b.view_of()[at + 3] { 1 => 10, 3 => 7 + b.view_of()[at + 4].to_u64(), 4 => 22, _ => 0 }
+    if b.view_of()[at] != 5 || b.view_of()[at + 2] != 0 || size == 0 { let _ = pass(fd, port, reply(7))?; return }
+    while b.len() < at + size { if !more(fd, port, mut b)? { return } }
+    let r = b.view_of()[at..at + size]
+    let to = r[size - 2].to_u16() * 256 + r[size - 1].to_u16()
+    let host = if r[3] == 1 { "${r[4]}.${r[5]}.${r[6]}.${r[7]}" } else if r[3] == 3 { std.text.from_utf8_lossy(r[5..size - 2]) } else {
+        let octets: [u8; 16] = [0; 16]
+        for i in 0..16 { octets[i] = r[4 + i] }
+        std.sys.Ipv6Addr.from_octets(octets).text()
+    }
+    if r[1] != 1 || to == 0 { let _ = pass(fd, port, reply(7))?; return }
+    let places = public(host, port, own)
+    // Every checked address is tried, so a broken IPv6 route does not hide a working IPv4 one.
+    for i in 0..places.len() {
+        let there = std.sys.SocketAddr.parse_ip(places[i], to) catch { std.Malformed { .. } => continue }
+        let up = reach(there, port, if i + 1 < places.len() { 2000 } else { 10_000 }) catch { std.sys.IoError { .. } => continue }
+        let _ = try relay(fd, up, port, b.view_of()[at + size..b.len()])
+        std.sys.Net.close_quiet(move up)
+        return
+    }
+    if places.len() == 0 { let _ = pass(fd, port, reply(2))? }
+}
+
+/// A connection to `there` within `ms`. Gives up as soon as the proxy stops, so a dead host does not hold the answer back.
+priv fn reach(there: std.sys.SocketAddr, port: u16, ms: i64) -> std.os.Fd needs { t3.World } fails { std.sys.IoError } {
+    let until = t3.core.now_ms() + ms
+    match move (std.sys.Net.connect_start(there)?) {
+        .Connected { fd } => move fd
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            loop {
+                if !running(port) || t3.core.now_ms() >= until { fail std.sys.io(.TimedOut, "") }
+                let p = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLOUT)
+                if t3.child.ready(mut p, 1, 100) > 0 { break }
+            }
+            std.sys.Net.connect_finish(fd)?
+            move fd
+        }
+    }
+}
+
+priv fn relay(down: std.os.Fd, up: std.os.Fd, port: u16, early: [u8]) needs { t3.World } fails { std.sys.IoError } {
+    if !pass(down, port, reply(0))? || !pass(up, port, early)? { return }
+    let buf = std.bytes.Bytes.new()
+    while running(port) {
+        let p = std.os.poll_batch(down.borrow().raw_fd(), std.os.POLLIN)
+        p.items[1] = std.os.PollFd { fd: up.borrow().raw_fd(), events: std.os.POLLIN, revents: 0 }
+        if t3.child.ready(mut p, 2, 250) <= 0 { continue }
+        for side in 0..2 {
+            if p.items[side].revents == 0 { continue }
+            let from_down = side == 0
+            buf.clear()
+            let n = if from_down { std.sys.Net.recv_upto(down, mut buf, EARLY_MAX)? } else { std.sys.Net.recv_upto(up, mut buf, EARLY_MAX)? }
+            if n == 0 { return }
+            let sent = if from_down { pass(up, port, buf.view_of())? } else { pass(down, port, buf.view_of())? }
+            if !sent { return }
+        }
+    }
+}
+
+/// The addresses of a host when all of them are public, none otherwise. Connecting to these and not to the name leaves
+/// no second lookup to answer differently.
+priv fn public(host: str, port: u16, own: Vec<str>) -> Vec<str> needs { t3.World } {
+    // A lab never leaves this machine.
+    if t3.core.env("T3_LAB_NET") is .Some(_) && !t3.hosts.is_ip(host) { return [] }
+    let named = !t3.hosts.is_ip(host)
+    let found: Vec<str> = if named { std.sys.Dns.resolve(host) catch { _ => [] } } else { [host.clone()] }
+    let bad = false
+    let fake = named && found.len() > 0
+    for a in found {
+        if local(a, own) { bad = true }
+        if !(a.starts_with("198.18.") || a.starts_with("198.19.")) { fake = false }
+    }
+    if !bad { return if t3.core.env("T3_LAB_NET") is .Some(_) { [] } else { found } }
+    if fake && t3.memory.Memory.keys("chrome:$port:fake:").len() < 3 { let _ = t3.memory.Memory.claim("chrome:$port:fake:$host", std.bytes.of_str(found[0])) }
+    []
+}
+
+test "only public addresses are let through" {
+    let own: Vec<str> = ["203.0.113.9", "2a01::5"]
+    for a in ["0.1.2.3", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254", "172.16.0.1", "192.168.1.1", "198.18.0.1", "224.0.0.1", "255.255.255.255", "::1", "::", "::7f00:1", "::ffff:127.0.0.1", "64:ff9b::a00:1", "64:ff9b:1::1", "2001::1", "2002:7f00:1::", "fc00::1", "fe80::1", "ff02::1", "203.0.113.9", "2a01::5", "64:ff9b::cb00:7109", "nonsense"] { assert local(a, own) }
+    for a in ["8.8.8.8", "100.128.0.1", "172.32.0.1", "198.20.0.1", "2606:4700::1111", "64:ff9b::808:808", "2002:808:808::1", "2001:4860::8888"] { assert !local(a, own) }
+}
+
+test "what was sent early arrives first, then both sides hear each other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, t3.sqlite.Lib, t3.child.Os, t3.procs.Kernel, pty.PtySys } {
+        let conns = t3.store.Connections.open(":memory:")?
+        defer conns.close()
+        let cfg = t3.core.Config { base: "", state: "", client: "", cwd: "/", home: "/", environment_id: "", label: "", machine: "", started: "", env: [] }
+        provide { t3.hub.Hub.Live, t3.jobs.Jobs.Live, t3.memory.Memory.Live, t3.core.Cfg.Live(cfg), t3.store.Store.Live(conns), t3.auth.Keys.Live([1, 2]) } {
+            let here = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer std.sys.Net.close_quiet(move here)
+            let at = std.sys.SocketAddr.localhost(std.sys.Net.local_port(here)?)
+            let page = std.sys.Net.connect(at, .None)?
+            defer std.sys.Net.close_quiet(move page)
+            let down = std.sys.Net.accept(here)?
+            defer std.sys.Net.close_quiet(move down)
+            t3.memory.Memory.put("chrome:1", [1])
+            let up = reach(at, 1, 5000)?
+            defer std.sys.Net.close_quiet(move up)
+            let site = std.sys.Net.accept(here)?
+            defer std.sys.Net.close_quiet(move site)
+            let got = std.bytes.Bytes.new()
+            let heard = std.bytes.Bytes.new()
+            scope {
+                let t = fork { let _ = try relay(down, up, 1, std.bytes.of_str("GET ")) }
+                let _ = try std.sys.Net.send(page, std.bytes.of_str("/"))
+                while got.len() < 5 { if ((try std.sys.Net.recv(site, mut got)).ok() ?? 0) == 0 { break } }
+                let _ = try std.sys.Net.send(site, std.bytes.of_str("ok"))
+                while heard.len() < 12 { if ((try std.sys.Net.recv(page, mut heard)).ok() ?? 0) == 0 { break } }
+                let _ = t3.memory.Memory.remove("chrome:1")
+                std.tasks.Task.join_ok(move t)
+            }
+            assert got.to_str()? == "GET /"
+            assert heard.view_of()[0..2] == [5, 0] && heard.view_of()[10..12] == std.bytes.of_str("ok")
+        }
+    }
+}

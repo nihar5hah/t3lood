@@ -1,0 +1,543 @@
+/// Messages waiting for a turn: their order, and what starts, moves, changes or drops them.
+namespace t3.queue
+
+/// A turn that completed shows the thread moved past its hold: what nobody typed no longer waits
+/// for the person (`releaseUnattendedHolds`).
+pub fn released(thread: str, id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let held = t3.orch.hold([thread.clone()])
+    defer t3.orch.release(held)
+    let runs = t3.orch.all("runs", thread)?
+    let any = false
+    for r in runs { if r.str("status") == "queued" && r.bool("queueHeld") { any = true } }
+    if !any || latest_executed(runs).str("id") != id || t3.send.stopping(id)? { return }
+    let t = t3.orch.thread(thread)?
+    for r in runs { if !t.has("worktreePath") && (r.str("status") == "failed" || r.str("status") == "interrupted") && !r.has("startedAt") && r.str("workspacePreparation.type") == "worktree" { return } }
+    let p = t3.orch.system(thread)
+    for r in runs {
+        if r.str("status") != "queued" || !r.bool("queueHeld") { continue }
+        let m = t3.orch.one("messages", "message_id", r.str("userMessageId"))?
+        if m.is_null() || (m.str("createdBy") == "user" && !m.defined("scheduledTaskId")) { continue }
+        let n = r.clone()
+        n.setb("queueHeld", false)
+        p.run_event("run.updated", n, n)
+    }
+    if p.events.len() > 0 { p.settle()? }
+}
+
+/// Whether `r` ran later than `last`: an unfinished run is the latest there is.
+pub fn after(r: t3.V, last: t3.V) -> bool {
+    let a = r.str("completedAt")
+    let b = last.str("completedAt")
+    if a == b { return r.int("ordinal") > last.int("ordinal") }
+    if a.len == 0 { return true }
+    if b.len == 0 { return false }
+    a > b
+}
+/// The run whose outcome the thread shows: never one still queued or dropped before it began.
+pub fn latest_executed(runs: Vec<t3.V>) -> t3.V {
+    let last = t3.js_null()
+    for r in runs {
+        let s = r.str("status")
+        if s == "queued" || (s == "cancelled" && !r.has("startedAt")) { continue }
+        if last.is_null() || after(r, last) { last = r.clone() }
+    }
+    last
+}
+
+priv fn message_of(r: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } { t3.orch.one("messages", "message_id", r.str("userMessageId"))? }
+
+/// The queued runs in the order they will be delivered: each kind keeps its own order, and kinds mix by age.
+pub fn order(runs: Vec<t3.V>) -> Vec<t3.V> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let lanes: Vec<Vec<t3.V>> = [[], [], []]
+    for r in runs {
+        if r.str("status") != "queued" { continue }
+        let m = message_of(r)?
+        let l: u64 = if m.has("delegatedCompletion") { 0 } else if m.has("notification") { 1 } else { 2 }
+        let at = lanes[l].len()
+        while at > 0 && ahead(r, lanes[l][at - 1]) { at -= 1 }
+        let _ = try lanes[l].insert(at, r.clone())
+    }
+    let next: Vec<u64> = [0, 0, 0]
+    let out: Vec<t3.V> = []
+    loop {
+        let pick: u64 = 3
+        for l in 0..3 {
+            if next[l] >= lanes[l].len() { continue }
+            if pick == 3 || lanes[l][next[l]].str("requestedAt") < lanes[pick][next[pick]].str("requestedAt") { pick = l }
+        }
+        if pick == 3 { break }
+        out.push(lanes[pick][next[pick]].clone())
+        next[pick] = next[pick] + 1
+    }
+    out
+}
+priv fn ahead(a: t3.V, b: t3.V) -> bool { let x = t3.send.position(a); let y = t3.send.position(b); x < y || (x == y && a.int("ordinal") < b.int("ordinal")) }
+
+/// The model a message queued now runs on: the last queued message's own choice, else the thread's.
+pub fn tail_model(t: t3.V, runs: Vec<t3.V>) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let list = order(runs)?
+    let i = list.len()
+    while i > 0 { i -= 1; if !t3.send.follows(message_of(list[i])?) { return list[i].get("modelSelection") } }
+    t.get("modelSelection")
+}
+
+/// Why a failed run failed, as its error card says; `null` otherwise.
+pub fn failure(r: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    if r.str("status") != "failed" { return t3.js_null() }
+    let i = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and node_id = ? and status = 'failed' and json_extract(payload_json,'$.type') = 'error' order by ordinal desc limit 1", [.Text(r.str("id")), .Text(r.str("rootNodeId"))])?
+    i.get("failure")
+}
+/// Whether an instance's last run hit its usage limit. With `now`, a later run elsewhere does not lift it until it resets.
+pub fn limited(thread: str, runs: Vec<t3.V>, instance: str, now: str = "") -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = thread
+    let own: Vec<t3.V> = []
+    for r in runs { if r.str("providerInstanceId") == instance { own.push(r.clone()) } }
+    let r = latest_executed(own)
+    let f = failure(r)?
+    if f.str("class") != "usage_limit" { return false }
+    if latest_executed(runs).str("id") == r.str("id") { return true }
+    now.len > 0 && f.str("resetAt") > now
+}
+/// The run stopped by a usage limit that the thread still shows, and when to try again: `{runId, resetAt, refused?}`, or `null`. `refused` names the run it continued in vain.
+pub fn limited_run(thread: str, runs: Vec<t3.V>) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = thread
+    let r = latest_executed(runs)
+    let f = failure(r)?
+    if f.str("class") != "usage_limit" { return t3.js_null() }
+    let v = t3.js("{}")
+    v.set("runId", r.get("id"))
+    let ended = r.str("completedAt")
+    if f.str("resetAt") > ended { v.set("resetAt", f.get("resetAt")); return v }
+    // Without a time of its own, each refused try waits longer: 2, 5, then 15 minutes, and then it gives up.
+    let tries: i64 = 0
+    let at = r.clone()
+    while at.has("usageLimitContinuationOfRunId") && tries < 4 {
+        let g = failure(at)?
+        if g.str("class") != "usage_limit" || g.str("resetAt") > at.str("completedAt") { break }
+        tries += 1
+        at = t3.orch.find(runs, at.str("usageLimitContinuationOfRunId"))
+    }
+    if tries == 0 || tries > 3 || ended.len == 0 { v.setn("resetAt"); return v }
+    let wait = if tries == 1 { 2 } else if tries == 2 { 5 } else { 15 }
+    v.sets("resetAt", t3.core.iso(t3.core.parse_iso(ended) + wait * 60000))
+    v.set("refused", r.get("usageLimitContinuationOfRunId"))
+    v
+}
+
+/// Drops a run that has not begun.
+pub fn cancel(mut p: t3.orch.Plan, run: t3.V) needs { t3.World } fails { t3.sqlite.SqlError } { cancel_all(mut p, [run.clone()])? }
+
+/// Cancels runs that have not started, and the preparation of a folder one of them waits for.
+pub fn cancel_all(mut p: t3.orch.Plan, runs: Vec<t3.V>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for run in runs {
+        let r = run.clone()
+        cancelled(mut r, p.now)
+        r.setn("queuePosition")
+        p.run_event("run.updated", r, r, r.str("rootNodeId"))
+    }
+    for r in runs {
+        if r.str("status") != "preparing" { continue }
+        let i = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and status = 'running' and json_extract(payload_json,'$.type') = 'command_execution' and json_extract(payload_json,'$.input') = 'Preparing workspace'", [.Text(r.str("id"))])?
+        if i.is_null() { continue }
+        cancelled(mut i, p.now)
+        i.sets("title", "Workspace preparation cancelled")
+        i.sets("updatedAt", p.now)
+        p.run_event("turn-item.updated", i, r, i.str("nodeId"))
+    }
+    for r in runs {
+        let a = t3.orch.one("run_attempts", "attempt_id", r.str("activeAttemptId"))?
+        if !a.is_null() { cancelled(mut a, p.now); p.run_event("run-attempt.updated", a, r, r.str("rootNodeId")) }
+    }
+    for r in runs {
+        let n = t3.orch.one("nodes", "node_id", r.str("rootNodeId"))?
+        if !n.is_null() { cancelled(mut n, p.now); p.run_event("node.updated", n, r, r.str("rootNodeId")) }
+    }
+}
+
+priv fn cancelled(mut x: t3.V, now: str) { x.sets("status", "cancelled"); x.sets("completedAt", now) }
+
+priv fn queued(p: t3.orch.Plan, runs: Vec<t3.V>, id: str) -> t3.V fails { t3.orch.Refused } {
+    let r = t3.orch.find(runs, id)
+    if r.str("status") != "queued" { fail p.no("Queued run $id is not queued.") }
+    r
+}
+
+/// The commands on queued runs; `false` when `kind` is not one.
+pub fn decide(mut p: t3.orch.Plan) -> bool needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    match p.kind {
+        "queued-message.promote-to-steer" => promote(mut p)?
+        "queued-run.reorder" => reorder(mut p)?
+        "queued-run.cancel" => { let _ = p.known()?; let r = t3.orch.find(t3.orch.all("runs", p.thread)?, p.cmd.str("runId")); if r.str("status") != "queued" { fail p.no("Run ${p.cmd.str("runId")} is not queued.") }
+            let m = message_of(r)?
+            if m.has("delegatedCompletion") { t3.delegate.dispose(mut p, t3.orch.all("runs", p.thread)?, m.str("delegatedCompletion.parentRunId"), "disposed", false, m.get("delegatedCompletion.taskIds"))? }
+            cancel(mut p, r)?
+            if m.has("context.guest") { t3.cards.unsent(mut p, m.get("context.guest"))? }
+        }
+        "queued-run.edit" => edit(mut p)?
+        "queued-run.start" | "queue.resume" => resume(mut p)?
+        _ => return false,
+    }
+    true
+}
+
+/// Whether the settings switch an instance off for the thread's project (`instanceDisabledForProject`).
+priv fn off(t: t3.V, inst: str) -> bool needs { t3.World } {
+    let s = t3.orch.settings()
+    (s.get("providerInstances").defined(inst) || s.get("projectSettingsOverrides").get_key(t.str("projectId")).get("providerInstances").defined(inst)) && !t3.instances.allowed(t.str("projectId"), inst)
+}
+
+/// Lets a held queue go on; `queued-run.start` also puts one message first.
+priv fn resume(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let t = t3.orch.known(p.thread)?
+    t3.send.moved(t)?
+    if t.has("deletedAt") || t.has("archivedAt") { fail p.no("Thread ${p.thread} is not active.") }
+    let runs = t3.orch.all("runs", p.thread)?
+    let own: Vec<t3.V> = []
+    let first = t3.js_null()
+    let start = p.kind == "queued-run.start"
+    let busy = false
+    for r in runs { if t3.orch.active(r.str("status")) { busy = true } }
+    for r in move order(runs)? {
+        let m = message_of(r)?
+        if start && r.str("id") == p.cmd.str("runId") { if !m.is_null() && !m.has("delegatedCompletion") && !m.has("notification") { first = r.clone() } }
+        else if !start || !(m.has("delegatedCompletion") || m.has("notification")) { own.push(r.clone()) }
+    }
+    if start && (first.is_null() || busy) { fail p.no("A queued user message can only be sent now while the thread is stopped.") }
+    let next = if start { first.clone() } else if own.len() > 0 { own[0].clone() } else { t3.js_null() }
+    if !next.is_null() {
+        let inst = next.str("providerInstanceId")
+        let last = latest_executed(runs)
+        if last.str("providerInstanceId") == inst && failure(last)?.str("class") == "usage_limit" { fail p.no("Continue the limited thread before resuming its queue.") }
+        if off(t, inst) { fail p.no("Provider instance $inst is disabled for this project. Choose another provider or enable it before sending this message.") }
+        if t3.send.worktree_missing(t, last) { fail p.no("Retry worktree setup or choose a workspace before resuming the queue.") }
+    }
+    let any = false
+    let places: Vec<str> = []
+    if start { places.push(first.str("id")); for r in own { places.push(r.str("id")) } }
+    for r in runs {
+        if r.str("status") != "queued" { continue }
+        let n = r.clone()
+        n.setb("queueHeld", false)
+        for i in 0..places.len() { if places[i] == n.str("id") { n.seti("queuePosition", i.to_i64() + 1) } }
+        p.run_event("run.updated", n, n)
+        any = true
+    }
+    if !any { p.emit("thread.metadata-updated", t) }
+}
+
+priv fn reorder(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let _ = p.known()?
+    let id = p.cmd.str("runId")
+    let list = order(t3.orch.all("runs", p.thread)?)?
+    let auto: Vec<t3.V> = []
+    let own: Vec<t3.V> = []
+    let it = t3.js_null()
+    for r in list {
+        if message_of(r)?.has("delegatedCompletion") {
+            if r.str("id") == id { fail p.no("Automatic completion deliveries cannot be reordered.") }
+            if r.str("id") == p.cmd.str("beforeRunId") { fail p.no("Queued messages cannot be reordered ahead of automatic completion delivery.") }
+            auto.push(r.clone())
+        } else if r.str("id") == id { it = r.clone() } else { own.push(r.clone()) }
+    }
+    if it.is_null() { fail p.no("Run $id is not queued.") }
+    let at = own.len()
+    if p.cmd.has("beforeRunId") {
+        let to = p.cmd.str("beforeRunId")
+        if to == id { return }
+        let found = false
+        for i in 0..own.len() { if own[i].str("id") == to { at = i; found = true; break } }
+        if !found { fail p.no("Queue target $to is not queued.") }
+    }
+    let _ = try own.insert(at, it)
+    let n: i64 = 0
+    for r in auto { n += 1; place(mut p, r, n) }
+    for r in own { n += 1; place(mut p, r, n) }
+}
+priv fn place(mut p: t3.orch.Plan, r: t3.V, n: i64) {
+    if r.has("queuePosition") && r.int("queuePosition") == n { return }
+    let x = r.clone()
+    x.seti("queuePosition", n)
+    p.run_event("run.updated", x, x, x.str("rootNodeId"))
+}
+
+priv fn edit(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let c = p.cmd.clone()
+    let id = c.str("runId")
+    if c.str("text").trim().len == 0 { fail p.no("Queued run $id cannot be edited to an empty message.") }
+    let _ = p.known()?
+    let r = t3.orch.find(t3.orch.all("runs", p.thread)?, id)
+    let m = message_of(r)?
+    let files = if c.defined("attachments") { c.get("attachments") } else { m.get("attachments") }
+    if r.str("status") != "queued" { fail p.no("Run $id is not queued.") }
+    if m.is_null() { fail p.no("Queued run $id has no user message.") }
+    if m.has("delegatedCompletion") || m.has("notification") { fail p.no("Automatic completion deliveries cannot be edited.") }
+    if m.has("context.guest") { fail p.no("A guest's message cannot be edited. Cancel it instead.") }
+    let new = t3.js("{\"text\":${t3.q(c.str("text"))}}")
+    new.set("attachments", files)
+    t3.send.goal_allowed(p, new, if c.has("modelSelection") { c.str("modelSelection.instanceId") } else { if t3.send.follows(m) { t3.orch.known(p.thread)?.str("modelSelection.instanceId") } else { r.str("modelSelection.instanceId") } })?
+    if r.has("outputSchema") { t3.send.askable(p, new, r.get("outputSchema"))? }
+    let parked = r.has("steerWhenReadyRunId") && (p.limited() || t3.send.slash(new))
+    if c.has("modelSelection") || parked {
+        if c.has("modelSelection") { r.set("modelSelection", c.get("modelSelection")); r.set("providerInstanceId", c.get("modelSelection.instanceId")) }
+        if parked { r.del("steerWhenReadyRunId") }
+        p.run_event("run.updated", r, r, r.str("rootNodeId"))
+    }
+    let old = m.get("attachments")
+    let gone = t3.js("[]")
+    if c.defined("attachments") {
+        for i in 0..old.len() {
+            let kept = false
+            for j in 0..files.len() { if files.item(j).str("id") == old.item(i).str("id") { kept = true } }
+            if !kept && old.item(i).has("id") { gone.push(old.item(i).get("id")) }
+        }
+        m.set("attachments", files)
+    }
+    m.set("text", c.get("text"))
+    if c.has("context") { m.set("context", c.get("context")) }
+    if c.has("modelSelection") { m.del("followsThreadSelection") }
+    m.sets("updatedAt", p.now)
+    p.run_event("message.updated", m, r, r.str("rootNodeId"))
+    let i = t3.orch.one("turn_items", "turn_item_id", t3.ids.message_item(m.str("id")))?
+    if i.str("type") == "user_message" {
+        i.set("text", m.get("text"))
+        i.set("attachments", m.get("attachments"))
+        if m.has("context") { i.set("context", m.get("context")) }
+        i.sets("updatedAt", p.now)
+        p.run_event("turn-item.updated", i, r, r.str("rootNodeId"))
+    }
+    if gone.len() > 0 { let e = t3.js(r#"{"type":"attachment.cleanup"}"#); e.set("attachmentIds", gone); e.setb("skipReferenced", true); p.effect(e) }
+}
+
+priv fn promote(mut p: t3.orch.Plan) needs { t3.World } fails { t3.orch.Refused, t3.sqlite.SqlError } {
+    let t = t3.orch.known(p.thread)?
+    if t.has("deletedAt") || t.has("archivedAt") { fail p.no("Thread ${p.thread} is not active.") }
+    let c = p.cmd.clone()
+    let runs = t3.orch.all("runs", p.thread)?
+    let id = c.str("queuedRunId")
+    let r = queued(p, runs, id)?
+    let m = message_of(r)?
+    if m.is_null() { fail p.no("Queued run $id is missing message or execution state.") }
+    if m.has("delegatedCompletion") || m.has("notification") { fail p.no("Automatic completion deliveries cannot be promoted to Steer.") }
+    let target = t3.orch.find(runs, c.str("targetRunId"))
+    let inst = if t3.send.follows(m) { t.str("modelSelection.instanceId") } else { r.str("modelSelection.instanceId") }
+    let first = t3.orch.one("messages", "message_id", target.str("userMessageId"))?
+    // Unlike a person's choice, a scheduled task's never skips, stops, reorders or restarts anything.
+    let own = target.str("providerInstanceId")
+    let live = target.str("status") == "preparing" || target.str("status") == "starting" || target.str("status") == "running"
+    let alone = live && t3.orch.driver_of(own) == "claudeAgent" && t3.claude.needs_own_turn(own, t3.send.session_of(target)?.str("cwd"), m.str("text"))
+    let chosen = if t3.send.follows(m) { t.get("modelSelection") } else { r.get("modelSelection") }
+    if c.bool("unattended") && (alone || t3.send.slash(m) || !t3.send.joins(p, runs, c.str("targetRunId"), chosen, m.get("attachments").len() > 0)?) { fail p.no("The current turn can't take this message as is, so it stays queued.") }
+    // A compacting turn takes no words, so the message skips the compaction instead.
+    if first.get("attachments").len() == 0 && std.text.ascii_lower_str(first.str("text").trim()) == "/compact" {
+        t3.send.goal_allowed(p, m, inst)?
+        r.seti("queuePosition", 1)
+        p.run_event("run.updated", r, r, r.str("rootNodeId"))
+        t3.send.overtake(mut p, runs, id, if live && !t3.send.stopping(target.str("id"))? { target.str("id") } else { "" }, "Skipped compaction to send a queued message")?
+        return
+    }
+    if r.bool("freshContext") { fail p.no("A message that starts a fresh session can't steer the current turn.") }
+    if r.has("outputSchema") { fail p.no("A message that asks for a result can't steer the current turn.") }
+    // Nor can an agent take a skill inside a turn: it runs next, like a command.
+    if t3.send.slash(m) || alone {
+        t3.send.goal_allowed(p, m, inst)?
+        let stops = t3.send.goal_stops(m, inst, target)?
+        let ahead = ""
+        for q in move order(runs)? { if ahead.len == 0 && !message_of(q)?.has("delegatedCompletion") { ahead = q.str("id") } }
+        if !stops && ahead == id { fail p.no(if t3.send.slash(m) { "Commands can't be sent into a running turn; it will run next." } else { "Skills can't join a running turn; this message will run when the turn ends." }) }
+        r.seti("queuePosition", 1)
+        p.run_event("run.updated", r, r, r.str("rootNodeId"))
+        t3.send.overtake(mut p, runs, id, if stops { target.str("id") } else { "" }, "Stopped to apply /goal")?
+        return
+    }
+    let s = target.str("status")
+    let begun = t3.orch.count("select count(*) from orchestration_v2_projection_provider_turns where run_attempt_id = ? and status = 'running'", [.Text(target.str("activeAttemptId"))])? > 0
+    if (s == "preparing" || s == "starting" || (s == "running" && !begun)) && !t3.send.stopping(target.str("id"))? {
+        if p.limited() { fail p.no("The current turn is not running yet. Try again once it is.") }
+        t3.send.steerable(p, m)?
+        t3.send.waitable(p, target)?
+        r.set("steerWhenReadyRunId", target.get("id"))
+        p.run_event("run.updated", r, r, r.str("rootNodeId"))
+        return
+    }
+    cancel(mut p, r)?
+    let say = t3.js("{}")
+    say.merge(m)
+    say.set("messageId", m.get("id"))
+    say.set("creationSource", m.get("creationSource"))
+    if !t3.send.follows(m) { say.set("modelSelection", r.get("modelSelection")) }
+    t3.send.steer(mut p, t, runs, target, c.str("targetRunId"), say, "promoted_queued_to_steer", false)?
+}
+
+/// `next` took a watch's outdated wake out of the queue instead of starting it.
+priv const STALE: str = "stale"
+
+/// Starts the next queued message of an idle thread. `ended` is the run whose end called for it, "" when
+/// somebody asked. Takes the thread's lock; returns whether a run started.
+pub fn start_next(thread: str, ended: str = "", only: str = "", asked: bool = false) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let held = t3.orch.hold([thread.clone()])
+    defer t3.orch.release(held)
+    let old = t3.orch.system(thread)
+    for q in move t3.orch.all("runs", thread)? {
+        if q.str("status") != "queued" { continue }
+        let m = message_of(q)?
+        if t3.delegate.settled_question(thread, m.str("id"), m.get("notification"))? { cancel(mut old, q)? }
+    }
+    old.settle()?
+    let want = only.clone()
+    loop {
+        let p = t3.orch.system(thread)
+        let run = next(mut p, ended, want, asked)?
+        p.settle()?
+        if run != STALE { return run.len > 0 }
+        want = ""
+    }
+    false
+}
+
+/// The queued run that waits for a rewind to end, because it goes on in another conversation; `""` for none.
+/// It is remembered with a leading `!` when somebody picked it to go first.
+priv fn deferred(thread: str) -> str needs { t3.memory.Memory } { std.text.from_utf8_lossy((t3.memory.Memory.get("queue:rewind:$thread") ?? return "").view_of()) }
+pub fn deferred_run(thread: str, runs: Vec<t3.V>) -> t3.V needs { t3.memory.Memory } {
+    let id = deferred(thread)
+    let r = t3.orch.find(runs, if id.starts_with("!") { id[t3.cut.at(id, 1)..id.len].clone() } else { id.clone() })
+    if r.str("status") == "queued" { r } else { t3.js_null() }
+}
+/// Stop drops the start that waits for a rewind.
+pub fn undefer(thread: str) -> str needs { t3.memory.Memory } { let id = deferred(thread); let _ = t3.memory.Memory.remove("queue:rewind:$thread"); id }
+/// A rewind is over: what waited for it starts.
+pub fn rewound(thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = undefer(thread)
+    if id.len > 0 { let _ = if id.starts_with("!") { start_next(thread, "", id[t3.cut.at(id, 1)..id.len], true)? } else { start_next(thread)? } }
+}
+
+priv fn hold_all(mut p: t3.orch.Plan, runs: Vec<t3.V>) {
+    for r in runs { if r.str("status") == "queued" && !r.bool("queueHeld") { let n = r.clone(); n.setb("queueHeld", true); p.run_event("run.updated", n, n) } }
+}
+
+/// `startNextQueuedRun`: the run it started, or "".
+priv fn next(mut p: t3.orch.Plan, ended: str, only: str, asked: bool) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t3.orch.thread(p.thread)?
+    if t.is_null() || t.has("deletedAt") || t.has("archivedAt") || (t.has("handoff") && t.str("handoff.state") != "failed") { return "" }
+    // Above the administrator's limit the queue waits until the thread's mode is lowered.
+    if t3.policy.mode_denial(t.str("runtimeMode")) is .Some(_) { return "" }
+    let runs = t3.orch.all("runs", p.thread)?
+    for r in runs { if t3.orch.active(r.str("status")) { return "" } }
+    if only.len == 0 && deferred(p.thread).starts_with("!") && !deferred_run(p.thread, runs).is_null() { return "" }
+    let r = t3.js_null()
+    for x in move order(runs)? { if r.is_null() && (if only.len > 0 { x.str("id") == only } else { !x.bool("queueHeld") && !t3.reviews_wake.awaits(t, message_of(x)?)? }) { r = x.clone() } }
+    if r.is_null() { return "" }
+    let m = message_of(r)?
+    if m.is_null() { return "" }
+    if t3.reviews_wake.stale(t, m)? { cancel(mut p, r)?; return STALE.clone() }
+    let less = t3.reviews_wake.current(t, m)?
+    if !less.is_null() { m = less; m.sets("updatedAt", p.now); p.run_event("message.updated", m, r, r.str("rootNodeId")) }
+    let last = latest_executed(runs)
+    let model = if t3.send.follows(m) { t.get("modelSelection") } else { r.get("modelSelection") }
+    let inst = model.str("instanceId")
+    if t3.send.worktree_missing(t, last) { if ended.len > 0 { hold_all(mut p, runs) }; return "" }
+    if !t.has("worktreePath") && t3.projects.root(t.str("projectId"))?.len == 0 { return "" }
+    if !asked && limited(p.thread, runs, inst, p.now)? { return "" }
+    if off(t, inst) { hold_all(mut p, runs); return "" }
+    let was = t3.orch.find(runs, ended)
+    if was.str("status") == "failed" && was.str("providerInstanceId") == inst && failure(was)?.str("class") != "validation_error" && !(m.has("notification") && m.str("creationSource") == "provider") { hold_all(mut p, runs); return "" }
+
+    let u = t3.send.turn(t, m, model, runs)
+    u.c.set("messageId", m.get("id"))
+    if r.bool("freshContext") { u.c.setb("freshContext", true) }
+    u.run = r.str("id")
+    u.attempt = r.str("activeAttemptId")
+    u.node = r.str("rootNodeId")
+    // A run that started after newer ones have spoken takes its place after them.
+    let newer = t3.orch.count("select count(*) from orchestration_v2_projection_runs r join orchestration_v2_projection_turn_items i on i.run_id = r.run_id where r.thread_id = ? and r.ordinal > ? and r.status <> 'queued' and json_extract(i.payload_json,'$.type') in ('user_message','notification')", [.Text(p.thread.clone()), .Int(r.int("ordinal"))])? > 0
+    if !newer { u.ordinal = r.int("ordinal") }
+    let homes = t3.orch.all("provider_threads", p.thread)?
+    let fresh = r.bool("freshContext")
+    let since = if fresh { u.ordinal } else { t3.send.boundary(runs)? }
+    let active = t3.send.conversation(t, runs, homes, m, fresh)?
+    if !fresh && !active.is_null() && since > 0 && active.int("firstRunOrdinal") < since { active = t3.js_null() }
+    if !t3.send.same_model(t.get("modelSelection"), model) || t.str("providerInstanceId") != inst {
+        let same = t.str("providerInstanceId") == inst
+        t.sets("providerInstanceId", inst)
+        t.set("modelSelection", model)
+        t.sets("updatedAt", p.now)
+        p.emit(if same { "thread.model-selection-updated" } else { "thread.provider-switched" }, t, "", "", "", inst)
+    }
+    let step = t3.handoff.plan(p, t, runs, homes, active, u, since, fresh) catch { t3.orch.Refused { .. } => { p.events.clear(); hold_all(mut p, runs); return "" }, t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message } }
+    if step.bool("busy") { p.events.clear(); hold_all(mut p, runs); return "" }
+    let home = t3.js_null()
+    // What was queued for a conversation goes on there, unless that one was left behind since.
+    let stored = t3.orch.find(homes, r.str("providerThreadId"))
+    if !fresh && !stored.is_null() && !t3.send.follows(m) && stored.str("providerInstanceId") == inst && stored.int("firstRunOrdinal") >= since && !t3.send.retired(runs, homes, p.thread)?.contains(stored.str("id")) { home = stored.clone() }
+    else if !fresh { home = if active.str("providerInstanceId") == inst { active.clone() } else { t3.send.provider_home(runs, homes, p.thread, inst, since)? } }
+    if home.is_null() {
+        home = stored
+        if home.str("status") != "not_loaded" || home.has("nativeThreadRef") || home.has("firstRunOrdinal") || home.str("providerInstanceId") != inst {
+            home = t3.send.unopened(t3.ids.provider_thread(u.driver, "", "pending:${u.run}${if fresh { ":fresh" } else { ":$inst" }}"), u.driver, inst, "", p.thread, 0, p.now)
+        } else { t3.turns.filled(mut home) }
+        if step.has("forkedFrom") { home.set("forkedFrom", step.get("forkedFrom")) }
+    } else { t3.turns.filled(mut home) }
+    if (home.str("id") != t.str("activeProviderThreadId") || home.str("providerInstanceId") != t.str("modelSelection.instanceId")) && t3.mutate.pending_rollback(t)? {
+        p.events.clear()
+        t3.memory.Memory.put("queue:rewind:${p.thread}", std.bytes.of_str("${if only.len > 0 { "!" } else { "" }}${r.str("id")}"))
+        return ""
+    }
+    if step.bool("joins") { for k in ["status", "nativeThreadRef", "nativeConversationHeadRef", "nativeMetadata"] { home.set(k, active.get(k)) } }
+    if !home.has("providerSessionId") { home.sets("providerSessionId", t3.send.session_for(u.driver, inst, p.thread)) }
+    if home.str("status") != "error" { home.sets("status", "not_loaded") }
+    if !home.has("firstRunOrdinal") { home.seti("firstRunOrdinal", u.ordinal) }
+    home.seti("lastRunOrdinal", u.ordinal)
+    home.sets("updatedAt", p.now)
+    u.home = home.str("id")
+    let moved = r.str("providerThreadId") != u.home
+    let n = r.clone()
+    n.seti("ordinal", u.ordinal)
+    n.sets("providerInstanceId", inst)
+    n.set("modelSelection", model)
+    n.sets("providerThreadId", u.home)
+    n.sets("status", "starting")
+    n.setn("queuePosition")
+    n.setn("startedAt")
+    // What follows a stopped run is the person's own new start, not work going on.
+    let goes_on = ended.len > 0 && !r.bool("queueHeld") && t3.orch.count("select count(*) from orchestration_v2_projection_turn_items where run_id = ? and type = 'run_interrupt_request' and status = 'completed'", [.Text(ended.clone())])? == 0
+    let since_work = t3.send.work_since(m, runs, if goes_on { "automatic" } else { "explicit" })?
+    if since_work.len > 0 { n.sets("workStartedAt", since_work) }
+    let card = t3.js_null()
+    if step.has("moves") { card = t3.handoff.emit(mut p, step, u, mut home, mut n)? }
+    t3.handoff.supersede(mut p, step, u.run, inst)
+    if !card.is_null() { p.run_event("turn-item.updated", card, n, u.node) }
+    let leave = step.get("leave")
+    for i in 0..leave.len() { t3.mutate.detach(mut p, leave.item(i), if fresh { "Started a fresh session." } else { "Provider or model selection changed." }, false, if step.bool("joins") { .Some(active.clone()) } else { .None }, u.run) }
+    let folder = t3.send.cwd(t)?
+    let scope = t3.orch.one("checkpoint_scopes", "scope_id", t3.ids.scope(p.thread))?
+    let root = t3.orch.one("nodes", "node_id", u.node)?
+    if moved || !root.has("checkpointScopeId") || scope.str("cwd") != folder || r.str("providerInstanceId") != inst {
+        p.run_event("checkpoint-scope.created", t3.send.scope_entity(p.thread, u.run, u.node, u.home, folder, p.now), n, u.node)
+        p.run_event("node.updated", t3.send.root(p.thread, u.run, u.node, u.home, t3.ids.scope(p.thread)), n, u.node)
+        let a = t3.orch.one("run_attempts", "attempt_id", u.attempt)?
+        a.sets("providerInstanceId", inst)
+        a.sets("providerThreadId", u.home)
+        p.run_event("run-attempt.updated", a, n, u.node)
+    }
+    if !step.has("moves") { p.emit("provider-thread.updated", home, "", "", "", inst) }
+    let item = t3.orch.one("turn_items", "turn_item_id", t3.ids.message_item(m.str("id")))?
+    let say = m.clone()
+    if fresh { say.setb("freshContext", true) }
+    let i = t3.send.card(p.thread, u.run, u.node, u.home, "", u.ordinal * 100, "queued_turn", say, p.now)?
+    if !item.is_null() { let all = item.clone(); all.merge(i); i = all }
+    if !n.has("contextHandoffId") && i.str("type") == "user_message" {
+        let change = t3.send.model_change(p.thread, runs, model, step.get("base"))?
+        if !change.is_null() { i.set("modelSwitch", change) }
+    }
+    p.run_event("turn-item.updated", i, n, u.node)
+    p.run_event("run.updated", n, n, u.node)
+    if step.has("moves") { t3.handoff.settle(mut p, step, u, n) }
+    p.effects.push(t3.events.Effect { kind: "provider-turn.start", payload: t3.json.bytes("{\"type\":\"provider-turn.start\",\"runId\":${t3.q(u.run)}}"), id: "effect:command:system:start-queued:${u.run}:provider-turn.start:${u.run}:event:${t3.core.uuid()}", thread: p.thread.clone(), command: "command:system:start-queued:${u.run}" })
+    u.run
+}
+
+test "queue: an unfinished run is the latest, then the one that ended last" {
+    let runs: Vec<t3.V> = [t3.js(r#"{"id":"a","ordinal":1,"status":"completed","startedAt":"1","completedAt":"5"}"#), t3.js(r#"{"id":"b","ordinal":2,"status":"failed","startedAt":"1","completedAt":"4"}"#), t3.js(r#"{"id":"c","ordinal":3,"status":"cancelled","startedAt":null,"completedAt":"9"}"#)]
+    assert latest_executed(runs).str("id") == "a"
+    runs.push(t3.js(r#"{"id":"d","ordinal":4,"status":"running","completedAt":null}"#))
+    assert latest_executed(runs).str("id") == "d"
+}

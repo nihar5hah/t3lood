@@ -1,0 +1,174 @@
+/// Speaks the DevTools protocol with a Chromium this server started, over its two pipes, and with a page the
+/// desktop app draws, through `t3.desktop`.
+/// One job per browser reads; a call waits in a mailbox of its own, and a page's events go to its tab's.
+namespace t3.browser_cdp
+
+/// Why a page operation did not work. `tag` is the error agents get; "" when only Chromium's own words
+/// are known, `TimeoutError` when it took too long.
+pub struct Failed {
+    tag: str,
+    message: str,
+    /// JSON; "" when there is none.
+    detail: str = "",
+}
+
+pub const CLOSED: str = "Target page, context or browser has been closed"
+pub const BUSY: str = "The preview browser is too busy."
+
+/// Starts `exe` with `args` and answers with the browser's name here.
+pub fn launch(exe: str, args: Vec<str>) -> str needs { t3.World } fails { Failed } {
+    // Chromium takes its pipes as descriptors 3 and 4. The arguments never become shell text.
+    let argv: Vec<str> = ["/bin/sh", "-c", "exec \"$0\" \"$@\" 3<&0 4>&1 </dev/null >/dev/null 2>/dev/null"]
+    let env = t3.child.environment([])
+    let (own, _) = t3.agent_scopes.wrap("preview-browser", [exe.clone()], env)
+    for a in own { argv.push(a.clone()) }
+    for a in args { argv.push(a.clone()) }
+    let c = t3.child.spawn(argv, "", env) catch { std.os.Errno { code } => fail Failed { tag: "", message: "spawn failed with error $code" } }
+    t3.child.close(c.stderr)
+    let b = "b${t3.memory.Memory.add("cdp:browsers", 1)}"
+    t3.memory.Memory.put("cdp:$b", std.bytes.of_str("{\"pid\":${c.pid},\"in\":${c.stdin},\"out\":${c.stdout}}"))
+    t3.jobs.Jobs.start("browser.read", b)
+    b
+}
+
+pub fn alive(b: str) -> bool needs { t3.World } { t3.memory.Memory.get("cdp:$b") is .Some(_) }
+
+/// Events of `session` go to the mailbox `box` from now on.
+pub fn route(b: str, session: str, box: str) needs { t3.World } { t3.memory.Memory.put("cdp-box:$b:$session", std.bytes.of_str(box)) }
+
+priv fn send(b: str, session: str, id: i64, method: str, params: str) -> bool needs { t3.World } {
+    let lock = "cdp-lock:$b"
+    while !t3.memory.Memory.claim(lock, []) { std.sys.Clock.sleep(std.time.millis(1)) }
+    defer { let _ = t3.memory.Memory.remove(lock) }
+    let v = t3.js_bytes((t3.memory.Memory.get("cdp:$b") ?? return false).view_of())
+    let to = if session == "" { "" } else { ",\"sessionId\":\"$session\"" }
+    let m = std.bytes.Bytes.with_capacity(params.len + 128)
+    m.push_str("{\"id\":$id,\"method\":\"$method\",\"params\":${if params == "" { "{}" } else { params }}$to}")
+    if v.bool("desktop") { return t3.desktop.hand("cdp", v.str("thread"), v.str("tab"), ",\"message\":${t3.q(std.text.from_utf8_lossy(m.view_of()))}") }
+    m.push_byte(0)
+    t3.child.write(v.int("in").to_i32(), m.view_of())
+}
+
+/// Sends a command whose answer nobody needs.
+pub fn tell(b: str, session: str, method: str, params: str = "") needs { t3.World } { let _ = send(b, session, t3.memory.Memory.add("cdp:ids", 1), method, params) }
+
+/// Sends a command and waits for its result. `session` is "" for the browser itself.
+/// `until` ends the wait early when it names a tab whose page asks something: the answer is then `{"t3dialog":true}`.
+pub fn call(b: str, session: str, method: str, params: str = "", ms: u64 = 30000, until: str = "") -> t3.V needs { t3.World } fails { Failed } {
+    let id = t3.memory.Memory.add("cdp:ids", 1)
+    let box = "cdp:$b:$session:$id"
+    if !t3.jobs.Jobs.open(box) { fail Failed { tag: "", message: BUSY } }
+    defer t3.jobs.Jobs.close(box)
+    if !send(b, session, id, method, params) { fail Failed { tag: "", message: CLOSED } }
+    let end = t3.core.now_ms() + ms.to_i64()
+    let m: Option<std.bytes.Bytes> = .None
+    if until == "" { m = t3.jobs.Jobs.take_for(box, ms) } else {
+        while t3.core.now_ms() < end {
+            m = t3.jobs.Jobs.take_for(box, 20)
+            if m is .Some(_) { break }
+            if t3.browser.asking(until) { return t3.js("{\"t3dialog\":true}") }
+        }
+    }
+    let m = m ?? fail Failed { tag: "TimeoutError", message: "Timeout ${ms}ms exceeded." }
+    if m.len() == 0 { fail Failed { tag: "", message: CLOSED } }
+    let v = t3.js_bytes(m.view_of())
+    if v.has("error") { fail Failed { tag: "", message: "Protocol error ($method): ${v.str("error.message")}" } }
+    v.get("result")
+}
+
+/// The text of the last `"key":"..."` in the message's last 100 bytes: where Chromium puts the session.
+priv fn session_of(m: [u8]) -> str {
+    let from = if m.len > 100 { m.len - 100 } else { 0 }
+    let tail = std.text.from_utf8_lossy(m[from..m.len])
+    let i = tail.rfind("\"sessionId\":\"") ?? return ""
+    let rest = tail[t3.cut.at(tail, i + 13)..tail.len]
+    // Anything but `ID"}` means the key was inside the parameters. The desktop app has names of its own for IDs.
+    if (rest.find("\"") ?? 0) + 2 == rest.len && rest.ends_with("\"}") { rest[0..t3.cut.at(rest, rest.len - 2)].clone() } else { "" }
+}
+
+/// The number after `{"id":`, or -1 for an event.
+priv fn id_of(m: [u8]) -> i64 {
+    if m.len < 7 || !std.text.from_utf8_lossy(m[0..6]).starts_with("{\"id\":") { return -1 }
+    let n: i64 = 0
+    let i: u64 = 6
+    while i < m.len && m[i] >= '0' && m[i] <= '9' { n = n * 10 + (m[i] - '0').to_i64(); i += 1 }
+    n
+}
+
+pub fn handle(b: str, m: [u8]) needs { t3.World } {
+    let s = session_of(m)
+    let id = id_of(m)
+    if id >= 0 { let _ = t3.jobs.Jobs.post("cdp:$b:$s:$id", m); return }
+    if s == "" { t3.browser.root(b, t3.js_bytes(m)); return }
+    if t3.memory.Memory.get("cdp-box:$b:$s") is .Some(box) { let _ = t3.jobs.Jobs.post(std.text.from_utf8_lossy(box.view_of()), m) }
+}
+
+/// A session ended: whoever waits for it hears so.
+pub fn ended(b: str, session: str) needs { t3.World } {
+    let _ = t3.memory.Memory.remove("cdp-box:$b:$session")
+    for n in t3.jobs.Jobs.names("cdp:$b:$session:") { let _ = t3.jobs.Jobs.post(n, []) }
+}
+
+/// The desktop app took a page away.
+pub fn lost(b: str) needs { t3.World } {
+    let _ = t3.memory.Memory.remove("cdp:$b")
+    for n in t3.jobs.Jobs.names("cdp:$b:") { let _ = t3.jobs.Jobs.post(n, []) }
+    t3.browser.gone(b)
+}
+
+/// Reads until the browser is gone, then tells everyone. Closes it when the server stops.
+pub fn read(b: str) needs { t3.World } {
+    let v = t3.js_bytes((t3.memory.Memory.get("cdp:$b") ?? return).view_of())
+    let (pid, out) = (v.int("pid").to_i32(), v.int("out").to_i32())
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let p = std.os.poll_batch(out, std.os.POLLIN)
+        if t3.child.ready(mut p, 1, 500) == 0 {
+            if t3.jobs.Jobs.stopped() { break }
+            continue
+        }
+        let seen = buf.len()
+        if t3.child.read(out, mut buf) == 0 { break }
+        let start: u64 = 0
+        let i = seen
+        while i < buf.len() {
+            if buf.byte(i) == 0 { handle(b, buf.view_range(start, i)); start = i + 1 }
+            i += 1
+        }
+        buf.consume(start)
+    }
+    let lock = "cdp-lock:$b"
+    while !t3.memory.Memory.claim(lock, []) { std.sys.Clock.sleep(std.time.millis(1)) }
+    let _ = t3.memory.Memory.remove("cdp:$b")
+    // Chromium ends by itself once its pipe closes.
+    t3.child.close(v.int("in").to_i32())
+    let _ = t3.memory.Memory.remove(lock)
+    t3.child.close(out)
+    for n in t3.jobs.Jobs.names("cdp:$b:") { let _ = t3.jobs.Jobs.post(n, []) }
+    let _ = t3.memory.Memory.claim("cdp-dying:$b", [])
+    t3.browser.gone(b)
+    t3.jobs.Jobs.start("browser.kill", "$pid $b")
+    let _ = t3.child.wait(pid)
+    let _ = t3.memory.Memory.remove("cdp-dying:$b")
+    t3.browser.left(b)
+}
+
+/// Ends a browser that does not end by itself within five seconds.
+pub fn kill(arg: str) needs { t3.World } {
+    let cut = arg.find(" ") ?? return
+    for _ in 0..100 {
+        if !t3.memory.Memory.keys("cdp-dying:").contains("cdp-dying:${arg[t3.cut.at(arg, cut + 1)..arg.len]}") { return }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    t3.child.signal((std.text.parse_i64(arg[0..t3.cut.at(arg, cut)]) ?? return).to_i32(), t3.child.KILL)
+}
+
+/// Asks a browser to close.
+pub fn shut(b: str) needs { t3.World } { tell(b, "", "Browser.close") }
+
+test "a message's session is its last field, never one inside its parameters" {
+    let id = "0123456789ABCDEF0123456789ABCDEF"
+    assert session_of(std.bytes.of_str("{\"id\":1,\"result\":{},\"sessionId\":\"$id\"}")) == id
+    assert session_of(b"{\"method\":\"Page.x\",\"params\":{},\"sessionId\":\"t3-preview-page\"}") == "t3-preview-page"
+    assert session_of(std.bytes.of_str("{\"id\":1,\"result\":{\"sessionId\":\"$id\"}}")) == "" && session_of(std.bytes.of_str("{\"method\":\"a\",\"params\":{\"sessionId\":\"$id\",\"targetId\":\"b\"}}")) == ""
+}

@@ -1,0 +1,369 @@
+/// `t3 connect ...`: signing in to T3 Connect, asking for a link, and what the terminal says about it. The link itself is `t3.cloud`.
+namespace t3.cli_connect
+
+/// The secrets T3 Connect keeps, by the original's names.
+priv const TUNNEL: str = "cloud-endpoint-runtime-config"
+priv const USER: str = "cloud-linked-user-id"
+priv const REVOKED: str = "cloud-link-revoked"
+priv const PUBLISH: str = "cloud-publish-agent-activity"
+/// What belongs to one link; `REVOKED` goes last, so a failure leaves the mark for the next try.
+priv const LINK: [str; 6] = [USER, "cloud-relay-environment-credential", "cloud-mint-ed25519-public-key", TUNNEL, "cloud-endpoint-confirmed-origin", "cloud-agent-activity-pending-removals"]
+priv const REST: [str; 5] = ["cloud-relay-url", "cloud-relay-issuer", PUBLISH, "cloud-hold-webhooks-while-offline", REVOKED]
+
+pub fn kept(name: str) -> bool needs { t3.World } { t3.settings.read_secret(name) is .Some(_) }
+priv fn set(name: str, v: Option<str>) needs { t3.World } fails { t3.cli.Mistake } { t3.settings.write_secret(name, v) catch { std.sys.IoError { .. } => fail t3.cli.no("SecretStorePersistError", "Failed to persist secret $name.") } }
+pub fn revoked() -> bool needs { t3.World } { kept(REVOKED) }
+/// Whether other devices reach this machine through T3 Connect: the server starts no tunnel for a publish-only link.
+pub fn enabled() -> bool needs { t3.World } { !revoked() && (if t3.cloud.wanted_link() is .Some(m) { m == "managed" } else { kept(TUNNEL) }) }
+
+/// A refusal of `t3.cloud` under the name the original logs it with.
+pub fn wrong(e: t3.cloud.Refused) -> t3.cli.Mistake {
+    let kinds: [(str, str); 6] = [
+        ("Could not refresh the T3 Connect", "CloudCliCredentialRefreshError"), ("Could not remove the stored", "CloudCliCredentialRemovalError"),
+        ("Timed out waiting", "CloudCliAuthorizationTimeoutError"), ("T3 Connect authorization was denied", "CloudCliAuthorizationDeniedError"),
+        ("Could not authorize", "CloudCliAuthorizationError"), ("Could not lock", "SecretStoreLockError"),
+    ]
+    for (start, tag) in kinds { if e.message.starts_with(start) { return t3.cli.no(tag, e.message) } }
+    t3.cli.no(match e.kind { "policy" => "ManagedPolicyRefusedError", "unauthorized" | "forbidden" | "rejected" | "unavailable" => "RelayRequestError", _ => "" }, e.message)
+}
+
+/// Leaving T3 Connect stays possible when the policy turns it off; this guards the ways in.
+pub fn allowed() needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    t3.policy.install(t3.cli_policy.installed()?)
+    if t3.policy.denial("connect") is .Some(why) { fail t3.cli.no("ManagedPolicyRefusedError", why) }
+}
+
+/// Signs in, with a code when no browser here can bring the answer back. Who it is, "" when that is not known.
+priv fn authorize(headless: bool) -> str needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    if !(headless || std.sys.Env.var("SSH_CONNECTION") is .Some(_) || std.sys.Env.var("SSH_TTY") is .Some(_) || !t3.cli_prompt.possible()) {
+        let had: Option<Option<str>> = try t3.cloud.access_token()
+        if (had ?? .None) is .Some(_) { return t3.cloud.signed_in_as() }
+        if t3.cli_sign_in.browser()? { return t3.cloud.signed_in_as() }
+    }
+    let had = t3.cloud.access_token() catch { t3.cloud.Refused { .. } => { t3.cli.say("T3 Connect sign-in expired. Sign in again."); .None } }
+    if had is .Some(_) { return t3.cloud.signed_in_as() }
+    let t = t3.cloud.device_sign_in { d =>
+        let minutes = std.num.max((d.seconds + 30) / 60, 1)
+        t3.cli.say("Sign in to T3 Connect. Open on any device:\n  ${d.complete ?? d.address.clone()}\nCode: ${d.code}\nWaiting for approval. Expires in $minutes min. Ctrl+C cancels.")
+    } catch { t3.cloud.Refused { kind, message, .. } => fail wrong(refused(kind, message)) }
+    t3.cloud.store_token(t) catch { t3.cloud.Refused { kind, message, .. } => fail wrong(refused(kind, message)) }
+    t3.cloud.signed_in_as()
+}
+
+pub fn refused(kind: str, message: str) -> t3.cloud.Refused { t3.cloud.Refused { kind: kind.clone(), message: message.clone() } }
+
+priv fn stage(s: str) -> str {
+    match s {
+        "checking" => "Checking existing installation"
+        "waiting_for_lock" => "Waiting for installation lock"
+        "downloading" => "Downloading"
+        "verifying" => "Verifying download"
+        "installing" => "Installing"
+        "validating" => "Validating executable"
+        _ => "Activating installation"
+    }
+}
+
+/// The relay client, installed when it is missing. `quiet`: only the download is worth a line; "never" says nothing.
+priv fn relay_client(how: str) -> t3.cloud.Client needs { t3.World } fails { t3.cli.Mistake } {
+    if t3.cloud.client() is .Some(c) { return c }
+    t3.cloud.install { s =>
+        if how == "" { t3.cli.say("Relay client: ${stage(s)}...") } else if how == "quiet" && s == "downloading" { t3.cli.say("Installing the T3 Connect relay client...") }
+    } catch { t3.cloud.NotInstalled { message, .. } => fail t3.cli.no("RelayClientInstallError", message) }
+}
+
+/// Signs in and notes that this machine wants a link, which the server makes when it starts. `quiet` is `t3 up`, where the person already chose.
+/// Who signed in; `None` when they did not want the relay client.
+pub fn link(headless: bool, publish_only: bool, quiet: bool) -> Option<str> needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    if !publish_only {
+        if !quiet && t3.cloud.client() is .None && !(t3.cli_prompt.sure("The T3 relay client is required for T3 Connect. Download and install version ${t3.cloud.CLIENT_VERSION}?", false) ?? fail t3.cli_prompt.left()) {
+            t3.cli.say("T3 Connect setup cancelled. The relay client was not installed.")
+            return .None
+        }
+        let c = relay_client(if quiet { "quiet" } else { "" })?
+        if !quiet { t3.cli.say("✓ Relay client ready · cloudflared ${c.version}") }
+    }
+    let who = authorize(headless)?
+    want(.Some(if publish_only { "publish_only" } else { "managed" }))?
+    if revoked() {
+        for k in LINK { set(k, .None)? }
+        set(REVOKED, .None)?
+        t3.cli.say("Replacing the link T3 Connect revoked.")
+    }
+    if publish_only { set(PUBLISH, .Some("true"))? }
+    .Some(who)
+}
+
+pub fn want(mode: Option<str>) needs { t3.World } fails { t3.cli.Mistake } { t3.cloud.want_link(mode) catch { t3.cloud.Refused { kind, message, .. } => fail wrong(refused(kind, message)) } }
+
+/// A request to the running server as this machine's owner; `None` without a usable answer.
+priv fn live(p: t3.cli.Place, path: str, scope: str) -> Option<t3.V> needs { t3.cli.Hands } {
+    let r = t3.cli.running_record(p.state) ?? return .None
+    let me: Option<t3.auth.Issued> = (try t3.cli_server.enter("[\"$scope\"]")).ok()
+    let me = me ?? return .None
+    defer t3.cli_server.leave(me.id)
+    let a: Option<t3.web.Answer> = t3.web.ask(.Post, "${r.origin}$path", [("authorization", "Bearer ${me.token}")], "", if scope == "relay:write" { 5 } else { 40 }, 1 << 20)
+    let a = a ?? return .None
+    if a.status == 200 { .Some(t3.js_bytes(a.body.view_of())) } else { .None }
+}
+
+/// The original says these as log lines as well; the operation is what a reader needs from them.
+priv fn log(quiet: bool, operation: str, clear: bool, cause: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, t3.core.Cfg } {
+    if !quiet && t3.cli.shows("WARN") { t3.cli.say("[${t3.cli.clock_time()}] WARN (#1): T3 Connect disconnect operation failed. {\n  operation: '$operation',\n  clearAuthorization: $clear,\n  cause: '$cause'\n}") }
+}
+
+/// Whether someone signed in here before.
+priv fn signed_in() -> bool needs { t3.World } fails { t3.cli.Mistake } {
+    let text = t3.settings.read_secret("cloud-cli-oauth-token") ?? return false
+    if !t3.shape.fits("(accessToken:s,refreshToken:s,expiresAtEpochMs:num,identity?:s)", t3.shape.parse(text)) { fail t3.cli.no("CloudCliCredentialReadError", "Could not read the stored T3 Connect CLI credential.") }
+    true
+}
+
+/// Leaves T3 Connect; `clear` signs out too. Whether the running server could not follow.
+pub fn disconnect(p: t3.cli.Place, clear: bool, quiet: bool) -> bool needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    want(.None)?
+    // The open request first, so that the server cannot use it after the unlink below.
+    let r = t3.cloud.host_request()
+    if t3.cloud.is_open(r) { let _ = t3.cloud.cancel_request(r) catch { _ => r.clone() } }
+    set("cloud-host-request", .None)?
+    let record = t3.cli.record(p.state)
+    let gone = if record is .Some(x) { !t3.cli.alive(x.pid) } else { false }
+    let failed = record is .Some(_) && !gone && live(p, "/api/connect/unlink", "relay:write") is .None
+    let why = ""
+    let relay = t3.cloud.revoke_at_relay() catch { t3.cloud.Refused { kind, message, .. } => { let m = wrong(refused(kind, message)); why = if m.tag.len > 0 { "${m.tag}: $message" } else { message.clone() }; "failed" } }
+    for k in LINK { set(k, .None)? }
+    for k in REST { set(k, .None)? }
+    if clear { t3.cloud.clear_token() catch { t3.cloud.Refused { kind, message, .. } => fail wrong(refused(kind, message)) } }
+    if failed {
+        log(quiet, "live-server-unlink", clear, "The running server did not take T3 Connect apart.")
+        std.sys.Stdio.eprintln("T3 Connect is disabled, but the running server could not stop its tunnel.\nRestart that server to stop the connector.")
+    } else {
+        t3.cli.say("T3 Connect is disabled locally.")
+        if gone { std.sys.Stdio.eprintln("The server that ran T3 Connect is gone, but its cloudflared process may still be running.\nStop that process if it is.") }
+    }
+    match relay {
+        "failed" => {
+            log(quiet, "relay-environment-unlink", clear, why)
+            std.sys.Stdio.eprintln(if clear { "Could not revoke the relay-side environment record before signing out.\nThe stored CLI authorization was still removed locally." }
+                else { "Could not revoke the relay-side environment record yet.\nRun `${t3.cli.hint_here(p, "connect unlink")}` again when the relay is reachable, or deregister it from the T3 Connect page of your T3 account." })
+        }
+        "not-authenticated" => std.sys.Stdio.eprintln("The relay-side environment record was not revoked.\nDeregister it from the T3 Connect page of your T3 account, or run `${t3.cli.hint_here(p, "connect login")}` and retry.")
+        "revoked" => t3.cli.say("Revoked the relay-side environment record.")
+        _ => {}
+    }
+    if clear { t3.cli.say("Signed out of T3 Connect locally.\nThe background service is managed separately with `t3 service`.") }
+    failed
+}
+
+/// Whether the server that just started can be reached from outside within a minute, said out loud.
+pub fn wait_for_reach(p: t3.cli.Place) -> bool needs { t3.cli.Hands } {
+    t3.cli.say("Checking T3 Connect...")
+    let ends = t3.core.now_ms() + 60_000
+    let last = ""
+    loop {
+        if live(p, "/api/connect/reachability", "relay:read") is .Some(v) {
+            if v.str("status") == "reachable" { t3.cli.say("✓ T3 Connect is reachable."); return true }
+            last = t3.cloud.unreachable_text(v.raw)
+        }
+        if t3.core.now_ms() >= ends { break }
+        std.sys.Clock.sleep(std.time.millis(5000))
+    }
+    std.sys.Stdio.eprintln(boxed(if last.len > 0 { last } else { "✕ Could not check T3 Connect\n  The T3 server on this machine did not answer.\n  Fix: run `t3 service status`, then `t3 connect status`." }))
+    false
+}
+
+priv fn boxed(text: str) -> str needs { std.sys.Stdio, std.sys.Env } {
+    let wide: u64 = 0
+    for l in std.text.split(text, "\n") { wide = std.num.max(wide, t3.shape.units(l)) }
+    let bar = std.text.repeat("─", wide + 2)
+    let lines: Vec<str> = ["┌$bar┐"]
+    for l in std.text.split(text, "\n") { lines.push("│ $l${std.text.repeat(" ", wide - t3.shape.units(l))} │") }
+    lines.push("└$bar┘")
+    let out: Vec<str> = []
+    let red = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").len == 0
+    for l in lines { out.push(if red { "\u{1B}[1;31m$l\u{1B}[0m" } else { l.clone() }) }
+    std.text.join(out, "\n")
+}
+
+priv fn publish(p: t3.cli.Place, off: bool) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    if !off { allowed()? }
+    set(PUBLISH, .Some(if off { "false" } else { "true" }))?
+    let linked = kept(USER)
+    if off {
+        // A managed link also serves the tunnel; a publish-only one would come back at the next start.
+        if !linked && (t3.cloud.wanted_link() ?? "") == "publish_only" { want(.None)?; t3.cli.say("Cancelled the pending publish-only T3 Connect link.") }
+        return t3.cli.say("Publishing agent activity disabled.")
+    }
+    t3.cli.say("Publishing agent activity enabled.")
+    if linked { return }
+    if !signed_in()? { return t3.cli.say("Run `${t3.cli.hint_here(p, "connect login")}` first so this environment can be authorized to publish.") }
+    if t3.cloud.wanted_link() is .Some(_) { return t3.cli.say("A T3 Connect link is already pending. Start T3 to finish provisioning it; publishing starts once it links.") }
+    want(.Some("publish_only"))?
+    t3.cli.say("Restart T3 to finish authorizing this environment to publish (no managed tunnel is created).")
+}
+
+priv fn status(p: t3.cli.Place, json: bool) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    let mode = t3.cloud.wanted_link()
+    let desired = mode is .Some(_) || kept(TUNNEL)
+    let publish_only = (mode ?? "") == "publish_only"
+    let able = signed_in()? || kept("cloud-relay-environment-credential")
+    let user = t3.settings.read_secret(USER)
+    let linked = user is .Some(_)
+    let relay = t3.settings.read_secret("cloud-relay-url")
+    let publishing = (t3.settings.read_secret(PUBLISH) ?? "") == "true"
+    let client = t3.js(t3.cloud.client_json(t3.cloud.client()))
+    let reach: Option<t3.V> = if desired && !publish_only { live(p, "/api/connect/reachability", "relay:read") } else { .None }
+    let cut = linked && revoked()
+    if json {
+        let v = t3.js("{}")
+        v.setb("desired", desired); v.setb("authenticated", able); v.setb("linked", linked); v.setb("revoked", cut)
+        v.set("cloudUserId", if user is .Some(u) { t3.js(t3.q(u)) } else { t3.js_null() })
+        v.set("relayUrl", if relay is .Some(u) { t3.js(t3.q(u)) } else { t3.js_null() })
+        v.setb("publishAgentActivity", publishing)
+        v.set("relayClient", client); v.sets("linkMode", if publish_only { "publish_only" } else { "managed" })
+        v.set("reachability", reach ?? t3.js_null())
+        return t3.cli.say(t3.cli.pretty(v.json()))
+    }
+    let out: Vec<str> = ["T3 Connect"]
+    out.push("  Exposure: ${if desired && publish_only { "publish-only" } else if desired { "enabled" } else { "disabled" }}")
+    out.push("  Authorization: ${if able { "stored credential" } else { "missing" }}")
+    out.push("  Environment link: ${if cut { "removed from T3 Connect" } else if linked { "provisioned" } else if desired && able { "pending server startup" } else { "not provisioned" }}")
+    out.push("  Relay: ${relay ?? "not provisioned"}")
+    out.push("  Publish agent activity: ${if publishing { "enabled" } else { "disabled" }}")
+    if client.str("status") == "available" {
+        out.push("  Relay client: available via ${match client.str("source") { "path" => "PATH", "managed" => "managed install", _ => "configured override" }}")
+        out.push("    Path: ${client.str("executablePath")}")
+        out.push("    Version: ${client.str("version")}")
+    } else { out.push("  Relay client: not installed") }
+    if desired {
+        out.push("")
+        out.push(if publish_only { "This link only publishes agent activity. Remote access through T3 Connect is off, so other devices need their own route to this machine, such as LAN or Tailscale." } else if reach is .Some(r) {
+            if r.str("status") == "reachable" { "✓ Other devices can reach this machine · ${t3.cloud.reachable_text(r.raw)}" } else { t3.cloud.unreachable_text(r.raw) }
+        } else { "No running server answered, so reachability was not checked. Check the background service with `${t3.cli.hint_here(p, "service status")}`." })
+    }
+    let again = t3.cli.hint_here(p, "connect link")
+    if !(desired && linked && !cut) {
+        out.push("")
+        out.push("Next: ${if !able { "Run `$again` to authorize and enable T3 Connect." } else if cut { "Run `$again` to link this environment again." } else if !desired { "Run `$again` to enable T3 Connect." }
+            else if publish_only { "Start T3 to provision the environment link." } else { "Start T3 to provision the environment link and launch its managed tunnel." }}")
+    }
+    t3.cli.say(std.text.join(out, "\n"))
+}
+
+/// `✓ Signed in as someone`, without the end when nobody said who.
+pub fn named(who: str) -> str { if who.len > 0 { " as $who" } else { "" } }
+
+/// The exit code.
+pub fn run(a: t3.cli_parse.Args, p: t3.cli.Place) -> u8 needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    match a.command {
+        "connect login" => {
+            allowed()?
+            t3.cli.say("T3 Connect\n")
+            t3.cli.say("✓ Signed in${named(authorize(a.on("headless"))?)}")
+        }
+        "connect link" => {
+            allowed()?
+            t3.cli.say("T3 Connect\n")
+            let only = a.on("publish-only")
+            let who = link(a.on("headless"), only, false)? ?? return 0
+            let goal = if only { "publish agent activity (no managed tunnel)" } else { "make this machine reachable" }
+            let next = if t3.cli.running_record(p.state) is .Some(_) { "A T3 Code server is already running. Restart it to $goal: run `${t3.cli.hint_here(p, "service restart")}` for the background service, or stop the server and start it again." }
+                else if only { "Start T3 to $goal." } else { "Start the server with `${t3.cli.hint_here(p, "serve")}` to $goal." }
+            t3.cli.say("✓ Authorized${named(who)}\n\nNext\n  $next")
+        }
+        "connect publish" => publish(p, a.on("disable"))?
+        "connect status" => status(p, a.on("json"))?
+        "connect unlink" => { let _ = disconnect(p, false, false)? }
+        "connect logout" => { let _ = disconnect(p, true, false)? }
+        "connect request status" => request_status(a.on("json"))?
+        _ => request_cancel(a.on("json"))?
+    }
+    0
+}
+
+// Asking someone else to add this machine.
+
+priv fn email(s: str) -> bool {
+    let at = s.find("@") catch { std.NotFound => return false }
+    let host = s[t3.cut.at(s, at + 1)..s.len]
+    if at == 0 || host.contains("@") { return false }
+    for c in s.chars() { if std.text.trim(std.text.from_scalar(c)).len == 0 { return false } }
+    // A dot with something on both sides.
+    for i in 1..host.len { if host.byte(i) == '.' && i + 1 < host.len { return true } }
+    false
+}
+
+priv fn code(r: t3.V) -> str { t3.cloud.request_code(r.str("requestId"), r.str("hostKeyThumbprint")) }
+
+priv fn shown(r: t3.V, service: str = "") -> str {
+    let v = t3.js("{}")
+    v.sets("requestId", r.str("requestId")); v.sets("status", r.str("status")); v.sets("code", code(r)); v.sets("for", r.str("maskedAddress")); v.sets("expiresAt", r.str("expiresAt"))
+    v.set("lastError", r.get("lastError"))
+    if service.len > 0 { v.sets("service", service) }
+    t3.cli.pretty(v.json())
+}
+
+/// Makes sure something waits for the approval after this command ends.
+priv fn background(p: t3.cli.Place, client: str) -> str needs { t3.cli.Hands } {
+    let serve = t3.cli.hint_here(p, "serve")
+    if !t3.service.status().supported { return "No background service on this machine. Keep `$serve` running so it can link after approval." }
+    let said = t3.service.reconcile(client, false, true, t3.cli_service.commands(p)) catch { t3.service.Trouble { message } => return "Background service not ready: $message Start `$serve` to finish linking." }
+    if said.contains("is already installed with") { return "Background service running." }
+    said[0..t3.cut.at(said, said.find("\nRun `") ?? said.len)].clone()
+}
+
+/// `t3 connect --for EMAIL`.
+pub fn ask(p: t3.cli.Place, address: str, json: bool, client: str) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    allowed()?
+    let to = address.trim().clone()
+    if !email(to) { fail t3.cli.Mistake { message: "Enter a valid email address." } }
+    if t3.cloud.linked_here() {
+        let why = "This machine is already linked to T3 Connect. Nothing changed."
+        return t3.cli.say(if json { "{\"status\":\"already_linked\",\"message\":${t3.q(why)}}" } else { why })
+    }
+    let _ = relay_client("never")?
+    let r = t3.V { raw: t3.cloud.ask_host(to) catch {
+        t3.cloud.HostRefused { message, .. } => fail t3.cli.Mistake { message }
+        t3.cloud.Refused { kind, message, .. } => fail wrong(refused(kind, message))
+    } }
+    let service = background(p, client)
+    if json { return t3.cli.say(shown(r, service)) }
+    t3.cli.say("Asked to add this machine to the T3 account for ${r.str("maskedAddress")}.\n\n  Verification code  ${code(r)}\n  Expires            ${r.str("expiresAt")}\n\nOn a device signed in to that account, open T3 Connect, check that the code matches, and add the machine.\nIt connects by itself after approval, even after a restart. This command can exit now.\n$service\nCheck: `${t3.cli.hint_here(p, "connect request status")}`")
+}
+
+priv fn request() -> t3.V needs { t3.World } fails { t3.cli.Mistake } {
+    let r = t3.V { raw: t3.cloud.host_request() }
+    if r.str("requestId").len == 0 { fail t3.cli.Mistake { message: "No T3 Connect request on this machine." } }
+    r
+}
+
+priv fn request_status(json: bool) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    let r = request()?
+    // The server keeps the rest current.
+    if t3.cloud.is_open(r.raw) && r.str("expiresAt") <= t3.core.now_iso() { r.sets("status", "expired"); r.set("lastError", t3.js_null()) }
+    if json { return t3.cli.say(shown(r)) }
+    let last = r.str("lastError")
+    let status = r.str("status")
+    let said = match status {
+        "pending" => if last.len > 0 { "Waiting for approval. Last check: $last" } else { "Waiting for approval." }
+        "approved" => if last.len > 0 { "Approved. Linking failed and will retry: $last" } else { "Approved. Linking now." }
+        "linked" => "Linked. This machine is on T3 Connect."
+        "cancelled" => if last.len > 0 { "Cancelled. $last" } else { "Cancelled." }
+        _ => "${std.text.ascii_upper_str(status[0..t3.cut.at(status, 1)].clone())}${status[t3.cut.at(status, 1)..status.len].clone()}. ${if last.len > 0 { last } else { "Run `t3 connect --for <email>` to ask again." }}"
+    }
+    t3.cli.say("T3 Connect request for ${r.str("maskedAddress")}\n  Status             $said\n  Verification code  ${code(r)}\n  Expires            ${r.str("expiresAt")}")
+}
+
+priv fn request_cancel(json: bool) needs { t3.cli.Hands } fails { t3.cli.Mistake } {
+    let had = request()?
+    let r = t3.V { raw: t3.cloud.cancel_request(had.raw) catch {
+        t3.cloud.HostRefused { message, .. } => fail t3.cli.Mistake { message }
+        t3.cloud.Refused { kind, message, .. } => fail wrong(refused(kind, message))
+    } }
+    t3.cli.say(if json { shown(r) } else if r.str("status") == "cancelled" { "Request cancelled. It cannot be approved now." } else { "The request was already ${r.str("status")}." })
+}
+
+test "addresses" {
+    for s in ["a@b.co", "a.b@c.d.e"] { assert email(s) }
+    for s in ["", "a", "a@b", "@b.co", "a@b.", "a@.b", "a b@c.d", "a@b@c.d"] { assert !email(s) }
+}

@@ -1,0 +1,216 @@
+/// What a turn sends the agent: how T3 Code works, the user's words, attachments and app context.
+namespace t3.acp
+
+priv const DEFAULT_MODE: str = "## T3 Code interaction mode: Default\n\nPrefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction."
+priv const PLAN_MODE: str = "## T3 Code interaction mode: Plan\n\nInvestigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until T3 Code supplies a different interaction-mode instruction."
+priv const DEFERRED: str = "Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it."
+priv const FALLBACK: str = "ACP fallback: if the T3 tools are absent and `T3_ACP_MCP_NODE` is present, call them through the terminal: `ELECTRON_RUN_AS_NODE=1 \"$$T3_ACP_MCP_NODE\" $${T3_ACP_MCP_ENTRYPOINT:+\"$$T3_ACP_MCP_ENTRYPOINT\"} acp-mcp-call orchestrator_capabilities '{}'` (`T3_ACP_MCP_ENTRYPOINT` is unset for a standalone executable). Delegate with `acp-mcp-call delegate_task '{\"task\":\"...\",\"target\":{\"providerInstanceId\":\"...\",\"model\":\"...\"},\"mode\":\"async\",\"clientRequestId\":\"...\"}'`. On Windows, run `T3_ACP_MCP_CALL` instead and pipe the JSON to stdin, as in PowerShell `'{}' | & $$env:T3_ACP_MCP_CALL orchestrator_capabilities -`, writing non-ASCII characters as `\\uXXXX` escapes."
+
+/// A command of the agent's own, which goes to it bare.
+priv fn is_command(text: str) -> bool { matches("^/[^\\s/]+(?:\\s|$$)", std.text.trim_start(text)) }
+
+priv fn text_block(text: str) -> str { t3.wire.ob([("type", "\"text\""), ("text", t3.wire.q(text))]) }
+
+/// The app context the session has not been given in these words yet, each as its block's text.
+priv fn unsent(input: str, seen: Vec<(str, str)>, command: bool) -> (Vec<str>, Vec<(str, str)>) {
+    let blocks: Vec<str> = []
+    let now = seen.clone()
+    if !command {
+        for e in list_of(input, "appContext") {
+            let key = peek(e, "key")
+            let text = peek(e, "text")
+            if get(seen, key) is .Some(t) && t == text { continue }
+            let at = if present(e, "updatedAt") { " updated_at=\"${peek(e, "updatedAt")}\"" } else { "" }
+            blocks.push("<external_$key$at>$text</external_$key>")
+            put(mut now, key, text)
+        }
+    }
+    (blocks, now)
+}
+
+priv fn delivered(s: Session, native: str) -> Vec<(str, str)> {
+    for (k, v) in s.apps { if k == native { return v.clone() } }
+    []
+}
+
+priv fn marker_of(s: Session, native: str) -> i64 {
+    for (k, n) in s.markers { if k == native { return n } }
+    0
+}
+
+/// The user's text in T3 Code's instructions, unless the session was told the same before.
+priv fn enveloped(s: Session, text: str, state: str, mcp: str) -> str {
+    let mode = peek(s.t.input.policy_json, "interactionMode")
+    let parts: Vec<str> = [if mode == "plan" { PLAN_MODE } else { DEFAULT_MODE }]
+    if mcp.len > 0 {
+        if state.contains("|browser") { parts.push(t3.codex_prompt.BROWSER.trim()) }
+        if state.contains("|device") { parts.push(t3.codex_prompt.DEVICE.clone()) }
+        for p in [t3.codex_prompt.FIRST, t3.codex_prompt.SECOND_PLAIN, t3.codex_prompt.THIRD] { parts.push(p.clone()) }
+        if s.flavor != "claude" && s.flavor != "copilot" { parts.push(DEFERRED.clone()) }
+        parts.push(FALLBACK.clone())
+    }
+    "<t3_code_instructions>\n${std.text.join(parts, "\n\n")}\n</t3_code_instructions>\n\n<user_request>\n$text\n</user_request>"
+}
+
+/// The images of a message as blocks.
+priv fn images(s: Session, attachments: Vec<str>) -> Vec<str> needs { t3.World } fails { Refused } {
+    let out: Vec<str> = []
+    for a in attachments {
+        let kind = t3.wire.lower(peek(a, "mimeType"))
+        if peek(a, "type") != "image" || !has(["image/gif", "image/jpeg", "image/png", "image/webp"], kind) { continue }
+        let id = peek(a, "id")
+        let b = t3.wire.own(a)
+        let path = t3.wire.attachment_path(over(b)) ?? fail Refused { cause: protocol(s, "Invalid attachment id '$id'") }
+        let read: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, 64_000_000)
+        let bytes = move read ?? fail Refused { cause: t3.wire.with(protocol(s, "Failed to read attachment '$id'"), [("reason", "\"attachment_unreadable\"")]) }
+        let v = bytes.view_of()
+        let named = t3.codex.image_type(v)
+        let real = if named.len > 0 { named } else { peek(a, "mimeType") }
+        out.push(t3.wire.ob([("type", "\"image\""), ("data", t3.wire.q(std.enc.base64_str(v, .Standard))), ("mimeType", t3.wire.q(real))]))
+    }
+    out
+}
+
+/// The recordings of a message as blocks, for an agent that hears: WAV files of 10 MiB together. Others go by their path.
+priv fn wavs(attachments: Vec<str>) -> Vec<str> needs { t3.World } {
+    let out: Vec<str> = []
+    let left: u64 = 10_485_760
+    for a in attachments {
+        let size = (int_of(a, "sizeBytes") ?? 0).to_u64()
+        if peek(a, "type") != "file" || peek(peek_raw(a, "source"), "_tag") == "pasted-text" || !t3.wire.lower(peek(a, "name")).ends_with(".wav") || size <= 44 || size > left { continue }
+        let b = t3.wire.own(a)
+        let path = t3.wire.attachment_path(over(b)) ?? continue
+        let read: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, size)
+        let bytes = move read ?? continue
+        let v = bytes.view_of()
+        if v.len != size || !holds_sound(v) { continue }
+        left -= size
+        // A sound has no name of its own.
+        if attachments.len() > 1 { out.push(text_block("[Audio from $path]")) }
+        out.push(t3.wire.ob([("type", "\"audio\""), ("data", t3.wire.q(std.enc.base64_str(v, .Standard))), ("mimeType", "\"audio/wav\"")]))
+    }
+    out
+}
+
+priv fn little(b: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0u64..n { v = v | (b[at + i].to_u64() << (8 * i)) }; v }
+
+/// Whether these are the bytes of a WAV file with a format and sound in it. Encoders that stream leave the sizes at their most.
+priv fn holds_sound(b: [u8]) -> bool {
+    let most: u64 = 0xffff_ffff
+    if b.len <= 44 || !std.bytes.starts_with(b, std.bytes.of_str("RIFF")) || !std.bytes.starts_with(b[8..b.len], std.bytes.of_str("WAVE")) { return false }
+    let whole = little(b, 4, 4)
+    if whole != most && whole + 8 > b.len { return false }
+    let end = if whole == most { b.len } else { whole + 8 }
+    let align: u64 = 0
+    let at: u64 = 12
+    while at + 8 <= end {
+        let tag = b[at..at + 4]
+        let size = little(b, at + 4, 4)
+        at += 8
+        if std.bytes.starts_with(tag, std.bytes.of_str("data")) {
+            let n = if size == most && whole == most { end - at } else { size }
+            return align > 0 && n >= align && at + n <= end
+        }
+        if at + size > end { return false }
+        if std.bytes.starts_with(tag, std.bytes.of_str("fmt ")) {
+            if size < 16 || little(b, at + 2, 2) == 0 || little(b, at + 4, 4) == 0 { return false }
+            align = little(b, at + 12, 2)
+        }
+        at += size + (size & 1)
+    }
+    false
+}
+
+/// The turn's prompt, as a list of blocks. Notes on the turn what it tells the agent.
+priv fn build_prompt(mut s: Session, native: str) -> str needs { t3.World } fails { Refused } {
+    let input = s.t.input.clone()
+    let mcp = mcp_session(input.thread)
+    let mode = peek(input.policy_json, "interactionMode")
+    let can: Vec<str> = []
+    for c in list_of(mcp, "capabilities") { can.push(t3.wire.plain(c) ?? "") }
+    let state = "$mode${if mcp.len > 0 { "|mcp" } else { "" }}${if has(can, "preview") { "|browser" } else { "" }}${if has(can, "device") { "|device" } else { "" }}"
+    let attachments = list_of(input.message_json, "attachments")
+    let text = t3.wire.with_attachments(devin_words(s, input.text), attachments)
+    let command = is_command(input.text)
+    let marker = marker_of(s, native)
+    let blocks: Vec<str> = []
+    let pictures = if google(s) { google_files(s, attachments)? } else if flag_of(peek_raw(s.agent, "promptCapabilities"), "image") { images(s, attachments)? } else { [] }
+    // Antigravity's own check comes before T3 Code's notes, which would fill an empty message.
+    if google(s) && pictures.len() == 0 && text.trim().len == 0 { fail Refused { cause: protocol(s, "Failed to build ACP attachment prompt") } }
+    if !google(s) && flag_of(peek_raw(s.agent, "promptCapabilities"), "audio") { for w in wavs(attachments) { pictures.push(w.clone()) } }
+    if !command && (marker != 0 || (get(s.told, native) ?? "") != state) { text = enveloped(s, text, state, mcp); s.t.told = state }
+    if google(s) { text = t3.agents.trimmed_text(text) }
+    if text.len > 0 { blocks.push(text_block(text)) }
+    for p in pictures { blocks.push(p.clone()) }
+    if blocks.len() == 0 { fail Refused { cause: protocol(s, "ACP turn requires non-empty text or attachments") } }
+    let (context, seen) = unsent(input.json, delivered(s, native), command)
+    s.t.apps = seen
+    s.t.marker = marker
+    let first: Vec<str> = []
+    for c in context { first.push(text_block(c)) }
+    for b in blocks { first.push(b.clone()) }
+    let effort = ""
+    for o in s.options { if peek(o, "type") == "select" && peek(o, "category") == "thought_level" { effort = peek(o, "currentValue"); break } }
+    let feedback = if mcp.len == 0 { "" } else { match peek(input.json, "agentFeedback") { "auto" => "\n${t3.codex_prompt.FEEDBACK_AUTO}", "on-request" => "\n${t3.codex_prompt.FEEDBACK_ON_REQUEST}", _ => "" } }
+    let pb = t3.wire.own(input.policy_json)
+    let folders = t3.wire.workspace_info(over(pb))
+    let about = t3.wire.runtime_info(if s.kiro { "Kiro" } else if google(s) { "Antigravity" } else { s.driver }, peek(input.selection_json, "model"), "", effort)
+    if google_told(s) { about = about[0..t3.cut.at(about, about.len - t3.codex_prompt.PULL_REQUESTS.len - 2)].clone() }
+    let info = "$about$feedback${if folders.len > 0 { "\n\n$folders" } else { "" }}"
+    if !command && (marker != 0 || (get(s.informed, native) ?? "") != info) { first.push(text_block(info)); s.t.informed = info }
+    t3.wire.list(first)
+}
+
+/// The agent took the prompt: remembers what it need not be told again.
+priv fn prompt_taken(mut s: Session) {
+    let native = s.t.session.clone()
+    if s.t.told.len > 0 { let v = s.told.clone(); put(mut v, native, s.t.told); s.told = v }
+    if s.t.informed.len > 0 { let v = s.informed.clone(); put(mut v, native, s.t.informed); s.informed = v }
+    let same = marker_of(s, native) == s.t.marker
+    if same && !s.t.interrupted {
+        let kept: Vec<(str, Vec<(str, str)>)> = [(native.clone(), s.t.apps.clone())]
+        for (k, v) in s.apps { if k != native { kept.push((k.clone(), v.clone())) } }
+        s.apps = kept
+    }
+    if s.t.told.len > 0 && same && s.t.marker != 0 {
+        let kept: Vec<(str, i64)> = []
+        for (k, n) in s.markers { if k != native { kept.push((k.clone(), n)) } }
+        s.markers = kept
+    }
+}
+
+/// The session's history was compacted: the agent has forgotten what T3 Code told it.
+priv fn mark_compacted(mut s: Session, native: str, id: str) {
+    if id.len > 0 {
+        let key = "$native\0$id"
+        if has(s.compactions, key) { return }
+        s.compactions.push(key)
+    }
+    s.marks += 1
+    let kept: Vec<(str, i64)> = [(native.clone(), s.marks)]
+    for (k, n) in s.markers { if k != native { kept.push((k.clone(), n)) } }
+    s.markers = kept
+    let apps: Vec<(str, Vec<(str, str)>)> = []
+    for (k, v) in s.apps { if k != native { apps.push((k.clone(), v.clone())) } }
+    s.apps = apps
+    if s.on && s.t.session == native { s.t.apps = [] }
+}
+
+/// The user's own words out of a prompt an agent repeats.
+priv fn unwrapped_text(text: str) -> str {
+    if text.starts_with("<t3_code_instructions>") || text.starts_with("<t3_code_orchestration_instructions>") {
+        let m = rx("(?s)^<t3_code(?:_orchestration)?_instructions>.*?</t3_code(?:_orchestration)?_instructions>\\s*<user_request>(?:\\r?\\n(.*)\\r?\\n|(.*))</user_request>(?=\\s*$$|\\s*<runtime_info>)", text)
+        return if m.len() == 0 { text.clone() } else { group(m, if m[1] is .Some(_) { 1 } else { 2 }) }
+    }
+    let end: Option<u64> = .None
+    let from: u64 = 0
+    loop {
+        let found: Option<u64> = try text[t3.cut.at(text, from)..text.len].find("<runtime_info>In case you're asked: you are running in T3 Code")
+        let at = found ?? break
+        end = .Some(from + at)
+        from += at + 1
+    }
+    let at = end ?? return text.clone()
+    if !matches("(?s)^<runtime_info>[^\\r\\n]*?</runtime_info>\\s*(?:<pull_request_linking>.*?</pull_request_linking>\\s*)?(?:Use `t3_feedback`[^\\n]*|`t3_feedback` reports[^\\n]*)?\\s*(?:<workspace_folders>.*?</workspace_folders>\\s*)?$$", text[t3.cut.at(text, at)..text.len]) { return text.clone() }
+    group(rx("(?s)^(.*?)(?:\\r?\\n)?$$", text[0..t3.cut.at(text, at)]), 1)
+}

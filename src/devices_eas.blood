@@ -1,0 +1,501 @@
+/// Expo's cloud simulators as a device host. Each running session is a device, named by Expo's session id, and every
+/// one is billed, so none may be lost: its name is recorded before Expo is asked for it. The original's `EasDeviceHost`.
+///
+/// `devices:eas:<key>` holds what one life of a host knows: `sessions` that run, names that are `starting`,
+/// `unresolved` ones whose stop failed (name to id), and `uncertain` ones Expo may have made (name to record and `until`).
+/// The lock `eas:<key>` guards it, `eas-ledger:<id>` the record on disk and `eas-reap:<key>` a sweep.
+namespace t3.devices
+
+priv const EAS_POLL_MS: i64 = 5_000
+priv const EAS_START_MS: i64 = 15 * 60_000
+priv const EAS_PREVIEW_SECONDS: u64 = 20
+priv const EAS_STATUS_MS: i64 = 15_000
+priv const EAS_REAP_MS: i64 = 60_000
+/// Expo has ended a session by now, unless it waited in the queue.
+priv const EAS_LIFETIME_MS: i64 = 180 * 60_000
+priv const EAS_MAX_AGE_MS: i64 = 24 * 60 * 60_000
+/// Expo lists a session within seconds; one it may have made stops counting after this.
+priv const EAS_UNCERTAIN_MS: i64 = 5 * 60_000
+
+priv fn eas_name(platform: str) -> str { if platform == "ios" { "iPhone (Expo Simulator)" } else { "Android (Expo Simulator)" } }
+/// Where a session's own server keeps a platform's pages.
+priv fn eas_prefix(platform: str) -> str { if platform == "ios" { "" } else { EMU.clone() } }
+
+priv fn eas_state(h: Host) -> t3.V needs { t3.World } {
+    let v = kept("eas:${h.key}")
+    if v.is_null() { t3.js("{\"sessions\":[],\"starting\":[],\"unresolved\":{},\"uncertain\":{}}") } else { v }
+}
+/// Change what it returns, then `eas_done`. Nothing in between may fail.
+priv fn eas_edit(h: Host) -> t3.V needs { t3.World } { hold("eas:${h.key}"); eas_state(h) }
+priv fn eas_done(h: Host, v: t3.V) needs { t3.World } { keep("eas:${h.key}", v); free("eas:${h.key}") }
+
+/// Takes a session out of the list, or puts it in anew.
+priv fn eas_put(h: Host, id: str, to: t3.V) needs { t3.World } {
+    let v = eas_edit(h)
+    let left = t3.js("[]")
+    let found = false
+    for s in each(v.get("sessions")) { if s.str("id") != id { left.push(s) } else if !to.is_null() { left.push(to); found = true } }
+    if !found && !to.is_null() { left.push(to) }
+    v.set("sessions", left)
+    eas_done(h, v)
+}
+/// Sets `list` at a name, or removes it with `null`.
+priv fn eas_mark(h: Host, list: str, name: str, to: t3.V) needs { t3.World } {
+    let v = eas_edit(h)
+    let all = v.get(list)
+    if to.is_null() { all.del(name) } else { all.set(name, to) }
+    v.set(list, all)
+    eas_done(h, v)
+}
+priv fn eas_find(h: Host, id: str) -> Option<t3.V> needs { t3.World } {
+    for s in each(eas_state(h).get("sessions")) { if s.str("id") == id { return .Some(s.clone()) } }
+    .None
+}
+priv fn eas_starting(h: Host, name: str, on: bool) needs { t3.World } {
+    let v = eas_edit(h)
+    let left = t3.js("[]")
+    for n in each(v.get("starting")) { if n.text() != name { left.push(n) } }
+    if on { left.push(t3.js_str(name)) }
+    v.set("starting", left)
+    eas_done(h, v)
+}
+
+/// Signs in; the last credential that worked stays known for stopping what it pays for.
+priv fn eas_login(h: Host) -> Credential needs { t3.World } fails { Failed } {
+    let c = credential(h.config.get("accessToken")) catch { NoCredential { name, message } => fail unavailable(h.id, h.label, message, caused(name, message, t3.js_null())) }
+    let v = t3.js("{}")
+    v.sets("source", c.source)
+    v.sets("header", c.header)
+    v.sets("value", c.value)
+    keep("eas-login:${h.key}", v)
+    c
+}
+priv fn eas_login_to_stop(h: Host) -> Credential needs { t3.World } fails { Failed } {
+    let r = try eas_login(h)
+    match r {
+        .Ok(c) => c
+        .Err(e) => {
+            let v = kept("eas-login:${h.key}")
+            if v.is_null() { fail e }
+            Credential { source: v.str("source"), header: v.str("header"), value: v.str("value") }
+        }
+    }
+}
+
+// The record of every session this host may have started.
+
+priv fn ledger_path(h: Host) -> str needs { t3.core.Cfg } { "${device_dir("eas")}/${h.id}.json" }
+
+/// A missing record is empty; an unreadable one is an error, never an empty one.
+priv fn ledger(h: Host) -> Vec<t3.V> needs { t3.World } fails { Failed } {
+    let path = ledger_path(h)
+    let there: Option<bool> = try std.sys.Fs.exists(path)
+    if there is .Some(false) { return [] }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let v: Option<std.json.Value> = try std.json.Value.parse(text ?? "")
+    let read: Option<std.json.Value> = if v is .Some(x) { try t3.shape.decode("[(name:s,appId:s,recordedAt:num,refused?:bool)]", x) } else { .None }
+    each(t3.V { raw: read ?? fail unavailable(h.id, h.label, "The record of running Expo Simulators sessions at $path could not be read. Fix or remove it.", caused("SchemaError", "The record is not readable.", t3.js_null())) })
+}
+/// Adds `entry` when its name is new, else puts it in place of the one there; `drop` removes it.
+priv fn record(h: Host, entry: t3.V, drop: bool) needs { t3.World } fails { Failed } {
+    hold("eas-ledger:${h.id}")
+    defer free("eas-ledger:${h.id}")
+    if eas_state(h).bool("closed") { fail unavailable(h.id, h.label, "${h.label} was replaced or removed.", t3.js_null()) }
+    let out = t3.js("[]")
+    let found = false
+    for e in ledger(h)? {
+        if e.str("name") != entry.str("name") { out.push(e) } else if !drop { out.push(entry); found = true }
+    }
+    if !found && !drop { out.push(entry) }
+    let path = ledger_path(h)
+    let r = try {
+        private_dir(device_dir("eas"))?
+        t3.settings.replace_file(path, out.json(), 0o600)?
+    }
+    if r is .Err(_) { fail unavailable(h.id, h.label, "The record of running Expo Simulators sessions at $path could not be written.", caused("PlatformError", "Could not write $path", t3.js_null())) }
+}
+priv fn forget_record(h: Host, name: str) needs { t3.World } {
+    let e = t3.js("{}")
+    e.sets("name", name)
+    let r: Result<(), Failed> = try record(h, e, true)
+    if r is .Err(x) { std.sys.Stdio.eprintln("Could not update the Expo Simulators session record: ${x.message}") }
+}
+
+// Stopping.
+
+/// Stops a session and, once Expo confirms, drops its record.
+priv fn end_session(h: Host, c: Credential, id: str, name: str) needs { t3.World } fails { Expo } {
+    let r = try expo_stop(c, id)
+    if r is .Err(e) { std.sys.Stdio.eprintln("Could not stop Expo Simulators session $id: ${e.message}"); fail e.clone() }
+    forget_record(h, name)
+}
+/// Stops one whose stop may keep failing because Expo already ended it. Whether it is gone.
+priv fn end_or_gone(h: Host, c: Credential, id: str, name: str) -> bool needs { t3.World } {
+    let r = try end_session(h, c, id, name)
+    if r is .Ok(_) { return true }
+    let over: Option<bool> = try expo_over(c, id)
+    if !(over ?? false) { return false }
+    forget_record(h, name)
+    true
+}
+/// Until Expo confirms, a session stays tracked: listed, counted, and tried again by the next list.
+priv fn end_tracked(h: Host, c: Credential, s: t3.V) needs { t3.World } fails { Expo } {
+    let now = s.clone()
+    now.setb("stopping", true)
+    eas_put(h, s.str("id"), now)
+    end_session(h, c, s.str("id"), s.str("name"))?
+    eas_put(h, s.str("id"), t3.js_null())
+}
+priv fn retry_unresolved(h: Host, c: Credential) needs { t3.World } {
+    let all = eas_state(h).get("unresolved")
+    for name in all.keys() { if end_or_gone(h, c, all.get_key(name).text(), name) { eas_mark(h, "unresolved", name, t3.js_null()) } }
+}
+
+/// Stops the recorded sessions that run, found by name since an id may never have arrived. Returns the names found
+/// and the projects whose list could be read.
+priv fn end_recorded(h: Host, c: Credential, entries: Vec<t3.V>) -> (Vec<str>, Vec<str>) needs { t3.World } {
+    let (found, listed): (Vec<str>, Vec<str>) = ([], [])
+    let apps: Vec<str> = []
+    for e in entries { if !t3.tools.has(apps, e.str("appId")) { apps.push(e.str("appId")) } }
+    // ponytail: one project after another, 30 s each when Expo does not answer; fork them if a host ever serves many.
+    for app in apps {
+        let active: Option<Vec<t3.V>> = try expo_active(c, app)
+        let running = active ?? continue
+        for e in entries {
+            let name = e.str("name")
+            if e.str("appId") != app || !running.any({ s => s.str("name") == name }) { continue }
+            found.push(name.clone())
+            for s in running {
+                if s.str("name") != name { continue }
+                let r = try end_session(h, c, s.str("id"), name)
+                // Still running and billed.
+                if r is .Err(_) { eas_mark(h, "unresolved", name, s.get("id")) }
+            }
+        }
+        listed.push(app.clone())
+    }
+    (found, listed)
+}
+
+priv fn owned(v: t3.V, name: str) -> bool { v.get("starting").holds(name) || v.get("unresolved").defined(name) || each(v.get("sessions")).any({ s => s.str("name") == name }) }
+
+/// Stops recorded sessions this host does not own: an earlier server's, or a failed start's.
+priv fn reap(h: Host, c: Credential) needs { t3.World } {
+    hold("eas-reap:${h.key}")
+    defer free("eas-reap:${h.key}")
+    if eas_state(h).bool("closed") { return }
+    let now = t3.core.now_ms()
+    let v = eas_edit(h)
+    v.seti("reapedAt", now)
+    eas_done(h, v)
+    let r = try ledger(h)
+    let entries = match r { .Ok(x) => x, .Err(e) => { std.sys.Stdio.eprintln("Could not stop recorded Expo Simulators sessions: ${e.message}"); return } }
+    let left: Vec<t3.V> = []
+    for e in entries { if !owned(v, e.str("name")) { left.push(e.clone()) } }
+    let (found, listed) = end_recorded(h, c, left)
+    let doubt = eas_state(h).get("uncertain")
+    for name in doubt.keys() {
+        let u = doubt.get_key(name)
+        if t3.tools.has(found, name) || (now >= u.int("until") && t3.tools.has(listed, u.str("appId"))) { eas_mark(h, "uncertain", name, t3.js_null()) }
+    }
+    // The slot goes with time whatever a list says; the record once a list confirms it, or no queue could have held it.
+    for e in left {
+        let (name, age) = (e.str("name"), now - e.int("recordedAt"))
+        if age > EAS_LIFETIME_MS { eas_mark(h, "uncertain", name, t3.js_null()) }
+        if t3.tools.has(found, name) { continue }
+        if (age > EAS_LIFETIME_MS && t3.tools.has(listed, e.str("appId"))) || age > EAS_MAX_AGE_MS { forget_record(h, name) }
+    }
+}
+/// The sweep after a host got ready.
+priv fn sweep(id: str) needs { t3.World } {
+    let h: Option<Host> = try host(id)
+    if h is .Some(x) { let c: Option<Credential> = try eas_login(x); if c is .Some(l) { reap(x, l) } }
+}
+
+/// Lets go of sessions Expo ended at their limits, tries failed stops again and sweeps now and then.
+priv fn drop_ended(h: Host) needs { t3.World } {
+    let v = eas_state(h)
+    if v.bool("closed") { return }
+    let now = t3.core.now_ms()
+    let stale: Vec<t3.V> = []
+    for s in each(v.get("sessions")) { if s.bool("stopping") || now - s.int("checkedAt") > EAS_STATUS_MS { stale.push(s.clone()) } }
+    let due = now - v.int("reapedAt") > EAS_REAP_MS
+    let doubt = v.get("uncertain")
+    if stale.len() == 0 && v.get("unresolved").keys().len() == 0 && doubt.keys().len() == 0 && !due { return }
+    let login: Option<Credential> = try eas_login_to_stop(h)
+    let c = login ?? {
+        // Nothing can look for them; the limit is not held forever.
+        for name in doubt.keys() { if now >= doubt.get_key(name).int("until") { eas_mark(h, "uncertain", name, t3.js_null()) } }
+        return
+    }
+    retry_unresolved(h, c)
+    for s in stale {
+        let (id, name) = (s.str("id"), s.str("name"))
+        if s.bool("stopping") { if end_or_gone(h, c, id, name) { eas_put(h, id, t3.js_null()) }; continue }
+        let over: Option<bool> = try expo_over(c, id)
+        if over is .Some(true) { eas_put(h, id, t3.js_null()); forget_record(h, name) }
+        else if over is .Some(false) { if eas_find(h, id) is .Some(x) { let seen = x.clone(); seen.seti("checkedAt", now); eas_put(h, id, seen) } }
+    }
+    if due || doubt.keys().len() > 0 { reap(h, c) }
+}
+
+// The host.
+
+priv fn eas_platform(h: Host, platform: str) -> t3.V needs { t3.World } {
+    let v = t3.js("{}")
+    v.sets("platform", platform)
+    // Whether Expo accepts the credential shows once a session starts.
+    let r = try credential(h.config.get("accessToken"))
+    v.setb("available", r is .Ok(_))
+    if r is .Err(e) { v.sets("reason", e.message) }
+    v
+}
+priv fn eas_summary(h: Host) -> t3.V needs { t3.World } {
+    let v = t3.js("{}")
+    v.sets("id", h.id)
+    v.sets("label", h.label)
+    v.set("platforms", list_of([eas_platform(h, "ios"), eas_platform(h, "android")]))
+    // Both run in each session.
+    v.setb("hubInstalled", true)
+    v.setb("agentDeviceInstalled", true)
+    v.sets("kind", "eas")
+    v
+}
+
+/// Ready without a credential too: opening a device then says how to sign in.
+priv fn eas_ensure(h: Host) -> Ready needs { t3.World } fails { Unready } {
+    if eas_ready(h) is .Some(r) { return r }
+    // What an earlier server left counts until a sweep finds it, so a restart cannot start past the limit.
+    let now = t3.core.now_ms()
+    let entries: Option<Vec<t3.V>> = try ledger(h)
+    let v = eas_edit(h)
+    let doubt = v.get("uncertain")
+    for e in entries ?? [] {
+        if owned(v, e.str("name")) || e.bool("refused") { continue }
+        let u = e.clone()
+        u.seti("until", if e.int("recordedAt") + EAS_UNCERTAIN_MS > now { e.int("recordedAt") + EAS_UNCERTAIN_MS } else { now })
+        doubt.set(e.str("name"), u)
+    }
+    v.set("uncertain", doubt)
+    v.setb("ready", true)
+    eas_done(h, v)
+    t3.jobs.Jobs.start("devices.eas", h.id)
+    eas_ready(h) ?? fail stuck(h.id, "starting", t3.js_null())
+}
+priv fn eas_ready(h: Host) -> Option<Ready> needs { t3.World } {
+    if !eas_state(h).bool("ready") { return .None }
+    .Some(Ready { host: h.clone(), node: node(t3.core.Cfg.get().env), origin: EXPO.clone(), agent: t3.js_null() })
+}
+
+/// Ends every session: unlike other devices, each one costs.
+priv fn eas_stop(h: Host) needs { t3.World } {
+    let v = eas_edit(h)
+    v.seti("epoch", v.int("epoch") + 1)
+    eas_done(h, v)
+    // A start that sees it stops its own session; a request to Expo may take its 30 seconds first.
+    let until = t3.core.now_ms() + 65_000
+    while eas_state(h).get("starting").len() > 0 && t3.core.now_ms() < until { std.sys.Clock.sleep(std.time.millis(50)) }
+    let login: Option<Credential> = try eas_login_to_stop(h)
+    if login is .Some(c) {
+        for s in each(eas_state(h).get("sessions")) { let _ = try end_tracked(h, c, s) }
+        retry_unresolved(h, c)
+        reap(h, c)
+    }
+    if current(h) { return }
+    // Another host with this id may own the sessions and the record from here on.
+    hold("eas-ledger:${h.id}")
+    keep("eas:${h.key}", t3.js("{\"closed\":true}"))
+    drop("eas-login:${h.key}")
+    free("eas-ledger:${h.id}")
+}
+
+priv fn eas_device(id: str, platform: str, h: Host, booted: bool) -> t3.V { device_json(h.id, id, platform, eas_name(platform), "Cloud", booted, false) }
+/// Expo picks the model, so one entry for each platform starts a session.
+priv fn eas_list(r: Ready) -> Listing needs { t3.World } fails { Failed } {
+    drop_ended(r.host)
+    let out: Vec<t3.V> = [eas_device("eas-ios", "ios", r.host, false), eas_device("eas-android", "android", r.host, false)]
+    for s in each(eas_state(r.host).get("sessions")) { out.push(eas_device(s.str("id"), s.str("platform"), r.host, true)) }
+    Listing { devices: out }
+}
+
+// Starting.
+
+/// Counts a start against the limit, or says what holds it.
+priv fn reserve(h: Host, name: str) needs { t3.World } fails { Failed } {
+    let v = eas_edit(h)
+    let most = h.config.int("maxConcurrentSessions")
+    let pending = v.get("unresolved").keys().len() + v.get("uncertain").keys().len()
+    let full = (v.get("sessions").len() + v.get("starting").len() + pending).to_i64() >= most
+    if !full { let all = v.get("starting"); all.push(t3.js_str(name)); v.set("starting", all) }
+    eas_done(h, v)
+    if !full { return }
+    let limit = "${h.label} is limited to $most running ${if most == 1 { "session" } else { "sessions" }}."
+    let one = pending == 1
+    fail unavailable(h.id, h.label, if pending == 0 { "$limit Close one in the Device panel first." }
+        else { "$limit ${if one { "A session" } else { "$pending sessions" }} that failed to start or stop ${if one { "is" } else { "are" }} still being cleaned up; try again shortly." }, t3.js_null())
+}
+priv fn halted(h: Host) -> Failed { unavailable(h.id, h.label, "${h.label} was stopped while the session started.", t3.js_null()) }
+priv fn unmade(h: Host, id: str, reason: str, cause: t3.V) -> Failed { boot_failed(h.id, id, reason, "", cause) }
+priv fn eas_failed(h: Host, e: Expo) -> Failed { unavailable(h.id, h.label, e.message, e.wrap()) }
+/// Waits, unless the host stops meanwhile.
+priv fn pause(h: Host, epoch: i64, ms: i64) needs { t3.World } fails { Failed } {
+    let until = t3.core.now_ms() + ms
+    while t3.core.now_ms() < until {
+        if eas_state(h).int("epoch") != epoch { fail halted(h) }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Starts a session for a catalog entry and returns its id, which is the device's from then on.
+priv fn eas_boot(r: Ready, d: t3.V, folder: str) -> str needs { t3.World } fails { Failed } {
+    let h = r.host.clone()
+    if eas_find(h, d.str("id")) is .Some(_) { return d.str("id") }
+    let epoch = eas_state(h).int("epoch")
+    let name = "T3 Code \u{b7} ${h.label} \u{b7} ${t3.core.uuid()[0..6]}"
+    // How to sign in comes before what the limit is.
+    let c = eas_login(h)?
+    reserve(h, name)?
+    defer eas_starting(h, name, false)
+    let app = h.config.str("appId")
+    if app.len == 0 && folder.len > 0 { app = expo_project(folder) }
+    if app.len == 0 { fail unavailable(h.id, h.label, "No Expo project to run the session under. Choose one for this host in Settings, or open the device from a thread whose project names extra.eas.projectId in app.json or its app config.", t3.js_null()) }
+    let entry = t3.js("{}")
+    entry.sets("name", name)
+    entry.sets("appId", app)
+    entry.seti("recordedAt", t3.core.now_ms())
+    record(h, entry, false)?
+    if eas_state(h).int("epoch") != epoch { forget_record(h, name); fail halted(h) }
+    let made = try expo_create(c, app, d.str("platform"), name, h.config)
+    let id = match made {
+        .Ok(x) => x
+        .Err(e) => {
+            let (found, _) = end_recorded(h, c, [entry.clone()])
+            if found.len() == 0 {
+                // Refused, it made nothing, but the sweep still looks. Otherwise it may run and counts for a while.
+                if e.rejected { entry.setb("refused", true); let _ = try record(h, entry, false) }
+                else { entry.seti("until", t3.core.now_ms() + EAS_UNCERTAIN_MS); eas_mark(h, "uncertain", name, entry) }
+            }
+            fail eas_failed(h, e)
+        }
+    }
+    let got = try track(h, c, id, name, d.str("platform"), epoch)
+    if got is .Err(e) {
+        let ended = try end_session(h, c, id, name)
+        if ended is .Err(_) { eas_mark(h, "unresolved", name, t3.js_str(id)) }
+        fail e
+    }
+    id
+}
+
+/// Waits until a session runs, and lists it from then on.
+priv fn track(h: Host, c: Credential, id: str, name: str, platform: str, epoch: i64) needs { t3.World } fails { Failed } {
+    let until = t3.core.now_ms() + EAS_START_MS
+    let at = t3.js_null()
+    loop {
+        let s = asked_again(h, c, id, epoch)?
+        let status = s.str("status")
+        if status == "STOPPED" || status == "ERRORED" { fail unmade(h, id, "launch_failed", caused("Error", "Expo Simulators session ended ($status) before it was ready", t3.js_null())) }
+        if status == "IN_PROGRESS" && s.has("remoteConfig.agentDeviceRemoteSessionUrl") { at = s.get("remoteConfig"); break }
+        if t3.core.now_ms() + EAS_POLL_MS > until { fail unmade(h, id, "timeout", caused("Error", "Expo Simulators session did not start in time", t3.js_null())) }
+        pause(h, epoch, EAS_POLL_MS)?
+    }
+    let (url, token) = (at.str("previewApiUrl"), at.str("webPreviewToken"))
+    if url.len == 0 || token.len == 0 { fail unmade(h, id, "launch_failed", caused("Error", "Expo Simulators returned no preview endpoint", t3.js_null())) }
+    let parsed: Option<http.Url> = try http.parse_url(t3.web.clean(url))
+    let origin = t3.web.origin(parsed ?? fail unmade(h, id, "launch_failed", caused("TypeError", "Invalid URL", t3.js_null())))
+    let remote = preview_device(h, id, origin, token, platform, epoch)?
+    let s = t3.js("{}")
+    for (key, v) in [("id", id.clone()), ("name", name.clone()), ("platform", platform.clone()), ("remote", remote), ("origin", origin), ("token", token), ("agentUrl", at.str("agentDeviceRemoteSessionUrl")), ("agentToken", at.str("agentDeviceRemoteSessionToken"))] { s.sets(key, v) }
+    if eas_state(h).int("epoch") != epoch { fail halted(h) }
+    eas_put(h, id, s)
+}
+/// One request that fails does not end a start of minutes.
+priv fn asked_again(h: Host, c: Credential, id: str, epoch: i64) -> t3.V needs { t3.World } fails { Failed } {
+    let left: i64 = 3
+    loop {
+        let r = try expo_session(c, id)
+        match r {
+            .Ok(s) => return s
+            .Err(e) => if left == 0 { fail eas_failed(h, e) }
+        }
+        left -= 1
+        pause(h, epoch, 2_000)?
+    }
+}
+/// The id the session's own server knows its simulator by.
+priv fn preview_device(h: Host, id: str, origin: str, token: str, platform: str, epoch: i64) -> str needs { t3.World } fails { Failed } {
+    let url = "$origin${eas_prefix(platform)}/api"
+    let left: i64 = 3
+    loop {
+        let r = try ask_http(.Get, url, token, "", EAS_PREVIEW_SECONDS)
+        let why = match r {
+            .Err(e) => e.cause.clone()
+            .Ok(a) => if a.status < 200 || a.status > 299 { bad_status(a.status, "GET", url) } else {
+                let key = if platform == "ios" { "device" } else { "serial" }
+                let v = t3.js_bytes(a.body.view_of())
+                if v.get(key).raw is .Str(s) { return s.clone() }
+                if v.is_null() { garbled("GET", url) } else { caused("SchemaError", "Missing key\n  at [\"$key\"]", t3.js_null()) }
+            }
+        }
+        if left == 0 { fail unmade(h, id, "launch_failed", why) }
+        left -= 1
+        pause(h, epoch, 2_000)?
+    }
+}
+
+// A running session.
+
+priv fn eas_shutdown(r: Ready, id: str) needs { t3.World } fails { Failed } {
+    let s = eas_find(r.host, id) ?? return
+    let login = try eas_login_to_stop(r.host)
+    let c = match login { .Ok(x) => x, .Err(e) => fail operation("shutdown", "request_failed", -1, caused(e.tag(), e.message, t3.js_null())) }
+    end_tracked(r.host, c, s) catch { Expo { message, rejected, status } => fail operation("shutdown", "request_failed", -1, Expo { message, rejected, status }.wrap()) }
+}
+priv fn eas_screenshot(r: Ready, d: t3.V) -> std.bytes.Bytes needs { t3.World } fails { Failed } {
+    let s = eas_find(r.host, d.str("id")) ?? fail operation("screenshot", "request_failed", -1, caused("Error", "The Expo Simulator is not running", t3.js_null()))
+    let url = "${s.str("origin")}${eas_prefix(s.str("platform"))}/api/screenshot?device=${component(s.str("remote"))}"
+    let a = ask_http(.Post, url, s.str("token"), "", EAS_PREVIEW_SECONDS) catch { Down { cause } => fail operation("screenshot", "request_failed", -1, cause) }
+    if a.status < 200 || a.status > 299 { fail operation("screenshot", "request_failed", -1, bad_status(a.status, "POST", url)) }
+    a.body.clone()
+}
+priv fn eas_agent(s: t3.V) -> t3.V {
+    let v = t3.js("{}")
+    v.sets("baseUrl", s.str("agentUrl"))
+    v.sets("token", s.str("agentToken"))
+    v.sets("agentDeviceId", s.str("remote"))
+    v
+}
+/// Each session has its own daemon, so one that ended holds nothing.
+priv fn eas_release(r: Ready, session: str, device: str) needs { t3.World } fails { Failed } { if eas_find(r.host, device) is .Some(s) { release_session(eas_agent(s), session)? } }
+priv fn eas_endpoint(r: Ready, device: str) -> t3.V needs { t3.World } fails { Failed } {
+    eas_agent(eas_find(r.host, device) ?? fail unavailable(r.host.id, r.host.label, "This Expo Simulator is no longer running.", t3.js_null()))
+}
+
+/// `decodeURIComponent`; `None` for a malformed escape.
+priv fn unescaped(s: str) -> Option<str> {
+    let b: Option<Vec<u8>> = try std.enc.percent_decode_bytes(s)
+    let t: Option<str> = try std.text.from_utf8(b ?? return .None)
+    t
+}
+
+/// The session's own server for a request, with its own id for the device in place of the session's.
+priv fn eas_way(r: Ready, path: str, query: Vec<(str, str)>) -> Option<Way> needs { t3.World } {
+    let ios = path.starts_with("$SIM/")
+    if !ios && !path.starts_with("$EMU/") { return .None }
+    let head = "$SIM/helper/"
+    let end = if path.starts_with(head) { path.find_from("/", head.len) ?? 0 } else { 0 }
+    let helper = end > head.len
+    let named = query.any({ q => q.0 == "device" })
+    let all = each(eas_state(r.host).get("sessions"))
+    let s: Option<t3.V> = if helper { eas_find(r.host, unescaped(path[t3.cut.from(path, head.len, end)..t3.cut.at(path, end)]) ?? return .None) }
+        else if named { eas_find(r.host, valued(query, "device")) } else if all.len() == 1 { .Some(all[0].clone()) } else { .None }
+    let one = s ?? return .None
+    if (one.str("platform") == "ios") != ios { return .None }
+    let remote = one.str("remote")
+    let to = if helper { "/helper/${component(remote)}${path[t3.cut.at(path, end)..path.len]}" } else { "${eas_prefix(one.str("platform"))}${path[t3.cut.at(path, (if ios { SIM } else { EMU }).len)..path.len]}" }
+    let swapped: Vec<(str, str)> = []
+    let done = false
+    for (n, v) in query { if n != "device" { swapped.push((n.clone(), v.clone())) } else if !done { swapped.push((n.clone(), remote.clone())); done = true } }
+    let token = one.str("token")
+    .Some(Way { url: "${one.str("origin")}$to${query_of(swapped)}", token: token.clone(), protocol: "${if ios { "serve-sim" } else { "serve-emu" }}.token.$token" })
+}

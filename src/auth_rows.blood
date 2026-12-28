@@ -1,0 +1,764 @@
+/// Pairing codes, sessions and trusted devices in the database, who is connected, and the events
+/// that keep the access settings page current.
+namespace t3.auth
+
+priv const ALPHABET: str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+priv const URL64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+/// Links with these subjects are codes for one agent sign-in. They are never listed.
+priv const MCP_LINK: str = "mcp-approval:"
+priv const CONNECT: str = "cloud-connect"
+/// The link printed at startup, for a browser on this machine.
+priv const STARTUP: str = "administrative-bootstrap"
+priv const NO_LINKS: str = "so this server cannot create pairing links"
+
+priv fn t(s: str) -> t3.sqlite.Val { t3.sqlite.Val.Text(s.clone()) }
+priv fn opt(v: Option<str>) -> t3.sqlite.Val { if v is .Some(s) { t(s) } else { .Null } }
+priv fn column(st: t3.sqlite.Stmt, i: i32) -> Option<str> needs { t3.sqlite.Lib } {
+    if st.is_null(i) { return .None }
+    let s = st.text(i)
+    if s.len > 0 { .Some(s) } else { .None }
+}
+
+/// Runs an `update .. returning id` and collects the ids.
+priv fn ids(db: t3.sqlite.Db, sql: str, args: [t3.sqlite.Val]) -> Vec<str> needs { t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let st = db.prepare(sql)?
+    defer st.finish()
+    st.bind_all(args)?
+    let out: Vec<str> = []
+    while st.step()? { out.push(st.text(0)) }
+    out
+}
+
+// Pairing links
+
+pub struct NewLink {
+    scopes: str = STANDARD,
+    subject: str = "one-time-token",
+    ttl: i64 = 300_000,
+    label: Option<str> = .None,
+    /// Only the holder of this key may spend the code.
+    jkt: Option<str> = .None,
+    /// Set to hide the link and give its code the level's name: `AUTO-Q8RZ3NWD5KTC`.
+    access: Option<str> = .None,
+    /// Not spendable until someone trusts `jkt`, when nobody does yet.
+    approval: bool = false,
+}
+
+pub struct Link {
+    id: str,
+    code: str,
+    label: Option<str>,
+    created: str,
+    expires: str,
+}
+
+/// The scopes an MCP client gets at an access level.
+pub fn mcp_scopes(access: str) -> str {
+    match access {
+        "read-only" => "[\"orchestration:read\"]"
+        "full-access" => "[\"orchestration:read\",\"orchestration:operate\",\"settings:write\",\"source-control:write\"]"
+        _ => "[\"orchestration:read\",\"orchestration:operate\"]"
+    }
+}
+
+priv fn code_prefix(access: str) -> str {
+    match access { "read-only" => "READ", "approval-required" => "SUPERVISED", "auto-accept-edits" => "EDITS", "auto" => "AUTO", _ => "FULL" }
+}
+
+priv fn new_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    // 32 letters, so each random byte maps to one without bias.
+    let code = std.bytes.Bytes.new()
+    for b in std.sys.Random.bytes(12)? { code.push_byte(ALPHABET.byte((b & 31).to_u64())) }
+    std.bytes.Bytes.into_str_lossy(move code)
+}
+
+/// Stores a new pairing code and tells the settings pages. `caller` must still be a live session when given.
+pub fn pair(n: NewLink, caller: Option<str> = .None) -> Link needs { t3.World } fails { t3.sqlite.SqlError, std.os.Errno, Denied } {
+    if n.subject != STARTUP && !t3.policy.allows_remote() { fail Denied { reason: t3.policy.remote_refusal(NO_LINKS) } }
+    let id = t3.core.uuid()
+    let code = new_code()?
+    let subject = n.subject.clone()
+    if n.access is .Some(level) {
+        code = "${code_prefix(level)}-$code"
+        subject = "$MCP_LINK$level"
+    }
+    let now = t3.core.now_ms()
+    let link = Link { id, code, label: n.label.clone(), created: t3.core.iso(now), expires: t3.core.iso(now + n.ttl) }
+    t3.store.tx { db =>
+        // Checked in here, so that a revocation comes before the check or finds the new link.
+        if caller is .Some(c) { let _ = row(c, now)? }
+        let approval = n.approval && t3.store.int(db, "select count(*) from auth_connect_devices where proof_key_thumbprint = ?1", [opt(n.jkt)])? == 0
+        let _ = db.exec("insert into auth_pairing_links (id, credential, method, scopes, subject, label, proof_key_thumbprint, requires_connect_approval, created_at, expires_at) values (?1, ?2, 'one-time-token', ?3, ?4, ?5, ?6, ?7, ?8, ?9)", [
+            t(link.id), t(link.code), t(n.scopes), t(subject), opt(n.label), opt(n.jkt), t3.sqlite.Val.Int(if approval { 1 } else { 0 }), t(link.created), t(link.expires),
+        ])?
+    }?
+    link_changed(link.id)?
+    link
+}
+
+/// The code as stored. Spaces, dashes and case do not matter in one people type.
+priv fn normalize(code: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..code.len {
+        let c = code.byte(i)
+        if c != 45 && c != 32 && !(c >= 9 && c <= 13) { b.push_byte(upper(c)) }
+    }
+    let plain = std.bytes.Bytes.into_str_lossy(move b)
+    if is_code(plain) { return plain }
+    let typed = code.trim().clone()
+    let dash = typed.find("-") ?? return code.clone()
+    let level = std.bytes.Bytes.new()
+    for i in 0..typed.len { level.push_byte(upper(typed.byte(i))) }
+    let whole = std.bytes.Bytes.into_str_lossy(move level)
+    for p in ["READ", "SUPERVISED", "EDITS", "AUTO", "FULL"] {
+        if whole[0..t3.cut.at(whole, dash)] == p && is_code(whole[t3.cut.at(whole, dash + 1)..whole.len].clone()) { return whole }
+    }
+    code.clone()
+}
+
+priv fn upper(c: u8) -> u8 { if c >= 97 && c <= 122 { c - 32 } else { c } }
+
+priv fn is_code(text: str) -> bool {
+    if text.len != 12 { return false }
+    for i in 0..12u64 {
+        let c = text.byte(i)
+        let known = false
+        for k in 0..ALPHABET.len { if ALPHABET.byte(k) == c { known = true } }
+        if !known { return false }
+    }
+    true
+}
+
+/// How a code may be spent.
+priv struct Spend {
+    jkt: Option<str> = .None,
+    /// JSON array of scopes; the code must grant at least one.
+    any_of: Option<str> = .None,
+    /// JSON array of scopes the code must all grant.
+    all_of: str = "[]",
+    /// The one hidden subject this spend may take.
+    subject: str = "",
+}
+
+priv struct Grant {
+    id: str,
+    scopes: str,
+    subject: str,
+    label: Option<str>,
+}
+
+priv const TRUSTED: str = "proof_key_thumbprint in (select proof_key_thumbprint from auth_connect_devices)"
+
+/// Spends a code. The scope checks are in the update, so a refused request does not use the code up.
+priv fn spend(db: t3.sqlite.Db, code: str, how: Spend, now: i64) -> Grant needs { t3.sqlite.Lib, t3.core.Cfg } fails { t3.sqlite.SqlError, Denied } {
+    if fixed_grant(code, now) is .Some(g) { return g }
+    let credential = normalize(code)
+    let st = db.prepare("update auth_pairing_links set consumed_at = ?2 where credential = ?1 and revoked_at is null and consumed_at is null and expires_at > ?2 and (subject not like 'mcp-approval:%' or subject = ?3) and (proof_key_thumbprint is null or proof_key_thumbprint = ?4) and (requires_connect_approval = 0 or $TRUSTED) and (?5 is null or exists (select 1 from json_each(?5) r where r.value in (select value from json_each(auth_pairing_links.scopes)))) and not exists (select 1 from json_each(?6) r where r.value not in (select value from json_each(auth_pairing_links.scopes))) returning id, scopes, subject, label")?
+    defer st.finish()
+    st.bind_all([t(credential), t(t3.core.iso(now)), t(how.subject), opt(how.jkt), opt(how.any_of), t(how.all_of)])?
+    if st.step()? {
+        let g = Grant { id: st.text(0), scopes: st.text(1), subject: st.text(2), label: column(st, 3) }
+        while st.step()? {}
+        return g
+    }
+    let why = db.prepare("select consumed_at is not null or revoked_at is not null or expires_at <= ?2 or (proof_key_thumbprint is not null and proof_key_thumbprint is not ?3), (?4 is null or exists (select 1 from json_each(?4) r where r.value in (select value from json_each(auth_pairing_links.scopes)))) and not exists (select 1 from json_each(?5) r where r.value not in (select value from json_each(auth_pairing_links.scopes))), requires_connect_approval = 1 and not $TRUSTED from auth_pairing_links where credential = ?1")?
+    defer why.finish()
+    why.bind_all([t(credential), t(t3.core.iso(now)), opt(how.jkt), opt(how.any_of), t(how.all_of)])?
+    if !why.step()? || why.i64(0) == 1 { fail invalid() }
+    if why.i64(1) == 0 { fail Denied { reason: "scope_not_granted" } }
+    if why.i64(2) == 1 { fail Denied { reason: "connect_approval_pending" } }
+    fail invalid()
+}
+
+/// Whether a link would be news to a settings page: MCP sign-in codes stay out of sight.
+priv fn link_changed(id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let b = std.bytes.Bytes.new()
+    links(mut b, "$LISTED_LINK and id = ?2", [t(t3.core.now_iso()), t(id)])?
+    if b.len() > 0 { announce("pairingLinkUpserted", b.view_of(), "") }
+}
+
+priv fn link_removed(g: Grant) needs { t3.World } {
+    if g.id.len > 0 && !g.subject.starts_with(MCP_LINK) { announce("pairingLinkRemoved", std.bytes.of_str("{\"id\":${std.json.encode(g.id)}}"), "") }
+}
+
+priv const LISTED_LINK: str = "revoked_at is null and consumed_at is null and expires_at > ?1 and subject not like 'mcp-approval:%' and not (requires_connect_approval = 1 and $TRUSTED)"
+
+priv fn links(mut b: std.bytes.Bytes, filter: str, args: [t3.sqlite.Val]) needs { t3.store.Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    let st = db.prepare("select id, scopes, subject, label, created_at, expires_at, requires_connect_approval, proof_key_thumbprint, requested_client_json from auth_pairing_links where $filter order by created_at desc, id desc")?
+    defer st.finish()
+    st.bind_all(args)?
+    while st.step()? {
+        t3.json.obj(mut b)
+        t3.json.kstr(mut b, "id", st.text(0))
+        t3.json.kraw(mut b, "scopes", legacy_scopes(st.text(1)))
+        t3.json.kraw(mut b, "permissions", st.text(1))
+        t3.json.kstr(mut b, "subject", st.text(2))
+        t3.json.kopt(mut b, "label", column(st, 3))
+        t3.json.kstr(mut b, "createdAt", st.text(4))
+        t3.json.kstr(mut b, "expiresAt", st.text(5))
+        if st.i64(6) == 1 && !st.is_null(7) {
+            t3.json.key(mut b, "connectDeviceRequest")
+            t3.json.obj(mut b)
+            t3.json.kstr(mut b, "verificationCode", verification_code(st.text(7)))
+            if column(st, 8) is .Some(client) { t3.json.kraw(mut b, "client", client) }
+            t3.json.end_obj(mut b)
+        }
+        t3.json.end_obj(mut b)
+    }
+}
+
+/// The short code a waiting device and its approver both see, read from the device's key.
+pub fn verification_code(thumbprint: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..8u64 {
+        if i == 4 { b.push_byte(45) }
+        let c = if i < thumbprint.len { thumbprint.byte(i) } else { 65 }
+        for k in 0..URL64.len { if URL64.byte(k) == c { b.push_byte(ALPHABET.byte(k % 32)) } }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Ends an unspent link. `false` when there was none, or its device is already approved.
+pub fn revoke_link(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let gone = t3.store.tx { db =>
+        // Revoking a waiting device's request is a denial, and stays its answer until it expires.
+        ids(db, "update auth_pairing_links set revoked_at = ?2, connect_denied = requires_connect_approval where id = ?1 and revoked_at is null and consumed_at is null and not (requires_connect_approval = 1 and $TRUSTED) returning id", [t(id), t(t3.core.now_iso())])?
+    }?
+    links_removed(gone)
+    gone.len() > 0
+}
+
+/// Ends what earlier pairing left that the managed policy no longer allows. Runs at startup.
+pub fn revoke_disallowed() needs { t3.World } fails { t3.sqlite.SqlError } {
+    let remote = t3.policy.allows_remote()
+    if remote && t3.policy.allows_connect() { return }
+    let subjects = if remote { "[\"$CONNECT\"]" } else { "[\"$CONNECT\",\"one-time-token\"]" }
+    let now = t3.core.now_iso()
+    let (links, sessions, startup) = t3.store.tx { db =>
+        let links = ids(db, "update auth_pairing_links set revoked_at = ?2, connect_denied = requires_connect_approval where revoked_at is null and consumed_at is null and expires_at > ?2 and (subject in (select value from json_each(?1)) or (?3 = 0 and subject like 'mcp-approval:%')) returning id", [t(subjects), t(now), .Int(if remote { 1 } else { 0 })])?
+        let sessions = ids(db, "update auth_sessions set revoked_at = ?2 where revoked_at is null and expires_at > ?2 and subject in (select value from json_each(?1)) returning session_id", [t(subjects), t(now)])?
+        // The startup link also pairs browsers on this machine; only a device elsewhere goes.
+        let startup = if remote { Vec.new<str>() } else { ids(db, "select session_id || ' ' || client_ip_address from auth_sessions where revoked_at is null and expires_at > ?2 and subject = ?1 and client_ip_address is not null", [t(STARTUP), t(now)])? }
+        (links, sessions, startup)
+    }?
+    let ended = sessions.len()
+    for s in startup {
+        let gap = s.find(" ") ?? continue
+        if t3.hosts.loopback(s[t3.cut.at(s, gap + 1)..s.len].clone()) is .None && revoke_session(s[0..t3.cut.at(s, gap)].clone())? { ended += 1 }
+    }
+    if ended + links.len() > 0 { std.sys.Stdio.eprintln("Revoked clients the managed policy does not allow: $ended sessions, ${links.len()} pairing links.") }
+}
+
+priv fn links_removed(gone: Vec<str>) needs { t3.World } {
+    for id in gone { announce("pairingLinkRemoved", std.bytes.of_str("{\"id\":${std.json.encode(id)}}"), "") }
+}
+
+// Sessions
+
+pub struct NewSession {
+    subject: str,
+    scopes: str,
+    method: str = "bearer-access-token",
+    client: Client,
+    jkt: Option<str> = .None,
+    ttl: i64 = 2_592_000_000,
+    /// How long the session may renew its token; 0 when it cannot.
+    window: i64 = 0,
+    ceiling: Option<str> = .None,
+    peer: bool = false,
+}
+
+pub struct Issued {
+    token: str,
+    id: str,
+    scopes: str,
+    expires: i64,
+    bound: bool = false,
+}
+
+priv fn insert(db: t3.sqlite.Db, n: NewSession, now: i64) -> Issued needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = t3.core.uuid()
+    let c = n.client.clone()
+    let _ = db.exec("insert into auth_sessions (session_id, subject, scopes, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, proof_key_thumbprint) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", [
+        t(id), t(n.subject), t(n.scopes), t(n.method), opt(c.label), opt(c.ip), opt(c.agent), t(c.device), opt(c.os), opt(c.browser),
+        t(t3.core.iso(now)), t(t3.core.iso(now + (if n.window > 0 { n.window } else { n.ttl }))), opt(n.jkt),
+    ])?
+    let token = mint(Claims { sid: id.clone(), sub: n.subject.clone(), scopes: n.scopes.clone(), method: n.method.clone(), jkt: n.jkt.clone(), ceiling: n.ceiling.clone(), peer: n.peer, renewable: n.window > 0, audience: .None, exp: now + n.ttl }, now)
+    Issued { token, id, scopes: n.scopes.clone(), expires: now + n.ttl, bound: n.jkt is .Some(_) }
+}
+
+/// After the transaction: a key's newest session takes over its older sockets, and settings pages hear of it.
+priv fn started(got: Issued, jkt: Option<str>) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if jkt is .Some(k) { t3.memory.Memory.put("auth:key:$k", got.id) }
+    session_changed(got.id)?
+}
+
+/// Starts a session no pairing code paid for: the command line's, or an approved MCP client's.
+/// With `since`, refused when "revoke all others" has run after that count was read.
+pub fn issue(n: NewSession, since: Option<i64> = .None) -> Issued needs { t3.World } fails { t3.sqlite.SqlError, Denied } {
+    let now = t3.core.now_ms()
+    let got = t3.store.tx { db =>
+        if since is .Some(count) { if revocations() != count { fail ended("session_revoked") } }
+        insert(db, n, now)?
+    }?
+    started(got, n.jkt)?
+    got
+}
+
+/// How many times "revoke all others" has run since this server started.
+pub fn revocations() -> i64 needs { t3.memory.Memory } { t3.memory.Memory.add("auth:revocations", 0) }
+
+/// Spends a pairing code for a browser session, which replaces the one the browser had.
+pub fn sign_in(code: str, client: Client, previous: Option<str>) -> Issued needs { t3.World } fails { t3.sqlite.SqlError, Denied } {
+    let now = t3.core.now_ms()
+    let old: Option<Verified> = if previous is .Some(token) { try verify(token) } else { Option.None }
+    let (grant, got, replaced) = t3.store.tx { db =>
+        let g = spend(db, code, Spend {}, now)?
+        let c = client.clone()
+        if g.label is .Some(l) { c.label = .Some(l.clone()) }
+        let gone: Vec<str> = []
+        if old is .Some(o) {
+            if o.method == "browser-session-cookie" {
+                gone = ids(db, "update auth_sessions set revoked_at = ?2 where session_id = ?1 and method = 'browser-session-cookie' and revoked_at is null and expires_at > ?2 returning session_id", [t(o.id), t(t3.core.iso(now))])?
+            }
+        }
+        let got = insert(db, NewSession { subject: g.subject.clone(), scopes: g.scopes.clone(), method: "browser-session-cookie", client: c }, now)?
+        (g, got, gone)
+    }?
+    link_removed(grant)
+    sessions_ended(replaced)
+    started(got, .None)?
+    got
+}
+
+/// Spends a pairing code for an access token, bound to the proof's key when there is one.
+/// Spending, trusting and starting are one transaction, so nothing revoked in between comes back.
+pub fn exchange(code: str, wanted: Option<str>, client: Client, proof: Option<t3.dpop.Proof>) -> Issued needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
+    let now = t3.core.now_ms()
+    let jkt: Option<str> = if proof is .Some(p) { Option.Some(p.thumbprint.clone()) } else { Option.None }
+    let state = t3.core.Cfg.get().state
+    let done = try_exchange(code, wanted, client, proof, jkt, state, now) catch {
+        Denied { reason, session, dpop } => {
+            if reason == "connect_approval_pending" { note_request(code, client)? }
+            fail Denied { reason, session, dpop }
+        }
+        _ => ?
+    }
+    let (grant, issued) = done
+    link_removed(grant)
+    let got = issued ?? fail Denied { reason: "invalid_credential", dpop: .Some("replay") }
+    if grant.subject == CONNECT && jkt is .Some(_) { devices_changed() }
+    started(got, jkt)?
+    got
+}
+
+priv fn try_exchange(code: str, wanted: Option<str>, client: Client, proof: Option<t3.dpop.Proof>, jkt: Option<str>, state: str, now: i64) -> (Grant, Option<Issued>) needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
+    t3.store.tx { db =>
+        let g = spend(db, code, Spend { jkt: jkt.clone(), any_of: wanted.clone() }, now)?
+        let scopes = if wanted is .Some(w) { overlap(w, g.scopes) } else { g.scopes.clone() }
+        let c = client.clone()
+        if g.label is .Some(l) { c.label = .Some(l.clone()) }
+        let n = NewSession { subject: g.subject.clone(), scopes, client: c, jkt: jkt.clone() }
+        if proof is .Some(p) {
+            n.method = "dpop-access-token"
+            n.ttl = HOUR
+            // Every T3 Connect device that gets in is remembered, so asking for approval later keeps it.
+            if g.subject == CONNECT {
+                let _ = db.exec("insert into auth_connect_devices (proof_key_thumbprint, client_json, approved_at) values (?1, ?2, ?3) on conflict (proof_key_thumbprint) do update set client_json = coalesce(excluded.client_json, auth_connect_devices.client_json)", [t(p.thumbprint), t(client_json(client)), t(t3.core.iso(now))])?
+            }
+            // Only plain pairing links renew. The others keep their own lifetimes, so unlinking still cuts off.
+            if g.subject == "one-time-token" {
+                // The code is spent even so.
+                let fresh = try { t3.dpop.consume(state, p)?; true } catch { Denied { .. } => false, _ => ? }
+                if !fresh { return (g, Option.None) }
+                n.window = 30 * DAY
+            }
+        }
+        (g, Option.Some(insert(db, n, now)?))
+    }?
+}
+
+/// The scopes of `wanted` that `granted` has, each once.
+priv fn overlap(wanted: str, granted: str) -> str {
+    let b = std.bytes.Bytes.new()
+    t3.json.arr(mut b)
+    let _ = try {
+        let c = std.json.Cursor.new(wanted)
+        while c.next_elem()? is .Some(e) {
+            let s = e.as_str()?
+            if has(granted, s) && !std.text.from_utf8_lossy(b.view_of()).contains("\"$s\"") { t3.json.str(mut b, s) }
+        }
+    }
+    t3.json.end_arr(mut b)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// A fresh token for a renewable session, whose row then lasts another 30 days.
+pub fn renew(token: str, proof: t3.dpop.Proof) -> Issued needs { t3.World } fails { t3.sqlite.SqlError, Denied, std.sys.IoError } {
+    let c = claims(token, "session")?
+    if !c.renewable || (c.jkt ?? "") != proof.thumbprint { fail invalid() }
+    let now = t3.core.now_ms()
+    let v = row(c.sid, now)?
+    t3.dpop.consume(t3.core.Cfg.get().state, proof)?
+    if !extend(c.sid, now, now + 30 * DAY)? { fail invalid() }
+    c.exp = now + HOUR
+    let fresh = mint(c, now)
+    session_changed(c.sid)?
+    Issued { token: fresh, id: c.sid, scopes: v.scopes, expires: c.exp, bound: true }
+}
+
+priv fn extend(id: str, now: i64, until: i64) -> bool needs { t3.store.Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    t3.store.tx { db => db.exec("update auth_sessions set expires_at = ?3 where session_id = ?1 and revoked_at is null and expires_at > ?2", [t(id), t(t3.core.iso(now)), t(t3.core.iso(until))])? > 0 }?
+}
+
+/// A peer's session lasts 30 days from its last use, written at most once a day.
+priv fn keep_link(v: Verified) -> str needs { t3.World } fails { t3.sqlite.SqlError, Denied } {
+    let now = t3.core.now_ms()
+    if now + 30 * DAY - t3.core.parse_iso(v.expires) < DAY { return v.expires.clone() }
+    if !extend(v.id, now, now + 30 * DAY)? { fail invalid() }
+    session_changed(v.id)?
+    t3.core.iso(now + 30 * DAY)
+}
+
+pub fn revoke_session(id: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let gone = t3.store.tx { db => ids(db, "update auth_sessions set revoked_at = ?2 where session_id = ?1 and revoked_at is null returning session_id", [t(id), t(t3.core.now_iso())])? }?
+    sessions_ended(gone)
+    gone.len() > 0
+}
+
+priv fn key_of(id: str) -> Option<str> needs { t3.store.Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    t3.store.text(t3.store.Store.reader(), "select proof_key_thumbprint from auth_sessions where session_id = ?1", [t(id)])?
+}
+
+/// Ends a session. One bound to a device's key takes the device's trust and its other sessions with
+/// it, or the device would just start another; unless that is the caller's own device.
+pub fn revoke_client(target: str, caller: str = "") -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let key = key_of(target)? ?? return revoke_session(target)?
+    if caller.len > 0 && (key_of(caller)? ?? "") == key { return revoke_session(target)? }
+    revoke_device(key)?
+}
+
+/// Ends everything but `keep`: unspent codes, trusted devices and sessions. Returns how many sessions.
+pub fn revoke_others(keep: str) -> i64 needs { t3.World } fails { t3.sqlite.SqlError } {
+    let mine = key_of(keep)?
+    let now = t3.core.now_iso()
+    let (codes, devices, sessions) = t3.store.tx { db =>
+        let codes = ids(db, "update auth_pairing_links set revoked_at = ?2 where revoked_at is null and consumed_at is null and (proof_key_thumbprint is null or proof_key_thumbprint is not ?1) returning id", [opt(mine), t(now)])?
+        let devices = ids(db, "delete from auth_connect_devices where proof_key_thumbprint is not ?1 returning proof_key_thumbprint", [opt(mine)])?
+        let sessions = ids(db, "update auth_sessions set revoked_at = ?2 where session_id <> ?1 and revoked_at is null returning session_id", [t(keep), t(now)])?
+        // Counted here, so a sign-in that was approved before this cannot start a session after it.
+        let _ = t3.memory.Memory.add("auth:revocations", 1)
+        (codes, devices, sessions)
+    }?
+    links_removed(codes)
+    if devices.len() > 0 { devices_changed() }
+    sessions_ended(sessions)
+    sessions.len().to_i64()
+}
+
+priv const SESSION: str = "select session_id, subject, scopes, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, last_connected_at, session_id in (select value from json_each(?2)) as connected from auth_sessions where revoked_at is null and (expires_at > ?1 or session_id in (select value from json_each(?2)))"
+
+/// Writes each live session as `current` sees it; `current` is left out when it is "".
+priv fn sessions(mut b: std.bytes.Bytes, only: str, current: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let on = connected()
+    let db = t3.store.Store.reader()
+    let st = db.prepare("$SESSION and (?3 = '' or session_id = ?3) order by instr(scopes, '\"access:write\"') = 0, connected desc, issued_at desc, session_id desc")?
+    defer st.finish()
+    st.bind_all([t(t3.core.now_iso()), t(on), t(only)])?
+    while st.step()? {
+        t3.json.obj(mut b)
+        t3.json.kstr(mut b, "sessionId", st.text(0))
+        t3.json.kstr(mut b, "subject", st.text(1))
+        t3.json.kraw(mut b, "scopes", legacy_scopes(st.text(2)))
+        t3.json.kraw(mut b, "permissions", st.text(2))
+        t3.json.kstr(mut b, "method", st.text(3))
+        t3.json.kraw(mut b, "client", client_json(Client { label: column(st, 4), ip: column(st, 5), agent: column(st, 6), device: st.text(7), os: column(st, 8), browser: column(st, 9) }))
+        t3.json.kstr(mut b, "issuedAt", st.text(10))
+        t3.json.kstr(mut b, "expiresAt", st.text(11))
+        if column(st, 12) is .Some(at) { t3.json.kstr(mut b, "lastConnectedAt", at) } else { t3.json.kraw(mut b, "lastConnectedAt", "null") }
+        t3.json.kbool(mut b, "connected", st.i64(13) == 1)
+        if current.len > 0 { t3.json.kbool(mut b, "current", st.text(0) == current) }
+        t3.json.end_obj(mut b)
+    }
+}
+
+pub fn client_json(c: Client) -> str {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kopt(mut b, "label", c.label)
+    t3.json.kopt(mut b, "ipAddress", c.ip)
+    t3.json.kopt(mut b, "userAgent", c.agent)
+    t3.json.kstr(mut b, "deviceType", c.device)
+    t3.json.kopt(mut b, "os", c.os)
+    t3.json.kopt(mut b, "browser", c.browser)
+    t3.json.end_obj(mut b)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn session_changed(id: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let b = std.bytes.Bytes.new()
+    sessions(mut b, id, "")?
+    if b.len() > 0 { announce("clientUpserted", b.view_of(), id) }
+}
+
+priv fn sessions_ended(gone: Vec<str>) needs { t3.World } {
+    for id in gone { announce("clientRemoved", std.bytes.of_str("{\"sessionId\":${std.json.encode(id)}}"), "") }
+    if gone.len() == 0 { return }
+    for s in sockets() { for id in gone { if s.ids.contains(id) { t3.hub.Hub.send(s.slot, std.bytes.Bytes.new()); break } } }
+}
+
+// T3 Connect devices
+
+/// A code for a device that reached this server through T3 Connect. With `ask`, one nobody has
+/// approved yet gets a code it can only spend after someone does; asking again returns the same one.
+pub fn connect_code(jkt: str, ask: bool) -> (str, str) needs { t3.World } fails { t3.sqlite.SqlError, std.os.Errno, Denied } {
+    let db = t3.store.Store.reader()
+    let wait = ask && t3.store.int(db, "select count(*) from auth_connect_devices where proof_key_thumbprint = ?1", [t(jkt)])? == 0
+    if wait {
+        let st = db.prepare("select credential, expires_at from auth_pairing_links where proof_key_thumbprint = ?1 and requires_connect_approval = 1 and (revoked_at is null or connect_denied = 1) and consumed_at is null and expires_at > ?2 order by created_at desc, id desc limit 1")?
+        defer st.finish()
+        st.bind_all([t(jkt), t(t3.core.now_iso())])?
+        if st.step()? { return (st.text(0), st.text(1)) }
+    }
+    let l = pair(NewLink { subject: CONNECT, ttl: if wait { 600_000 } else { 120_000 }, label: .Some("T3 Connect"), jkt: .Some(jkt.clone()), approval: ask })?
+    (l.code, l.expires)
+}
+
+/// Shows approvers what a waiting device says it is. Only its first description sticks.
+priv fn note_request(code: str, client: Client) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let noted = t3.store.tx { db => ids(db, "update auth_pairing_links set requested_client_json = ?2 where credential = ?1 and requires_connect_approval = 1 and requested_client_json is null returning id", [t(normalize(code)), t(client_json(client))])? }?
+    for id in noted { link_changed(id)? }
+}
+
+/// Trusts the device behind a waiting request. `false` when the request is gone.
+pub fn approve_device(link: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let now = t3.core.now_iso()
+    let ok = t3.store.tx { db =>
+        ids(db, "insert into auth_connect_devices (proof_key_thumbprint, client_json, approved_at) select proof_key_thumbprint, requested_client_json, ?2 from auth_pairing_links where id = ?1 and requires_connect_approval = 1 and proof_key_thumbprint is not null and revoked_at is null and consumed_at is null and expires_at > ?2 on conflict (proof_key_thumbprint) do update set client_json = coalesce(excluded.client_json, auth_connect_devices.client_json) returning proof_key_thumbprint", [t(link), t(now)])?.len() > 0
+    }?
+    if ok {
+        links_removed([link.clone()])
+        devices_changed()
+    }
+    ok
+}
+
+/// Ends a device's trust, its unspent codes and its sessions.
+pub fn revoke_device(jkt: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let now = t3.core.now_iso()
+    let (codes, trusted, gone) = t3.store.tx { db =>
+        let codes = ids(db, "update auth_pairing_links set revoked_at = ?2 where revoked_at is null and consumed_at is null and proof_key_thumbprint = ?1 returning id", [t(jkt), t(now)])?
+        let trusted = ids(db, "delete from auth_connect_devices where proof_key_thumbprint = ?1 returning proof_key_thumbprint", [t(jkt)])?.len() > 0
+        (codes, trusted, ids(db, "update auth_sessions set revoked_at = ?2 where proof_key_thumbprint = ?1 and revoked_at is null returning session_id", [t(jkt), t(now)])?)
+    }?
+    links_removed(codes)
+    if trusted { devices_changed() }
+    sessions_ended(gone)
+    trusted || gone.len() > 0
+}
+
+pub fn devices(mut b: std.bytes.Bytes) needs { t3.store.Store, t3.sqlite.Lib } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    let st = db.prepare("select proof_key_thumbprint, client_json, approved_at from auth_connect_devices order by approved_at desc, proof_key_thumbprint")?
+    defer st.finish()
+    while st.step()? {
+        t3.json.obj(mut b)
+        t3.json.kstr(mut b, "proofKeyThumbprint", st.text(0))
+        t3.json.kstr(mut b, "verificationCode", verification_code(st.text(0)))
+        if column(st, 1) is .Some(client) { t3.json.kraw(mut b, "client", client) }
+        t3.json.kstr(mut b, "approvedAt", st.text(2))
+        t3.json.end_obj(mut b)
+    }
+}
+
+// MCP clients
+
+/// Starts an MCP client's session, approved when `revocations()` was `since`.
+pub fn issue_mcp(label: str, access: str, peer: bool, client: Client, since: i64) -> Issued needs { t3.World } fails { t3.sqlite.SqlError, Denied } {
+    let c = client.clone()
+    c.label = .Some(label.clone())
+    c.device = "bot"
+    let ceiling: Option<str> = if access == "read-only" { Option.None } else { Option.Some(access.clone()) }
+    issue(NewSession { subject: MCP_SUBJECT, scopes: mcp_scopes(access), client: c, ceiling, peer }, .Some(since))?
+}
+
+/// Spends a pairing code to approve an MCP client at `access`, and returns the level it approves.
+pub fn spend_mcp(code: str, access: str, peer: bool) -> str needs { t3.World } fails { t3.sqlite.SqlError, Denied } {
+    let now = t3.core.now_ms()
+    let kind = if peer { "peer-link:" } else { "" }
+    let g = t3.store.tx { db => spend(db, code.trim(), Spend { all_of: mcp_scopes(access), subject: "$MCP_LINK$kind$access" }, now)? }?
+    link_removed(g)
+    let level = if g.subject.starts_with(MCP_LINK) { g.subject[t3.cut.at(g.subject, MCP_LINK.len)..g.subject.len].clone() } else { "" }
+    if is_access(level) { level } else { access.clone() }
+}
+
+pub fn is_access(level: str) -> bool {
+    match level { "read-only" | "approval-required" | "auto-accept-edits" | "auto" | "full-access" => true, _ => false }
+}
+
+/// Ends the MCP session a token belongs to, and no other kind.
+pub fn revoke_mcp(token: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let v = verify(token) catch { Denied { .. } => return, _ => ? }
+    if v.subject == MCP_SUBJECT && v.method == "bearer-access-token" { let _ = revoke_session(v.id)? }
+}
+
+// Who is connected
+
+/// An open socket. `ids` are the session it opened with and those that took over from it when a
+/// device renewed; ending any of them closes the socket.
+priv struct Socket {
+    slot: u64,
+    expires: i64,
+    ids: Vec<str>,
+}
+
+priv fn sockets() -> Vec<Socket> needs { t3.memory.Memory } {
+    let out: Vec<Socket> = []
+    for k in t3.memory.Memory.keys("auth:socket:") {
+        let v = t3.memory.Memory.get(k) ?? continue
+        let parts = std.text.split(std.text.from_utf8_lossy(v.view_of()), " ")
+        let ids: Vec<str> = []
+        for i in 1..parts.len() { ids.push(parts[i].clone()) }
+        out.push(Socket { slot: std.text.parse_u64(k[t3.cut.at(k, 12)..k.len].clone()) ?? continue, expires: std.text.parse_i64(parts[0]) ?? 0, ids })
+    }
+    out
+}
+
+priv fn keep_socket(s: Socket) needs { t3.memory.Memory } {
+    let text = "${s.expires}"
+    for id in s.ids { text = "$text $id" }
+    t3.memory.Memory.put("auth:socket:${s.slot}", text)
+}
+
+/// The sessions with an open socket, as a JSON array.
+priv fn connected() -> str needs { t3.memory.Memory } {
+    let b = std.bytes.Bytes.new()
+    t3.json.arr(mut b)
+    for s in sockets() { t3.json.str(mut b, s.ids[0]) }
+    t3.json.end_arr(mut b)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// A socket opened for a session.
+pub fn opened(slot: u64, id: str) needs { t3.World } {
+    let first = !has(connected(), id)
+    let now = t3.core.now_ms()
+    let _ = try {
+        keep_socket(Socket { slot, expires: 0, ids: [id.clone()] })
+        if first {
+            let _ = t3.store.tx { db => db.exec("update auth_sessions set last_connected_at = ?2 where session_id = ?1 and revoked_at is null", [t(id), t(t3.core.iso(now))])? }?
+        }
+        session_changed(id)?
+        // Revoking may have raced with the upgrade, so look again now that a revoke can see this socket.
+        follow(Socket { slot, expires: 0, ids: [id.clone()] }, now)?
+    }
+}
+
+pub fn closed(slot: u64, id: str) needs { t3.World } {
+    for k in t3.memory.Memory.keys("auth:revision:$slot:") { let _ = t3.memory.Memory.remove(k) }
+    if !t3.memory.Memory.remove("auth:socket:$slot") { return }
+    let b = std.bytes.Bytes.new()
+    let _ = try sessions(mut b, id, "")
+    if b.len() > 0 { announce("clientUpserted", b.view_of(), id) } else { announce("clientRemoved", std.bytes.of_str("{\"sessionId\":${std.json.encode(id)}}"), "") }
+}
+
+/// Closes sockets whose session has run out. A device that renewed under a new session keeps its
+/// socket, as long as the new one may do everything the old one could.
+priv fn follow(move s: Socket, now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let db = t3.store.Store.reader()
+    let last = s.ids[s.ids.len() - 1].clone()
+    let until = t3.core.parse_iso(t3.store.text(db, "select expires_at from auth_sessions where session_id = ?1 and revoked_at is null", [t(last)])? ?? "")
+    if until <= now && until > 0 {
+        let key = key_of(s.ids[0])? ?? ""
+        let next = if t3.memory.Memory.get("auth:key:$key") is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+        until = 0
+        if next.len > 0 && next != last {
+            until = t3.core.parse_iso(t3.store.text(db, "select n.expires_at from auth_sessions n, auth_sessions o where n.session_id = ?1 and o.session_id = ?2 and n.revoked_at is null and n.subject = o.subject and not exists (select 1 from json_each(o.scopes) x where x.value not in (select value from json_each(n.scopes)))", [t(next), t(s.ids[0])])? ?? "")
+            s.ids.push(next)
+        }
+    }
+    if until <= now { t3.hub.Hub.send(s.slot, std.bytes.Bytes.new()); return }
+    s.expires = until
+    keep_socket(s)
+}
+
+/// Once a second.
+pub fn tick(now: i64) needs { t3.World } {
+    for s in sockets() { if s.expires <= now { let _ = try follow(s.clone(), now) } }
+    if now / 1000 % 3600 == 0 { t3.dpop.prune(t3.core.Cfg.get().state, now) }
+}
+
+// Events
+
+priv const WATCH: str = "auth:access:"
+
+/// Starts `subscribeAuthAccess`: everything there is, then each change.
+priv fn watch(c: t3.rpc.Call) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.memory.Memory.put("auth:revision:${c.slot}:${c.rid}", "1")
+    t3.hub.Hub.hold(c.slot, c.rid, "$WATCH${c.session.id}")
+    let b = std.bytes.Bytes.new()
+    snapshot(mut b, c.session.id) catch {
+        t3.sqlite.SqlError { .. } => {
+            let _ = t3.hub.Hub.unsubscribe(c.slot, c.rid)
+            return t3.rpc.failed("AuthAccessStreamError", "Failed to load access settings.")
+        }
+    }
+    t3.hub.Hub.release(c.slot, c.rid, event(1, "snapshot", b.view_of()).view_of(), 0)
+    .Stream
+}
+
+/// Pairing links, sessions and trusted devices, as `current` sees them.
+pub fn snapshot(mut b: std.bytes.Bytes, current: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.json.obj(mut b)
+    t3.json.key(mut b, "pairingLinks")
+    t3.json.arr(mut b)
+    links(mut b, "$LISTED_LINK and subject <> 'administrative-bootstrap'", [t(t3.core.now_iso())])?
+    t3.json.end_arr(mut b)
+    t3.json.key(mut b, "clientSessions")
+    t3.json.arr(mut b)
+    sessions(mut b, "", current)?
+    t3.json.end_arr(mut b)
+    t3.json.key(mut b, "connectDevices")
+    t3.json.arr(mut b)
+    devices(mut b)?
+    t3.json.end_arr(mut b)
+    t3.json.end_obj(mut b)
+}
+
+priv fn event(revision: i64, kind: str, payload: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kint(mut b, "version", 1)
+    t3.json.kint(mut b, "revision", revision)
+    t3.json.kstr(mut b, "type", kind)
+    t3.json.kraw(mut b, "payload", payload)
+    t3.json.end_obj(mut b)
+    b
+}
+
+/// Sends a change to every settings page, numbered for each. `id` is the session it is about, for
+/// the page that session belongs to.
+priv fn announce(kind: str, payload: [u8], id: str) needs { t3.World } {
+    // The write lock keeps revisions in order; nothing slow happens under it.
+    t3.store.Store.lock()
+    defer t3.store.Store.unlock()
+    for s in t3.hub.Hub.subs(WATCH) {
+        let key = "auth:revision:${s.slot}:${s.rid}"
+        let before = if t3.memory.Memory.get(key) is .Some(b) { std.text.parse_i64(std.text.from_utf8_lossy(b.view_of())) ?? 1 } else { 1 }
+        t3.memory.Memory.put(key, "${before + 1}")
+        let me = s.topic[t3.cut.at(s.topic, WATCH.len)..s.topic.len].clone()
+        let b = std.bytes.Bytes.new()
+        if kind == "snapshot" {
+            if (try snapshot(mut b, me)) is .Err(_) { continue }
+        } else if id.len > 0 {
+            b.push_bytes(payload[0..payload.len - 1])
+            t3.json.kbool(mut b, "current", me == id)
+            t3.json.end_obj(mut b)
+        } else { b.push_bytes(payload) }
+        t3.hub.Hub.push(s.slot, s.rid, event(before + 1, kind, b.view_of()).view_of())
+    }
+}
+
+/// Device trust has no event of its own; the page gets everything again.
+priv fn devices_changed() needs { t3.World } { announce("snapshot", "{}", "") }

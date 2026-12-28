@@ -1,0 +1,661 @@
+/// Work that outlives a turn: background commands, and the turns Claude starts by itself when they end.
+namespace t3.claude
+
+/// Claude may start a scheduled turn this much early.
+priv const EARLY: i64 = 120_000
+
+/// A task that ended during a turn, whose notice Claude may answer only after it.
+priv struct Held {
+    turn: str,
+    task: str,
+    run: str,
+}
+
+/// What ended, for the note on the turn it starts, and the user turn it ended in.
+priv struct Report {
+    turn: i64,
+    json: str,
+}
+
+/// A frame kept for the turn that will take it.
+priv struct Woken {
+    n: i64,
+    /// The process that wrote it.
+    gen: i64,
+    m: str,
+    /// A turn start that only a running Monitor explains.
+    monitor: bool,
+}
+
+priv fn holds_task(xs: Vec<str>, id: str) -> bool { for x in xs { if text(x, "taskId") == id { return true } }; false }
+priv fn drop_id(mut xs: Vec<str>, id: str) { xs.retain { x => x != id } }
+priv fn add_id(mut xs: Vec<str>, id: str) { if !xs.contains(id) { xs.push(id.clone()) } }
+priv fn ended_task(m: str) -> str { if text(m, "subtype") == "task_notification" { text(m, "task_id") } else { "" } }
+priv fn started_task(m: str) -> str { if text(m, "subtype") == "task_started" { text(m, "task_id") } else { "" } }
+priv fn known_task(s: Sess, id: str) -> bool { s.background.contains(id) || s.eligible.contains(id) || s.tombs.contains(id) }
+
+/// Tasks that ended without Claude having answered yet.
+priv fn owed(s: Sess) -> Vec<str> {
+    let out: Vec<str> = []
+    let had = items(raw(s.threads.lookup(s.live.native) ?? "{}", "pendingBackgroundTasks"))
+    for h in s.held_notes.values() { had.push(h.task.clone()) }
+    for t in had {
+        let id = text(t, "taskId")
+        if !holds_task(out, id) && !s.background.contains(id) && known_task(s, id) { out.push(without(t, ["needsUserAction"])) }
+    }
+    if !s.latched || s.retired.len > 0 { return out }
+    for w in s.wake {
+        let id = ended_task(w.m)
+        if id.len == 0 || holds_task(out, id) { continue }
+        let b = s.subs.lookup(id) ?? continue
+        out.push(o([("taskId", q(id)), ("kind", "\"background_task\""), ("description", qn_none(text(b.json, "title")))]))
+    }
+    out
+}
+
+/// The thread's `pendingBackgroundTasks`.
+priv fn background_json(s: Sess) -> str {
+    let out = s.background.values()
+    if s.wakeup_at > 0 { out.push("{\"taskId\":\"claude-scheduled-wakeup\",\"kind\":\"background_task\",\"description\":\"Scheduled wakeup\"}") }
+    for c in items(s.crons) { out.push(o([("taskId", q("claude-session-cron:${text(c, "id")}")), ("kind", "\"command\""), ("description", q("Scheduled job (${text(c, "schedule")})"))])) }
+    for t in owed(s) { out.push(t.clone()) }
+    list(out)
+}
+
+/// Whether the process still runs commands or subagents. A goal waits only for some kinds.
+priv fn works(s: Sess, for_goal: bool) -> bool {
+    if s.background.len() > 0 { return true }
+    for (id, b) in s.subs.entries() {
+        if text(b.json, "status") != "running" || (for_goal && b.kind.len > 0 && !one_of(b.kind, ["local_agent", "remote_agent", "in_process_teammate", "local_workflow"])) { continue }
+        let over = false
+        for w in s.wake { if ended_task(w.m) == id { over = true } }
+        if !over { return true }
+    }
+    false
+}
+
+/// Whether closing the process now would lose something.
+priv fn holds_work(s: Sess) -> bool {
+    if s.background.len() > 0 || s.wakeup_at > 0 || items(s.crons).len() > 0 || s.held_notes.len() > 0 { return true }
+    for b in s.subs.values() { if text(b.json, "status") == "running" { return true } }
+    for w in s.wake { if one_of(text(w.m, "type"), ["user", "assistant", "result"]) { return true } }
+    false
+}
+
+/// Notes Monitor and ScheduleWakeup calls, whatever turn they belong to.
+priv fn track(mut s: Sess, m: str) needs { t3.World } {
+    if text(m, "type") == "system" && text(m, "subtype") == "init" {
+        s.due_wake = s.wakeup_at > 0 && t3.core.now_ms() >= s.wakeup_at - EARLY
+        if !s.due_wake { return }
+        if t3.core.now_ms() >= s.wakeup_at { s.wakeup_at = 0 } else if !s.turn.on { s.early_wake = true }
+        return
+    }
+    if text(m, "type") == "result" {
+        if s.early_wake && !note_result(m) { s.wakeup_at = 0 }
+        s.early_wake = false
+        return
+    }
+    for u in tool_uses(m) {
+        let id = text(u, "id")
+        if text(u, "name") == "Monitor" && !s.monitor_tasks.values().contains(id) { add_id(mut s.monitors, id) }
+        if text(u, "name") == "ScheduleWakeup" { add_id(mut s.wakeups, id) }
+    }
+    if s.monitors.len() == 0 && s.wakeups.len() == 0 { return }
+    let back: Vec<str> = []
+    for r in results(m) {
+        let id = text(r.result, "tool_use_id")
+        drop_id(mut s.monitors, id)
+        if s.wakeups.contains(id) { drop_id(mut s.wakeups, id); back.push(id) }
+    }
+    if back.len() == 0 { return }
+    let at = if back.len() == 1 { num(m, "tool_use_result.scheduledFor") ?? 0 } else { 0 }
+    s.early_wake = false
+    s.wakeup_at = if at > 0 { at } else { 0 }
+}
+
+priv fn remember_task(mut s: Sess, id: str, t: str) {
+    let _ = s.known_tasks.shift_remove(id)
+    s.known_tasks.insert(id.clone(), t.clone())
+    if s.known_tasks.len() > 64 { for k in s.known_tasks.keys() { let _ = s.known_tasks.shift_remove(k); break } }
+    add_id(mut s.listed, id)
+    if s.listed.len() > 256 { let _ = s.listed.remove(0) ?? "" }
+    add_id(mut s.eligible, id)
+}
+
+/// A task as the thread lists it. `starting` when this message starts it.
+priv fn background_task(mut s: Sess, e: str, starting: bool) -> str {
+    let id = text(e, "task_id")
+    let old = s.background.lookup(id) ?? "{}"
+    let tool = if starting { text(e, "tool_use_id").trim().clone() } else { or(s.task_tools.lookup(id) ?? "", text(old, "nativeItemId")) }
+    if starting && !s.monitor_tasks.contains(id) && s.monitors.contains(tool) {
+        drop_id(mut s.monitors, tool)
+        s.monitor_tasks.insert(id.clone(), tool.clone())
+    }
+    let monitor = s.monitor_tasks.contains(id)
+    let command = ""
+    let thread = ""
+    if s.tools.lookup(tool) is .Some(t) { if item_type(t.key) == "command_execution" || t.name == "Monitor" { command = first(t.input, ["command"]); thread = t.at.thread.clone() } }
+    let words = text(e, "description")
+    let parent = text(e, "parent_task_id")
+    let made = o([("command", qn_none(command)), ("itemId", if command.len > 0 { q(item_id(tool)) } else { "" }), ("sourceThreadId", if command.len > 0 { thread } else { "" }), ("taskId", q(id)), ("kind", if monitor { "\"monitor\"" } else { "\"command\"" }), ("description", if blank(words) { "" } else { q(words) }), ("parentTaskId", if blank(parent) { "" } else { q(parent) }), ("nativeItemId", qn_none(tool))])
+    let waits = flag(old, "awaited") || (starting && if monitor { text(old, "kind") != "monitor" } else { !has(old, "command") && sleep_timer(command) })
+    let t = with(if starting { made } else { merged(without(old, ["awaited", "needsUserAction"]), made) }, [("awaited", if waits { "true" } else { "" }), ("needsUserAction", raw(old, "needsUserAction"))])
+    remember_task(mut s, id, t)
+    t
+}
+
+/// Whether a command only sleeps for a while and then at most prints something: a timer Claude waits on.
+priv fn sleep_timer(c: str) -> bool {
+    let b = std.bytes.of_str(c)
+    let steps: Vec<str> = []
+    let step = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < c.len {
+        let ch = b[i]
+        let next: u8 = if i + 1 < c.len { b[i + 1] } else { 0 }
+        if quote == 39 { if ch == 39 { quote = 0 } }
+        else if ch == 92 { if next == 0 { return false }; step.push_byte(ch); step.push_byte(next); i += 2; continue }
+        else if ch == 96 || (ch == 36 && (next == 39 || next == 34)) { return false }
+        else if ch == 36 && (next == 40 || next == 123) {
+            // Only a duration may be computed, and only from numbers.
+            if steps.len() > 0 { return false }
+            let end = c.len
+            for k in i..c.len { if b[k] == (if next == 40 { 41 } else { 125 }) { end = k + 1; break } }
+            let inner = c[t3.cut.from(c, i + 2, if end > i + 2 { end - 1 } else { i + 2 })..t3.cut.at(c, if end > i + 2 { end - 1 } else { i + 2 })]
+            if next == 40 && !(inner.starts_with("(") && end < c.len && b[end] == 41 && math(inner[t3.cut.at(inner, 1)..inner.len])) { return false }
+            if next == 123 && !fallback_name(inner) { return false }
+            step.push_byte(49)
+            i = if next == 40 { end + 1 } else { end }
+            continue
+        }
+        else if quote == 34 { if ch == 34 { quote = 0 } }
+        else if ch == 39 || ch == 34 { quote = ch }
+        else if ch == 59 || ch == 10 || (ch == 38 && next == 38) {
+            if blank(std.text.from_utf8_lossy(step.view_of())) && steps.len() == 0 && ch == 10 { i += 1; continue }
+            steps.push(std.text.from_utf8_lossy(step.view_of()))
+            step = std.bytes.Bytes.new()
+            i += if ch == 38 { 2 } else { 1 }
+            continue
+        }
+        else if ch == 124 || ch == 40 || ch == 41 || ch == 60 || ch == 35 || (ch == 38 && next != 62 && (i == 0 || b[i - 1] != 62)) { return false }
+        step.push_byte(ch)
+        i += 1
+    }
+    if quote != 0 { return false }
+    steps.push(std.text.from_utf8_lossy(step.view_of()))
+    for k in 0..steps.len() {
+        let words: Vec<str> = []
+        for w in std.text.split(std.text.replace(steps[k], "\t", " "), " ") { if w.len > 0 { words.push(w.clone()) } }
+        if k == 0 {
+            if words.len() < 2 || words[0] != "sleep" { return false }
+            for n in 1..words.len() { if !duration(words[n]) { return false } }
+        } else if words.len() > 0 && !one_of(words[0], ["date", "echo", "printf", "true", ":"]) { return false }
+    }
+    true
+}
+
+priv fn math(v: str) -> bool { for i in 0..v.len { let c = v.byte(i); if !(digit(c) || t3.core.among(c, " +*/%-")) { return false } }; v.len > 0 }
+priv fn wordy(v: str, dots: bool) -> bool { for i in 0..v.len { let c = v.byte(i); if !(digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (dots && c == 46)) { return false } }; v.len > 0 }
+/// `NAME`, or `NAME:-5m`.
+priv fn fallback_name(v: str) -> bool {
+    let at = v.find("-") ?? v.find("=") ?? return wordy(v, false)
+    let name = v[0..t3.cut.at(v, at)].clone()
+    if name.ends_with(":") { name = name[0..t3.cut.at(name, t3.cut.less(name.len, 1))].clone() }
+    let d = v[t3.cut.at(v, at + 1)..v.len]
+    wordy(name, false) && d.len > 0 && digit(d.byte(0)) && wordy(d, true)
+}
+/// `5`, `.5s`, `$WAIT`, or one of them in quotes.
+priv fn duration(w: str) -> bool {
+    let v = w.clone()
+    if v.len > 2 && (v.byte(0) == 34 || v.byte(0) == 39) && v.byte(v.len - 1) == v.byte(0) { v = v[t3.cut.from(v, 1, t3.cut.less(v.len, 1))..t3.cut.at(v, t3.cut.less(v.len, 1))].clone() }
+    if v.starts_with("$") { return wordy(v[t3.cut.at(v, 1)..v.len], false) && w.byte(0) != 39 }
+    let n = if v.starts_with(".") { v[t3.cut.at(v, 1)..v.len].clone() } else { v }
+    n.len > 0 && digit(n.byte(0)) && wordy(n, true)
+}
+
+/// Applies a message about background commands to the thread's list, and reports it when it changed.
+priv fn roster(mut s: Sess, m: str) needs { t3.World } {
+    let id = text(m, "task_id")
+    match text(m, "subtype") {
+        "background_tasks_changed" => {
+            if !is_arr(raw(m, "tasks")) { return }
+            let listed: Vec<str> = []
+            for e in items(raw(m, "tasks")) { listed.push(text(e, "task_id")) }
+            for k in s.monitor_tasks.keys() { if !listed.contains(k) { let _ = s.monitor_tasks.shift_remove(k) } }
+            let next: Map<str, str> = Map.new()
+            for e in items(raw(m, "tasks")) { if opaque(e) && text(e, "task_id").len > 0 { next.insert(text(e, "task_id"), background_task(mut s, e, false)) } }
+            s.background = next
+        }
+        "task_started" => {
+            if !opaque(m) { return }
+            let tool = text(m, "tool_use_id").trim()
+            if tool.len > 0 { s.task_tools.insert(id.clone(), tool.clone()) }
+            if raw(m, "is_backgrounded") == "false" { return }
+            let t = background_task(mut s, m, true)
+            s.background.insert(id, t)
+        }
+        "task_notification" => {
+            let _ = s.monitor_tasks.shift_remove(id)
+            let _ = s.task_tools.shift_remove(id)
+            let t = s.background.shift_remove(id)
+            if s.turn.on && s.eligible.contains(id) {
+                let task = if t is .Some(x) { x.clone() } else { "" }
+                if task.len == 0 { for x in items(raw(s.threads.lookup(s.live.native) ?? "{}", "pendingBackgroundTasks")) { if text(x, "taskId") == id { task = x.clone() } } }
+                if task.len > 0 { s.held_notes.insert(id.clone(), Held { turn: s.turn.id.clone(), task, run: text(m, "run_id") }) }
+            }
+            drop_id(mut s.eligible, id)
+            if t is .None { return }
+        }
+        _ => return,
+    }
+    show_roster(mut s)
+}
+
+priv fn show_roster(mut s: Sess) needs { t3.World } {
+    let pt = s.threads.lookup(s.live.native) ?? return
+    list_work(mut s, if !s.turn.on { "\"idle\"" } else if text(pt, "status") == "idle" { "\"active\"" } else { "" })
+}
+
+/// Reports the thread's background work. An empty `status` leaves the thread's own.
+priv fn list_work(mut s: Sess, status: str) needs { t3.World } {
+    let native = s.live.native.clone()
+    let pending = yes(owed(s).len() > 0)
+    report_thread(mut s, native, [("providerSessionId", q(s.id)), ("status", status.clone()), ("pendingBackgroundTasks", background_json(s)), ("goal", s.goals.lookup(native) ?? ""), ("updatedAt", now_q())], [("pendingBackgroundWork", pending)])
+}
+
+priv fn forget_background(mut s: Sess) {
+    s.background = Map.new()
+    s.monitor_tasks = Map.new()
+    s.held_notes = Map.new()
+    s.eligible = Vec.new()
+    s.tombs = Vec.new()
+}
+
+/// The process is gone, and its background work with it. `lost` when nobody asked for that.
+priv fn background_gone(mut s: Sess, lost: bool, status: str) needs { t3.World } {
+    let noted: Vec<str> = []
+    for w in s.wake { let id = ended_task(w.m); if id.len > 0 { noted.push(id) } }
+    let gone: Vec<str> = []
+    if lost {
+        let all = s.background.values()
+        for t in owed(s) { all.push(t.clone()) }
+        for t in all { if !(s.latched && noted.contains(text(t, "taskId"))) { gone.push(t.clone()) } }
+    }
+    let had = s.background.len() > 0
+    let tombs: Vec<str> = []
+    for t in s.tombs { if noted.contains(t) { tombs.push(t.clone()) } }
+    forget_background(mut s)
+    s.tombs = tombs
+    s.wakeup_at = 0
+    s.early_wake = false
+    s.crons = ""
+    let pt = s.threads.lookup(s.live.native) ?? return
+    if gone.len() > 0 && has(pt, "appThreadId") { emit(s.id, "background_work.lost", [("threadId", raw(pt, "appThreadId")), ("providerThreadId", raw(pt, "id")), ("tasks", list(gone))]) }
+    if !had && items(raw(pt, "pendingBackgroundTasks")).len() == 0 { return }
+    if status.len > 0 { list_work(mut s, q(status)) } else { show_roster(mut s) }
+}
+
+/// Forgets notices of earlier turns that `answer` answers; all of them without one.
+priv fn release_notes(mut s: Sess, answer: str, skip: str) {
+    let named = note_result(answer)
+    for (id, h) in s.held_notes.entries() {
+        if h.turn == skip || (named && h.run != text(answer, "origin.runId")) { continue }
+        let _ = s.held_notes.shift_remove(id)
+        drop_id(mut s.eligible, id)
+    }
+}
+
+/// Settles what a turn that ends leaves behind, before its thread is reported.
+priv fn background_after(mut s: Sess, e: End) {
+    let mine: Vec<str> = []
+    for (id, h) in s.held_notes.entries() { if h.turn == s.turn.id { mine.push(id.clone()) } }
+    let turn = s.turn.id.clone()
+    release_notes(mut s, e.result, turn)
+    for id in mine { add_id(mut s.eligible, id) }
+    if e.status == "completed" || (e.status == "failed" && s.live.on && !s.live.stopping) { return }
+    forget_background(mut s)
+    if e.status != "failed" || !s.live.on { s.wakeup_at = 0; s.crons = "" }
+}
+
+// The turns Claude starts by itself.
+
+/// Whether a frame after the turn still belongs to one of its subagents.
+priv fn about_settled(s: Sess, m: str) -> bool {
+    if s.settled.len == 0 || s.settled != s.live.native { return false }
+    let kind = text(m, "type")
+    let parent = parent_of(m)
+    let task = if text(m, "subtype") == "task_progress" { text(m, "task_id") } else { s.sub_of.lookup(parent) ?? "" }
+    let rs = results(m)
+    if kind == "user" && rs.len() > 0 {
+        let known = true
+        for r in rs { if !s.tools.contains(text(r.result, "tool_use_id")) { known = false } }
+        if known { return true }
+    }
+    for w in s.wake { if started_task(w.m).len > 0 && ((task.len > 0 && started_task(w.m) == task) || (parent.len > 0 && text(w.m, "tool_use_id") == parent)) { return false } }
+    if task.len == 0 { return parent.len > 0 }
+    if s.subs.lookup(task) is .Some(b) { text(b.json, "status") == "running" } else { false }
+}
+
+/// A frame while no turn runs: background work moves on, and Claude may start a turn by itself.
+priv fn idle(mut s: Sess, m: str) needs { t3.World } {
+    if text(m, "type") == "user" && flag(m, "isReplay") && text(m, "message.content").starts_with("<local-command-stdout>") { return }
+    if text(m, "type") == "result" && errors_of(m).starts_with("No conversation found with session ID:") { return }
+    let task = ended_task(m)
+    if task.len == 0 { idle_progress(mut s, m); roster(mut s, m); buffer_wake(mut s, m); return }
+    buffer_wake(mut s, m)
+    roster(mut s, m)
+    let b = s.subs.lookup(task) ?? return
+    if starts_held(s, task) || has(b.json, "workflow") || s.settled != s.live.native { return }
+    s.applied.push(text(m, "uuid"))
+    update_sub(mut s, Change { task, status: outcome_of(text(m, "status")), tool: text(m, "tool_use_id"), result: note_words(m, .Some(b)) })
+}
+
+priv fn starts_held(s: Sess, task: str) -> bool { for w in s.wake { if started_task(w.m) == task { return true } }; false }
+
+/// Where a frame that is being replayed stands among the kept ones; 0 when it is not kept.
+priv fn kept_at(s: Sess, m: str) -> i64 { for w in s.wake { if w.m == m { return w.n } }; 0 }
+
+/// Drops the kept starts of a task before frame `n`, and its kept end too when it starts again.
+priv fn drop_starts(mut s: Sess, task: str, n: i64, ends: bool) {
+    s.wake.retain { w => !((n == 0 || w.n < n) && text(w.m, "task_id") == task && (started_task(w.m).len > 0 || (ends && ended_task(w.m).len > 0) || (!ends && text(w.m, "subtype") == "task_progress"))) }
+}
+
+/// What a finished command or subagent is called in the note about it.
+priv fn report_end(mut s: Sess, m: str, agent: bool) {
+    let task = text(m, "task_id")
+    let outcome = q(outcome_of(text(m, "status")))
+    let json = ""
+    if agent {
+        let title = ""
+        let child = ""
+        if s.subs.lookup(task) is .Some(b) { title = text(b.json, "title"); child = b.child_thread.clone() }
+        else { for w in s.wake { if started_task(w.m) == task { title = text(w.m, "description") } } }
+        json = o([("kind", "\"subagent\""), ("label", qn_none(title)), ("outcome", outcome), ("childThreadId", qn_none(child))])
+    } else {
+        let t = s.background.lookup(task) ?? s.known_tasks.lookup(task) ?? "{}"
+        let _ = s.known_tasks.shift_remove(task)
+        json = o([("kind", or(raw(t, "kind"), "\"command\"")), ("label", raw(t, "description")), ("outcome", outcome)])
+    }
+    s.reports.insert(task, Report { turn: s.user_turns, json })
+}
+
+/// Keeps what Claude does on its own until a turn takes it, and asks for that turn.
+priv fn buffer_wake(mut s: Sess, m: str) needs { t3.World } {
+    let kind = text(m, "type")
+    let task = ended_task(m)
+    let begun = if opaque(m) { "" } else { started_task(m) }
+    let empty = empty_note(m)
+    let init = kind == "system" && text(m, "subtype") == "init"
+    if empty { let turn = if s.turn.on { s.turn.id.clone() } else { "" }; release_notes(mut s, m, turn) }
+    let shell = task.len > 0 && !flag(m, "owned_by_subagent") && s.eligible.contains(task)
+    let agent = false
+    if task.len > 0 && !shell {
+        let held = starts_held(s, task)
+        if s.subs.lookup(task) is .Some(b) { if !b.nested { agent = held || text(b.json, "status") == "running" } } else { agent = held && !s.nested.contains(task) }
+    }
+    let deep = task.len > 0 && !shell && !agent && (s.nested.contains(task) || if s.subs.lookup(task) is .Some(b) { b.nested } else { false })
+    let resumed = false
+    if begun.len > 0 { if s.subs.lookup(begun) is .Some(b) { if text(b.json, "status") != "running" {
+        // Claude resumed it by itself: only a turn can show that.
+        resumed = b.run_tool == text(m, "tool_use_id")
+        let now = now_q()
+        let run = text(m, "run_id")
+        let _ = s.subs.modify(begun) { mut x => x.json = with(without(x.json, ["progress"]), [("status", "\"running\""), ("result", "null"), ("startedAt", now.clone()), ("completedAt", "null"), ("updatedAt", now.clone())]); x.result_ordinal = 0; if run.len > 0 { x.result_native = "task:$begun:result:$run" } }
+    } } }
+    let limit = kind == "rate_limit_event"
+    if !(shell || agent || deep || begun.len > 0 || init || limit || one_of(kind, ["assistant", "user", "result"])) { return }
+    if s.retired == "unopened" && (shell || agent) { s.latched = false; s.latch_end = 0; s.retired = "" }
+    else if s.retired.len > 0 && (root_frame(m) || kind == "result" || limit) {
+        if empty { s.retired = "unopened" }
+        else if kind == "result" { s.latched = false; s.latch_end = 0; s.retired = ""; offer_held(mut s) }
+        else if root_frame(m) { s.retired = "opened"; drop_settled(mut s, m) }
+        return
+    }
+    if shell || agent { report_end(mut s, m, agent) }
+    if root_frame(m) { s.absorbed = false }
+    s.woken += 1
+    s.wake.push(Woken { n: s.woken, gen: s.live.gen, m: m.clone(), monitor: init && s.monitor_tasks.len() > 0 && !s.due_wake })
+    if task.len > 0 && text(m, "summary").len > 0 { s.wake_detail = text(m, "summary") }
+    if shell { drop_id(mut s.eligible, task); add_id(mut s.tombs, task) }
+    let over = kind == "result" && !empty
+    if over && s.latched && s.latch_end == 0 { s.latch_end = s.woken }
+    let noted = false
+    for w in s.wake { if ended_task(w.m).len > 0 { noted = true } }
+    if !(agent || resumed || init || kind == "result" || (noted && (kind == "assistant" || kind == "user") && parent_of(m).len == 0)) { return }
+    offer_wake(mut s)
+    if agent && !s.turn.on { show_roster(mut s) }
+}
+
+/// Whether kept frames are a turn that nothing has shown yet.
+priv fn holds_wake(s: Sess, ws: Vec<Woken>) -> bool {
+    let from: u64 = 0
+    for i in 0..ws.len() { if empty_note(ws[i].m) { from = i + 1 } }
+    for i in 0..ws.len() {
+        let m = ws[i].m
+        if (i >= from && root_frame(m)) || (text(m, "type") == "result" && !empty_note(m)) { return true }
+        if s.reports.lookup(ended_task(m)) is .Some(r) { if text(r.json, "kind") == "subagent" { return true } }
+    }
+    false
+}
+
+priv fn offer_held(mut s: Sess) needs { t3.World } { if holds_wake(s, s.wake) { offer_wake(mut s) } }
+
+/// Asks for a turn that takes the kept frames. `retireWake` says that none will come.
+priv fn offer_wake(mut s: Sess) needs { t3.World } {
+    let pt = s.threads.lookup(s.live.native) ?? return
+    if s.latched { return }
+    let end: i64 = 0
+    for w in s.wake { if end == 0 && text(w.m, "type") == "result" && !empty_note(w.m) { end = w.n } }
+    s.monitor_wake = s.reports.len() == 0 && monitor_event(s)
+    s.latched = true
+    s.latch_end = end
+    s.retired = ""
+    let reports: Vec<str> = []
+    if s.monitor_wake { reports.push("{\"kind\":\"monitor\",\"outcome\":\"updated\"}") } else { for r in s.reports.values() { reports.push(r.json.clone()) } }
+    s.reports = Map.new()
+    emit(s.id, "continuation.requested", [("threadId", raw(pt, "appThreadId")), ("providerThreadId", raw(pt, "id")), ("detail", qn(s.wake_detail)), ("notification", work_note(reports))])
+}
+
+/// Whether the first kept turn is a Monitor's event.
+priv fn monitor_event(s: Sess) -> bool {
+    let started = false
+    for w in s.wake {
+        if !started { if text(w.m, "subtype") == "init" { if !w.monitor { return false }; started = true }; continue }
+        if text(w.m, "type") == "result" && !empty_note(w.m) { return note_result(w.m) }
+    }
+    started
+}
+
+/// The subagent calls that a root tool result ends.
+priv fn settled_calls(m: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text(m, "type") == "user" && !has(m, "parent_tool_use_id") { for r in results(m) { if settles(r.result, r.out) { out.push(text(r.result, "tool_use_id")) } } }
+    out
+}
+
+priv fn drop_settled(mut s: Sess, m: str) {
+    let calls = settled_calls(m)
+    if calls.len() == 0 { return }
+    let tasks: Vec<str> = []
+    for w in s.wake { if started_task(w.m).len > 0 && calls.contains(text(w.m, "tool_use_id")) { tasks.push(started_task(w.m)) } }
+    s.wake.retain { w => !calls.contains(parent_of(w.m)) && !tasks.contains(text(w.m, "task_id")) }
+    for t in tasks { let _ = s.reports.shift_remove(t) }
+}
+
+/// Drops what the offered turn would have shown: it was cancelled. Subagents that still run stay known.
+priv fn retire_wake(mut s: Sess) needs { t3.World } {
+    if !s.latched || s.retired.len > 0 { return }
+    let end = s.latch_end
+    let tasks: Vec<str> = []
+    let calls: Vec<str> = []
+    let opened = false
+    for w in s.wake {
+        if end > 0 && w.n > end { continue }
+        if ended_task(w.m).len > 0 { tasks.push(ended_task(w.m)) }
+        for c in settled_calls(w.m) { calls.push(c.clone()) }
+        if empty_note(w.m) { opened = false } else if root_frame(w.m) { opened = true }
+    }
+    s.wake.retain { w => (end > 0 && w.n > end) || (started_task(w.m).len > 0 && !tasks.contains(started_task(w.m)) && !calls.contains(text(w.m, "tool_use_id"))) }
+    s.wake_detail = ""
+    for w in s.wake { if ended_task(w.m).len > 0 && text(w.m, "summary").len > 0 { s.wake_detail = text(w.m, "summary") } }
+    for t in tasks {
+        let _ = s.reports.shift_remove(t)
+        let _ = s.background.shift_remove(t)
+        let _ = s.monitor_tasks.shift_remove(t)
+        drop_id(mut s.eligible, t)
+        drop_id(mut s.tombs, t)
+    }
+    let turn = if s.turn.on { s.turn.id.clone() } else { "" }
+    release_notes(mut s, "", turn)
+    list_work(mut s, "")
+    if end == 0 { s.retired = if opened { "opened" } else { "unopened" }; return }
+    s.latched = false
+    s.latch_end = 0
+    s.absorbed = false
+    offer_held(mut s)
+}
+
+/// A user's turn ended, and with it a turn of Claude's own that it took in.
+priv fn absorb_wake(mut s: Sess) {
+    if s.retired.len > 0 { s.latched = false; s.latch_end = 0; s.retired = ""; return }
+    let last: i64 = 0
+    for w in s.wake { if text(w.m, "type") == "result" { last = 0 } else if root_frame(w.m) { last = w.n } }
+    if last == 0 { return }
+    s.absorbed = true
+    if s.latched && s.latch_end == 0 { s.latch_end = last }
+}
+
+priv fn clear_wake(mut s: Sess) {
+    s.wake = Vec.new()
+    s.wake_detail = ""
+    s.reports = Map.new()
+    s.latched = false
+    s.latch_end = 0
+    s.retired = ""
+    s.absorbed = false
+}
+
+/// Gives a turn what Claude did on its own before it.
+priv fn take_wake(mut s: Sess, again: bool) needs { t3.World } {
+    let own: Vec<Woken> = []
+    let later_: Vec<Woken> = []
+    let end = s.latch_end
+    for w in s.wake { if s.latched && s.monitor_wake && end > 0 && w.n > end { later_.push(w.clone()) } else { own.push(w.clone()) } }
+    // A Monitor's turn shows only its own output; work that ended after it gets the next one.
+    let leaves = later_.len() > 0 && holds_wake(s, later_)
+    if !leaves { for w in later_ { own.push(w.clone()) } }
+    s.latched = false
+    s.latch_end = 0
+    s.retired = ""
+    for t in items(raw(s.threads.lookup(s.live.native) ?? "{}", "pendingBackgroundTasks")) { if s.subs.contains(text(t, "taskId")) { show_roster(mut s); break } }
+    let absorbed = s.absorbed
+    if leaves { absorbed = false; for w in own { if w.n == end { absorbed = text(w.m, "type") != "result" } } } else { s.absorbed = false }
+    if own.len() == 0 { if !again { finish(mut s, End { status: "completed" }) }; return }
+    let last = ""
+    let tail = ""
+    let opens = false
+    let noted = false
+    let from: i64 = 0
+    for w in own {
+        if text(w.m, "type") == "result" { tail = w.m.clone(); opens = false; if last.len == 0 || empty_note(last) || !empty_note(w.m) { last = w.m.clone() } }
+        if text(w.m, "subtype") == "init" { opens = true }
+        if root_frame(w.m) { from = w.gen }
+        if s.tombs.contains(ended_task(w.m)) { noted = true }
+    }
+    // An empty turn right before the next one opens says nothing about that one.
+    let stale = opens && tail.len > 0 && (num(tail, "num_turns") ?? -1) == 0 && !flag(tail, "is_error") && end_status(tail, "") == "completed"
+    for w in own {
+        let there = false
+        for x in s.wake { if x.n == w.n { there = true } }
+        if !there { continue }
+        if text(w.m, "type") != "result" { gate(mut s, w.m) }
+        let n = w.n
+        s.wake.retain { x => x.n != n }
+    }
+    if s.wake.len() == 0 { s.wake_detail = "" }
+    if last.len > 0 && !stale { gate(mut s, last) }
+    else if absorbed || (noted && !s.turn.wake) { finish(mut s, End { status: "completed" }) }
+    else if s.turn.wake && !again && from != s.live.gen {
+        // The process that wrote this is gone and never sends its end.
+        let run = s.turn.run.clone()
+        for (id, b) in s.subs.entries() { if text(b.json, "status") == "running" && text(b.json, "runId") == run { update_sub(mut s, Change { task: id.clone(), status: "cancelled" }) } }
+        finish(mut s, End { status: "interrupted" })
+    }
+    else { if !s.turn.wake && !again { s.turn.wake_by = t3.core.now_ms() + 120_000 }; return }
+    if leaves { offer_held(mut s) }
+}
+
+// The note about work that ended.
+
+priv fn noun(kind: str, many: bool) -> str {
+    let one = match kind { "subagent" => "Subagent", "command" => "Command", "monitor" => "Monitor", _ => "Background task" }
+    if many { lower("${one}s") } else { one.clone() }
+}
+
+/// The first line of a label, at most 80 characters.
+priv fn short_label(v: str) -> str {
+    let t = v.trim()
+    let l = t[0..t3.cut.at(t, t.find("\n") ?? t.len)].trim()
+    if utf16(l) <= 80 { return l.clone() }
+    let end = l.len
+    let n: u64 = 0
+    for i in 0..l.len {
+        let c = l.byte(i)
+        if c >= 128 && c < 192 { continue }
+        let w: u64 = if c >= 240 { 2 } else { 1 }
+        if n + w > 79 { end = i; break }
+        n += w
+    }
+    "${l[0..t3.cut.at(l, end)]}…"
+}
+
+priv fn group_verb(g: str, many: bool) -> str { match g { "failed" => "failed", "cancelled" => if many { "were stopped" } else { "was stopped" }, "updated" => "updated", _ => "finished" } }
+
+priv fn and_list(v: Vec<str>) -> str {
+    if v.len() < 2 { return join(v, "") }
+    let head: Vec<str> = []
+    for i in 0..v.len() - 1 { head.push(v[i].clone()) }
+    "${join(head, ", ")} and ${v[v.len() - 1]}"
+}
+
+/// The `notification` for finished work, "" for none.
+pub fn work_note(rs: Vec<str>) -> str {
+    if rs.len() == 0 { return "" }
+    let kind = text(rs[0], "kind")
+    let mixed = false
+    let named = false
+    let groups: Map<str, i64> = Map.new()
+    let whole = true
+    for g in ["failed", "cancelled", "updated", "completed"] {
+        let n: i64 = 0
+        for r in rs { let x = text(r, "outcome"); if (if x == "unknown" { "completed" } else { x }) == g { n += 1 } }
+        if n > 0 { groups.insert(g.clone(), n) }
+    }
+    for r in rs { if text(r, "kind") != kind { mixed = true }; if short_label(text(r, "label")).len > 0 { named = true }; if text(r, "outcome") != "completed" { whole = false } }
+    let outcome = if groups.contains("failed") { "failed" } else if groups.contains("cancelled") { "cancelled" } else if whole { "completed" } else if groups.contains("updated") { "updated" } else { "unknown" }
+    let source = if mixed { "{\"kind\":\"background_task\"}" } else { o([("kind", q(kind)), ("childThreadId", if rs.len() == 1 { raw(rs[0], "childThreadId") } else { "" })]) }
+    let parts: Vec<str> = []
+    let summary = ""
+    if rs.len() == 1 {
+        let l = short_label(text(rs[0], "label"))
+        let verb = if kind == "monitor" && outcome == "updated" { "reported new output" } else { group_verb(outcome, false) }
+        summary = "${noun(kind, false)}${if l.len > 0 { " \"$l\"" } else { "" }} $verb"
+    } else if rs.len() > 3 || !named {
+        let k = if mixed { "background_task" } else { kind.clone() }
+        for (g, n) in groups.entries() { parts.push("$n${if parts.len() > 0 { "" } else if n == 1 { " ${lower(noun(k, false))}" } else { " ${noun(k, true)}" }} ${group_verb(g, n > 1)}") }
+        summary = and_list(parts)
+    } else {
+        for r in rs {
+            let l = short_label(text(r, "label"))
+            let name = noun(text(r, "kind"), false)
+            let x = text(r, "outcome")
+            let verb = if groups.len() == 1 { "" } else if x == "updated" && text(r, "kind") == "monitor" { " reported new output" } else { " ${group_verb(x, false)}" }
+            parts.push("${if parts.len() > 0 { lower(name) } else { name }}${if l.len > 0 { " \"$l\"" } else { "" }}$verb")
+        }
+        summary = and_list(parts)
+        if groups.len() == 1 { for g in groups.keys() { summary = "$summary ${group_verb(g, true)}" } }
+    }
+    let command = if rs.len() == 1 && kind == "command" { text(rs[0], "label").trim().clone() } else { "" }
+    o([("source", source), ("outcome", q(outcome)), ("summary", q(summary)), ("detail", if command.len > 0 && command != short_label(command) { q(command) } else { "" })])
+}

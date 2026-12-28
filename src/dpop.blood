@@ -1,0 +1,125 @@
+/// DPoP proofs (RFC 9449): a signed note that the caller holds the private key a token is bound to.
+namespace t3.dpop
+
+/// How far a proof's clock may be from this one, either way.
+priv const SKEW: i64 = 300
+
+/// A checked proof. `consume` must accept it before it counts.
+pub struct Proof {
+    thumbprint: str,
+    jti: str,
+    iat: i64,
+}
+
+priv fn bad(reason: str) -> t3.auth.Denied { t3.auth.Denied { reason: "invalid_credential", dpop: .Some(reason.clone()) } }
+
+/// base64url without padding, refusing the second spelling of a value that spare bits allow.
+pub fn canonical(text: str) -> Option<Vec<u8>> {
+    let bytes = std.enc.base64_decode_vec(text, .UrlNoPad) catch { std.Malformed { .. } => return .None }
+    if std.enc.base64_str(bytes, .UrlNoPad) != text { return .None }
+    .Some(bytes)
+}
+
+pub fn hash(text: [u8]) -> str { std.enc.base64_str(std.crypto.sha256(text), .UrlNoPad) }
+
+/// Checks everything but replay. `url` has no query; `token` is the credential the proof must name.
+pub fn check(proof: str, method: str, url: str, thumbprint: Option<str>, token: Option<str>, now_s: i64) -> Proof fails { t3.auth.Denied } {
+    let parts = std.text.split(proof, ".")
+    if parts.len() != 3 || parts[0].len == 0 || parts[1].len == 0 || parts[2].len == 0 { fail bad("invalid_proof") }
+    let head = part(parts[0])?
+    let h = std.json.Cursor.new(head)
+    let (x, y) = try {
+        let jwk = h.field("jwk")?
+        if h.field("typ")?.as_str()? != "dpop+jwt" || h.field("alg")?.as_str()? != "ES256" || jwk.field("kty")?.as_str()? != "EC" || jwk.field("crv")?.as_str()? != "P-256" || jwk.get_field("d")? is .Some(_) { fail bad("invalid_proof") }
+        (jwk.field("x")?.as_str()?, jwk.field("y")?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => fail bad("invalid_proof")
+        t3.auth.Denied { .. } => fail bad("invalid_proof")
+    }
+    let body = part(parts[1])?
+    let p = std.json.Cursor.new(body)
+    let (htm, htu, jti, iat, ath) = try {
+        (p.field("htm")?.as_str()?, p.field("htu")?.as_str()?, p.field("jti")?.as_str()?, p.field("iat")?.as_i64()?, p.opt_str("ath")?)
+    } catch { std.json.Bad { .. } => fail bad("invalid_proof") }
+    if htm.len == 0 || htu.len == 0 || jti.len == 0 { fail bad("invalid_proof") }
+    let key = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":${std.json.encode(x)},\"y\":${std.json.encode(y)}}"
+    let mine = hash(key)
+    if thumbprint is .Some(want) { if mine != want { fail bad("key_mismatch") } }
+    if std.text.ascii_lower_str(htm) != std.text.ascii_lower_str(method) || htu != url { fail bad("request_mismatch") }
+    if token is .Some(t) { if (ath ?? "") != hash(t) { fail bad("token_mismatch") } }
+    if !signed(parts[2], "${parts[0]}.${parts[1]}", x, y) { fail bad("invalid_proof") }
+    // An `iat` near the ends of i64 must not overflow the subtraction.
+    if iat < now_s - SKEW || iat > now_s + SKEW { fail bad("time_window") }
+    Proof { thumbprint: mine, jti, iat }
+}
+
+priv fn part(text: str) -> str fails { t3.auth.Denied } {
+    let raw = std.enc.base64_decode_vec(text, .UrlNoPad) catch { std.Malformed { .. } => fail bad("invalid_proof") }
+    std.bytes.to_str(raw) catch { std.Malformed { .. } => fail bad("invalid_proof") }
+}
+
+pub fn signed(signature: str, text: str, x: str, y: str) -> bool {
+    let sig = canonical(signature) ?? return false
+    let xb = canonical(x) ?? return false
+    let yb = canonical(y) ?? return false
+    if sig.len() != 64 || xb.len() != 32 || yb.len() != 32 { return false }
+    let point = std.bytes.Bytes.new()
+    point.push_byte(4)
+    point.push_bytes(xb.view_of())
+    point.push_bytes(yb.view_of())
+    let der = std.bytes.Bytes.new()
+    integer(mut der, sig.view_of()[0..32])
+    integer(mut der, sig.view_of()[32..64])
+    let whole = std.bytes.Bytes.new()
+    whole.push_byte(0x30)
+    whole.push_byte(der.len().to_u8())
+    whole.push_bytes(der.view_of())
+    let ok = try tls.ecdsa_verify(.P256, point.view_of(), std.crypto.sha256(text), whole.view_of())
+    ok is .Ok(_)
+}
+
+/// One DER INTEGER: no leading zero bytes, except one that keeps the number positive.
+priv fn integer(mut out: std.bytes.Bytes, n: [u8]) {
+    let at: u64 = 0
+    while at < n.len - 1 && n[at] == 0 { at += 1 }
+    let pad = n[at] >= 128
+    out.push_byte(2)
+    out.push_byte((n.len - at + (if pad { 1u64 } else { 0u64 })).to_u8())
+    if pad { out.push_byte(0) }
+    out.push_bytes(n[at..n.len])
+}
+
+/// Marks the proof as used. A second use of the same one is refused, also after a restart.
+pub fn consume(state: str, p: Proof) needs { std.sys.Fs, std.sys.Clock } fails { t3.auth.Denied, std.sys.IoError } {
+    let path = "$state/secrets/dpop-proof-${hash("${p.thumbprint}:${p.jti}")}.bin"
+    let text = "thumbprint=${p.thumbprint}\njti=${p.jti}\niat=${p.iat}\nconsumedAt=${t3.core.now_iso()}"
+    let made = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)
+    match move made {
+        .Ok(fd) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, text)?
+        }
+        .Err(e) => {
+            if (try std.sys.Fs.stat(path)) is .Ok(_) { fail bad("replay") }
+            fail e
+        }
+    }
+}
+
+/// What marks a proof as used, here and in `cloud_link`.
+priv const MARKS: [str; 5] = ["dpop-proof-", "cloud-health-jti-", "cloud-health-nonce-", "cloud-mint-jti-", "cloud-mint-nonce-"]
+
+/// Forgets proofs too old to be accepted again.
+pub fn prune(state: str, now: i64) needs { std.sys.Fs } {
+    let list = try std.sys.Fs.list("$state/secrets")
+    if list is .Ok(entries) {
+        for e in entries {
+            let mark = false
+            for m in MARKS { if e.name.starts_with(m) && e.name.ends_with(".bin") { mark = true } }
+            if !mark { continue }
+            let path = "$state/secrets/${e.name}"
+            let st = try std.sys.Fs.stat(path)
+            if st is .Ok(info) { if info.modified.ns / 1_000_000 < now - 86_400_000 { let _ = try std.sys.Fs.remove(path) } }
+        }
+    }
+}

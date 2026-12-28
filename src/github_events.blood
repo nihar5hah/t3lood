@@ -1,0 +1,142 @@
+/// GitHub's own stream of what happens to a pull request: a preview, so only the app's sign-in, itself opt-in, uses it.
+/// The original's `gitHubPullRequestEvents`.
+namespace t3.github
+
+const EVENT_TYPES: str = "[\"com.github.pull_request.review.submitted.v1\",\"com.github.pull_request.head.changed.v1\",\"com.github.pull_request.state.changed.v1\",\"com.github.pull_request.merge_conflict.v1\",\"com.github.pull_request.check_suite.status.changed.v1\"]"
+
+/// `t3.forge.follow` for GitHub. None runs without the app's sign-in or while GitHub refuses it.
+pub fn follow(host: str, repository: str, number: i64, pr: str) needs { t3.World } {
+    if host != "github.com" || t3.forge.app_client().len == 0 || !t3.memory.Memory.claim("github:following\t$pr", []) { return }
+    t3.jobs.Jobs.start("pulls.events", "{\"repository\":${t3.q(repository)},\"number\":$number,\"pr\":${t3.q(pr)}}")
+}
+
+/// The job behind `follow`.
+pub fn follow_now(arg: str) needs { t3.World } {
+    let o = t3.js(arg)
+    let pr = o.str("pr")
+    defer { let _ = t3.memory.Memory.remove("github:following\t$pr") }
+    if !(t3.forge.app("github.com") is .Ok(.Some(_))) { return }
+    while subscribed(o.str("repository"), o.int("number"), pr) { back_off(0, pr) }
+}
+
+/// One second, doubled per failure up to a minute, less up to half by chance.
+fn back_off(failures: i64, pr: str) needs { t3.World } {
+    let full: i64 = 1000
+    for _ in 0..failures { full = std.num.min(full * 2, 60_000) }
+    let by = (try std.sys.Random.bytes(1)).ok() ?? []
+    let chance: i64 = if by.len() > 0 { by[0].to_i64() } else { 0 }
+    let until = t3.core.now_ms() + full / 2 + full / 2 * chance / 256
+    while t3.forge.followed(pr) && t3.core.now_ms() < until { std.sys.Clock.sleep(std.time.millis(100)) }
+}
+
+/// One subscription, deleted once its stream has closed; whether it needs replacing.
+priv fn subscribed(repository: str, number: i64, pr: str) -> bool needs { t3.World } {
+    // As one account: another login's DELETE is refused and the slot leaks.
+    let v = t3.forge.settled(t3.forge.Via { host: "github.com", repository: repository.clone() })
+    let account = if v.held is .Some(h) { h.fingerprint.clone() } else { "" }
+    let resource = "https://github.com/$repository/pull/$number"
+    let whole = "github:no-events\t\t$account"
+    let one = "github:no-events\t$resource\t$account"
+    if refused_still(whole) || refused_still(one) { return false }
+    let r = try t3.forge.rest(t3.forge.Ask { host: "github.com", method: .Post, path: "/event-subscriptions", body: "{\"resource_url\":${t3.q(resource)},\"event_types\":$EVENT_TYPES}", via: .Some(v.clone()) })
+    match r {
+        .Err(e) => {
+            // GitHub enables these streams per account, so a refusal holds for a while; another watch that ends may free a slot under the limit.
+            if e.tag == "GitHubApiNotFoundError" { refuse_for(one, 3_600_000) } else if e.tag == "GitHubApiResponseError" && e.status == 403 { refuse_for(whole, 3_600_000) } else if e.tag == "GitHubApiResponseError" && e.status == 422 { refuse_for(whole, 600_000) }
+            false
+        }
+        .Ok(a) => {
+            let s = t3.js_bytes(a.body.view_of())
+            let id = if s.get("id").text().len > 0 { s.str("id") } else { s.get("id").json() }
+            let at = s.str("events_url")
+            // The stream request carries the token, so its address must stay on GitHub's API.
+            let to = (try http.parse_url(at)).ok() ?? return false
+            if !s.has("id") || t3.web.origin(to) != "https://api.github.com" { return false }
+            let again = listened(repository, at, pr)
+            let _ = try t3.forge.rest(t3.forge.Ask { host: "github.com", method: .Delete, path: "/event-subscriptions/${t3.media.component(id)}", via: .Some(v.clone()) })
+            again
+        }
+    }
+}
+
+priv fn refused_still(key: str) -> bool needs { t3.World } { t3.forge.remembered(key).int("until") > t3.core.now_ms() }
+priv fn refuse_for(key: str, ms: i64) needs { t3.World } { t3.memory.Memory.put(key, std.bytes.of_str("{\"until\":${t3.core.now_ms() + ms}}")) }
+
+/// Follows one subscription over as many connections as it takes; whether it needs replacing.
+priv fn listened(repository: str, at: str, pr: str) -> bool needs { t3.World } {
+    let failures: i64 = 0
+    let own = false
+    while t3.forge.followed(pr) {
+        let opened = t3.core.now_ms()
+        let changes: i64 = 0
+        let ending = connected(repository, at, own, pr) { => changes += 1; t3.reviews_watching.want(pr, false) }
+        if ending == "stop" || (ending == "personal" && own) { return false }
+        if ending == "renew" { return true }
+        if ending == "personal" { own = true; continue }
+        // The first change is the opening; an event or a long life proves it worked.
+        failures = if changes > 1 || t3.core.now_ms() - opened >= 120_000 { 0 } else { failures + 1 }
+        if failures > 6 { return false }
+        back_off(failures, pr)
+    }
+    false
+}
+
+/// One connection: how it ended, `reconnect`, `renew` (the subscription is over), `personal` (the app was refused where the user's own token may still read) or `stop`.
+// ponytail: through the system's curl, like t3.curl, because Blood's client keeps an answer until it is whole; std's HttpStream once `http.tls` is a dependency.
+priv fn connected(repository: str, at: str, own: bool, pr: str, changed: || -> ()) -> str needs { t3.World } {
+    let held = (if own { try t3.forge.personal("github.com", repository) } else { try t3.forge.choose(t3.forge.Via { host: "github.com", repository: repository.clone() }) }).ok() ?? return "reconnect"
+    let (to, lab) = t3.web.route(at)
+    for v in [to.clone(), held.token.clone()] { for b in std.bytes.of_str(v) { if b <= 32 || b == 34 || b == 92 || b > 126 { return "reconnect" } } }
+    let given = "url = \"$to\"\nheader = \"Accept: text/event-stream\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\nheader = \"User-Agent: t3code\"\nheader = \"Authorization: Bearer ${held.token}\"\n"
+    if lab.len > 0 { given.push("header = \"x-lab-host: $lab\"\n") }
+    given.push("proto = \"=http,https\"\nnoproxy = \"*\"\nconnect-timeout = 30\ngloboff\nsilent\nno-buffer\ninclude\n")
+    let c = t3.child.spawn(["/usr/bin/curl", "-q", "-K", "-"], "", t3.trust.curl(t3.child.environment([]))) catch { std.os.Errno { .. } => return "reconnect" }
+    let _ = t3.child.write(c.stdin, std.bytes.of_str(given))
+    t3.child.close(c.stdin)
+    defer {
+        t3.child.signal(c.pid, t3.child.KILL)
+        t3.child.close(c.stdout)
+        t3.child.close(c.stderr)
+        let _ = t3.child.wait(c.pid)
+    }
+    let parser = http.SseParser.new()
+    let head = std.bytes.Bytes.new()
+    let open = false
+    // GitHub sends a keep-alive at least every 15 seconds.
+    let heard = t3.core.now_ms()
+    while t3.forge.followed(pr) && t3.core.now_ms() - heard < 45_000 {
+        let fds = std.os.poll_batch(c.stdout, std.os.POLLIN)
+        if t3.child.ready(mut fds, 1, 500) == 0 { continue }
+        let some = std.bytes.Bytes.new()
+        if t3.child.read(c.stdout, mut some) == 0 { break }
+        heard = t3.core.now_ms()
+        if !open {
+            head.push_bytes(some.view_of())
+            let text = std.text.from_utf8_lossy(head.view_of())
+            let end = text.find("\r\n\r\n") ?? continue
+            // `HTTP/2 200`
+            let gap = text.find(" ") ?? return "reconnect"
+            let status = text.get_view(gap + 1, gap + 4) ?? ""
+            if status == "403" || status == "404" { return if held.source == "app" { "personal" } else { "stop" } }
+            if status != "200" { return "reconnect" }
+            open = true
+            changed()
+            some = std.bytes.Bytes.new()
+            some.push_bytes(head.view_of()[end + 4..head.len()])
+        }
+        let from: u64 = 0
+        loop {
+            let e = try parser.step(some.view_of(), mut from)
+            match e {
+                .Ok(.Some(e)) => {
+                    if e.event == "github.stream.end" { return if t3.js(e.data).str("outcome") == "subscription_ended" { "renew" } else { "reconnect" } }
+                    changed()
+                }
+                .Ok(.None) => break
+                .Err(_) => return "reconnect"
+            }
+        }
+    }
+    // A close without GitHub's end frame is reconnected like one with it.
+    "reconnect"
+}

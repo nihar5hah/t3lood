@@ -1,0 +1,317 @@
+/// JSON-RPC with one `codex app-server`: requests, the wait for their answers, and what to do with answers nobody waits for.
+namespace t3.codex
+
+priv const NEVER: i64 = 9_000_000_000_000
+priv const DEADLINE: i64 = 120_000
+
+/// Why Codex, or this adapter, refused. `cause` is JSON.
+priv struct Refused { cause: str }
+
+priv fn protocol(detail: str) -> str { t3.wire.ob([("_tag", "\"ProviderAdapterProtocolError\""), ("driver", "\"codex\""), ("detail", t3.wire.q(detail))]) }
+
+/// Notes a frame under the T3 Code thread it is about; one that names none goes to the common file.
+priv fn log_frame(s: Session, sent: bool, line: str) needs { t3.World } {
+    let p = peek_raw(line, "params")
+    let native = if p.len > 0 { let t = peek(p, "threadId"); if t.len > 0 { t } else { peek(peek_raw(p, "thread"), "id") } } else { peek(peek_raw(peek_raw(line, "result"), "thread"), "id") }
+    let thread = peek(peek_raw(p, "config"), "shell_environment_policy.set.T3CODE_THREAD_ID")
+    if thread.len == 0 { for (n, t) in s.threads { if n == native { thread = t.clone() } } }
+    t3.agent_log.note(thread, "codex", "codex.app-server", s.id, sent, line)
+}
+
+priv fn write(mut s: Session, line: str) needs { t3.World } {
+    log_frame(s, true, line)
+    let b = std.bytes.Bytes.with_capacity(line.len + 1)
+    b.push_str(line)
+    b.push_byte(10)
+    // A write that fails is followed by the process's exit, which ends the session.
+    let _ = t3.child.write(s.stdin, b.view_of())
+}
+
+/// Sends a request whose answer `answered` handles. Answers its id.
+priv fn send(mut s: Session, method: str, params: str, a: After) -> i64 needs { t3.World } {
+    let id = s.next
+    s.next += 1
+    let after = a.clone()
+    after.id = id
+    s.afters.push(after)
+    write(mut s, t3.wire.ob([("id", "$id"), ("method", t3.wire.q(method)), ("params", params.clone())]))
+    id
+}
+
+/// Sends a request and waits for its answer, handling everything else Codex says meanwhile. Codex is given up on after two minutes;
+/// with `ms`, only the request is, after that long.
+priv fn call(mut s: Session, method: str, params: str, ms: i64) -> str needs { t3.World } fails { Refused } {
+    if s.over.len > 0 { fail Refused { cause: s.over.clone() } }
+    let id = send(mut s, method, params, After { id: 0, kind: "call", a: if ms == 0 { method.clone() } else { "" }, b: method.clone(), due: t3.core.now_ms() + if ms == 0 { DEADLINE } else { ms } })
+    loop {
+        for i in 0..s.answers.len() {
+            if s.answers[i].0 != id { continue }
+            let (_, ok, body) = s.answers[i].clone()
+            let _ = try s.answers.remove(i)
+            if ok { return body }
+            fail Refused { cause: body }
+        }
+        if !pump(mut s, NEVER) && !answered_by(s, id) { fail Refused { cause: s.over.clone() } }
+    }
+}
+
+priv fn answered_by(s: Session, id: i64) -> bool {
+    for a in s.answers { if a.0 == id { return true } }
+    false
+}
+
+/// Handles what is due, or waits for the next message. `false` once the session is over.
+priv fn pump(mut s: Session, until: i64) -> bool needs { t3.World } {
+    if s.over.len > 0 { return false }
+    let now = t3.core.now_ms()
+    let next = until
+    for t in s.timers { next = lesser(next, t.at) }
+    for a in s.afters { if a.due > 0 { next = lesser(next, a.due) } }
+    if next <= now { due(mut s, now); return s.over.len == 0 }
+    let m = t3.jobs.Jobs.take_for("session:${s.id}", lesser(next - now, 60_000).to_u64()) ?? return true
+    let v = m.view_of()
+    if v.len == 0 {
+        if t3.jobs.Jobs.stopped() { s.closing = true; s.over = protocol("The Codex session was closed.") }
+        return s.over.len == 0
+    }
+    let text = std.text.from_utf8_lossy(v)
+    if v[0] == 76 { incoming(mut s, text[t3.cut.at(text, 1)..text.len].clone()); return s.over.len == 0 }
+    if v[0] == 88 { exited(mut s, text[t3.cut.at(text, 1)..text.len].clone()); return false }
+    match peek(text, "op") {
+        "respond" | "respondToRuntimeRequest" => respond(mut s, text)
+        "close" => { s.closing = true; s.over = protocol("The Codex session was closed."); s.queue.push(text) }
+        _ => arrived(mut s, text)
+    }
+    s.over.len == 0
+}
+
+priv fn due(mut s: Session, now: i64) needs { t3.World } {
+    let fired: Vec<Timer> = []
+    let kept: Vec<Timer> = []
+    for t in s.timers { if t.at <= now { fired.push(t.clone()) } else { kept.push(t.clone()) } }
+    s.timers = kept
+    for t in fired {
+        match t.kind {
+            "flush" => flush(mut s, t.key)
+            "watch" => watch(mut s, t.n)
+            "goal" => goal_expired(mut s, t.key, t.n, false)
+            "again" => s.queue.push("{\"op\":\"again\",\"turn\":${t.n}}")
+            _ => {}
+        }
+    }
+    let late: Vec<After> = []
+    let waiting: Vec<After> = []
+    for a in s.afters { if a.due > 0 && a.due <= now { late.push(a.clone()) } else { waiting.push(a.clone()) } }
+    s.afters = waiting
+    for a in late {
+        if a.kind == "call" && a.a.len > 0 {
+            let cause = t3.wire.ob([("_tag", "\"CodexAppServerUnresponsiveError\""), ("method", t3.wire.q(a.a)), ("message", t3.wire.q("Codex app-server did not answer ${a.a} within 2 minutes."))])
+            s.answers.push((a.id, false, cause.clone()))
+            retire(mut s, cause)
+        } else { answered(mut s, a, false, "{\"_tag\":\"TimeoutError\"}") }
+    }
+}
+
+/// Codex takes no more work: tells whoever waits, and the run's owner.
+priv fn retire(mut s: Session, cause: str) needs { t3.World } {
+    if s.over.len > 0 { return }
+    s.over = cause.clone()
+    let waiting = s.afters.clone()
+    s.afters = []
+    for a in waiting { if a.kind == "call" || a.kind == "answer" { answered(mut s, a, false, cause) } }
+    if s.closing { return }
+    s.failed = true
+    emit(s, "stream.failed", [("error", t3.wire.ob([("_tag", "\"ProviderAdapterEventStreamError\""), ("driver", "\"codex\""), ("providerSessionId", t3.wire.q(s.id)), ("cause", cause.clone())]))])
+}
+
+/// The process ended: `<code>\n<last of stderr>`.
+priv fn exited(mut s: Session, text: str) needs { t3.World } {
+    let cut = text.find("\n") ?? text.len
+    let stderr = text[t3.cut.at(text, if cut < text.len { cut + 1 } else { cut })..text.len].trim().clone()
+    let code = text[0..t3.cut.at(text, cut)].clone()
+    s.pid_gone = true
+    if code.len == 0 { retire(mut s, "{\"_tag\":\"CodexAppServerInputStreamEndedError\",\"message\":\"Codex App Server input stream ended.\"}"); return }
+    let message = "Codex App Server process exited with code $code"
+    retire(mut s, t3.wire.ob([
+        ("_tag", "\"CodexAppServerProcessExitedError\""), ("code", code.clone()), ("pid", "${s.pid}"), ("stderr", if stderr.len > 0 { t3.wire.q(stderr) } else { "" }),
+        ("message", t3.wire.q(if stderr.len > 0 { "$message: $stderr" } else { message })),
+    ]))
+}
+
+/// One line Codex printed.
+priv fn incoming(mut s: Session, line: str) needs { t3.World } {
+    log_frame(s, false, line)
+    let b = t3.wire.own(line)
+    let c = over(b)
+    let method = t3.wire.str(c, "method")
+    let id = t3.wire.raw(c, "id")
+    if method.len > 0 {
+        let p = t3.wire.at(c, "params")
+        let empty = t3.wire.own("{}")
+        if id.len > 0 { asked(mut s, id, method, p ?? over(empty)) } else { heard(mut s, method, p ?? over(empty)) }
+        return
+    }
+    let n = t3.wire.int(c, "id") ?? return
+    for i in 0..s.afters.len() {
+        if s.afters[i].id != n { continue }
+        let a = s.afters[i].clone()
+        let _ = try s.afters.remove(i)
+        if t3.wire.at(c, "error") is .Some(e) {
+            answered(mut s, a, false, t3.wire.ob([("_tag", "\"CodexAppServerRequestError\""), ("method", if a.kind == "call" { t3.wire.q(a.b) } else { "" }), ("code", t3.wire.or_null(t3.wire.raw(e, "code"))), ("errorMessage", t3.wire.q(t3.wire.str(e, "message"))), ("data", t3.wire.raw(e, "data"))]))
+        } else { answered(mut s, a, true, t3.wire.or_null(t3.wire.raw(c, "result"))) }
+        return
+    }
+}
+
+priv fn reply(mut s: Session, id: str, result: str) needs { t3.World } { write(mut s, t3.wire.ob([("id", id.clone()), ("result", result.clone())])) }
+priv fn refuse(mut s: Session, id: str, code: i64, message: str) needs { t3.World } {
+    write(mut s, t3.wire.ob([("id", id.clone()), ("error", t3.wire.ob([("code", "$code"), ("message", t3.wire.q(message))]))]))
+}
+
+// ---- refusals Codex explains in words
+
+priv fn refusal(cause: str) -> (i64, str) {
+    if peek(cause, "_tag") != "CodexAppServerRequestError" { return (0, "") }
+    (int_of(cause, "code") ?? 0, peek(cause, "errorMessage"))
+}
+
+priv fn writer_busy(cause: str) -> bool { let (c, m) = refusal(cause); c == -32600 && m.contains("already has an active writer") }
+priv fn thread_lost(cause: str) -> bool { let (c, m) = refusal(cause); c == -32600 && m.starts_with("thread not found:") }
+priv fn no_goals(cause: str) -> bool {
+    let (c, m) = refusal(cause)
+    c == -32601 || (c == -32600 && (m.contains("goals feature is disabled") || m.starts_with("Invalid request: unknown variant")))
+}
+priv fn is_archived(cause: str) -> bool { let l = t3.wire.lower(refusal(cause).1); l.contains("codex unarchive") || said_of(l, "session ", " is archived") }
+priv fn is_closing(cause: str) -> bool { said_of(t3.wire.lower(refusal(cause).1), "thread ", " is closing") }
+
+/// Whether `s` says `<head><one word><tail>`.
+priv fn said_of(s: str, head: str, tail: str) -> bool {
+    let end = s.find(tail) ?? return false
+    let start = s.find(head) ?? return false
+    let from = start + head.len
+    from < end && !s[t3.cut.from(s, from, end)..t3.cut.at(s, end)].contains(" ")
+}
+
+// ---- answers nobody waits for
+
+priv fn answered(mut s: Session, a: After, ok: bool, body: str) needs { t3.World } {
+    match a.kind {
+        "call" => s.answers.push((a.id, ok, body.clone()))
+        "answer" => app_answer(mut s, a, ok, body)
+        "suggest" => if ok { suggest(mut s, a, body) }
+        "limits" => limits_read(mut s, a, ok, body)
+        "commands.list" => if ok { commands_left(mut s, a, body) }
+        "model.read" | "model.resume" => model_known(mut s, a, ok, body)
+        "goal.pause" => goal_paused(mut s, a, ok, body)
+        "name" => name_set(mut s, a, ok)
+        "app" => app_captured(mut s, a, ok, body)
+        _ => {}
+    }
+}
+
+priv fn suggest(mut s: Session, a: After, body: str) needs { t3.World } {
+    let i = std.text.parse_u64(a.b) catch { _ => return }
+    let tier = if s.turns[i].tier.len > 0 { s.turns[i].tier.clone() } else { tier_of(s.turns[i].input.selection_json) }
+    t3.usage_codex.sampled(s.instance, s.turns[i].native_thread, s.turns[i].native, s.turns[i].input.model, tier, body)
+    let text = peek(body, "text").trim().clone()
+    if text.len == 0 || !suggestible(a.a, 0, text) { return }
+    emit(s, "prompt_suggestion.updated", [("threadId", t3.wire.q(s.turns[i].thread)), ("runId", t3.wire.q(s.turns[i].input.run)), ("text", t3.wire.q(text))])
+}
+
+/// The account's limits arrived for a run that ended without knowing when its own reset.
+priv fn limits_read(mut s: Session, a: After, ok: bool, body: str) needs { t3.World } {
+    let i = std.text.parse_u64(a.b) catch { _ => return }
+    if ok && s.limits == a.a {
+        let own = peek_raw(peek_raw(body, "rateLimitsByLimitId"), "codex")
+        s.limits = merge_limits(s.limits, if own.len > 0 && own != "null" { own } else { peek_raw(body, "rateLimits") })
+    }
+    let rest: Vec<(u64, str)> = []
+    let mine: Vec<str> = []
+    for (t, event) in s.unpublished { if t == i { mine.push(event.clone()) } else { rest.push((t, event.clone())) } }
+    s.unpublished = rest
+    for event in mine { publish(mut s, i, event) }
+}
+
+/// Codex listed the terminals of a finished turn's thread; ends the commands that have none. `a.a` gathers the pages.
+priv fn commands_left(mut s: Session, a: After, body: str) needs { t3.World } {
+    let i = std.text.parse_u64(a.b) catch { _ => return }
+    let alive: Vec<str> = []
+    let ab = t3.wire.own(a.a)
+    for e in t3.wire.elements(over(ab)) { if t3.wire.plain(e) is .Some(p) { alive.push(p) } }
+    let b = t3.wire.own(body)
+    for t in t3.wire.items(over(b), "data") { add(mut alive, peek(t, "processId")) }
+    let cursor = peek(body, "nextCursor")
+    if cursor.len > 0 {
+        let quoted: Vec<str> = []
+        for p in alive { quoted.push(t3.wire.q(p)) }
+        let _ = send(mut s, "thread/backgroundTerminals/list", t3.wire.ob([("threadId", t3.wire.q(s.turns[i].native_thread)), ("cursor", t3.wire.q(cursor))]), After { id: 0, kind: "commands.list", a: t3.wire.list(quoted), b: a.b.clone(), due: a.due })
+        return
+    }
+    if !s.turns[i].settled || s.turns[i].interrupting { return }
+    let claimed: Vec<str> = []
+    for t in s.turns { for c in t.commands { if c.process.len > 0 { claimed.push(c.process.clone()) } } }
+    let stray = false
+    for p in alive { if !has(claimed, p) { stray = true } }
+    let gone: Vec<str> = []
+    for c in s.turns[i].commands { if if c.process.len == 0 { !stray } else { !has(alive, c.process) } { gone.push(c.id.clone()) } }
+    if gone.len() == 0 { return }
+    end_commands(mut s, i, "cancelled", t3.core.now_iso(), .Some(gone.clone()))
+    let left: Vec<Command> = []
+    for c in s.turns[i].commands { if !has(gone, c.id) { left.push(c.clone()) } }
+    s.turns[i].commands = left
+    let unknown = s.turns[i].unknown.clone()
+    for id in gone { add(mut unknown, id) }
+    s.turns[i].unknown = unknown
+}
+
+priv fn model_known(mut s: Session, a: After, ok: bool, body: str) needs { t3.World } {
+    if get(s.selections, a.a) is .Some(_) { return }
+    let b = t3.wire.own(body)
+    let r = over(b)
+    let t = t3.wire.at(r, "thread")
+    let top = a.kind == "model.resume"
+    if ok && t is .Some(v) && t3.wire.str(v, "id") == a.a {
+        let from = if top { r } else { v }
+        if t3.wire.text(from, "model") is .Some(m) { select(mut s, a.a, .Some(m), t3.wire.raw(from, "reasoningEffort"), if top { t3.wire.raw(from, "serviceTier") } else { "" }); return }
+    }
+    if !top { let _ = send(mut s, "thread/resume", t3.wire.ob([("threadId", t3.wire.q(a.a)), ("excludeTurns", "true")]), After { id: 0, kind: "model.resume", a: a.a.clone(), due: t3.core.now_ms() + 5_000 }) }
+}
+
+/// The goal of a run nothing carried on is paused; the run ends.
+priv fn goal_paused(mut s: Session, a: After, ok: bool, body: str) needs { t3.World } {
+    if ok {
+        let b = t3.wire.own(body)
+        if t3.wire.at(over(b), "goal") is .Some(g) {
+            let goal = goal_of(g)
+            set_goal(mut s, a.a, goal)
+            if a.b == "wake" && peek(goal, "status") == "paused" { let w = s.goal_wakes.clone(); add(mut w, a.a); s.goal_wakes = w }
+            emit_goal(mut s, a.a, false)
+        }
+    }
+    let mine: Vec<Hold> = []
+    let rest: Vec<Hold> = []
+    for h in s.claimed { if h.thread == a.a { mine.push(h.clone()) } else { rest.push(h.clone()) } }
+    s.claimed = rest
+    for h in mine { settle_hold(mut s, h, "completed") }
+    let stops = s.goal_stops.clone()
+    let _ = drop(mut stops, a.a)
+    s.goal_stops = stops
+}
+
+// ---- names
+
+/// Tells Codex what the thread is called.
+priv fn name_thread(mut s: Session, thread: str, name: str) needs { t3.World } {
+    if get(s.names, thread) is .Some(n) && n == name { return }
+    let names = s.names.clone()
+    put(mut names, thread, name)
+    s.names = names
+    let _ = send(mut s, "thread/name/set", t3.wire.ob([("threadId", t3.wire.q(thread)), ("name", t3.wire.q(name))]), After { id: 0, kind: "name", a: thread.clone(), b: name.clone(), due: t3.core.now_ms() + 10_000 })
+}
+
+priv fn name_set(mut s: Session, a: After, ok: bool) {
+    if ok || (get(s.names, a.a) ?? "") != a.b { return }
+    let names = s.names.clone()
+    let _ = cut(mut names, a.a)
+    s.names = names
+}

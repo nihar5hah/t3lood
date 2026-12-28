@@ -1,0 +1,519 @@
+/// Talks to an agent over the Agent Client Protocol, versions 1 and 2: JSON-RPC, one message per line.
+/// Answers of version 2 are rewritten to the shape of version 1 where they differ.
+namespace t3.acp_probe
+
+/// The length of `s` as JavaScript counts it, which is what the limits of the protocol's clients mean.
+pub fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for k in 0..s.len { let b = s.byte(k); if (b & 192u8) != 128u8 { n += if b >= 240u8 { 2u64 } else { 1u64 } } }
+    n
+}
+
+/// `s` without surrounding space, at most `max` units.
+pub fn clip(s: str, max: u64) -> str {
+    let t = s.trim()
+    let n: u64 = 0
+    for k in 0..t.len {
+        let b = t.byte(k)
+        if (b & 192u8) == 128u8 { continue }
+        n += if b >= 240u8 { 2u64 } else { 1u64 }
+        if n > max { return t[0..t3.cut.at(t, k)].clone() }
+    }
+    t.clone()
+}
+
+/// `s` when it can serve as an identifier: not empty, no space around it, at most `max` units.
+pub fn exact(s: str, max: u64) -> Option<str> { if s.len > 0 && s == s.trim() && units(s) <= max { .Some(s.clone()) } else { .None } }
+
+/// `encodeURIComponent`.
+pub fn component(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for k in 0..s.len {
+        let b = s.byte(k)
+        if std.text.is_ascii_alnum(b) || (b < 128u8 && "-_.!~*'()".contains(s[t3.cut.from(s, k, k + 1)..t3.cut.at(s, k + 1)])) { out.push_byte(b) } else { out.push_str("%${std.enc.hex_str_in([b], .Upper)}") }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `s` when it is an http(s) address of at most 2048 units.
+pub fn link(s: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(s.trim())
+    if units(s) > 2048 || !(low.starts_with("https://") || low.starts_with("http://")) { return .None }
+    let u = (try http.parse_url(s.trim())).ok() ?? return .None
+    if u.host.len == 0 { return .None }
+    let rest = s.trim()[low.find("//") ?? 0..low.len].clone()
+    .Some(if rest[t3.cut.at(rest, 2)..rest.len].contains("/") || rest.contains("?") || rest.contains("#") { s.trim().clone() } else { "${s.trim()}/" })
+}
+
+/// What went wrong with an agent. `reason` is set when the text is already meant for the user.
+pub struct Fault {
+    text: str,
+    reason: str = "",
+    code: i64 = 0,
+    /// The kind of error, as clients see it in `cause`.
+    kind: str = "",
+    data: str = "",
+    late: bool = false,
+    /// The error object of the agent's answer.
+    raw: std.json.Value = .Null,
+    extra: std.json.Value = .Null,
+}
+
+pub fn of_refusal(r: t3.acp_registry.Refusal) -> Fault { Fault { text: r.message.clone(), reason: r.reason.clone(), extra: r.extra.clone() } }
+
+pub struct Conn {
+    talk: t3.talk.Talk,
+    instance: str,
+    /// The sign-in this conversation belongs to, "" for none.
+    flow: str = "",
+    v2: bool = false,
+    next: i64 = 1,
+    /// The answer to `initialize`.
+    hello: std.json.Value = .Null,
+    commands: std.json.Value = .Null,
+    options: std.json.Value = .Null,
+    mode: str = "",
+    argv: Vec<str>,
+    left: Option<i32> = .None,
+    /// What it wrote for the person, by message.
+    said: Vec<(str, str)> = [],
+    /// The `idle` update that ended the turn in version 2.
+    idle: std.json.Value = .Null,
+    /// Whether tools are forbidden, and the first thing it tried anyway.
+    strict: bool = false,
+    acted: str = "",
+    /// Its temp files, removed with it.
+    temp: str = "",
+}
+
+/// Sends a text and waits until the agent is done; its answer is then in `said`.
+pub fn prompt(mut c: Conn, session: str, text: str, until: i64) -> Result<std.json.Value, Fault> needs { t3.World } {
+    c.idle = .Null
+    let words = t3.dom.of([("type", .Some(t3.dom.of_str("text"))), ("text", .Some(t3.dom.of_str(text)))])
+    let r = ask(mut c, "session/prompt", t3.dom.of([("sessionId", .Some(t3.dom.of_str(session))), ("prompt", .Some(t3.dom.of_list([words])))]), until)?
+    if !c.v2 { return .Ok(r) }
+    listen(mut c, until, |x| !x.idle.is_null() || x.acted.len > 0)
+    if c.acted.len > 0 { return .Ok(.Null) }
+    if c.idle.is_null() { return .Err(gone(mut c)) }
+    let e = t3.dom.get(c.idle, "error")
+    if e.is_object() { .Err(Fault { text: t3.dom.text(e, "message"), code: (t3.dom.num(e, "code") ?? 0.0).to_i64(), kind: "AcpRequestError", raw: e }) } else { .Ok(c.idle.clone()) }
+}
+
+priv fn speak(mut c: Conn, id: str, text: str, whole: bool) {
+    for k in 0..c.said.len() { if c.said[k].0 == id { c.said[k].1 = if whole { text.clone() } else { "${c.said[k].1}$text" }; return } }
+    c.said.push((id.clone(), text.clone()))
+}
+
+/// Starts the agent and greets it. `name` is what it is told about its client.
+pub fn open(i: t3.instances.Instance, l: t3.acp_registry.Launch, name: str, flow: str, cwd: str, until: i64) -> Result<Conn, Fault> needs { t3.World } {
+    // A trial and a sign-in may be offered a login in a terminal; looking after saved sessions has none.
+    let (tty, old) = if name.starts_with("t3-code-provider-") { ("\"auth\":{\"terminal\":{}},", "true") } else { ("", "false") }
+    let info = "{\"name\":\"$name\",\"version\":\"0.0.0\"}"
+    let hello = t3.dom.parse("{\"protocolVersion\":2,\"info\":$info,\"capabilities\":{$tty\"elicitation\":{\"url\":{}}},\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false,\"session\":{\"notices\":{},\"compaction\":{}},\"auth\":{\"terminal\":$old},\"elicitation\":{\"url\":{}}},\"clientInfo\":$info}")
+    match greet(i.id, l.argv, l.env, [], hello, flow, cwd, until) {
+        .Ok(c) => { c.temp = l.temp.clone(); .Ok(move c) }
+        .Err(e) => { if l.temp.len > 0 { let _ = try std.sys.Fs.remove_tree(l.temp) }; .Err(e) }
+    }
+}
+
+/// Starts an agent that is greeted with `hello`. Lines that start with one of `watch` are sign-in links, see `linked`.
+pub fn greet(id: str, argv: Vec<str>, env: Vec<str>, watch: Vec<str>, hello: std.json.Value, flow: str, cwd: str, until: i64) -> Result<Conn, Fault> needs { t3.World } {
+    let talk = t3.talk.open(argv, cwd, env) ?? return .Err(Fault { text: "Failed to spawn ACP process for command: ${argv[0]}", kind: "AcpSpawnError" })
+    for w in watch { talk.watch.push(w.clone()) }
+    // So the sign-in can be stopped from its first moment on.
+    if flow.len > 0 { t3.memory.Memory.put("providers:acp-pid:$flow", "${talk.child.pid}") }
+    let c = Conn { talk, instance: id.clone(), flow: flow.clone(), argv: argv.clone() }
+    match ask(mut c, "initialize", hello, until) {
+        .Ok(r) => { c.v2 = t3.dom.has(r, "info"); c.hello = if c.v2 { first_version(r) } else { plain_ways(r) } }
+        .Err(e) => { close(move c); return .Err(e) }
+    }
+    .Ok(c)
+}
+
+/// Version 1 knows sign-in by the agent and in a terminal; any other way is the agent's.
+priv fn plain_ways(r: std.json.Value) -> std.json.Value {
+    let ways = t3.dom.items(r, "authMethods")
+    for k in 0..ways.len() { if t3.dom.text(ways[k], "type") != "terminal" { t3.dom.set(mut ways[k], "type", t3.dom.of_str("agent")) } }
+    let out = r.clone()
+    t3.dom.set(mut out, "authMethods", t3.dom.of_list(ways))
+    out
+}
+
+/// An `initialize` answer of version 2 as version 1 says it.
+pub fn first_version(r: std.json.Value) -> std.json.Value {
+    let caps = t3.dom.get(r, "capabilities")
+    let session = t3.dom.get(caps, "session")
+    let on: Option<std.json.Value> = .Some(t3.dom.parse("{}"))
+    let can = t3.dom.of([("list", on.clone()), ("resume", on.clone()), ("close", on), ("delete", when(session, "delete"))])
+    let methods: Vec<std.json.Value> = []
+    for m in t3.dom.items(r, "authMethods") {
+        let x = m.clone()
+        t3.dom.set(mut x, "id", t3.dom.get(m, "methodId"))
+        let kind = t3.dom.text(m, "type")
+        if kind == "agent" || kind == "terminal" || (kind == "env_var" && t3.dom.get(m, "vars").is_array()) { methods.push(x) }
+    }
+    t3.dom.of([
+        ("agentInfo", .Some(t3.dom.get(r, "info"))), ("authMethods", .Some(t3.dom.of_list(methods))),
+        ("agentCapabilities", .Some(t3.dom.of([
+            ("loadSession", .Some(t3.dom.of_bool(!session.is_null()))), ("promptCapabilities", .Some(t3.dom.of([("audio", .Some(t3.dom.of_bool(!t3.dom.get(t3.dom.get(session, "prompt"), "audio").is_null())))]))),
+            ("sessionCapabilities", if session.is_null() { .None } else { .Some(can) }), ("providers", when(caps, "providers")),
+            ("auth", if methods.len() > 0 { .Some(t3.dom.parse("{\"logout\":{}}")) } else { .None }),
+        ]))),
+    ])
+}
+
+priv fn when(v: std.json.Value, key: str) -> Option<std.json.Value> { if t3.dom.get(v, key).is_null() { .None } else { .Some(t3.dom.parse("{}")) } }
+
+/// A capability the agent claims, by its path in `agentCapabilities`.
+pub fn able(c: Conn, path: str) -> bool { able_in(c.hello, path) }
+pub fn able_in(hello: std.json.Value, path: str) -> bool {
+    let v = t3.dom.path(t3.dom.get(hello, "agentCapabilities"), path)
+    !v.is_null() && v.as_bool() != .Some(false)
+}
+
+/// Sends a request and waits for its answer, serving what the agent asks and tells in between.
+pub fn ask(mut c: Conn, method: str, params: std.json.Value, until: i64) -> Result<std.json.Value, Fault> needs { t3.World } {
+    let id = c.next
+    c.next += 1
+    let _ = t3.talk.say(c.talk, t3.dom.of([("jsonrpc", .Some(t3.dom.of_str("2.0"))), ("id", .Some(t3.dom.of_int(id))), ("method", .Some(t3.dom.of_str(method))), ("params", .Some(params.clone()))]).encode())
+    loop {
+        let v = t3.talk.hear(mut c.talk, until) ?? return .Err(gone(mut c))
+        if t3.dom.has(v, "line") { if t3.antigravity_auth.linked(c.instance, c.flow, t3.dom.text(v, "line")) is .Some(f) { return .Err(f) }; continue }
+        if t3.dom.has(v, "method") { told(mut c, v, until); if c.acted.len > 0 { return .Ok(.Null) }; continue }
+        if (t3.dom.num(v, "id") ?? -1.0).to_i64() != id { continue }
+        let e = t3.dom.get(v, "error")
+        if e.is_object() {
+            let data = t3.dom.get(e, "data")
+            return .Err(Fault { text: t3.dom.text(e, "message"), code: (t3.dom.num(e, "code") ?? 0.0).to_i64(), kind: "AcpRequestError", raw: e, data: if data.is_str() { data.as_str() ?? "" } else { t3.dom.text(data, "details") } })
+        }
+        let r = t3.dom.get(v, "result")
+        return .Ok(if r.is_null() { t3.dom.parse("{}") } else { r })
+    }
+}
+
+/// Listens until `until` or until `enough` is there.
+pub fn listen(mut c: Conn, until: i64, enough: |Conn| -> bool) needs { t3.World } {
+    while !enough(c) {
+        let v = t3.talk.hear(mut c.talk, until) ?? return
+        if t3.dom.has(v, "method") { told(mut c, v, until) }
+    }
+}
+
+priv fn gone(mut c: Conn) -> Fault needs { t3.World } {
+    if !c.talk.over { return Fault { text: "The ACP agent did not answer in time.", late: true } }
+    let code = left(mut c)
+    let words = c.talk.err.trim()
+    let base = if code > 128 { "ACP process exited after signal ${signal_name(code - 128)}" } else { "ACP process exited with code $code" }
+    Fault { text: if words.len > 0 { "$base\n$words" } else { base }, kind: "AcpProcessExitedError" }
+}
+
+priv fn signal_name(n: i32) -> str { match n { 1 => "SIGHUP", 2 => "SIGINT", 6 => "SIGABRT", 9 => "SIGKILL", 11 => "SIGSEGV", 15 => "SIGTERM", _ => "$n" } }
+
+priv fn left(mut c: Conn) -> i32 needs { t3.World } {
+    if c.left is .Some(n) { return n }
+    t3.child.close(c.talk.child.stdin)
+    let n = t3.talk.finish(mut c.talk)
+    c.left = .Some(n)
+    n
+}
+
+pub fn close(move c: Conn) needs { t3.World } {
+    if c.left is .None { t3.child.signal(c.talk.child.pid, t3.child.TERM); let _ = left(mut c) }
+    if c.temp.len > 0 { let _ = try std.sys.Fs.remove_tree(c.temp) }
+}
+
+/// Something the agent says or asks by itself.
+priv fn told(mut c: Conn, v: std.json.Value, until: i64) needs { t3.World } {
+    let method = t3.dom.text(v, "method")
+    let p = t3.dom.get(v, "params")
+    if !t3.dom.has(v, "id") {
+        if method != "session/update" { return }
+        let u = t3.dom.get(p, "update")
+        match t3.dom.text(u, "sessionUpdate") {
+            "available_commands_update" => {
+                let list = t3.dom.items(u, "availableCommands")
+                // Version 2 has other kinds of input than text.
+                if c.v2 { for k in 0..list.len() { if t3.dom.text(t3.dom.get(list[k], "input"), "type") != "text" { t3.dom.remove(mut list[k], "input") } } }
+                c.commands = t3.dom.of_list(list)
+            }
+            "config_option_update" => c.options = options_of(u)
+            "current_mode_update" => c.mode = t3.dom.text(u, "currentModeId")
+            "agent_message_chunk" => if t3.dom.text(t3.dom.get(u, "content"), "type") == "text" { speak(mut c, t3.dom.text(u, "messageId"), t3.dom.text(t3.dom.get(u, "content"), "text"), false) }
+            "agent_message" => if t3.dom.has(u, "content") {
+                let whole = ""
+                for b in t3.dom.items(u, "content") { if t3.dom.text(b, "type") == "text" { whole.push(t3.dom.text(b, "text")) } }
+                speak(mut c, t3.dom.text(u, "messageId"), whole, true)
+            }
+            "state_update" => if t3.dom.text(u, "state") == "idle" { c.idle = u }
+            "tool_call" | "tool_call_update" => if c.strict && c.acted.len == 0 { c.acted = "attempted tool work during text generation." }
+            _ => {}
+        }
+        return
+    }
+    // It is stopped right after this, so it needs no answer.
+    if c.strict { if c.acted.len == 0 { c.acted = match method { "session/request_permission" => "text generation requested a tool permission or user input.", "elicitation/create" | "session/elicitation" => "text generation requested user input.", _ => "text generation requested a tool or user input." } }; return }
+    let answer = if method == "session/request_permission" { ("result", t3.dom.parse("{\"outcome\":{\"outcome\":\"cancelled\"}}")) } else if method == "elicitation/create" || method == "session/elicitation" { ("result", t3.dom.of([("action", .Some(t3.dom.of_str(if agreed(mut c, p, until) { "accept" } else { "decline" })))])) } else { ("error", t3.dom.of([("code", .Some(t3.dom.of_int(-32601))), ("message", .Some(t3.dom.of_str("Method not found")))])) }
+    let (key, body) = answer
+    let _ = t3.talk.say(c.talk, t3.dom.of([("jsonrpc", .Some(t3.dom.of_str("2.0"))), ("id", .Some(t3.dom.get(v, "id"))), (key, .Some(body))]).encode())
+}
+
+/// Asks the person to open a page for the agent.
+priv fn agreed(mut c: Conn, p: std.json.Value, until: i64) -> bool needs { t3.World } {
+    if t3.dom.text(p, "mode") != "url" { return false }
+    let url = link(t3.dom.text(p, "url")) ?? return false
+    let id = exact(t3.dom.text(p, "elicitationId"), 128) ?? return false
+    if c.flow.len > 0 { return t3.provider_auth.consent(c.instance, c.flow, id, url, until) }
+    let page = t3.dom.of([("elicitationId", .Some(t3.dom.of_str(id))), ("url", .Some(t3.dom.of_str(url))), ("message", .Some(t3.dom.of_str(clip(t3.dom.text(p, "message"), 1024))))])
+    t3.acp_agent.asked(c.instance, page, until)
+}
+
+/// The settings a session offers, with `id` where version 2 says `configId`.
+pub fn options_of(v: std.json.Value) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    if !t3.dom.get(v, "configOptions").is_array() { return .Null }
+    for o in t3.dom.items(v, "configOptions") {
+        let x = o.clone()
+        if t3.dom.has(o, "configId") { t3.dom.set(mut x, "id", t3.dom.get(o, "configId")) }
+        out.push(x)
+    }
+    t3.dom.of_list(out)
+}
+
+/// The error an RPC answers with after `f`, unless it already has a reason.
+pub fn trouble(f: Fault, reason: str, text: str, unsupported: str, unsupported_text: str) -> t3.acp_registry.Refusal {
+    if f.reason.len > 0 { return t3.acp_registry.Refusal { reason: f.reason.clone(), message: f.text.clone(), extra: f.extra.clone() } }
+    let cause = t3.dom.of([("cause", .Some(t3.dom.of([("name", .Some(t3.dom.of_str(if f.kind.len > 0 { f.kind } else { "Error" }))), ("message", .Some(t3.dom.of_str(f.text))), ("cause", if f.raw.is_object() { .Some(f.raw.clone()) } else { .None })])))])
+    if f.code == -32601 && unsupported.len > 0 { return t3.acp_registry.Refusal { reason: unsupported.clone(), message: unsupported_text.clone(), extra: cause } }
+    if about_account(f) { return t3.acp_registry.Refusal { reason: "authentication_failed", message: "The ACP agent could not complete authentication.", extra: cause } }
+    t3.acp_registry.Refusal { reason: reason.clone(), message: text.clone(), extra: cause }
+}
+
+/// Whether an agent failed because nobody is signed in: `\b(authenticat(e|ed|es|ing|ion)|credentials?|log[\s-]*in)\b`.
+pub fn about_account(f: Fault) -> bool {
+    if f.code == -32000 { return true }
+    let s = std.text.ascii_lower_str(f.text)
+    for w in ["authenticate", "authenticated", "authenticates", "authenticating", "authentication", "credential", "credentials", "login"] { if word(s, w) { return true } }
+    let from: u64 = 0
+    loop {
+        let at = s.find_from("log", from) ?? return false
+        let k = at + 3
+        while k < s.len && (s.byte(k) <= 32 || s.byte(k) == 45) { k += 1 }
+        if k > at + 3 && (at == 0 || !wordy(s.byte(at - 1))) && s[t3.cut.at(s, k)..s.len].starts_with("in") && (k + 2 == s.len || !wordy(s.byte(k + 2))) { return true }
+        from = at + 3
+    }
+}
+
+priv fn wordy(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95 }
+
+/// Whether `w` stands in `s` as a word of its own.
+pub fn word(s: str, w: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = s.find_from(w, from) ?? return false
+        if (at == 0 || !wordy(s.byte(at - 1))) && (at + w.len == s.len || !wordy(s.byte(at + w.len))) { return true }
+        from = at + 1
+    }
+}
+
+// What a session offers
+
+/// Models and settings a session offers.
+pub struct Offer {
+    /// `{id, name, effort?}`; `effort` is the model's own reasoning setting, null when it has none.
+    models: Vec<std.json.Value> = [],
+    current: str = "",
+    options: Vec<std.json.Value> = [],
+    /// The settings that belong to the current model only.
+    of_model: Vec<str> = [],
+    /// The setting that switches models, "" when it cannot be switched.
+    switch: str = "",
+}
+
+/// The choices of a select setting, groups flattened.
+pub fn choices(o: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for x in t3.dom.items(o, "options") { if t3.dom.has(x, "value") { out.push(x.clone()) } else { for y in t3.dom.items(x, "options") { out.push(y.clone()) } } }
+    out
+}
+
+pub fn model_option(options: std.json.Value) -> std.json.Value {
+    for o in t3.dom.list(options) { if t3.dom.text(o, "category") == "model" && t3.dom.text(o, "type") == "select" && t3.dom.text(o, "id").trim().len > 0 { return o.clone() } }
+    .Null
+}
+
+/// Whether more than one model is known already.
+pub fn has_models(options: std.json.Value, setup: std.json.Value) -> bool { choices(model_option(options)).len() > 1 || t3.dom.items(t3.dom.get(setup, "models"), "availableModels").len() > 1 }
+
+priv fn thinks(o: std.json.Value) -> bool { let c = t3.dom.text(o, "category"); c == "thought_level" || (c == "thinking" && t3.dom.text(o, "type") == "select") }
+
+/// Reads the models and settings from a session's answer; `mode` overrides its current mode.
+pub fn offer(options: std.json.Value, setup: std.json.Value, mode: str) -> Offer {
+    let pick = model_option(options)
+    let state = t3.dom.get(setup, "models")
+    let found: Vec<(str, str, std.json.Value)> = []
+    if pick.is_object() { for c in choices(pick) { found.push((t3.dom.text(c, "value"), t3.dom.text(c, "name"), std.json.Value.Null)) } } else { for m in t3.dom.items(state, "availableModels") { found.push((t3.dom.text(m, "modelId"), t3.dom.text(m, "name"), t3.dom.get(m, "_meta"))) } }
+    let current = if pick.is_object() { t3.dom.text(pick, "currentValue") } else { t3.dom.text(state, "currentModelId") }
+    let effort: std.json.Value = .Null
+    for o in t3.dom.list(options) { if effort.is_null() && t3.dom.text(o, "category") == "thought_level" { effort = o.clone() } }
+    for o in t3.dom.list(options) { if effort.is_null() && thinks(o) { effort = o.clone() } }
+    let out = Offer { switch: t3.dom.text(pick, "id"), options: descriptors(options, modes(options_of(setup), setup, mode)) }
+    for (raw, name, meta) in found {
+        let id = exact(raw, 128) ?? continue
+        let known = false
+        for m in out.models { if t3.dom.text(m, "id") == id { known = true } }
+        if known { continue }
+        let label = clip(name, 160)
+        out.models.push(t3.dom.of([("id", .Some(t3.dom.of_str(id))), ("name", .Some(t3.dom.of_str(if label.len > 0 { label } else { id }))), ("effort", own_effort(effort, meta))]))
+        if id == current { out.current = id }
+    }
+    for o in t3.dom.list(options) { if thinks(o) || t3.dom.text(o, "category") == "model_config" { for d in out.options { if t3.dom.text(d, "id") == t3.dom.text(o, "id") { out.of_model.push(t3.dom.text(d, "id")) } } } }
+    out
+}
+
+/// The reasoning levels a model's own notes name, in place of the session's.
+priv fn own_effort(effort: std.json.Value, meta: std.json.Value) -> Option<std.json.Value> {
+    if t3.dom.text(effort, "type") != "select" || !meta.is_object() { return .None }
+    if t3.dom.get(meta, "supportsReasoningEffort").as_bool() == .Some(false) { return .Some(.Null) }
+    if !t3.dom.get(meta, "reasoningEfforts").is_array() { return .None }
+    let levels: Vec<std.json.Value> = []
+    for l in t3.dom.items(meta, "reasoningEfforts") { if t3.dom.opt(l, "value") is .Some(v) { levels.push(t3.dom.of([("value", .Some(t3.dom.of_str(v))), ("name", .Some(t3.dom.of_str(t3.dom.opt(l, "label") ?? v)))])) } }
+    let o = effort.clone()
+    t3.dom.set(mut o, "options", t3.dom.of_list(levels))
+    t3.dom.remove(mut o, "currentValue")
+    if t3.dom.opt(meta, "reasoningEffort") is .Some(v) { t3.dom.set(mut o, "currentValue", t3.dom.of_str(v)) }
+    let d = descriptors(t3.dom.of_list([o]), .Null)
+    .Some(if d.len() > 0 { d[0].clone() } else { std.json.Value.Null })
+}
+
+/// `{currentModeId, availableModes}` of a session, Null when it has no modes.
+pub fn modes(options: std.json.Value, setup: std.json.Value, mode: str) -> std.json.Value {
+    let m = t3.dom.get(setup, "modes")
+    let list: Vec<std.json.Value> = []
+    let current = t3.dom.text(m, "currentModeId")
+    if m.is_object() { list = t3.dom.items(m, "availableModes") } else {
+        for o in t3.dom.list(options) {
+            if t3.dom.text(o, "category") != "mode" || t3.dom.text(o, "type") != "select" { continue }
+            current = t3.dom.text(o, "currentValue")
+            for c in choices(o) { let x = c.clone(); t3.dom.set(mut x, "id", t3.dom.get(c, "value")); list.push(x) }
+            break
+        }
+    }
+    if mode.len > 0 { current = mode.clone() }
+    let kept: Vec<std.json.Value> = []
+    for x in list {
+        let (id, name, about) = (t3.dom.text(x, "id").trim().clone(), t3.dom.text(x, "name").trim().clone(), t3.dom.text(x, "description").trim().clone())
+        if id.len > 0 && name.len > 0 { kept.push(t3.dom.of([("value", .Some(t3.dom.of_str(id))), ("name", .Some(t3.dom.of_str(name))), ("description", if about.len > 0 { .Some(t3.dom.of_str(about)) } else { .None })])) }
+    }
+    if current.trim().len == 0 || kept.len() == 0 { return .Null }
+    t3.dom.of([("currentModeId", .Some(t3.dom.of_str(current.trim()))), ("availableModes", .Some(t3.dom.of_list(kept)))])
+}
+
+const NOTHING: str = "_t3/empty"
+
+/// The identifier clients use for a choice.
+priv fn choice_id(v: str) -> Option<str> {
+    if v.len == 0 { return .Some(NOTHING) }
+    if v == NOTHING { let s = "$NOTHING/"; while s.len < 257 { s = "${s}_" }; return .Some(s) }
+    exact(v, 256)
+}
+
+/// At most 64 choices, the current one always among them.
+priv fn picked(all: Vec<std.json.Value>, current: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for c in all {
+        let raw = t3.dom.text(c, "value")
+        let id = choice_id(raw) ?? continue
+        if seen.contains(id) || (out.len() >= 64 && id != current) { continue }
+        seen.push(id.clone())
+        let (name, about) = (clip(t3.dom.text(c, "name"), 256), clip(t3.dom.text(c, "description"), 1024))
+        out.push(t3.dom.of([("id", .Some(t3.dom.of_str(id))), ("label", .Some(t3.dom.of_str(if name.len > 0 { name } else if raw.len > 0 { raw } else { id }))), ("description", if about.len > 0 { .Some(t3.dom.of_str(about)) } else { .None })]))
+        if out.len() >= 64 && (current.len == 0 || seen.contains(current)) { break }
+    }
+    out
+}
+
+/// What the model picker shows for a session's settings, at most 16; `modes` as `modes()` returns it.
+pub fn descriptors(options: std.json.Value, modes: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    let mirrors: Vec<Vec<str>> = []
+    let has_mode = false
+    for o in t3.dom.list(options) {
+        let category = t3.dom.text(o, "category")
+        if category == "model" || category == "collaboration_mode" { continue }
+        let id = exact(t3.dom.text(o, "id"), 256) ?? continue
+        if seen.contains(id) { continue }
+        let (name, about) = (clip(t3.dom.text(o, "name"), 256), clip(t3.dom.text(o, "description"), 1024))
+        let d = t3.dom.of([("id", .Some(t3.dom.of_str(id))), ("label", .Some(t3.dom.of_str(if name.len > 0 { name } else { id }))), ("description", if about.len > 0 { .Some(t3.dom.of_str(about)) } else { .None })])
+        if t3.dom.text(o, "type") == "boolean" {
+            t3.dom.set(mut d, "type", t3.dom.of_str("boolean"))
+            t3.dom.set(mut d, "currentValue", t3.dom.of_bool(t3.dom.flag(o, "currentValue")))
+            if category == "mode" { has_mode = true; t3.dom.set(mut d, "role", t3.dom.of_str("mode")) }
+        } else {
+            let current = if t3.dom.opt(o, "currentValue") is .Some(v) { choice_id(v) ?? "" } else { "" }
+            let list = picked(choices(o), current)
+            if list.len() == 0 { continue }
+            select(mut d, list, current, if thinks(o) { "reasoning" } else if category == "mode" { "mode" } else { "" })
+            if category == "mode" { has_mode = true }
+            if thinks(o) { mirrors.push(ids(list)) }
+        }
+        seen.push(id)
+        out.push(d)
+        if out.len() == 16 { return out }
+    }
+    if has_mode || !modes.is_object() || seen.contains("_t3/session-mode") { return out }
+    let current = choice_id(t3.dom.text(modes, "currentModeId")) ?? ""
+    let list = picked(t3.dom.items(modes, "availableModes"), current)
+    // Some agents offer their reasoning levels as modes too.
+    for m in mirrors { let same = m.len() == list.len(); for id in ids(list) { if !m.contains(id) { same = false } }; if same { return out } }
+    if list.len() < 2 { return out }
+    let d = t3.dom.parse("{\"id\":\"_t3/session-mode\",\"label\":\"Mode\",\"description\":\"Session mode advertised by the ACP agent.\"}")
+    select(mut d, list, current, "mode")
+    out.push(d)
+    out
+}
+
+priv fn ids(list: Vec<std.json.Value>) -> Vec<str> { let out: Vec<str> = []; for x in list { out.push(t3.dom.text(x, "id")) }; out }
+
+priv fn select(mut d: std.json.Value, list: Vec<std.json.Value>, current: str, role: str) {
+    t3.dom.set(mut d, "type", t3.dom.of_str("select"))
+    t3.dom.set(mut d, "options", t3.dom.of_list(list))
+    if ids(list).contains(current) { t3.dom.set(mut d, "currentValue", t3.dom.of_str(current)) }
+    if role.len > 0 { t3.dom.set(mut d, "role", t3.dom.of_str(role)) }
+}
+
+/// The agent's commands as `(slash commands, skills)`; one of each name.
+pub fn commands(list: std.json.Value) -> (Vec<std.json.Value>, Vec<std.json.Value>) {
+    let slash: Vec<std.json.Value> = []
+    let skills: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for c in t3.dom.list(list) {
+        let name = exact(t3.dom.text(c, "name"), 128) ?? continue
+        if seen.contains(std.text.ascii_lower_str(name)) { continue }
+        seen.push(std.text.ascii_lower_str(name))
+        let about = clip(t3.dom.text(c, "description"), 1024)
+        if name.starts_with("$") || t3.dom.text(t3.dom.get(c, "_meta"), "cognition.ai/category") == "Skills" {
+            let own = if name.starts_with("$") { exact(name[t3.cut.at(name, 1)..name.len].clone(), 128) ?? continue } else { name }
+            skills.push(t3.dom.of([("name", .Some(t3.dom.of_str(own))), ("description", if about.len > 0 { .Some(t3.dom.of_str(about)) } else { .None }), ("path", .Some(t3.dom.of_str("acp://skill/${component(own)}"))), ("scope", .Some(t3.dom.of_str("agent"))), ("enabled", .Some(t3.dom.of_bool(true)))]))
+        } else { slash.push(t3.provider_status.command(name, about, clip(t3.dom.text(t3.dom.get(c, "input"), "hint"), 1024))) }
+    }
+    (slash, skills)
+}
+
+/// The ways to sign in the agent offers: `{id, name, description, type, vars}`, at most 32.
+pub fn sign_ins(hello: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for m in t3.dom.items(hello, "authMethods") {
+        let id = exact(t3.dom.text(m, "id"), 128) ?? continue
+        let (name, about) = (clip(t3.dom.text(m, "name"), 160), clip(t3.dom.text(m, "description"), 1024))
+        let vars: Vec<std.json.Value> = []
+        for v in t3.dom.items(m, "vars") { if exact(t3.dom.text(v, "name"), 128) is .Some(n) { if vars.len() < 16 { vars.push(t3.dom.of_str(n)) } } }
+        out.push(t3.dom.of([
+            ("id", .Some(t3.dom.of_str(id))), ("name", .Some(t3.dom.of_str(if name.len > 0 { name } else { id }))), ("description", .Some(if about.len > 0 { t3.dom.of_str(about) } else { std.json.Value.Null })),
+            ("type", .Some(t3.dom.of_str(t3.dom.opt(m, "type") ?? "agent"))), ("vars", .Some(t3.dom.of_list(vars))),
+        ]))
+        if out.len() == 32 { break }
+    }
+    out
+}

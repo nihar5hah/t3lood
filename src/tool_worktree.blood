@@ -1,0 +1,152 @@
+/// `t3_worktree_handoff`, `t3_worktree_status` and `t3_worktree_list` (`WorktreeMcpService.ts`).
+namespace t3.tool_worktree
+
+priv fn no(code: str, message: str) -> t3.tools.Answer { t3.tools.failed(code, message, "WorktreeMcpFailure") }
+
+/// The calling thread and its project's folder.
+priv fn here(who: t3.tools.Caller) -> Result<(t3.V, str), t3.tools.Answer> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t3.orch.thread(who.thread)?
+    if t.is_null() || t.has("deletedAt") { return .Err(no("thread_not_found", "Thread '${who.thread}' was not found.")) }
+    let root = t3.projects.root(t.str("projectId"))?
+    if root == "" { return .Err(no("project_not_found", "Project '${t.str("projectId")}' was not found for thread '${who.thread}'.")) }
+    .Ok((t, root))
+}
+
+pub fn status(who: t3.tools.Caller) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let (t, root) = match here(who)? { .Ok(x) => x, .Err(a) => return a }
+    let path = t.str("worktreePath")
+    let branch = if path.len > 0 { t3.refs.current(path) } else { "" }
+    // The thread's own record follows the checkout only while someone watches it.
+    if branch.len > 0 && branch != t.str("branch") { t3.vcs_status.moved(path) }
+    let o = t3.js("{}")
+    o.setb("attached", path.len > 0)
+    o.setq("worktreePath", path)
+    o.set("branch", if branch.len > 0 { t3.js_str(branch) } else { t.get("branch") })
+    o.sets("projectWorkspaceRoot", root)
+    o.setb("defaultStartFromOrigin", from_origin(t.str("projectId")))
+    .Ok(o.bytes())
+}
+priv fn from_origin(project: str) -> bool needs { t3.memory.Memory } { t3.settings.project_value(project, "newWorktreesStartFromOrigin").as_bool() ?? false }
+
+pub fn list(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = match t3.tool_edit.thread_of(who, i.str("threadId"))? { .Ok(t) => t, .Err(a) => return a }
+    let root = t3.projects.root(t.str("projectId"))?
+    if root == "" { return t3.tools.failed("invalid_request", "The project was not found.") }
+    let limit = if i.defined("limit") { i.int("limit").to_u64() } else { 100 }
+    let q = t3.refs.Query { text: t3.shape.trim(i.str("query")), cursor: i.int("cursor").to_u64(), limit, kind: if i.has("refKind") { i.str("refKind") } else { "all" }, matching: i.bool("includeMatchingRemoteRefs") }
+    // A removed worktree keeps its path on the thread, and leftovers may keep the folder.
+    let path = t.str("worktreePath")
+    let at = if path.len > 0 && path != root && t3.git.holds(path, ["rev-parse", "--git-dir"]) { path } else { root }
+    let r: Result<std.bytes.Bytes, t3.git.Failed> = try t3.refs.list(at, q)
+    match r { .Ok(b) => .Ok(t3.json.bytes(std.text.from_utf8_lossy(b.view_of()))), .Err(_) => t3.tool_shared.unavailable() }
+}
+
+/// Whether the project's own code may run for this thread now: its hooks, its setup script (`projectCommandsForAgent`).
+pub fn permitted(thread: str) -> (bool, bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let t = t3.orch.thread(thread)?
+    let linked = t.has("linkOrigin") && t.str("linkOrigin.access") != "full-access" && !t.bool("linkOrigin.adopted")
+    let full = t.str("runtimeMode") == "full-access" && t.str("interactionMode") == "default" && t3.mcp_http.rank("full-access") <= t3.mcp_http.rank(most())
+    (!linked && full, !linked && !full)
+}
+priv fn most() -> str needs { t3.World } { let m = t3.policy.max_mode(); if m == "" { "full-access" } else { m } }
+
+pub fn handoff(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let key = "worktree-handoff:${who.thread}"
+    if !t3.memory.Memory.claim(key, []) { return no("handoff_in_progress", "A worktree handoff is already in progress for thread '${who.thread}'.") }
+    defer { let _ = t3.memory.Memory.remove(key) }
+    moved(who, i)?
+}
+
+priv fn moved(who: t3.tools.Caller, i: t3.V) -> t3.tools.Answer needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = who.thread.clone()
+    let run = t3.mcp_access.active_run(id)?
+    let (t, root) = match here(who)? { .Ok(x) => x, .Err(a) => return a }
+    if t.has("worktreePath") { return attached(id, t.str("worktreePath")) }
+    if t.has("archivedAt") { return no("invalid_request", "Thread '$id' is archived and cannot be handed off to a worktree.") }
+    // A project that tracks repositories moves into a task folder, with a worktree of each: the agent cannot pick.
+    let plan = t3.task_layout.plan(t.str("projectId"), .None, true, false) catch { t3.task_folders.Refused { detail, .. } => return no("operation_failed", "Unable to read the project's repositories: $detail"), _ => ? }
+    t3.task_layout.some(plan) catch { t3.task_folders.Refused { detail, .. } => return no("invalid_request", detail) }
+    let single = true
+    if plan is .Some(p) { single = p.is_repository }
+    if single && !t3.git.holds(root, ["rev-parse", "--git-dir"]) { return no("invalid_request", "Project workspace '$root' is not a git repository.") }
+    let branch = i.str("branch")
+    if single && t3.refs.has(root, "refs/heads/$branch") {
+        let at = ""
+        for (b, p) in t3.refs.worktrees(root) { if b == branch { at = p.clone() } }
+        return no("invalid_request", "Branch '$branch' already exists${if at.len > 0 { " and is checked out at '$at'" } else { "" }}. Choose a different branch name, or delete the existing branch${if at.len > 0 { " and its worktree" } else { "" }} first.")
+    }
+    let base = if i.has("baseRef") { i.str("baseRef") } else if !single { "HEAD" } else { t3.refs.current(root) }
+    if base == "" { return no("invalid_request", "Could not determine the current branch of the project workspace (detached HEAD?). Pass baseRef explicitly.") }
+    let start = base.clone()
+    let name = base.clone()
+    let from = if i.has("startFromOrigin") { i.bool("startFromOrigin") } else { from_origin(t.str("projectId")) }
+    let far = false
+    if from && single {
+        let (remote, theirs) = t3.worktree_setup.base_remote(root, base)
+        if remote.len > 0 {
+            let (hooks, _) = permitted(id)?
+            let sha: Result<str, t3.git.Failed> = try t3.worktree_setup.fetch(t3.worktree_setup.Want { thread: "handoff:$id", cwd: root.clone(), base: base.clone(), hooks }, remote, theirs)
+            match sha {
+                .Err(e) => return no("operation_failed", "Unable to fetch the remote base of '$base': ${t3.git.message(e)}")
+                .Ok(s) => if s.len > 0 { start = s.clone(); name = "refs/remotes/$remote/$theirs"; far = true }
+            }
+        }
+    }
+    let (hooks, _) = permitted(id)?
+    let less = ""
+    let tree = if plan is .Some(p) {
+        let m = t3.task_layout.create(t3.task_layout.Ask { plan: p.clone(), branch: branch.clone(), ref: start, ref_base: name, base: i.str("baseRef"), from_origin: from, who: t3.task_layout.Who { thread: id.clone(), asker: id.clone() }, hooks }) catch { t3.task_folders.Refused { detail, .. } => return no("operation_failed", "Unable to create the worktree: $detail"), _ => ? }
+        // A layout command is handed the branch name, not the fetched commit.
+        far = !p.lays_out && (far || m.from_origin)
+        less = m.left_out.clone()
+        t3.worktrees.Tree { path: m.folder.project_path.clone(), branch: m.branch.clone(), layout: .Some(m) }
+    } else {
+        let made: Result<t3.worktrees.Tree, t3.git.Failed> = try t3.worktrees.create(t3.worktrees.Create { cwd: root.clone(), ref: start, new: branch.clone(), base: name, hooks }) { _, _ => {} }
+        match made { .Ok(x) => t3.worktrees.Tree { path: x.path.clone(), branch: x.branch.clone() }, .Err(e) => return no("operation_failed", "Unable to create the worktree: ${t3.git.message(e)}") }
+    }
+    // The app may have moved the thread meanwhile.
+    let now = t3.orch.thread(id)?
+    let stop: Option<t3.tools.Answer> = if now.is_null() || now.has("deletedAt") { .Some(no("thread_not_found", "Thread '$id' was not found.")) } else if now.has("worktreePath") { .Some(attached(id, now.str("worktreePath"))) } else if now.has("archivedAt") { .Some(no("invalid_request", "Thread '$id' was archived while the worktree was being created; the handoff was rolled back.")) } else { .None }
+    if stop is .Some(a) { t3.worktree_setup.abandon(root, tree); return a.clone() }
+    let part = "mcp:${t3.ids.enc(who.session)}"
+    let u = t3.core.uuid()
+    let command = "command:$part:worktree-handoff:$u"
+    let c = t3.js(r#"{"type":"thread.metadata.update","expectedWorktreePath":null}"#)
+    c.sets("commandId", command)
+    c.sets("threadId", id)
+    c.sets("branch", tree.branch)
+    c.sets("worktreePath", tree.path)
+    let k = t3.js("{}")
+    k.sets("messageId", "message:$part:worktree-continuation:$u")
+    if i.has("continuationPrompt") { k.set("text", i.get("continuationPrompt")); c.set("continuation", k) } else if run.len > 0 { k.sets("resumeRunId", run); c.set("continuation", k) }
+    if t3.commands.dispatch(c)? is .Err(e) {
+        t3.worktree_setup.abandon(root, tree)
+        let said = if t3.tool_shared.refused(e) is .Fail(b) { t3.js_bytes(b.view_of()).str("message") } else { "" }
+        return no("operation_failed", "Unable to re-point the thread at the worktree: $said")
+    }
+    let next = t3.store.text(t3.store.Store.reader(), "select json_extract(payload_json,'$.status') from orchestration_events where command_id = ? and event_type = 'run.created' order by sequence limit 1", [.Text(command.clone())])? ?? ""
+    t3.vcs_status.moved(tree.path)
+    let script = t3.js(r#"{"status":"skipped"}"#)
+    let (may, low) = permitted(id)?
+    let wanted = !i.defined("runSetupScript") || i.bool("runSetupScript")
+    if wanted && may {
+        if t3.worktree_setup.find(id, t.str("projectId"), root, tree.path, false) is .Some(s) {
+            script.sets("status", "started")
+            script.sets("scriptName", s.name)
+            script.sets("terminalId", "setup-${s.id}")
+            t3.worktree_setup.script(id, t.str("projectId"), root, tree.path, false)
+        } else { script.sets("status", "no-script") }
+    }
+    let o = t3.js("{}")
+    o.sets("worktreePath", tree.path)
+    o.sets("branch", tree.branch)
+    o.sets("baseRef", base)
+    o.setb("startedFromOrigin", far)
+    o.set("setupScript", script)
+    let on = t3.js("{}")
+    if next.len > 0 { on.sets("status", "scheduled"); on.sets("delivery", if next == "queued" { "queued" } else { "started" }) } else { on.sets("status", "skipped") }
+    o.set("continuation", on)
+    o.sets("note", "${if next.len > 0 { "Handoff recorded. Changing the workspace ends this provider turn. The follow-up runs in the worktree and picks up the conversation. The worktree stays after the thread is deleted." } else { "Handoff recorded. The next message runs in the worktree. The worktree stays after the thread is deleted." }}${if wanted && low { " Project setup scripts do not run for a handoff from a thread below Full access." } else { "" }}${if less.len > 0 { " $less" } else { "" }}")
+    .Ok(o.bytes())
+}
+priv fn attached(id: str, path: str) -> t3.tools.Answer { no("already_in_worktree", "Thread '$id' is already attached to worktree '$path'.") }

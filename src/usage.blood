@@ -1,0 +1,436 @@
+/// What the agents on this machine used: `usage/UsageService.ts`. Every count is taken anew from what `t3.usage_scan`
+/// keeps, so a grown history only costs reading what is new.
+namespace t3.usage
+
+const INPUT: str = "(sinceDay:n,untilDay:n,timeZone:n,resolution?:'day|'hour,sinceTime?:n,untilTime?:n,awaitRefresh?:bool,provisional?:bool,maxStaleMs?:#0..,modelFilter?:(include?:[(provider?:n,model:n)],exclude?:[(provider?:n,model:n)]),ifRevision?:n)"
+const HOUR: f64 = 3600000.0
+const DAY: f64 = 86400000.0
+/// A file can hold a day's records though it was last written, by the client's clock, a day before.
+const SLACK: f64 = 129600000.0
+const FAR: f64 = 1.0e300
+
+pub struct Refused { reason: str, detail: str }
+priv fn window(detail: str) -> Refused { Refused { reason: "invalidWindow", detail: detail.clone() } }
+
+pub fn rpc(c: t3.rpc.Call, p: std.json.Value) -> t3.rpc.Reply needs { t3.World } {
+    if c.tag == "server.refreshUsageRates" {
+        t3.usage_rates.ensure(true)
+        return .Ok(t3.dom.bytes(t3.usage_rates.now().shown()))
+    }
+    let v = t3.shape.decode(INPUT, p) catch { t3.shape.Mismatch { at } => return .Die("Expected $at") }
+    for key in ["sinceDay", "untilDay"] { if !day(t3.dom.text(v, key)) { return .Die("Expected a string matching the RegExp ^\\d{4}-\\d{2}-\\d{2}$$\n  at [\"$key\"]") } }
+    let text = (read(v) catch {
+        // What is kept can be read again from the session files.
+        t3.sqlite.SqlError { code, .. } if code == 11 || code == 26 => { t3.usage_scan.forget(); read(v)? }
+        _ => ?
+    }) catch {
+        Refused { reason, detail } => return .Fail(t3.dom.bytes(t3.dom.of([("_tag", .Some(t3.dom.of_str("UsageReadError"))), ("reason", .Some(t3.dom.of_str(reason))), ("detail", .Some(t3.dom.of_str(detail)))])))
+        t3.sqlite.SqlError { message, .. } => return .Die(message)
+    }
+    .Ok(text)
+}
+priv fn day(s: str) -> bool {
+    if s.len != 10 { return false }
+    for i in 0..10 { if if i == 4 || i == 7 { s.byte(i) != '-' } else { !std.text.is_ascii_digit(s.byte(i)) } { return false } }
+    true
+}
+/// The start of a day in UTC. JavaScript takes any day up to the 31st and counts on into the next month.
+priv fn midnight(s: str) -> Option<f64> {
+    let month = std.text.parse_i64(s[t3.cut.from(s, 5, 7)..t3.cut.at(s, 7)]) ?? 0
+    let d = std.text.parse_i64(s[t3.cut.from(s, 8, 10)..t3.cut.at(s, 10)]) ?? 0
+    if month < 1 || month > 12 || d < 1 || d > 31 { return .None }
+    let first = t3.tasks_schedule.parse("${s[0..t3.cut.at(s, 8)]}01T00:00:00Z") ?? return .None
+    .Some(first.to_f64() + (d - 1).to_f64() * DAY)
+}
+
+/// One form for equal filters, so that clients can compare the one they get back.
+priv fn canonical(f: std.json.Value) -> std.json.Value {
+    let out = t3.dom.of([])
+    for side in ["include", "exclude"] {
+        if !t3.dom.has(f, side) { continue }
+        let by = Map.new<str, std.json.Value>()
+        for s in t3.dom.items(f, side) { let _ = by.insert("[${if t3.dom.has(s, "provider") { t3.q(t3.dom.text(s, "provider")) } else { "null" }},${t3.q(t3.dom.text(s, "model"))}]", s.clone()) }
+        if side == "exclude" && by.len() == 0 { continue }
+        let keys: Vec<str> = []
+        for k in by.keys_view() { keys.push(k.clone()) }
+        keys.sort_by { a, b => a.cmp(b) }
+        let list: Vec<std.json.Value> = []
+        for k in keys { if by.lookup(k) is .Some(s) { list.push(s) } }
+        t3.dom.set(mut out, side, t3.dom.of_list(list))
+    }
+    if out.len() == 0 { .Null } else { out }
+}
+
+/// What is asked, checked.
+priv struct Ask {
+    v: std.json.Value,
+    filter: std.json.Value,
+    hours: Option<(f64, f64)>,
+    /// Files are read from here on, and records counted up to here.
+    from: f64,
+    to: f64,
+    /// What usage older than this may be forgotten.
+    retained: f64,
+    began: i64,
+    stale: f64,
+    wait: bool,
+    quick: bool,
+}
+priv fn check(v: std.json.Value) -> Ask needs { t3.World } fails { Refused } {
+    let since = t3.dom.text(v, "sinceDay")
+    let until = t3.dom.text(v, "untilDay")
+    if since > until { fail window("sinceDay '$since' is after untilDay '$until'") }
+    let hours: Option<(f64, f64)> = .None
+    if t3.dom.text(v, "resolution") == "hour" {
+        let a = t3.usage_records.moment(t3.dom.text(v, "sinceTime"))
+        let b = t3.usage_records.moment(t3.dom.text(v, "untilTime"))
+        let from = (a ?? fail window("Hourly usage requires valid sinceTime and untilTime instants"))
+        let to = (b ?? fail window("Hourly usage requires valid sinceTime and untilTime instants"))
+        if to <= from || to - from > 24.0 * HOUR { fail window("Hourly usage window must be greater than zero and at most 24 hours") }
+        hours = .Some((from, to))
+    }
+    let start = midnight(since) ?? fail window("sinceDay '$since' is not a valid date")
+    let now = t3.core.now_ms()
+    let days = t3.dom.num(t3.settings.now(), "usageHistoryRetentionDays")
+    let wait = t3.dom.flag(v, "awaitRefresh")
+    let quick = t3.dom.flag(v, "provisional") && !wait
+    Ask {
+        v: v.clone(), filter: canonical(t3.dom.get(v, "modelFilter")), hours, began: now, wait, quick,
+        from: (if hours is .Some(h) { h.0 } else { start }) - SLACK,
+        to: if hours is .Some(h) { h.1 } else if midnight(until) is .Some(end) { end + DAY + SLACK } else { FAR },
+        retained: if days is .Some(n) { std.num.max(0.0, now.to_f64() - n * DAY) } else { 0.0 },
+        stale: if quick { 0.0 } else { t3.dom.num(v, "maxStaleMs") ?? 0.0 },
+    }
+}
+
+priv fn read(v: std.json.Value) -> std.bytes.Bytes needs { t3.World } fails { Refused, t3.sqlite.SqlError } {
+    let a = check(v)?
+    let db = t3.usage_scan.open()?
+    defer db.close()
+    t3.usage_import.once(db)?
+    t3.usage_cursor.refresh(db, a.began, a.retained, a.wait)?
+    if a.quick {
+        // Nothing to wait for: what is kept answers while another look at the disk goes on.
+        match kept(a, db)? { .Answer { text } => return text, .Unmarked => a.quick = false, .Unread => {} }
+    }
+    // One look at the disk at a time: the next one then finds everything kept.
+    while !t3.memory.Memory.claim("usage.looking", std.bytes.of_str("${t3.core.now_ms()}").view_of()) {
+        // A look that died must not stop all later ones; two at once only do the work twice.
+        if t3.memory.Memory.get("usage.looking") is .Some(b) { if t3.core.now_ms() - (std.text.parse_i64(std.text.from_utf8_lossy(b.view_of())) ?? 0) > 120000 { let _ = t3.memory.Memory.remove("usage.looking") } }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    defer { let _ = t3.memory.Memory.remove("usage.looking") }
+    exact(a, db)?
+}
+
+priv enum Kept {
+    Answer { text: std.bytes.Bytes }
+    /// No source would tell the client to ask again.
+    Unmarked
+    /// Some place was never read far enough back.
+    Unread
+}
+priv fn kept(a: Ask, db: t3.sqlite.Db) -> Kept needs { t3.World } fails { t3.sqlite.SqlError } {
+    let (dirs, pending) = t3.usage_places.all(db, a.retained, false)?
+    if dirs.len() == 0 { return .Unread }
+    let roots = Set.new<str>()
+    for d in dirs {
+        for r in d.roots { if !roots.insert(r.clone()) { return .Unread } }
+        if !d.covered(db, a.from)? { return .Unread }
+    }
+    for i in 0..dirs.len() {
+        dirs[i].none = dirs[i].gone()
+        dirs[i].load(db, a.from, a.to, std.num.max(a.from, a.retained), Set.new<str>())?
+    }
+    for d in pending { dirs.push(d.clone()) }
+    for d in others(a, db, 0.0)? { dirs.push(d.clone()); let i = dirs.len() - 1; dirs[i].load(db, a.from, a.to, a.retained, Set.new<str>())? }
+    let c = total(a, dirs, t3.usage_rates.table(), true)
+    if c.marked { .Answer { text: dress(a, c, t3.core.now_ms()) } } else { .Unmarked }
+}
+
+priv fn exact(a: Ask, db: t3.sqlite.Db) -> std.bytes.Bytes needs { t3.World } fails { t3.sqlite.SqlError } {
+    // Nobody allowed anything: no price is needed then.
+    if !a.quick || t3.usage_places.any() || t3.usage_rates.now().known > 0 { t3.usage_rates.ensure(false) }
+    let key = a.key()
+    if a.stale > 0.0 { if saved("$key:${t3.usage_scan.version(db)?}") is .Some(s) { if (a.began - s.at).to_f64() <= a.stale { return dress(a, s.c, s.at) } } }
+    let (dirs, pending) = t3.usage_places.all(db, a.retained, a.wait)?
+    let read_at: Option<i64> = .None
+    let live = Set.new<str>()
+    for i in 0..dirs.len() {
+        if a.stale > 0.0 && !shares(dirs, i) {
+            if dirs[i].fresh(a.from, a.began, a.stale) is .Some(at) { read_at = .Some(std.num.min(at, read_at ?? at)); dirs[i].none = dirs[i].gone(); continue }
+        }
+        for p in dirs[i].scan(db, a.from)? .items_view() { let _ = live.insert(p.clone()) }
+    }
+    tiers(dirs, a, db)?
+    for d in pending { dirs.push(d.clone()) }
+    let stale = 0.0
+    let last = others_at()
+    if a.stale > 0.0 && last > 0 && (a.began - last).to_f64() <= a.stale { stale = a.stale; read_at = .Some(std.num.min(last, read_at ?? last)) }
+    let whole = !a.quick && stale == 0.0
+    for d in others(a, db, stale)? { dirs.push(d.clone()); if d.refreshing || d.status.len > 0 { whole = false } }
+    if whole { t3.memory.Memory.put("usage.others", std.bytes.of_str("${std.num.max(last, a.began)}").view_of()) }
+    // Nothing changed since these numbers were last added up.
+    let seen = look(dirs)
+    if a.retained == 0.0 {
+        if saved("$key:${t3.usage_scan.version(db)?}") is .Some(s) { if s.seen == seen { let at = read_at ?? t3.core.now_ms(); save("$key:${t3.usage_scan.version(db)?}", at, seen, s.c); return dress(a, s.c, at) } }
+    }
+    for i in 0..dirs.len() { if !dirs[i].lines || !dirs[i].refreshing { dirs[i].load(db, a.from, a.to, std.num.max(a.from, a.retained), live)? } }
+    let table = t3.usage_rates.table()
+    if t3.usage_rates.catch_up(models(a, dirs), table) { table = t3.usage_rates.table(); key = a.key() }
+    let c = total(a, dirs, table, false)
+    if a.retained > 0.0 { t3.usage_scan.prune(db, a.retained)? }
+    let at = read_at ?? t3.core.now_ms()
+    if c.whole { save("$key:${t3.usage_scan.version(db)?}", at, seen, c) }
+    dress(a, c, at)
+}
+/// Whether another agent keeps files in the same folders: then neither may answer for the other.
+priv fn shares(dirs: Vec<t3.usage_scan.Dir>, i: u64) -> bool {
+    for other in dirs {
+        if other.provider == dirs[i].provider { continue }
+        for a in other.roots { for b in dirs[i].roots { if t3.usage_scan.within(a, b) || t3.usage_scan.within(b, a) { return true } } }
+    }
+    false
+}
+/// The agents that do not write session files. `stale` when answers of theirs that old are good enough.
+priv fn others(a: Ask, db: t3.sqlite.Db, stale: f64) -> Vec<t3.usage_scan.Dir> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out = t3.usage_opencode.scan(db, a.from, a.began, stale, a.quick)?
+    for d in t3.usage_antigravity.scan(db, a.from, a.began, stale, a.retained, a.quick)? { out.push(d.clone()) }
+    for d in t3.usage_cursor.scan(db, a.from, a.began, a.retained, a.wait)? { out.push(d.clone()) }
+    out
+}
+/// When a look at all of these last came to a whole answer.
+priv fn others_at() -> i64 needs { t3.World } { if t3.memory.Memory.get("usage.others") is .Some(b) { std.text.parse_i64(std.text.from_utf8_lossy(b.view_of())) ?? 0 } else { 0 } }
+
+// ---- answers added up before ----
+
+/// Sources and buckets before they are dressed as an answer.
+priv struct Counted { buckets: str, sources: str, whole: bool = true, marked: bool = false }
+priv struct Saved { at: i64, seen: str, c: Counted }
+
+/// Everything but what is on the disk that decides the numbers.
+priv fn Ask.key(a: Ask) -> str needs { t3.World } {
+    let of = "${t3.settings.now().encode()}\n${t3.usage_rates.now().at}\n${a.filter.encode()}\n${a.from}"
+    for k in ["timeZone", "sinceDay", "untilDay", "resolution", "sinceTime", "untilTime"] { of = "$of\n${t3.dom.text(a.v, k)}" }
+    "usage.sum:${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(of)), .UrlNoPad)}"
+}
+priv fn look(dirs: Vec<t3.usage_scan.Dir>) -> str {
+    let out = ""
+    for d in dirs { out = "$out|${d.provider}:${d.dir}:${d.volume}:${d.none}:${d.status}:${d.refreshing}" }
+    out.replace("\n", " ")
+}
+priv fn saved(key: str) -> Option<Saved> needs { t3.World } {
+    let b = t3.memory.Memory.get(key) ?? return .None
+    let p = std.text.split(std.text.from_utf8_lossy(b.view_of()), "\n")
+    .Some(Saved { at: std.text.parse_i64(p[0]) ?? 0, seen: p[1].clone(), c: Counted { sources: p[2].clone(), buckets: p[3].clone() } })
+}
+priv fn save(key: str, at: i64, seen: str, c: Counted) needs { t3.World } {
+    let all = t3.memory.Memory.keys("usage.sum:")
+    if all.len() >= 16 {
+        let oldest = ""
+        let when: i64 = 0
+        for k in all { if saved(k) is .Some(s) { if oldest.len == 0 || s.at < when { oldest = k.clone(); when = s.at } } }
+        let _ = t3.memory.Memory.remove(oldest)
+    }
+    t3.memory.Memory.put(key, std.bytes.of_str("$at\n$seen\n${c.sources}\n${c.buckets}").view_of())
+}
+
+priv fn Ask.word(a: Ask, k: str) -> str { if t3.dom.has(a.v, k) { t3.q(t3.dom.text(a.v, k)) } else { "null" } }
+priv fn dress(a: Ask, c: Counted, at: i64) -> std.bytes.Bytes needs { t3.World } {
+    let mode = if t3.dom.has(a.v, "resolution") { t3.q(t3.dom.text(a.v, "resolution")) } else { "\"day\"" }
+    let filter = a.filter.encode()
+    let hash = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str("[6,${a.word("timeZone")},${a.word("sinceDay")},${a.word("untilDay")},$mode,${a.word("sinceTime")},${a.word("untilTime")},$filter,${c.buckets}]")), .UrlNoPad)
+    let same = t3.dom.text(a.v, "ifRevision") == hash
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"contractVersion\":6,\"readAt\":\"${t3.core.iso(at)}\",\"timeZone\":${a.word("timeZone")},\"sinceDay\":${a.word("sinceDay")},\"untilDay\":${a.word("untilDay")},\"buckets\":")
+    b.push_str(if same { "[]" } else { c.buckets })
+    b.push_str(",\"sources\":${c.sources},\"pricing\":${t3.usage_rates.now().shown().encode()},\"scanDurationMs\":${std.num.max(0i64, t3.core.now_ms() - a.began)}")
+    if !a.filter.is_null() { b.push_str(",\"modelFilter\":$filter") }
+    b.push_str(",\"accessRequests\":${t3.usage_places.requests().encode()},\"revision\":\"$hash\"")
+    if same { b.push_str(",\"notModified\":true") }
+    b.push_byte('}')
+    b
+}
+
+// ---- counting ----
+
+priv fn adder(a: Ask, move table: t3.usage_prices.Table) -> t3.usage_sum.Sum needs { t3.World } {
+    let s = t3.settings.now()
+    t3.usage_sum.Sum.new(t3.usage_sum.Days.open(t3.dom.text(a.v, "timeZone")), t3.dom.text(a.v, "sinceDay"), t3.dom.text(a.v, "untilDay"), a.hours, table, t3.dom.get(s, "usagePriceOverrides"), t3.dom.get(s, "usageModelAliases"), a.filter)
+}
+/// The models whose price the table must have.
+priv fn models(a: Ask, dirs: Vec<t3.usage_scan.Dir>) -> Set<str> needs { t3.World } {
+    let s = adder(a, t3.usage_prices.Table.none())
+    let out = Set.new<str>()
+    for d in dirs {
+        for f in d.files {
+            let last: Option<u64> = .None
+            for i in 0..f.all.len() {
+                if f.all[i].key.len == 0 && !s.within(f.all[i].at) { continue }
+                if last is .Some(k) { if f.all[k].model == f.all[i].model && f.all[k].rate == f.all[i].rate { continue } }
+                last = .Some(i)
+                let m = s.needs(f.all[i])
+                if m.len > 0 { let _ = out.insert(m) }
+            }
+        }
+    }
+    out
+}
+
+/// Which files hold requests that are nowhere else, and the Codex sessions that are in more than one.
+priv fn alone(dirs: Vec<t3.usage_scan.Dir>) -> (Vec<bool>, Set<str>) {
+    let out: Vec<bool> = []
+    let paths = Map.new<str, u64>()
+    let keys = Map.new<str, u64>()
+    let homes = Map.new<str, u64>()
+    let shared = Set.new<str>()
+    for d in dirs {
+        for f in d.files {
+            let n = out.len()
+            out.push(d.lines && !f.open)
+            if paths.lookup(f.path) is .Some(k) { out[k] = false; out[n] = false } else { let _ = paths.insert(f.path.clone(), n) }
+            for r in f.all {
+                if r.turn.len > 0 { out[n] = false }
+                if r.key.len > 0 { if keys.lookup(r.key) is .Some(k) { out[k] = false; out[n] = false } else { let _ = keys.insert(r.key.clone(), n) } }
+                if d.provider == "codex" && r.session.len > 0 {
+                    if homes.lookup(r.session) is .Some(k) { if k != n { out[k] = false; out[n] = false; let _ = shared.insert(r.session.clone()) } } else { let _ = homes.insert(r.session.clone(), n) }
+                }
+            }
+        }
+    }
+    (out, shared)
+}
+
+priv fn total(a: Ask, dirs: Vec<t3.usage_scan.Dir>, move table: t3.usage_prices.Table, kept: bool) -> Counted needs { t3.World } {
+    let s = adder(a, table)
+    let (own, shared) = alone(dirs)
+    let host = host_id()
+    let c = Counted { buckets: "", sources: "" }
+    let n: u64 = 0
+    for d in dirs {
+        let read: u64 = 0
+        let skipped: u64 = 0
+        let broken: u64 = 0
+        let counted = false
+        let sessions = Set.new<str>()
+        for f in d.files {
+            let whole = own[n] && a.hours is .None
+            n += 1
+            let bad: u64 = 0
+            for at in f.bad { if s.within(at) { bad += 1 } }
+            // A copy outside the window still claims its key, so a later one is not counted.
+            let any = false
+            for r in f.all { if r.key.len > 0 || s.within(r.at) { any = true; break } }
+            if !any && bad == 0 { continue }
+            broken += bad
+            if !any { skipped += 1; continue }
+            read += 1
+            if whole {
+                if s.add_file(f.all, d.provider, d.dir) is .Some(list) { counted = true; for x in list { let _ = sessions.insert(x.clone()) } }
+                continue
+            }
+            let times = Map.new<str, u64>()
+            for r in f.all {
+                if r.key.len == 0 && !s.within(r.at) { continue }
+                let one = r.clone()
+                if d.provider == "codex" && shared.contains(r.session) {
+                    // A chat that moved is in both files; the same event twice within one file is two requests.
+                    let key = "codex\n${r.session}\n${r.at}\n${r.model}\n${r.t.input} ${r.t.cached} ${r.t.written} ${r.t.output} ${r.t.reasoning}"
+                    let k = (times.lookup(key) ?? 0) + 1
+                    let _ = times.insert(key.clone(), k)
+                    one.key = "$key:$k"
+                }
+                if s.add(one, d.provider, d.dir) { counted = true; if r.session.len > 0 { let _ = sessions.insert(r.session.clone()) } }
+            }
+        }
+        let status = if d.none && read == 0 { "missing" } else if broken > 0 && d.status.len == 0 { "partial" } else if d.status.len == 0 { "ok" } else { d.status.clone() }
+        let words = if d.message.len > 0 { d.message.clone() } else if d.none { "No transcript directory on this environment." } else { "" }
+        if broken > 0 { words = "$words${if words.len > 0 { " " } else { "" }}$broken malformed or inconsistent usage record(s) were skipped; usage may be incomplete." }
+        let again = d.refreshing || (kept && counted && d.lines)
+        if again { c.marked = true }
+        if again || status == "partial" || status == "failed" { c.whole = false }
+        c.sources = "${c.sources}${if c.sources.len > 0 { "," } else { "" }}{\"fingerprint\":{\"hostId\":${t3.q(if d.host.len > 0 { d.host.clone() } else { host.clone() })},\"provider\":\"${d.provider}\",\"resolvedHomePath\":${t3.q(d.dir)},\"volumeId\":${t3.q(d.volume)}},\"status\":\"$status\",\"scannedFiles\":$read,\"skippedFiles\":$skipped,\"malformedRecords\":$broken,\"distinctSessions\":${sessions.len()},\"message\":${if words.len > 0 { t3.q(words) } else { "null" }}${if again { ",\"refreshing\":true" } else { "" }}}"
+    }
+    c.sources = "[${c.sources}]"
+    c.buckets = s.finish()
+    if t3.usage_places.requests().len() > 0 { c.whole = false }
+    c
+}
+
+/// Tells this machine from others that share a history, also when its host name changes.
+priv fn host_id() -> str needs { t3.World } {
+    let set = (t3.instances.get(t3.core.Cfg.get().env, "T3CODE_HOST_ID") ?? "").trim().clone()
+    if set.len > 0 { return set }
+    let file = "${t3.core.Cfg.get().base}/usage-host-id"
+    if !t3.usage_scan.there(file) { let _ = try std.sys.Fs.write_atomic(file, std.bytes.of_str("${t3.pressure.hostname()}\n")) }
+    let id = ((try std.sys.Fs.read_text(file)).ok() ?? "").trim().clone()
+    if id.len > 0 { id } else { t3.pressure.hostname() }
+}
+
+// ---- how fast a Codex turn was asked to be ----
+
+const TIERS: str = """
+    with matched as materialized (
+      select attempt.thread_id as thread_id, attempt.run_id as run_id, attempt.attempt_id as attempt_id,
+        json_extract(attempt.payload_json, '$.nativeThreadId') as native_thread_id,
+        json_extract(turn.payload_json, '$.nativeTurnRef.nativeId') as native_turn_id
+      from orchestration_v2_projection_provider_turns as turn
+      left join orchestration_v2_projection_run_attempts as attempt
+        on attempt.attempt_id = turn.run_attempt_id and attempt.thread_id = turn.thread_id and attempt.provider_thread_id = turn.provider_thread_id
+      where json_extract(turn.payload_json, '$.nativeTurnRef.driver') = 'codex'
+        and json_extract(turn.payload_json, '$.nativeTurnRef.nativeId') in (select value from json_each(?1))
+    ), first_running as materialized (
+      select thread_id, run_id, attempt_id, selection_json from (
+        select event.stream_id as thread_id, json_extract(event.payload_json, '$.id') as run_id,
+          json_extract(event.payload_json, '$.activeAttemptId') as attempt_id, json_extract(event.payload_json, '$.modelSelection') as selection_json,
+          row_number() over (partition by event.stream_id, json_extract(event.payload_json, '$.id'), json_extract(event.payload_json, '$.activeAttemptId') order by event.sequence asc) as rn
+        from (select distinct thread_id from matched where thread_id is not null) as streams
+        cross join orchestration_events as event
+        where event.aggregate_kind = 'thread' and event.stream_id = streams.thread_id and event.application_event_version = 2
+          and event.event_type = 'run.updated' and json_extract(event.payload_json, '$.status') = 'running'
+          and json_extract(event.payload_json, '$.activeAttemptId') in (select attempt_id from matched where attempt_id is not null)
+      ) where rn = 1
+    )
+    select json_object('session', matched.native_thread_id, 'turn', matched.native_turn_id, 'selection', json(first_running.selection_json))
+    from matched left join first_running
+      on first_running.thread_id = matched.thread_id and first_running.run_id = matched.run_id and first_running.attempt_id = matched.attempt_id
+    """
+
+/// Codex leaves out which service tier a turn ran on; the chats here know what was asked for.
+priv fn tiers(dirs: Vec<t3.usage_scan.Dir>, a: Ask, db: t3.sqlite.Db) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let files: Vec<t3.usage_scan.Unsure> = []
+    for d in dirs { if d.provider == "codex" { for f in d.unsure(db, a.from)? { files.push(f.clone()) } } }
+    let turns = Set.new<str>()
+    let list = t3.js("[]")
+    for f in files { for part in [f.all.clone(), f.tail.clone()] { for r in part { if r.turn.len > 0 && r.at >= a.from && r.at < a.to && turns.insert(r.turn.clone()) { list.push(t3.js_str(r.turn)) } } } }
+    if turns.len() == 0 { return }
+    let rows: Option<Vec<t3.V>> = try t3.orch.rows(TIERS, [.Text(list.json())])
+    let known = Map.new<str, t3.V>()
+    for r in rows ?? [] {
+        let turn = r.str("turn")
+        // Two answers for one turn are none.
+        let _ = known.insert(turn.clone(), if known.contains(turn) { t3.js("null") } else { r.clone() })
+    }
+    let news = false
+    for f in mut files {
+        let some = false
+        for i in 0..f.all.len() { if tier(mut f.all[i], known, a) { some = true } }
+        for i in 0..f.tail.len() { if tier(mut f.tail[i], known, a) { some = true } }
+        if some { t3.usage_scan.keep(db, "codex", f.path, f.all, f.tail)?; news = true }
+    }
+    if news { t3.usage_scan.changed(db)? }
+}
+priv fn tier(mut r: t3.usage_records.Rec, known: Map<str, t3.V>, a: Ask) -> bool {
+    if r.turn.len == 0 || r.at < a.from || r.at >= a.to { return false }
+    let row = known.lookup(r.turn) ?? return false
+    if row.is_null() || row.str("session") != r.session || row.str("selection.model") != r.model { return false }
+    let name = "default"
+    for o in t3.dom.items(row.get("selection").raw, "options") {
+        if t3.dom.text(o, "id") != "serviceTier" { continue }
+        if !(o.get_view("value") is .Some(x) && x.is_str()) { return false }
+        name = t3.dom.text(o, "value")
+    }
+    match name { "fast" | "priority" => r.speed = 1, "ultrafast" => r.speed = 2, "default" | "standard" => r.speed = 0, _ => return false }
+    r.turn = ""
+    true
+}

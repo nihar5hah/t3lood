@@ -1,0 +1,310 @@
+/// What models cost, from LiteLLM's public table and the user's own prices: `usage/usagePricing.ts`.
+namespace t3.usage_prices
+
+/// Dollars per token.
+@derive(Copy)
+pub struct Tok {
+    input: f64,
+    output: f64,
+    /// `None` when unpublished: reads then cost what input does, and what they saved is unknown.
+    read: Option<f64>,
+    write: f64,
+    /// Writes kept for an hour.
+    hour: f64,
+}
+@derive(Copy)
+pub struct Speeds { norm: Tok, fast: Option<Tok>, ultra: Option<Tok> }
+/// A request whose prompt is above `over` tokens is billed at this one.
+@derive(Copy)
+pub struct Tier { over: f64, rate: Speeds }
+pub struct Rate { base: Speeds, tiers: Vec<Tier> }
+pub struct Table { names: Map<str, Rate> }
+
+pub fn Table.none() -> Table { Table { names: Map.new<str, Rate>() } }
+
+priv const M: f64 = 1000000.0
+
+/// The user's own prices, in dollars per million tokens.
+pub fn own(prices: std.json.Value) -> Table {
+    let t = Table.none()
+    for model in t3.dom.keys(prices) {
+        let p = t3.dom.get(prices, model)
+        let input = t3.dom.num(p, "inputCostPerMillionTokens") ?? 0.0
+        let write = (t3.dom.num(p, "cacheWriteCostPerMillionTokens") ?? input) / M
+        let tok = Tok {
+            input: input / M, output: (t3.dom.num(p, "outputCostPerMillionTokens") ?? 0.0) / M,
+            read: .Some((t3.dom.num(p, "cacheReadCostPerMillionTokens") ?? input) / M), write, hour: write,
+        }
+        let _ = t.names.insert(t3.shape.trim(model), Rate { base: Speeds { norm: tok, fast: .None, ultra: .None }, tiers: [] })
+    }
+    t
+}
+
+priv fn number(e: std.json.Value, name: str) -> Option<f64> {
+    if e.get_view(name) is .Some(x) { if x.as_f64() is .Some(n) { if n > -1.0e308 && n < 1.0e308 { return .Some(n) } } }
+    .None
+}
+
+priv fn tokens(e: std.json.Value, suffix: str, norm: Option<Tok>, output: Option<f64>) -> Option<Tok> {
+    let input = number(e, "input_cost_per_token$suffix")?
+    let out = number(e, "output_cost_per_token$suffix") ?? output?
+    // What the entry leaves out keeps the standard price's proportion.
+    let share: Option<Tok> = if norm is .Some(s) { if s.input > 0.0 { norm } else { .None } } else { .None }
+    let write = number(e, "cache_creation_input_token_cost$suffix") ?? (if share is .Some(s) { s.write / s.input * input } else { input })
+    let hour = number(e, "cache_creation_input_token_cost_above_1hr$suffix") ?? (if share is .Some(s) { s.hour / s.input * input } else { write })
+    let read = number(e, "cache_read_input_token_cost$suffix")
+    if read is .None { if share is .Some(s) { if s.read is .Some(r) { read = .Some(r / s.input * input) } } }
+    .Some(Tok { input, output: out, read, write, hour })
+}
+
+priv fn speeds(e: std.json.Value, norm: Tok, suffix: str) -> Speeds {
+    let times = 0.0
+    if e.get_view("provider_specific_entry") is .Some(p) { times = number(p.to_owned(), "fast") ?? 0.0 }
+    let fast: Option<Tok> = if times > 0.0 {
+        .Some(Tok { input: norm.input * times, output: norm.output * times, read: if norm.read is .Some(r) { .Some(r * times) } else { .None }, write: norm.write * times, hour: norm.hour * times })
+    } else { tokens(e, "${suffix}_priority", .Some(norm), .None) }
+    Speeds { norm, fast, ultra: tokens(e, "${suffix}_ultrafast", .Some(norm), .None) }
+}
+
+priv fn tiers(e: std.json.Value, base: Tok) -> Vec<Tier> {
+    let sizes: Vec<str> = []
+    for key in t3.dom.keys(e) {
+        if !key.starts_with("input_cost_per_token_above_") { continue }
+        let rest = key[t3.cut.at(key, "input_cost_per_token_above_".len)..key.len].clone()
+        for end in ["k_tokens", "k_tokens_priority", "k_tokens_ultrafast"] {
+            if !rest.ends_with(end) { continue }
+            let n = rest[0..t3.cut.at(rest, t3.cut.less(rest.len, end.len))].clone()
+            if n.len > 0 && n.len < 8 && digits(n) && !sizes.contains(n) { sizes.push(n) }
+        }
+    }
+    let out: Vec<Tier> = []
+    for n in sizes {
+        let suffix = "_above_${n}k_tokens"
+        let norm = tokens(e, suffix, .Some(base), .Some(base.output)) ?? base
+        out.push(Tier { over: (std.num.parse_f64(n) catch { _ => 0.0 }) * 1000.0, rate: speeds(e, norm, suffix) })
+    }
+    out.sort_by { a, b => if a.over > b.over { .Less } else if a.over < b.over { .Greater } else { .Equal } }
+    out
+}
+priv fn digits(s: str) -> bool {
+    for i in 0..s.len { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+priv fn plain(name: str) -> str { std.text.ascii_lower_str(t3.shape.trim(name)) }
+priv fn bare(key: str) -> str { let at = std.text.rfind(key, "/") catch { _ => return key.clone() }; key[t3.cut.at(key, at + 1)..key.len].clone() }
+/// The model makers' own names in the table; their price beats a reseller's for a bare name.
+priv fn maker(key: str) -> bool {
+    let at = key.find("/") ?? return false
+    " anthropic deepseek gemini meta minimax mistral moonshot openai xai zai ".contains(" ${key[0..t3.cut.at(key, at)]} ")
+}
+
+/// Every model with an input and an output price, under its full and its bare name.
+pub fn parse(doc: std.json.Value) -> Table {
+    let t = Table.none()
+    let aliases = Map.new<str, str>()
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let e = values[i].clone()
+            let key = plain(keys[i])
+            if !(e.is_object() || e.is_array()) || key.len == 0 { continue }
+            if tokens(e, "", .None, .None) is .Some(norm) {
+                let _ = t.names.insert(key, Rate { base: speeds(e, norm, ""), tiers: tiers(e, norm) })
+            } else if t3.dom.opt(e, "alias_of") is .Some(to) { let _ = aliases.insert(key, plain(to)) }
+        }
+    }
+    let resold = add_bare(mut t)
+    for (name, rate) in corrected(t, aliases, resold) { let _ = t.names.insert(name.clone(), rate.clone()) }
+    let more: Vec<(str, Rate)> = []
+    for key in aliases.keys_view() {
+        if t.names.contains(key) { continue }
+        if chain(t, aliases, key) is .Some(end) { if t.names.lookup(end) is .Some(r) { more.push((key.clone(), r)) } }
+    }
+    for (key, rate) in more { let _ = t.names.insert(key.clone(), rate.clone()) }
+    let _ = add_bare(mut t)
+    t
+}
+
+/// The priced entry an alias leads to.
+priv fn chain(t: Table, aliases: Map<str, str>, key: str) -> Option<str> {
+    let next = aliases.lookup(key)
+    for _ in 0..aliases.len() + 1 {
+        let n = next?
+        if t.names.contains(n) { return .Some(n) }
+        next = aliases.lookup(n)
+    }
+    .None
+}
+
+/// Adds the names without their provider; returns those that came from a reseller.
+priv fn add_bare(mut t: Table) -> Vec<str> {
+    let found = Map.new<str, (Option<Rate>, bool)>()
+    for key in t.names.keys_view() {
+        let name = if key.contains("/") { bare(key) } else if key.starts_with("anthropic.") { key[t3.cut.at(key, "anthropic.".len)..key.len].clone() } else { key.clone() }
+        if name.len == 0 || name == key || t.names.contains(name) { continue }
+        let rate = t.names.lookup(key) ?? continue
+        let own = maker(key)
+        let (held, first) = found.lookup(name) ?? (.None, false)
+        if !found.contains(name) || (own && !first) { let _ = found.insert(name, (.Some(rate), own)) }
+        else if held is .Some(h) { if own == first { let _ = found.insert(name, (blend(h, rate), own)) } }
+    }
+    let resold: Vec<str> = []
+    for name in found.keys_view() {
+        let (rate, own) = found.lookup(name) ?? continue
+        if rate is .Some(r) {
+            let _ = t.names.insert(name.clone(), r)
+            if !own { resold.push(name.clone()) }
+        }
+    }
+    resold
+}
+
+/// A maker's own alias beats the bare name a reseller supplied. Names that correct each other in a circle, and those
+/// the makers disagree on, keep the reseller's price.
+priv fn corrected(t: Table, aliases: Map<str, str>, resold: Vec<str>) -> Vec<(str, Rate)> {
+    let targets = Map.new<str, Vec<str>>()
+    let known = Set.new<str>()
+    for n in resold { let _ = known.insert(n.clone()) }
+    for key in aliases.keys_view() {
+        let name = bare(key)
+        if t.names.contains(key) || !maker(key) || !known.contains(name) { continue }
+        let end = chain(t, aliases, key) ?? continue
+        let have = targets.lookup(name) ?? []
+        if !have.contains(end) { have.push(end) }
+        let _ = targets.insert(name, have)
+    }
+    let done = Map.new<str, Rate>()
+    for name in targets.keys_view() {
+        let seen = Set.new<str>()
+        if reaches(targets, name, name, mut seen) { if t.names.lookup(name) is .Some(r) { let _ = done.insert(name.clone(), r) } }
+    }
+    for name in targets.keys_view() { let _ = correct(t, targets, mut done, name) }
+    let out: Vec<(str, Rate)> = []
+    for name in done.keys_view() { if done.lookup(name) is .Some(r) { out.push((name.clone(), r)) } }
+    out
+}
+priv fn reaches(targets: Map<str, Vec<str>>, from: str, to: str, mut seen: Set<str>) -> bool {
+    for x in targets.lookup(from) ?? [] {
+        if x == to { return true }
+        if seen.contains(x) { continue }
+        let _ = seen.insert(x.clone())
+        if reaches(targets, x, to, mut seen) { return true }
+    }
+    false
+}
+priv fn correct(t: Table, targets: Map<str, Vec<str>>, mut done: Map<str, Rate>, name: str) -> Option<Rate> {
+    if done.contains(name) { return done.lookup(name) }
+    let list = targets.lookup(name) ?? return t.names.lookup(name)
+    let merged: Option<Rate> = .None
+    let first = true
+    for x in list {
+        let r = correct(t, targets, mut done, x) ?? continue
+        merged = if first { .Some(r) } else if merged is .Some(m) { blend(m, r) } else { .None }
+        first = false
+    }
+    let r = merged ?? t.names.lookup(name)?
+    let _ = done.insert(name.clone(), r.clone())
+    .Some(r)
+}
+
+/// Two sellers' prices as one, `None` when they differ. What only one of them lists is kept.
+priv fn blend(a: Rate, b: Rate) -> Option<Rate> {
+    let base = blend_speeds(a.base, b.base)?
+    if a.tiers.len() == 0 { return .Some(Rate { base, tiers: b.tiers.clone() }) }
+    if b.tiers.len() == 0 { return .Some(Rate { base, tiers: a.tiers.clone() }) }
+    if a.tiers.len() != b.tiers.len() { return .None }
+    let out: Vec<Tier> = []
+    for i in 0..a.tiers.len() {
+        let rate = blend_speeds(a.tiers[i].rate, b.tiers[i].rate)?
+        if a.tiers[i].over != b.tiers[i].over { return .None }
+        out.push(Tier { over: a.tiers[i].over, rate })
+    }
+    .Some(Rate { base, tiers: out })
+}
+priv fn blend_speeds(a: Speeds, b: Speeds) -> Option<Speeds> {
+    .Some(Speeds { norm: blend_tok(a.norm, b.norm)?, fast: either(a.fast, b.fast)?, ultra: either(a.ultra, b.ultra)? })
+}
+priv fn either(a: Option<Tok>, b: Option<Tok>) -> Option<Option<Tok>> {
+    let x = if a is .Some(x) { x } else { return .Some(b) }
+    let y = if b is .Some(y) { y } else { return .Some(a) }
+    .Some(.Some(blend_tok(x, y)?))
+}
+priv fn blend_tok(a: Tok, b: Tok) -> Option<Tok> {
+    if a.input != b.input || a.output != b.output || (a.read ?? a.input) != (b.read ?? b.input) || a.write != b.write || a.hour != b.hour { return .None }
+    .Some(Tok { input: a.input, output: a.output, read: if b.read is .None { .None } else { a.read }, write: a.write, hour: a.hour })
+}
+
+/// The name a model is looked up by, "" for what nobody can price: placeholders, and family names that say no version.
+priv fn lookup_name(model: str) -> str {
+    let key = plain(model)
+    key = key[0..key.find("[") ?? key.len].clone()
+    let name = bare(key)
+    if name.len == 0 || name == "<synthetic>" || name == "synthetic" || name == "opus" || name == "sonnet" || name == "haiku" || name == "fable" { "" } else { key }
+}
+pub fn Table.find(t: Table, model: str) -> Option<Rate> {
+    let key = lookup_name(model)
+    if key.len == 0 { .None } else { t.names.lookup(key) }
+}
+/// A model that could have a price but has none; a newer table may list it.
+pub fn Table.unlisted(t: Table, model: str) -> bool { let key = lookup_name(model); key.len > 0 && !t.names.contains(key) }
+
+@derive(Copy)
+pub struct Priced {
+    cost: f64 = 0.0,
+    /// 0 unpriced, 1 the provider's own figure, 2 from the table.
+    source: u8 = 0,
+    /// Whether the four parts below are known.
+    split: bool = false,
+    input: f64 = 0.0, read: f64 = 0.0, write: f64 = 0.0, output: f64 = 0.0,
+    premium: f64 = 0.0,
+    saved: Option<f64> = .None,
+}
+
+priv fn at(r: Rate, speed: u8, prompt: f64) -> Tok {
+    let tier: Option<Speeds> = .None
+    for t in r.tiers { if prompt > t.over { tier = .Some(t.rate); break } }
+    let norm = if tier is .Some(t) { t.norm } else { r.base.norm }
+    if speed == 0 { return norm }
+    let quick: Option<Tok> = if tier is .Some(t) { if speed == 1 { t.fast } else { t.ultra } } else { .None }
+    quick ?? (if speed == 1 { r.base.fast } else { r.base.ultra }) ?? norm
+}
+priv fn parts(r: t3.usage_records.Rec, k: Tok) -> Priced {
+    let hour = std.num.min(r.hour, r.t.written)
+    Priced { input: r.t.input * k.input, read: r.t.cached * (k.read ?? k.input), write: (r.t.written - hour) * k.write + hour * k.hour, output: r.t.output * k.output }
+}
+
+/// What a request cost. `rate` is its model's, `mine` whether the user set it: that beats what the provider reported.
+pub fn price(r: t3.usage_records.Rec, rate: Option<Rate>, mine: bool) -> Priced {
+    let told: Option<f64> = .None
+    if !mine { if r.cost is .Some(c) { if c >= 0.0 && c < 1.0e308 { told = .Some(c) } } }
+    if rate is .Some(k) {
+        let prompt = (r.t.input + r.t.cached + r.t.written) / std.num.max(1.0, r.calls)
+        let tok = at(k, r.speed, prompt)
+        let saved: Option<f64> = if tok.read is .Some(x) { .Some(r.t.cached * (tok.input - x)) } else { .None }
+        let p = parts(r, tok)
+        let list = p.input + p.read + p.write + p.output
+        if told is .Some(c) { if list <= 0.0 { return Priced { cost: c, source: 1, saved } } }
+        let s = parts(r, at(k, 0, prompt))
+        let premium = if r.speed == 0 { 0.0 } else { list - (s.input + s.read + s.write + s.output) }
+        let scale = if told is .Some(c) { c / list } else { 1.0 }
+        return Priced {
+            cost: told ?? list, source: if told is .Some(_) { 1 } else { 2 }, split: true,
+            input: p.input * scale, read: p.read * scale, write: p.write * scale, output: p.output * scale, premium: premium * scale, saved,
+        }
+    }
+    if told is .Some(c) { Priced { cost: c, source: 1 } } else { Priced {} }
+}
+
+test "prices: tiers, speeds, aliases and resellers" {
+    let t = parse(t3.dom.parse(r#"{"openai/gpt-9":{"input_cost_per_token":0.000002,"output_cost_per_token":0.00001,"cache_read_input_token_cost":0.0000002,"input_cost_per_token_above_200k_tokens":0.000004,"input_cost_per_token_priority":0.000005,"output_cost_per_token_priority":0.00002},"azure/gpt-9":{"input_cost_per_token":0.000003,"output_cost_per_token":0.00001},"openai/gpt-9-latest":{"alias_of":"openai/gpt-9"}}"#))
+    assert t.names.len() == 5
+    let r = t3.usage_records.Rec { at: 0.0, model: "GPT-9[1m]", session: "", t: t3.usage_records.Totals { input: 100.0, cached: 1000.0, output: 10.0 } }
+    let p = price(r, t.find(r.model), false)
+    assert p.cost > 0.00049 && p.cost < 0.00051 && p.source == 2
+    r.speed = 1
+    let q = price(r, t.find("gpt-9-latest"), false)
+    assert q.cost > p.cost && q.premium > 0.0
+    r.cost = .Some(1.0)
+    assert price(r, t.find("gpt-9"), false).cost == 1.0 && price(r, .None, false).source == 1
+    assert t.unlisted("gpt-10") && !t.unlisted("opus")
+}

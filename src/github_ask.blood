@@ -1,0 +1,217 @@
+/// How GitHub is asked for pull requests: single and batched GraphQL requests, revalidated REST reads, and what is remembered between them.
+namespace t3.github
+
+/// Keeps `v` under `key` for `ms`; at most `cap` entries share the key's part up to the first tab.
+pub fn note(key: str, ms: i64, v: t3.V, cap: u64) needs { t3.World } {
+    let now = t3.core.now_ms()
+    let group = "${key[0..t3.cut.at(key, key.find("\t") ?? key.len)]}\t"
+    let all = t3.memory.Memory.keys(group)
+    if all.len() >= cap {
+        // ponytail: looks at every entry of the group once it is full; caps are at most a few hundred.
+        let oldest = ""
+        let at: i64 = 0
+        for k in all {
+            let until = if t3.memory.Memory.get(k) is .Some(b) { until_of(b.view_of()) } else { 0 }
+            if until <= now { let _ = t3.memory.Memory.remove(k) } else if at == 0 || until < at { at = until; oldest = k.clone() }
+        }
+        if oldest.len > 0 && t3.memory.Memory.keys(group).len() >= cap { let _ = t3.memory.Memory.remove(oldest) }
+    }
+    t3.memory.Memory.put(key, std.bytes.of_str("${now + ms}\n${v.json()}"))
+}
+
+priv fn until_of(b: [u8]) -> i64 { let t = std.text.from_utf8_lossy(b[0..std.num.min(b.len, 20)]); std.text.parse_i64(t[0..t3.cut.at(t, t.find("\n") ?? t.len)]) ?? 0 }
+
+/// What `note` kept, `None` once its time is over.
+pub fn recall(key: str) -> Option<t3.V> needs { t3.World } {
+    let b = t3.memory.Memory.get(key) ?? return .None
+    let v = b.view_of()
+    let until = until_of(v)
+    if until <= t3.core.now_ms() { return .None }
+    .Some(t3.js_bytes(v["$until".len + 1..v.len]))
+}
+
+/// Holds `key` while one caller works for all that ask the same.
+pub fn hold(key: str) needs { t3.World } { while !t3.memory.Memory.claim("github:busy:$key", []) { std.sys.Clock.sleep(std.time.millis(5)) } }
+pub fn let_go(key: str) needs { t3.World } { let _ = t3.memory.Memory.remove("github:busy:$key") }
+
+/// Owner and name: the last two parts, so a longer path still finds its repository.
+pub fn halves(repository: str) -> (str, str) {
+    let parts: Vec<str> = []
+    for p in std.text.split(repository.trim(), "/") { if p.len > 0 { parts.push(p.clone()) } }
+    let n = parts.len()
+    (if n > 1 { parts[n - 2].clone() } else { "" }, if n > 0 { parts[n - 1].clone() } else { "" })
+}
+
+/// `{owner,name}` for a request's variables.
+pub fn named(repository: str) -> t3.V { let (owner, name) = halves(repository); t3.js("{\"owner\":${t3.q(owner)},\"name\":${t3.q(name)}}") }
+
+/// The variables of a request about one pull request.
+pub fn numbered(repository: str, number: i64) -> t3.V { let v = named(repository); v.seti("number", number); v }
+
+pub fn eager(v: t3.forge.Via) -> t3.forge.Via { let w = v.clone(); w.interactive = true; w }
+
+pub fn unreadable(op: str, why: str) -> t3.forge.Failed { t3.forge.Failed { tag: "GitHubPullRequestReadError", detail: "GitHub returned an unreadable $op response.", cause: if why.len > 0 { "{\"name\":\"Error\",\"message\":${t3.q(why)}}" } else { "" } } }
+
+pub fn missing(v: t3.forge.Via) -> t3.forge.Failed { t3.forge.Failed { kind: "not-found", tag: "GitHubApiNotFoundError", host: v.host.clone(), status: 404, detail: "GitHub could not find the requested resource.", within: "GitHub could not find the requested resource." } }
+
+pub fn scope_error(op: str) -> t3.forge.Failed { let _ = op; t3.forge.Failed { tag: "GitHubSubjectScopeError", detail: "The named subject did not belong to the named pull request." } }
+
+/// One GraphQL request whose every error fails; its `data`.
+pub fn data(v: t3.forge.Via, op: str, name: str, vars: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    fits(op, name, vars)?
+    let r = t3.forge.strict(v, query(name), vars.json(), 8388608)?
+    if r.data.is_null() { fail unreadable(op, "") }
+    r.data
+}
+
+/// GraphQL's numbers have 32 bits: a longer one is refused here, not asked for.
+pub fn fits(op: str, name: str, vars: t3.V) fails { t3.forge.Failed } {
+    if vars.int("number") <= 2_147_483_647 { return }
+    let why = "Expected a value between -2147483648 and 2147483647\\n  at [\\\"number\\\"]"
+    let f = unreadable(op, "")
+    f.cause = "{\"name\":\"~effect/graphql/GraphQLClientError\",\"message\":\"$name: EncodeError: $why\",\"cause\":{\"name\":\"effect/graphql/GraphQLClientError/EncodeError\",\"message\":\"$why\"}}"
+    fail f
+}
+
+/// The same, and a missing repository or pull request (`at`) fails as not found.
+pub fn found(v: t3.forge.Via, op: str, name: str, vars: t3.V, at: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let d = data(v, op, name, vars)?
+    if !d.has(at) { fail missing(v) }
+    d
+}
+
+/// One answer out of a batch: its fields under their own names, and only its own errors.
+pub struct Each { data: t3.V, errors: Vec<t3.V>, failed: Option<t3.forge.Failed> }
+
+pub fn sound(v: t3.forge.Via, e: Each) -> t3.V fails { t3.forge.Failed } {
+    if e.failed is .Some(f) { fail f.clone() }
+    if e.errors.len() > 0 { fail t3.forge.refused(v.host, e.errors, v.held ?? t3.forge.Held { token: "", fingerprint: "" }) }
+    e.data.clone()
+}
+
+/// The same request for many pull requests, `width` to a request, in the order of `vars`.
+pub fn many(v: t3.forge.Via, name: str, vars: Vec<t3.V>, width: u64 = 25, max: u64 = 8388608) -> Vec<Each> needs { t3.World } {
+    let out: Vec<Each> = []
+    let from: u64 = 0
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Vec<Each>, std.tasks.NoError>>()
+        while from < vars.len() {
+            let (lo, hi) = (from, std.num.min(from + width, vars.len()))
+            tasks.push_linear(fork { batch(v, name, vars, lo, hi, max) })
+            from = hi
+        }
+        std.Vec.drain_with(move tasks) { move t => for e in std.tasks.Task.join_ok(move t) { out.push(e.clone()) } }
+    }
+    out
+}
+
+priv fn batch(v: t3.forge.Via, name: str, vars: Vec<t3.V>, lo: u64, hi: u64, max: u64) -> Vec<Each> needs { t3.World } {
+    let all = t3.js("{}")
+    for i in lo..hi { for k in vars[i].keys() { all.set("_${i - lo}_$k", vars[i].get_key(k)) } }
+    let r = try t3.forge.asked(v, query_many(name, hi - lo), all.json(), max)
+    let out: Vec<Each> = []
+    match r {
+        .Err(e) => for _ in lo..hi { out.push(Each { data: t3.js_null(), errors: [], failed: .Some(e.clone()) }) }
+        .Ok(said) => for i in lo..hi {
+            let mark = "_${i - lo}_"
+            let d = t3.js("{}")
+            for k in said.data.keys() { if k.starts_with(mark) { d.set(k[t3.cut.at(k, mark.len)..k.len], said.data.get_key(k)) } }
+            let errors: Vec<t3.V> = []
+            for e in said.errors {
+                let first = e.get("path").item(0).text()
+                if first.len > 0 && !first.starts_with(mark) { continue }
+                let own = e.clone()
+                if first.len > 0 {
+                    let path: Vec<t3.V> = [t3.js_str(first[t3.cut.at(first, mark.len)..first.len].clone())]
+                    for j in 1..e.get("path").len() { path.push(e.get("path").item(j)) }
+                    own.set("path", list_of(path))
+                }
+                errors.push(own)
+            }
+            out.push(Each { data: d, errors, failed: .None })
+        }
+    }
+    out
+}
+
+/// One request that waits `wait` ms for others of its kind, so opening a page asks GitHub once.
+pub fn joined(v: t3.forge.Via, name: str, vars: t3.V, wait: i64 = 10, width: u64 = 25, max: u64 = 8388608) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let via = t3.forge.settled(v)
+    let of = "${via.host}\t${if via.held is .Some(h) { h.fingerprint } else { "unchosen:${via.repository}" }}\t${via.interactive}\t$name"
+    let id = t3.core.uuid()
+    t3.memory.Memory.put("github:wait\t$of\t$id", std.bytes.of_str(vars.json()))
+    if t3.memory.Memory.claim("github:lead:$of", []) {
+        std.sys.Clock.sleep(std.time.millis(wait))
+        let _ = t3.memory.Memory.remove("github:lead:$of")
+        let ids: Vec<str> = []
+        let asks: Vec<t3.V> = []
+        for k in t3.memory.Memory.keys("github:wait\t$of\t") {
+            let b = t3.memory.Memory.get(k) ?? continue
+            if !t3.memory.Memory.remove(k) { continue }
+            ids.push(k[t3.cut.at(k, "github:wait\t$of\t".len)..k.len].clone())
+            asks.push(t3.js_bytes(b.view_of()))
+        }
+        let answers = many(via, name, asks, width, max)
+        for i in 0..ids.len() {
+            let own = try sound(via, answers[i])
+            t3.memory.Memory.put("github:said:${ids[i]}", std.bytes.of_str(match own { .Ok(d) => "+${d.json()}", .Err(e) => packed(e) }))
+        }
+    }
+    while true {
+        if t3.memory.Memory.get("github:said:$id") is .Some(b) {
+            let _ = t3.memory.Memory.remove("github:said:$id")
+            let text = std.text.from_utf8_lossy(b.view_of())
+            if text.starts_with("+") { return t3.js(text[t3.cut.at(text, 1)..text.len]) }
+            fail unpacked(t3.js(text))
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    t3.js_null()
+}
+
+/// A failure as JSON, to remember or hand on.
+pub fn packed(e: t3.forge.Failed) -> str {
+    let said: Vec<t3.V> = []
+    for s in e.said { said.push(t3.js_str(s)) }
+    let types: Vec<t3.V> = []
+    for s in e.types { types.push(t3.js_str(s)) }
+    "{\"kind\":${t3.q(e.kind)},\"detail\":${t3.q(e.detail)},\"status\":${e.status},\"retry_at\":${e.retry_at},\"host\":${t3.q(e.host)},\"tag\":${t3.q(e.tag)},\"cause\":${t3.q(e.cause)},\"within\":${t3.q(e.within)},\"source\":${t3.q(e.source)},\"account\":${t3.q(e.account)},\"said\":${list_of(said).json()},\"types\":${list_of(types).json()}}"
+}
+
+pub fn unpacked(v: t3.V) -> t3.forge.Failed {
+    let said: Vec<str> = []
+    for i in 0..v.get("said").len() { said.push(v.get("said").item(i).text()) }
+    let types: Vec<str> = []
+    for i in 0..v.get("types").len() { types.push(v.get("types").item(i).text()) }
+    t3.forge.Failed { kind: v.str("kind"), detail: v.str("detail"), status: v.int("status"), retry_at: v.int("retry_at"), host: v.str("host"), tag: v.str("tag"), cause: v.str("cause"), within: v.str("within"), source: v.str("source"), account: v.str("account"), said, types }
+}
+
+/// A REST read as JSON.
+pub fn rest(v: t3.forge.Via, op: str, path: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let a = t3.forge.rest(t3.forge.Ask { host: v.host.clone(), path: path.clone(), via: .Some(v.clone()) })?
+    let j = t3.js_bytes(a.body.view_of())
+    if j.is_null() { fail unreadable(op, "") }
+    j
+}
+
+/// A REST read GitHub answers with 304, free of charge, while nothing changed. Only what `keep` makes of it is remembered: 512 whole answers could be gigabytes.
+pub fn revalidated(v: t3.forge.Via, op: str, path: str, keep: (t3.V) -> t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let held = t3.forge.choose(v)?
+    let key = "github:etag\t${held.fingerprint}\t${v.host}\t$op\t$path"
+    let via = v.clone()
+    via.pinned = true
+    via.held = .Some(held)
+    let before = recall(key)
+    let a = t3.forge.rest(t3.forge.Ask { host: v.host.clone(), path: path.clone(), if_none_match: if before is .Some(b) { b.str("etag") } else { "" }, via: .Some(via) })?
+    if a.status.to_i64() == 304 { if before is .Some(b) { note(key, 3_600_000, b, 512); return b.get("value") } }
+    let j = t3.js_bytes(a.body.view_of())
+    if j.is_null() { fail unreadable(op, "") }
+    j = keep(j)
+    let etag = (a.headers.get("etag") ?? "").trim().clone()
+    if etag.len > 0 {
+        let k = t3.js("{\"etag\":${t3.q(etag)}}")
+        k.set("value", j)
+        note(key, 3_600_000, k, 512)
+    } else { let _ = t3.memory.Memory.remove(key) }
+    j
+}

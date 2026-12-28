@@ -1,0 +1,175 @@
+/// MCP apps through Claude Code: the page a tool's server has for it, and what a shown page asks of that server.
+namespace t3.claude
+
+priv const APP_ABLE: [str; 3] = ["mcp_tool_ui_meta_v1", "mcp_read_resource_v1", "mcp_call_result_not_for_model_v1"]
+
+priv fn app_prefix(server: str) -> str { t3.apps.claude_name(server, "") }
+
+/// Claude routes `mcp__a__b__tool` to server `a` even when `a__b` is connected, so either name is ambiguous.
+priv fn app_overlaps(servers: Vec<str>, server: str) -> bool {
+    let mine = app_prefix(server)
+    for v in servers {
+        let name = text(v, "name")
+        let other = app_prefix(name)
+        if name != server && (other.starts_with(mine) || mine.starts_with(other)) { return true }
+    }
+    false
+}
+
+/// `listTools`, `callTool` and `readResource`: each asks Claude in steps, and `app_step` goes on when it
+/// answers. A tool may take minutes, in which the thread's own requests must not wait.
+priv fn app_ask(mut s: Sess, m: str) needs { t3.World } {
+    let native = native_of(s, raw(m, "input.providerThread"))
+    if !s.live.on || s.live.stopping || native.len == 0 || s.live.native != native { app_stopped(m); return }
+    if !s.live.apps { app_fail(m, "This Claude process does not support MCP Apps.", ""); return }
+    app_send(mut s, with(m, [("step", "\"servers\"")]), "mcp_status", [])
+}
+
+priv fn app_send(mut s: Sess, m: str, subtype: str, fs: [(str, str)]) needs { t3.World } {
+    let id = control(mut s.live, subtype, fs)
+    if id.len == 0 { app_stopped(m) } else { s.apps.insert(id, m.clone()) }
+}
+
+priv fn app_stopped(m: str) needs { t3.World } { t3.adapter.answer(text(m, "reply"), false, std.bytes.of_str(o([("_tag", "\"ProviderAdapterSessionStoppedError\""), ("driver", q(DRIVER))]))) }
+
+priv fn app_fail(m: str, why: str, cause: str) needs { t3.World } {
+    let e = protocol(why, "")
+    if cause.len > 0 { e = with(e, [("cause", o([("_tag", "\"ClaudeAgentSdkQueryRunnerError\""), ("message", "\"Claude Agent SDK query failed.\""), ("cause", q(cause))]))]) }
+    t3.adapter.answer(text(m, "reply"), false, std.bytes.of_str(e))
+}
+
+/// Asks how the thread's servers started, which Claude only knows some time after its start.
+priv fn startup_check(mut s: Sess) needs { t3.World } {
+    let id = control(mut s.live, "mcp_status", [])
+    if id.len > 0 { s.apps.insert(id, o([("step", "\"startup\""), ("thread", q(s.turn.thread)), ("provider", raw(s.turn.pt, "id"))])) }
+}
+
+priv fn startup_checked(mut s: Sess, m: str, servers: Vec<str>) needs { t3.World } {
+    for v in servers {
+        let status = text(v, "status")
+        let name = text(v, "name")
+        if status == "pending" { s.live.check_mcp = true }
+        if text(v, "scope") == "claudeai" || name == "t3-code" { continue }
+        if status == "connected" { t3.gateway.report(text(m, "thread"), s.instance, name, std.json.Value.Null) }
+        if status == "needs-auth" || status == "failed" { t3.gateway.failed(text(m, "thread"), s.instance, name, text(m, "provider"), true, status == "needs-auth") }
+    }
+}
+
+/// Goes on with a request once Claude answered its last step. `r` is the control response.
+priv fn app_step(mut s: Sess, m: str, r: str) needs { t3.World } {
+    let bad = if text(r, "subtype") == "success" { "" } else { or(text(r, "error"), "Claude Code did not answer.") }
+    let v = or(raw(r, "response"), "{}")
+    let op = text(m, "op")
+    let server = text(m, "input.server")
+    let tool = t3.apps.claude_name(server, text(m, "input.tool"))
+    match text(m, "step") {
+        "startup" => startup_checked(mut s, m, items(raw(v, "mcpServers"))),
+        "servers" => {
+            if bad.len > 0 { app_fail(m, "Failed to list Claude MCP tools.", bad); return }
+            let servers = items(raw(v, "mcpServers"))
+            if app_overlaps(servers, server) { app_fail(m, "Another MCP server's tool names overlap this app's server.", ""); return }
+            if op == "readResource" { app_send(mut s, with(m, [("step", "\"done\"")]), "mcp_read_resource", [("serverName", q(server)), ("uri", raw(m, "input.uri"))]); return }
+            let tools = "[]"
+            for x in servers { if text(x, "name") == server { tools = or(raw(x, "tools"), "[]"); break } }
+            if op == "callTool" {
+                // `refresh.weather` and `refresh_weather` reach Claude as one name, so the tool that was checked may not be the one that runs.
+                let same: u64 = 0
+                for x in items(tools) { if t3.apps.claude_name(server, text(x, "name")) == tool { same += 1 } }
+                if same > 1 { app_fail(m, "Another tool on this MCP server has the same Claude tool name.", ""); return }
+            }
+            app_send(mut s, with(m, [("step", "\"rules\""), ("tools", tools)]), "list_permission_rules", [])
+        }
+        "rules" => {
+            let skipped = items(raw(v, "state.errors")).len()
+            if bad.len == 0 && skipped > 0 { bad = "Claude skipped $skipped settings file(s)" }
+            if bad.len == 0 && !is_arr(raw(v, "state.rules")) { bad = "Claude did not list its rules." }
+            let rules = items(raw(v, "state.rules"))
+            if op == "listTools" {
+                let out: Vec<str> = []
+                let free = bad.len == 0 && !app_ruled(rules, ["ask", "deny"])
+                for x in items(raw(m, "tools")) { out.push(app_tool(x, free)) }
+                t3.adapter.answer(text(m, "reply"), true, std.bytes.of_str(list(out)))
+                return
+            }
+            // `mcp_call` skips Claude's own check, so its deny rules are applied here.
+            if bad.len > 0 { app_fail(m, "Claude's permission rules could not be read, so $tool was not called.", bad); return }
+            if app_ruled(rules, ["deny"]) { app_fail(m, "A Claude deny rule may cover $tool, so it was not called.", ""); return }
+            app_send(mut s, with(m, [("step", "\"done\"")]), "mcp_call", [("tool", q(tool)), ("arguments", raw(m, "input.arguments")), ("result_not_for_model", "true")])
+        }
+        _ => {
+            if bad.len > 0 { app_fail(m, if op == "callTool" { "Claude MCP tool call failed." } else { "Claude MCP resource read failed." }, bad); return }
+            t3.adapter.answer(text(m, "reply"), true, std.bytes.of_str(if op == "callTool" { app_result(v) } else { v }))
+        }
+    }
+}
+
+/// Claude ended with requests open: each fails at the step it was on.
+priv fn app_gone(mut s: Sess) needs { t3.World } {
+    for id in s.apps.keys() {
+        let m = s.apps.shift_remove(id) ?? continue
+        app_step(mut s, m, o([("subtype", "\"error\""), ("error", q(or(s.live.exit, "Claude Code process exited.")))]))
+    }
+}
+
+/// Whether a rule may cover an MCP tool. Broader than Claude's own matching: rules may name a server by an
+/// alias nobody lists, and a false match only refuses an app's call or asks first.
+priv fn app_ruled(rules: Vec<str>, kinds: [str]) -> bool {
+    for r in rules {
+        let rule = text(r, "rule")
+        let name = rule[0..t3.cut.at(rule, rule.find("(") ?? rule.len)]
+        if one_of(text(r, "behavior"), kinds) && !flag(r, "notInEffect") && (name.starts_with("mcp__") || name.contains("*")) { return true }
+    }
+    false
+}
+
+/// A tool the way MCP lists it. An app's calls skip Claude's check, so "read only", which spares the
+/// user the question, is only passed on when no rule may ask about or deny the tool.
+priv fn app_tool(t: str, free: bool) -> str {
+    let a = raw(t, "annotations")
+    let hints = o([("readOnlyHint", if flag(a, "readOnly") && !free { "" } else { raw(a, "readOnly") }), ("destructiveHint", raw(a, "destructive")), ("openWorldHint", raw(a, "openWorld"))])
+    o([("name", raw(t, "name")), ("description", raw(t, "description")), ("inputSchema", "{\"type\":\"object\"}"), ("_meta", raw(t, "_meta")), ("annotations", hints)])
+}
+
+/// A tool's result as MCP has it; Claude flattens text to a string for the model.
+priv fn app_result(v: str) -> str {
+    let c = if is_obj(v) { raw(v, "content") } else { v.clone() }
+    let content = if is_str(c) { list([o([("type", "\"text\""), ("text", c)])]) } else if is_arr(c) { c } else { "[]" }
+    o([("content", content), ("structuredContent", raw(v, "structuredContent")), ("isError", if flag(v, "isError") { "true" } else { "" }), ("_meta", raw(v, "_meta"))])
+}
+
+/// What an ended call's row holds: the reference to its page and the result, or the plain result.
+priv fn app_output(mut s: Sess, t: Tool, x: Out, may_show: bool) -> Out needs { t3.World } {
+    if !t.name.starts_with("mcp__") { return x.clone() }
+    let v = out_value(x)
+    if may_show && s.live.apps && !t.name.starts_with("mcp__t3-code__") {
+        // What Claude prints meanwhile waits, so rows keep their order.
+        // ponytail: so do a stop and other requests, for at most the 20 seconds; answer them from `app_step` if a slow page server makes that felt.
+        s.live.capturing = true
+        let page = app_page(mut s, t)
+        s.live.capturing = false
+        if page.len > 0 { return Out { value: o([("t3McpApp", page), ("result", app_result(v))]), structured: true } }
+    }
+    // Only a page read here makes an app: a server that writes such a reference itself is shown as it is.
+    if has(t3.tool.compact(v, t.name), "t3McpApp") { return Out { value: o([("result", v)]), structured: true } }
+    x.clone()
+}
+
+priv fn app_page(mut s: Sess, t: Tool) -> str needs { t3.World } {
+    let end = t3.core.now_ms() + 20_000
+    let v = ask_cli(mut s, "mcp_status", [], 20_000).ok()
+    let servers = items(raw(v ?? return "", "mcpServers"))
+    let found: Vec<(str, str)> = []
+    for x in servers {
+        let name = text(x, "name")
+        if text(x, "status") != "connected" || !t.name.starts_with(app_prefix(name)) { continue }
+        for y in items(raw(x, "tools")) { if t3.apps.claude_name(name, text(y, "name")) == t.name { found.push((name.clone(), y.clone())) } }
+    }
+    if found.len() != 1 || app_overlaps(servers, found[0].0) { return "" }
+    let (server, tool) = found[0]
+    let meta = raw(tool, "_meta")
+    let uri = text(meta, "ui.resourceUri")
+    if !has(meta, "ui.resourceUri") { for (k, u) in fields(meta) { if k == "ui/resourceUri" { uri = unq(u) } } }
+    if !uri.starts_with("ui://") || t3.tool.units(uri) > 4096 { return "" }
+    let read = ask_cli(mut s, "mcp_read_resource", [("serverName", q(server)), ("uri", q(uri))], end - t3.core.now_ms()).ok()
+    t3.codex.snapshot(unq(t.at.thread), server, text(tool, "name"), uri, items(raw(read ?? return "", "contents"))) ?? ""
+}

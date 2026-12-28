@@ -1,0 +1,745 @@
+/// What Antigravity keeps of the work of its subagents: who a call started, and what each of them did.
+namespace t3.acp
+
+/// The most bytes of one subagent's record that are read, and of all that one call started.
+priv const TAIL: u64 = 262_144
+priv const BATCH_TAIL: u64 = 524_288
+priv const MEGA: i64 = 1_048_576
+/// Steps that are no answer to a tool.
+priv const OWN_STEPS: [str; 5] = ["PLANNER_RESPONSE", "SYSTEM_MESSAGE", "USER_INPUT", "CHECKPOINT", "ERROR_MESSAGE"]
+/// How long to wait before the next look at a subagent at work, and at one that stopped before its answer was there.
+priv fn follow_ms(step: u64) -> i64 { match step { 0 => 1_000, 1 => 2_000, _ => 5_000 } }
+priv fn trail_ms(step: u64) -> i64 { match step { 0 => 500, 1 => 1_000, 2 => 1_500, 3 | 4 => 2_000, 5 => 3_000, 6 => 4_000, 7 | 8 => 5_000, _ => 6_000 } }
+
+/// A subagent that a call started. `uri` is where the record says its steps are.
+priv struct Kid { id: str, uri: Option<str> = .None, role: str = "", prompt: str = "" }
+/// A call that starts subagents, as T3 Code keeps it.
+priv struct Launch { native: str, title: Option<str>, prompt: str }
+/// One thing a subagent did. `forced` is the status its end gives a tool that has none.
+priv struct Did { kind: str, key: str, kid: str = "", text: str = "", title: str = "", status: str = "", forced: str = "", at: i64 = 0, tool: Tool = Tool { id: "" } }
+
+priv fn plain_id(s: str) -> bool { s.len > 0 && s.len <= 64 && matches("^[A-Za-z0-9-]+$$", s) }
+
+/// A file or folder of the profile, "" when it is missing or a link leads to it.
+priv fn google_place(profile: str, parts: [str]) -> str needs { t3.World } {
+    let at = (try real_path(profile)).ok() ?? return ""
+    let whole = true
+    for p in parts {
+        // Only the last may be a file.
+        if !whole { return "" }
+        at = "$at/$p"
+        let st = (try std.sys.Fs.lstat(at)).ok() ?? return ""
+        if st.kind != .Dir && st.kind != .File { return "" }
+        whole = st.kind == .Dir
+    }
+    at
+}
+
+/// The end of a file from a whole line on, and whether something before it is left out.
+priv fn file_tail(path: str, most: u64) -> Option<(str, bool)> needs { t3.World } {
+    let st = (try std.sys.Fs.stat(path)).ok()?
+    let from = if st.len > most { st.len - most } else { 0 }
+    // One byte more tells whether the rest starts on a line of its own.
+    let start = if from > 0 { from - 1 } else { 0 }
+    let b = std.bytes.Bytes.new()
+    let fd = (try std.sys.Fs.open(path, .Read)).ok()?
+    let _ = try std.sys.Fs.read_at(fd, start, st.len - start, mut b)
+    std.sys.Fs.close_quiet(move fd)
+    if from == 0 { return .Some((std.text.from_utf8_lossy(b.view_of()), false)) }
+    let v = b.view_of()
+    for k in 0..v.len { if v[k] == 10 { return .Some((std.text.from_utf8_lossy(v[k + 1..v.len]), true)) } }
+    .Some(("", true))
+}
+
+priv fn google_steps_file(profile: str, id: str) -> str needs { t3.World } { if plain_id(id) { google_place(profile, ["antigravity-acp", "brain", id.clone(), ".system_generated", "logs", "transcript.jsonl"]) } else { "" } }
+
+/// The end of what a subagent recorded.
+priv fn kid_tail(profile: str, k: Kid, most: u64) -> Option<(str, bool)> needs { t3.World } {
+    let path = google_steps_file(profile, k.id)
+    if path.len == 0 { return .None }
+    if k.uri is .Some(u) {
+        if !u.starts_with("file:///") { return .None }
+        let raw = std.enc.percent_decode_bytes(u[t3.cut.at(u, 7)..u.len]) catch { std.Malformed { .. } => return .None }
+        if (try real_path(std.text.from_utf8_lossy(raw))).ok() != .Some(path.clone()) { return .None }
+    }
+    file_tail(path, most)
+}
+
+/// A line of a record as it can be used, `None` for any other.
+priv fn step_of(line: str) -> Option<str> {
+    if !is_object(line) || !t3.dom.parse(line).is_object() { return .None }
+    if (int_of(line, "step_index") ?? -1) < 0 || !is_string(peek_raw(line, "type")) { return .None }
+    for k in ["source", "status", "created_at", "thinking", "content", "error", "model"] { let v = peek_raw(line, k); if v.len > 0 && !is_string(v) { return .None } }
+    for k in ["tool_calls", "truncated_fields"] { let v = peek_raw(line, k); if v.len > 0 && !is_array(v) { return .None } }
+    for c in list_of(line, "tool_calls") { if !is_string(peek_raw(c, "name")) { return .None } }
+    .Some(line.clone())
+}
+
+priv fn steps_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.split(text, "\n") { if step_of(l) is .Some(s) { out.push(s) } }
+    out
+}
+
+/// The model the last reply was made with; with `turn` only of the turn since the user spoke last.
+priv fn google_model(text: str, turn: bool) -> str {
+    let steps = steps_of(text)
+    let last = ""
+    for s in steps {
+        let kind = peek(s, "type")
+        if turn && kind == "USER_INPUT" { last = "" }
+        let m = if kind == "PLANNER_RESPONSE" { peek(s, "model").trim().clone() } else { "" }
+        if m.len > 0 { last = m }
+    }
+    last
+}
+
+/// The model that ran the turn, "" when the record names none.
+priv fn google_executed(s: Session, native: str) -> str needs { t3.World } {
+    let path = google_steps_file(s.g.profile, native)
+    if path.len == 0 { return "" }
+    let (text, _) = file_tail(path, TAIL) ?? return ""
+    google_model(text, true)
+}
+
+/// Whether the agent is about to speak again: a message that wakes it waits, or was read and not answered yet.
+priv fn google_wakes(s: Session, native: str) -> bool needs { t3.World } {
+    if !plain_id(native) { return false }
+    if waking(s.g.profile, native) == .Some(true) { return true }
+    let last = last_step(s.g.profile, native) ?? return false
+    if peek(last, "type") != "SYSTEM_MESSAGE" { return false }
+    let said = peek(last, "content")
+    !is_string(peek_raw(last, "content")) || said.contains("priority=MESSAGE_PRIORITY_HIGH") || !said.contains("priority=MESSAGE_PRIORITY_LOW")
+}
+
+/// The JSON files of a folder without their ending, and without the receipts.
+priv fn json_names(dir: str) -> Vec<str> needs { t3.World } {
+    let out: Vec<str> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { if e.name.ends_with(".json") && e.name != "read.json" { out.push(e.name[0..t3.cut.at(e.name, t3.cut.less(e.name.len, 5))].clone()) } }
+    out
+}
+
+priv fn small_file(dir: str, name: str) -> Option<str> needs { t3.World } {
+    let st = (try std.sys.Fs.lstat("$dir/$name")).ok()?
+    if st.kind != .File || st.len > 1_048_576 { return .None }
+    let b = (try std.sys.Fs.read("$dir/$name")).ok()?
+    .Some(std.text.from_utf8_lossy(b.view_of()))
+}
+
+/// Whether the session was made for another folder, which the agent would go on working in.
+priv fn google_elsewhere(profile: str, native: str, cwd: str) -> bool needs { t3.World } {
+    if !matches("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$$", native) { return false }
+    let dir = "$profile/antigravity-acp/conversations"
+    if (try std.sys.Fs.stat("$dir/$native.meta")).ok() is .Some(_) {
+        let m = small_file(dir, "$native.meta") ?? return false
+        return is_string(peek_raw(m, "cwd")) && peek(m, "cwd") != cwd
+    }
+    let file = google_place(profile, ["antigravity-acp", "conversations", "$native.db"])
+    if file.len == 0 { return false }
+    let r: Result<Vec<str>, t3.sqlite.SqlError> = try {
+        let db = t3.sqlite.Db.open(file, true)?
+        defer db.close()
+        let st = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE length(data) <= 1048576 LIMIT 2")?
+        defer st.finish()
+        if !st.step()? { return false }
+        let b = std.bytes.Bytes.new()
+        st.push_into(0, mut b)
+        if st.step()? { return false }
+        folders_of(b.view_of(), native) ?? []
+    }
+    let folders = r.ok() ?? []
+    let here = (try real_path(cwd)).ok() ?? cwd.clone()
+    for f in folders { if ((try real_path(f)).ok() ?? f.clone()) == here { return false } }
+    folders.len() > 0
+}
+
+/// The folders a session's own description names; `None` when it is of another session or damaged.
+priv fn folders_of(b: [u8], native: str) -> Option<Vec<str>> {
+    let uris: Vec<str> = []
+    for (n, from, to) in proto_fields(b)? {
+        if n == 1 { for (m, x, y) in proto_fields(b[from..to])? { if m == 1 { uris.push((try std.text.from_utf8_slice(b[from + x..from + y])).ok()?) } } }
+        if n == 7 { uris.push((try std.text.from_utf8_slice(b[from..to])).ok()?) }
+        if n == 6 { let id = (try std.text.from_utf8_slice(b[from..to])).ok()?; if id.trim().len > 0 && id.trim() != native { return .None } }
+    }
+    let out: Vec<str> = []
+    for u in uris {
+        if u.trim().len == 0 { continue }
+        if !u.trim().starts_with("file:///") { return .None }
+        let raw = std.enc.percent_decode_bytes(u.trim()[7..]) catch { std.Malformed { .. } => return .None }
+        out.push(std.text.from_utf8_lossy(raw))
+    }
+    .Some(out)
+}
+
+// ---- who a call started
+
+/// The bytes of a protobuf field, `None` when it is missing.
+priv fn proto_at(b: [u8], n: u64) -> Option<(u64, u64)> { for (m, from, to) in proto_fields(b)? { if m == n { return .Some((from, to)) } }; .None }
+priv fn proto_text(b: [u8], n: u64) -> Option<str> { let (from, to) = proto_at(b, n)?; (try std.text.from_utf8_slice(b[from..to])).ok() }
+
+/// The record of a start: the id of the call, and who was started. `None` when it cannot be read.
+priv fn invoked(b: [u8]) -> Option<(str, Vec<Kid>)> {
+    let (from, to) = proto_at(b, 143)?
+    let v = b[from..to]
+    let specs: Vec<(str, str)> = []
+    let kids: Vec<Kid> = []
+    for (n, x, y) in proto_fields(v)? {
+        if n == 9 { specs.push((proto_text(v[x..y], 2) ?? "", proto_text(v[x..y], 3) ?? "")) }
+        if n == 10 { let id = proto_text(v[x..y], 1) ?? ""; if !plain_id(id) { return .None }; kids.push(Kid { id, uri: .Some(proto_text(v[x..y], 2) ?? "") }) }
+    }
+    let call = if proto_at(b, 5) is .Some((x, y)) { let m = b[x..y]; if proto_at(m, 4) is .Some((p, q)) { proto_text(m[p..q], 1) ?? "" } else { "" } } else { "" }
+    // A start of which not everyone is known tells nothing: no subagents then.
+    if specs.len() != kids.len() || kids.len() > 16 { return .Some((call, [])) }
+    for i in 0..kids.len() { kids[i].role = specs[i].0.clone(); kids[i].prompt = specs[i].1.clone() }
+    .Some((call, kids))
+}
+
+/// How T3 Code words the subagents of one call: a title and a prompt.
+priv fn google_batch(launches: Vec<(str, str)>) -> (str, str) {
+    if launches.len() == 1 { return launches[0].clone() }
+    let roles: Vec<str> = []
+    let all: Vec<str> = []
+    for (r, p) in launches { roles.push(r.clone()); all.push("$r\n$p") }
+    (std.text.join(roles, ", "), std.text.join(all, "\n\n"))
+}
+
+priv fn cut_tail(t: str, most: u64) -> str { if t3.wire.units(t) <= most { t.clone() } else { "$CUT${t3.wire.tail_units(t, most)}" } }
+
+/// The step a call's id names in its session; -1 for another session's, `None` when it names none.
+priv fn step_named(root: str, native: str) -> Option<i64> {
+    let g = rx("(?s)^(.+):(\\d{1,15})$$", native)
+    if g.len() == 0 { return .None }
+    .Some(if group(g, 1) == root { number(group(g, 2)) } else { -1 })
+}
+
+/// The ids of the starts one of the agent's steps asked for. `None` when the step cannot be read.
+priv fn starts_at(db: t3.sqlite.Db, step: i64) -> Option<Vec<str>> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let st = db.prepare("SELECT step_payload FROM steps WHERE idx = ? AND step_format = 0 AND length(step_payload) <= 1048576")?
+    defer st.finish()
+    st.bind_all([.Int(step)])?
+    if !st.step()? { return .None }
+    let b = std.bytes.Bytes.new()
+    st.push_into(0, mut b)
+    let v = b.view_of()
+    let out: Vec<str> = []
+    let (from, to) = proto_at(v, 20) ?? return if proto_fields(v) is .Some(_) { .Some(out) } else { .None }
+    let r = v[from..to]
+    let fields = proto_fields(r) ?? return .None
+    for (n, x, y) in fields { if n == 7 && proto_text(r[x..y], 2) == .Some("invoke_subagent") { if proto_text(r[x..y], 1) is .Some(id) { out.push(id) } } }
+    .Some(out)
+}
+
+/// Who `l` started, from the record of its session. Without a step in its id the texts must match one start only.
+priv fn google_started(db: t3.sqlite.Db, root: str, l: Launch, others: Vec<Launch>) -> Vec<Kid> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let claimed: Vec<str> = []
+    let own = step_named(root, l.native)
+    let wanted = ""
+    if own is .Some(step) {
+        let ids = if step < 0 { [] } else { starts_at(db, step)? ?? [] }
+        if ids.len() != 1 { return [] }
+        wanted = ids[0].clone()
+    } else {
+        for o in others {
+            if o.title == l.title && o.prompt == l.prompt { return [] }
+            if step_named(root, o.native) is .Some(step) {
+                if step < 0 { continue }
+                let ids = starts_at(db, step)? ?? []
+                if ids.len() == 0 { return [] }
+                for id in ids { claimed.push(id.clone()) }
+            } else if o.title == .Some(BATCH.clone()) || (o.title ?? "").contains(CUT) || (o.prompt.contains(CUT) && (o.title is .None || o.title == l.title)) { return [] }
+        }
+    }
+    let st = db.prepare("SELECT length(step_payload), CASE WHEN length(step_payload) <= 1048576 THEN step_payload END, step_format FROM steps WHERE step_type = 127 AND idx > ? ORDER BY idx")?
+    defer st.finish()
+    st.bind_all([.Int(own ?? -1)])?
+    let rows: u64 = 0
+    let bytes: i64 = 0
+    let found: Vec<Kid> = []
+    let hits: u64 = 0
+    while st.step()? {
+        rows += 1
+        bytes += st.i64(0)
+        if rows > 200 || st.i64(0) > MEGA || bytes > 8 * MEGA { return [] }
+        if st.i64(2) != 0 { if wanted.len > 0 { continue } else { return [] } }
+        let b = std.bytes.Bytes.new()
+        st.push_into(1, mut b)
+        let r = invoked(b.view_of())
+        if wanted.len > 0 { if r is .Some((call, kids)) { if call == wanted { return kids } }; continue }
+        let (call, kids) = r ?? return []
+        if call.len > 0 && has(claimed, call) { continue }
+        let told: Vec<(str, str)> = []
+        for k in kids { told.push((cut_tail(k.role, KEPT), cut_tail(k.prompt, KEPT))) }
+        let (title, prompt) = google_batch(told)
+        if l.title == .Some(title) && l.prompt == prompt { hits += 1; found = kids }
+    }
+    if hits == 1 { found } else { [] }
+}
+
+/// Newer releases keep a file per subagent, and the call that started it in the subagent's own messages.
+priv fn google_detached(profile: str, root: str, native: str) -> Vec<Kid> needs { t3.World } {
+    let dir = google_place(profile, ["antigravity-acp", "brain", root.clone(), ".system_generated", "subagents"])
+    if dir.len == 0 { return [] }
+    let out: Vec<Kid> = []
+    let swarms = true
+    let ids = json_names(dir)
+    if ids.len() > 1024 { return [] }
+    for id in ids {
+        if !plain_id(id) { continue }
+        let box = google_place(profile, ["antigravity-acp", "brain", id.clone(), ".system_generated", "messages"])
+        let mine = ""
+        let names: Vec<str> = if box.len > 0 { json_names(box) } else { [] }
+        if names.len() > 8192 { return [] }
+        for n in names {
+            // A message that cannot be read could name this call too.
+            let m = small_file(box, "$n.json") ?? return []
+            if !is_string(peek_raw(m, "sender")) { return [] }
+            let tool = peek_raw(peek_raw(m, "sourceMetadata"), "tool")
+            let from = peek_raw(tool, "conversationId")
+            let name = dig(tool, "toolCall.name")
+            if mine.len == 0 && peek(m, "sender") == root && (from.len == 0 || peek(tool, "conversationId") == root) && (name == "invoke_subagent" || name == "swarm") && dig(tool, "toolCall.id") == native { mine = m }
+        }
+        if mine.len == 0 { continue }
+        let about = small_file(dir, "$id.json") ?? return []
+        if !is_object(about) || (is_string(peek_raw(about, "conversationId")) && peek(about, "conversationId") != id) { return [] }
+        let tool = peek_raw(peek_raw(mine, "sourceMetadata"), "tool")
+        let swarm = dig(tool, "toolCall.name") == "swarm"
+        if !swarm { swarms = false }
+        let role = dig(about, "subagentDescriptor.role")
+        let label = group(rx("^Swarm Worker \\((.+)\\)$$", role.trim()), 1).trim().clone()
+        if label.len > 0 { label = "@$label" }
+        let launches = google_launches(dig(tool, "toolCall.argumentsJson"))
+        let said = peek(mine, "content")
+        let k = Kid { id: id.clone(), role: either(label, role), prompt: said.clone() }
+        if swarm && label.len > 0 {
+            k = Kid { id: id.clone(), role: label.clone(), prompt: if is_string(peek_raw(mine, "content")) { said } else if launches.len() > 0 { launches[0].1.clone() } else { "" } }
+            for (r, p) in launches { if r.starts_with(label) { k.role = r.clone(); k.prompt = p.clone(); break } }
+        } else if launches.len() > 0 { k.role = launches[0].0.clone(); k.prompt = launches[0].1.clone() }
+        out.push(k)
+    }
+    if out.len() > 1 { if !swarms { return [] }; out.sort_by(|a, b| natural(a.role, b.role)) }
+    out
+}
+
+/// Orders names with numbers in them as people do.
+priv fn natural(a: str, b: str) -> std.Ordering {
+    let g = rx("^(.*?)(\\d{1,15})(.*)$$", a)
+    let h = rx("^(.*?)(\\d{1,15})(.*)$$", b)
+    if g.len() == 0 || h.len() == 0 || group(g, 1) != group(h, 1) || number(group(g, 2)) == number(group(h, 2)) { return a.cmp(b) }
+    number(group(g, 2)).cmp(number(group(h, 2)))
+}
+
+/// Who a call started: from their own files, by the session the agent named, or from the record of its session.
+priv fn google_kids(profile: str, root: str, l: Launch, session: str, others: Vec<Launch>) -> Vec<Kid> needs { t3.World } {
+    if !plain_id(root) { return [] }
+    let apart = google_detached(profile, root, l.native)
+    if apart.len() > 0 { return apart }
+    if plain_id(session) { return [Kid { id: session.clone(), role: (l.title ?? "").clone(), prompt: l.prompt.clone() }] }
+    let file = google_place(profile, ["antigravity-acp", "conversations", "$root.db"])
+    if file.len == 0 { return [] }
+    let r: Result<Vec<Kid>, t3.sqlite.SqlError> = try {
+        let db = t3.sqlite.Db.open(file, true)?
+        defer db.close()
+        google_started(db, root, l, others)?
+    }
+    r.ok() ?? []
+}
+
+priv fn share(kids: u64) -> u64 { let each = BATCH_TAIL / (if kids > 0 { kids } else { 1 }); if each < TAIL { each } else { TAIL } }
+
+// ---- what they did
+
+priv fn capped(t: str, most: u64) -> str { if t3.wire.units(t) <= most { t.clone() } else { "${t3.wire.head_units(t, most)}…" } }
+
+/// Whether a step whose middle the agent left out holds the prompt: the words on both sides of the cut come from it.
+priv fn cut_prompt(step: str, prompt: str) -> bool {
+    if !has(list_of_text(step, "truncated_fields"), "content") { return false }
+    let g = rx("(?s)^(.*?)<truncated \\d+ bytes>(.*)$$", peek(step, "content"))
+    if g.len() == 0 { return false }
+    // A cut can split a character, so its edges do not count.
+    let head = group(g, 1).trim_end().clone()
+    let rest = group(g, 2).trim_start().clone()
+    let (h, r) = (t3.wire.units(head), t3.wire.units(rest))
+    if h < 68 || r < 68 { return false }
+    prompt.contains(t3.wire.tail_units(t3.wire.head_units(head, h - 4), 64)) && prompt.contains(t3.wire.head_units(t3.wire.tail_units(rest, r - 4), 64))
+}
+
+/// The number of first steps that only bring the prompt, which is shown already.
+priv fn opening(steps: Vec<str>, prompt: str) -> u64 {
+    if steps.len() == 0 || int_of(steps[0], "step_index") != .Some(0) { return 0 }
+    if prompt.len == 0 { return if peek(steps[0], "type") == "SYSTEM_MESSAGE" { 1 } else { 0 } }
+    for i in 0..steps.len() {
+        let kind = peek(steps[i], "type")
+        if kind == "CHECKPOINT" { continue }
+        if kind != "SYSTEM_MESSAGE" { return 0 }
+        let said = peek(steps[i], "content")
+        let whole = true
+        for p in std.text.split(prompt, "\n\n") { if p.trim().len > 0 && !said.contains(p.trim()) { whole = false } }
+        if whole || cut_prompt(steps[i], prompt) { return i + 1 }
+    }
+    0
+}
+
+/// The words of a message another agent sent, "" when a step brings none.
+priv fn worded(content: str) -> str {
+    let g = rx("(?s)<SYSTEM_MESSAGE>[^\\S\\n]*\\n\\s*(\\[Message\\].*?)(?:</SYSTEM_MESSAGE>|$$)", content)
+    let inner = if g.len() > 0 { group(g, 1) } else if content.trim_start().starts_with("[Message]") { content.clone() } else { "" }
+    let at = inner.trim().find(" content=") ?? return ""
+    inner.trim()[at + 9..].trim().clone()
+}
+
+/// The output of a tool without the times the agent puts before it.
+priv fn undated(content: str) -> str {
+    let left: Vec<str> = []
+    for l in std.text.split(std.text.replace(content, "\r\n", "\n"), "\n") { if left.len() > 0 || !(l.starts_with("Created At: ") || l.starts_with("Completed At: ")) { left.push(l.clone()) } }
+    std.text.join(left, "\n").trim().clone()
+}
+
+/// The arguments of a call: the agent records each value as JSON of its own.
+priv fn google_args(args: str) -> str {
+    if !is_object(args) { return if args.len == 0 || args == "null" { "{}" } else { args.clone() } }
+    let b = t3.wire.own(args)
+    let out: Vec<(str, str)> = []
+    for (k, v) in t3.wire.fields(over(b)) {
+        let inner: Option<std.json.Value> = if is_string(v) { (try std.json.Value.parse(t3.wire.plain(v) ?? "")).ok() } else { .None }
+        out.push((k.clone(), if inner is .Some(x) { x.encode() } else { v.clone() }))
+    }
+    t3.wire.ob(out.view_of())
+}
+
+priv fn at_path(p: str) -> str { if p.len > 0 { t3.wire.list([t3.wire.ob([("path", t3.wire.q(p))])]) } else { "" } }
+
+/// A call of a subagent with what came of it, as one of the agent's own.
+priv fn kid_tool(id: str, call: str, result: str, over_now: bool) -> (Tool, str) {
+    let went = std.text.ascii_upper_str(peek(result, "status").trim())
+    let open = result.len == 0 || has(["RUNNING", "PENDING", "IN_PROGRESS"], went)
+    let status = if has(["ERROR", "FAILED", "CANCELED", "CANCELLED"], went) || (open && over_now) { "failed" } else if open { "inProgress" } else { "completed" }
+    let (wrong, text) = (peek(result, "error").trim().clone(), undated(peek(result, "content")))
+    let out = if status == "failed" { either(wrong, text) } else { either(text, wrong) }
+    let args = google_args(peek_raw(call, "args"))
+    let input = bounded_value(args, "", 0)
+    let name = peek(call, "name").trim().clone()
+    let short = unblank(args, ["toolSummary"]).trim().clone()
+    let output = if out.len > 0 { t3.wire.q(cut_tail(out, KEPT)) } else { "" }
+    let t = Tool { id: id.clone(), status: status.clone(), kind: "other", title: either(short, name) }
+    let more: Vec<(str, str)> = []
+    match t3.wire.lower(name) {
+        "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "list_dir" => {
+            let p = unblank(args, ["Path", "AbsolutePath", "File", "DirectoryPath", "path", "file_path", "filePath"]).trim().clone()
+            t.kind = "read"
+            if p.len > 0 { t.title = "" }
+            more = [("locations", at_path(p))]
+        }
+        "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" => {
+            let p = unblank(args, ["Path", "TargetFile", "AbsolutePath", "path", "file_path", "filePath"]).trim().clone()
+            t.kind = "edit"
+            if p.len > 0 { t.title = "" }
+            let was = first_string(args, ["Target", "TargetContent", "old_str", "oldText"])
+            let now = first_string(args, ["Replacement", "ReplacementContent", "Content", "CodeContent", "new_str", "newText"])
+            let diff = if now is .Some(n) && p.len > 0 { t3.wire.list([t3.wire.ob([("type", "\"diff\""), ("path", t3.wire.q(p)), ("oldText", if was is .Some(o) { t3.wire.q(cut_tail(o, KEPT)) } else { "" }), ("newText", t3.wire.q(cut_tail(n, KEPT)))])]) } else { "" }
+            more = [("locations", at_path(p)), ("content", diff)]
+        }
+        "run_command" | "bash" | "shell" => {
+            let c = unblank(args, ["CommandLine", "command_line", "commandLine", "command"]).trim().clone()
+            let d = unblank(args, ["Cwd", "WorkingDirectory", "working_dir", "workingDir", "cwd"]).trim().clone()
+            t.kind = "execute"
+            t.title = either(either(short, c), name)
+            t.command = c.clone()
+            more = [("command", if c.len > 0 { t3.wire.q(c) } else { "" }), ("cwd", if d.len > 0 { t3.wire.q(d) } else { "" })]
+        }
+        "grep_search" | "find_by_name" | "glob" | "ripgrep" => {
+            let q = unblank(args, ["Query", "Pattern", "query", "pattern"]).trim().clone()
+            let p = unblank(args, ["SearchPath", "SearchDirectory", "DirectoryPath", "path", "Path"]).trim().clone()
+            t.kind = "search"
+            t.title = short
+            let asked = if q.len > 0 { t3.wire.q(q) } else { "" }
+            more = [("rawInput", t3.wire.with(if is_object(input) { input.clone() } else { "{}" }, [("query", asked.clone()), ("pattern", asked.clone()), ("path", if p.len > 0 { t3.wire.q(p) } else { "" })])), ("locations", at_path(p))]
+        }
+        "search_web" | "web_search" => {
+            let q = unblank(args, ["query", "Query", "search_query", "q"]).trim().clone()
+            t.kind = "search"
+            t.title = "Web search"
+            more = [("title", "\"Web search\""), ("rawInput", t3.wire.with(if is_object(input) { input.clone() } else { "{}" }, [("query", if q.len > 0 { t3.wire.q(q) } else { "" })]))]
+        }
+        "read_url_content" | "fetch_url" => { t.kind = "fetch"; more = [("locations", at_path(unblank(args, ["Url", "url", "URL"]).trim()))] }
+        _ => if name.starts_with("mcp_") { t.title = "Run $name" }
+    }
+    t.data = t3.wire.with(t3.wire.ob([("rawInput", input.clone()), ("rawOutput", output)]), more.view_of())
+    (t, if open && over_now { "interrupted" } else { "" })
+}
+
+priv fn own_step(kind: str) -> bool { for k in OWN_STEPS { if k == kind { return true } }; false }
+priv fn first_string(json: str, keys: [str]) -> Option<str> { for k in keys { let v = peek_raw(json, k); if is_string(v) { return t3.wire.plain(v) } }; .None }
+
+/// What the steps of `text` show. `label` names the subagent when a call started several; `cut` when earlier steps are left out.
+priv fn did_of(text: str, k: Kid, label: str, over_now: bool, cut: bool) -> Vec<Did> {
+    let steps = steps_of(text)
+    let out: Vec<Did> = []
+    let headless = cut
+    let i = opening(steps, k.prompt.trim())
+    while i < steps.len() {
+        let s = steps[i].clone()
+        i += 1
+        let kind = peek(s, "type")
+        let at = t3.core.parse_iso(peek(s, "created_at"))
+        let key = "${k.id}:step:${int_of(s, "step_index") ?? 0}"
+        if kind == "CHECKPOINT" { continue }
+        // What answers a call that is left out is no step of its own.
+        if headless && !own_step(kind) { continue }
+        headless = false
+        let content = peek(s, "content").trim().clone()
+        match kind {
+            "SYSTEM_MESSAGE" | "USER_INPUT" => {
+                let said = if kind == "USER_INPUT" { content } else { worded(peek(s, "content")) }
+                if said.len > 0 { out.push(Did { kind: "user", key: "$key:user", text: capped(said, 32_000), at }) }
+            }
+            "PLANNER_RESPONSE" => {
+                let thought = peek(s, "thinking").trim().clone()
+                let going = !over_now && has(["RUNNING", "PENDING", "IN_PROGRESS"], std.text.ascii_upper_str(peek(s, "status").trim()))
+                if thought.len > 0 { out.push(Did { kind: "reasoning", key: "$key:thinking", title: if label.len > 0 { "$label · Thinking" } else { "Thinking" }, text: capped(thought, 16_000), status: if going { "running" } else { "completed" }, at }) }
+                if content.len > 0 { let c = capped(content, 32_000); out.push(Did { kind: "assistant", key: "$key:assistant", text: if label.len > 0 { "**$label**\n\n$c" } else { c }, at }) }
+                let calls = list_of(s, "tool_calls")
+                let results: Vec<str> = []
+                while i < steps.len() && results.len() < calls.len() {
+                    let next = peek(steps[i], "type")
+                    if next != "CHECKPOINT" { if own_step(next) { break }; results.push(steps[i].clone()) }
+                    i += 1
+                }
+                for n in 0..calls.len() {
+                    let r = if n < results.len() { results[n].clone() } else { "" }
+                    let (tool, forced) = kid_tool("$key:tool:$n", calls[n], r, over_now)
+                    let then = t3.core.parse_iso(peek(r, "created_at"))
+                    out.push(Did { kind: "tool", key: "$key:tool:$n", tool, forced, at: if then != 0 { then } else { at } })
+                }
+            }
+            _ => {
+                if kind != "ERROR_MESSAGE" && std.text.ascii_upper_str(peek(s, "status").trim()) != "ERROR" { continue }
+                let wrong = (if is_string(peek_raw(s, "error")) { peek(s, "error") } else if kind == "ERROR_MESSAGE" { content } else { undated(peek(s, "content")) }).trim().clone()
+                if wrong.len > 0 { out.push(Did { kind: "error", key: "$key:error", text: capped(wrong, 4_000), at }) }
+            }
+        }
+    }
+    for n in 0..out.len() { out[n].kid = k.id.clone() }
+    out
+}
+
+/// What everyone a call started did, in the order it happened, and the model they all ran with.
+priv fn google_did(profile: str, kids: Vec<Kid>, over_now: bool) -> (Vec<Did>, str) needs { t3.World } {
+    let all: Vec<(i64, Did)> = []
+    let models: Vec<str> = []
+    for k in kids {
+        let (text, cut) = kid_tail(profile, k, share(kids.len())) ?? continue
+        let last: i64 = 0
+        for d in did_of(text, k, if kids.len() > 1 { either(k.role, k.id) } else { "" }, over_now, cut) { if d.at != 0 { last = d.at }; all.push((last, d.clone())) }
+        let m = google_model(text, false)
+        if m.len > 0 && !has(models, m) { models.push(m) }
+    }
+    if kids.len() > 1 { all.sort_by(|a, b| a.0.cmp(b.0)) }
+    let out: Vec<Did> = []
+    for (_, d) in all { out.push(d.clone()) }
+    (out, if models.len() == 1 { models[0].clone() } else { "" })
+}
+
+// ---- shown while they work
+
+/// The choice of model a subagent's own model name stands for, "" when the picker lists the name itself.
+priv fn kid_choice(s: Session, model: str) -> str needs { t3.World } {
+    let family = ""
+    let found: std.json.Value = .Null
+    for m in t3.dom.items(t3.provider_store.one(s.instance), "models") {
+        let slug = t3.dom.text(m, "slug")
+        if slug == model { return "" }
+        if model.starts_with("$slug-") && slug.len > family.len { family = slug.clone(); found = m.clone() }
+    }
+    if family.len == 0 { return "" }
+    let level = model[t3.cut.at(model, family.len + 1)..model.len]
+    for o in t3.dom.items(t3.dom.get(found, "capabilities"), "optionDescriptors") {
+        if t3.dom.text(o, "type") != "select" || t3.dom.text(o, "role") != "reasoning" { continue }
+        for x in t3.dom.items(o, "options") { if t3.dom.text(x, "id") == level { return t3.wire.ob([("instanceId", t3.wire.q(s.instance)), ("model", t3.wire.q(family)), ("options", t3.wire.list([t3.wire.ob([("id", t3.wire.q(t3.dom.text(o, "id"))), ("value", t3.wire.q(level))])]))]) } }
+    }
+    ""
+}
+
+priv fn launch_of(task: str, native: str) -> Launch { Launch { native: native.clone(), title: if is_string(peek_raw(task, "title")) { .Some(peek(task, "title")) } else { .None }, prompt: peek(task, "prompt") } }
+
+/// Reads what a subagent did since the last look and shows it. Answers whether there was anything.
+priv fn kid_drain(mut s: Session, i: u64, over_now: bool) -> bool needs { t3.World } {
+    let own = s.subs[i].clone()
+    let (me, home) = (own.native.clone(), own.home.clone())
+    let others: Vec<Launch> = []
+    for x in s.subs { if x.home == home && x.native != me { others.push(launch_of(x.task, x.native)) } }
+    let kids = google_kids(s.g.profile, home, launch_of(own.task, me), own.session, others)
+    let (all, model) = google_did(s.g.profile, kids, over_now)
+    let choice = if model.len > 0 { kid_choice(s, model) } else { "" }
+    if model.len > 0 && (model != peek(s.subs[i].task, "model") || choice != peek_raw(s.subs[i].task, "modelSelection")) {
+        s.subs[i].task = t3.wire.with(t3.wire.without(s.subs[i].task, ["modelSelection"]), [("model", t3.wire.q(model)), ("modelSelection", choice), ("updatedAt", t3.wire.q(t3.core.now_iso()))])
+        emit(s, "subagent.updated", [("subagent", s.subs[i].task.clone())])
+    }
+    let changed = false
+    let seen: Vec<str> = []
+    for d in all {
+        seen.push(d.key.clone())
+        if kid_show(mut s, i, d) { changed = true }
+        let l = s.subs[i].lasts.clone()
+        put(mut l, d.kid, d.kind)
+        s.subs[i].lasts = l
+    }
+    if over_now {
+        // What scrolled out of the part that is read ends too.
+        for d in s.subs[i].open.clone() {
+            if has(seen, d.key) { continue }
+            let e = d.clone()
+            if d.kind == "tool" { e.tool.status = "failed"; e.forced = "interrupted" } else { e.status = "completed" }
+            if kid_show(mut s, i, e) { changed = true }
+        }
+    }
+    changed
+}
+
+/// Shows one thing a subagent did, unless it is shown as it is now.
+priv fn kid_show(mut s: Session, i: u64, d: Did) -> bool needs { t3.World } {
+    let print = "${d.kind}\n${d.status}\n${d.forced}\n${d.title}\n${d.text}\n${d.tool.status}\n${d.tool.title}\n${d.tool.data}"
+    if get(s.subs[i].shown, d.key) == .Some(print.clone()) { return false }
+    let all = s.subs[i].shown.clone()
+    put(mut all, d.key, print)
+    s.subs[i].shown = all
+    let now = t3.core.now_iso()
+    let when_told = if d.at != 0 { t3.core.iso(d.at) } else { now.clone() }
+    let starts = s.subs[i].begun.clone()
+    let started = get(starts, d.key) ?? when_told.clone()
+    put(mut starts, d.key, started)
+    s.subs[i].begun = starts
+    let native = "${s.subs[i].home}:${s.subs[i].native}:transcript:${d.key}"
+    let n = sub_ordinal(mut s, i, native)
+    if d.kind == "assistant" || d.kind == "user" {
+        let p = t3.wire.Place { thread: s.subs[i].child.clone(), node: t3.wire.q(s.subs[i].root), provider_thread: peek(s.subs[i].task, "providerThreadId"), provider_turn: "" }
+        let (message, item) = t3.wire.conversation(p, message_id(s, native), item_id(s, native), ref_of(s, native, "weak"), d.kind == "user", if d.kind == "user" { peek(s.subs[i].task, "threadId") } else { "" }, if d.kind == "user" { unwrapped_text(d.text) } else { d.text }, n, when_told)
+        if d.kind == "assistant" { s.subs[i].said = d.text.clone() }
+        emit(s, "message.updated", [("message", message.clone())])
+        emit_item(s, if p.provider_thread.len == 0 { t3.wire.with(item, [("providerThreadId", "null")]) } else { item })
+        return true
+    }
+    let status = if d.kind == "error" { "failed" } else if d.kind == "tool" { if d.forced.len > 0 { d.forced.clone() } else { shown_status(d.tool.status) } } else { d.status.clone() }
+    let left: Vec<Did> = []
+    for o in s.subs[i].open { if o.key != d.key { left.push(o.clone()) } }
+    if !ends(status) { left.push(d.clone()) }
+    s.subs[i].open = left
+    let title = if d.kind == "tool" { d.tool.title.clone() } else { d.title.clone() }
+    let more: Vec<(str, str)> = match d.kind {
+        "reasoning" => [typed("reasoning"), ("text", t3.wire.q(d.text)), ("streaming", if ends(status) { "false" } else { "true" })],
+        "error" => [typed("error"), ("failure", t3.wire.failure(d.text, .None, "provider_error", "", ""))],
+        _ => tool_item(mut s, d.tool, status, true),
+    }
+    emit_item(s, t3.wire.with(t3.wire.ob([
+        ("id", t3.wire.q(item_id(s, native))), ("threadId", t3.wire.q(s.subs[i].child)), ("runId", "null"), ("nodeId", t3.wire.q(s.subs[i].root)), ("providerThreadId", t3.wire.or_null(peek_raw(s.subs[i].task, "providerThreadId"))), ("providerTurnId", "null"),
+        ("nativeItemRef", ref_of(s, native, "strong")), ("parentItemId", "null"), ("ordinal", "$n"), ("status", t3.wire.q(status)), ("title", if title.len > 0 { t3.wire.q(title) } else { "null" }), ("startedAt", t3.wire.q(started)),
+        ("completedAt", if ends(status) { t3.wire.q(now) } else { "null" }), ("updatedAt", t3.wire.q(now)),
+    ]), more.view_of()))
+    true
+}
+
+/// Whether the last thing everyone did was to answer: nothing more is to come then.
+priv fn kids_answered(s: Session, i: u64) -> bool { for (_, k) in s.subs[i].lasts { if k != "assistant" { return false } }; s.subs[i].lasts.len() > 0 }
+
+priv fn kid_timers_off(mut s: Session, i: u64) {
+    let me = s.subs[i].native.clone()
+    let left: Vec<Timer> = []
+    for t in s.timers { if !((t.kind == "follow" || t.kind == "trail") && t.key == me) { left.push(t.clone()) } }
+    s.timers = left
+    s.subs[i].follows = false
+}
+
+/// A subagent is at work: looks at its record from now on.
+priv fn kid_follow(mut s: Session, i: u64) needs { t3.World } {
+    if s.subs[i].follows { return }
+    s.subs[i].follows = true
+    let me = s.subs[i].native.clone()
+    // The updates that come with its start go first.
+    after_ms(mut s, 30, "follow", me, 0)
+}
+
+/// A subagent stopped: shows the rest, and looks some more when its answer is not there yet.
+priv fn kid_over(mut s: Session, i: u64, status: str) needs { t3.World } {
+    kid_timers_off(mut s, i)
+    let _ = kid_drain(mut s, i, true)
+    if (status == "idle" || status == "completed") && !kids_answered(s, i) { let me = s.subs[i].native.clone(); after_ms(mut s, trail_ms(0), "trail", me, 0) }
+}
+
+priv fn kid_due(mut s: Session, native: str, step: u64, trail: bool) needs { t3.World } {
+    let i = sub_at(s, native, "") ?? return
+    let status = sub_status(s, i)
+    if !trail {
+        if sub_over(status) { s.subs[i].follows = false; return }
+        let more = kid_drain(mut s, i, false)
+        let held = crew_busy(s)
+        if more || (s.on && s.t.settled && s.t.session == s.subs[i].home) { crew_check(mut s, true); if held && !crew_busy(s) { hush(mut s) } }
+        if sub_over(sub_status(s, i)) { return }
+        let next: u64 = if more { 0 } else if step < 2 { step + 1 } else { 2 }
+        after_ms(mut s, follow_ms(next), "follow", native, next)
+        return
+    }
+    if status == "idle" || status == "completed" {
+        let more = kid_drain(mut s, i, true)
+        if more && peek_raw(s.subs[i].task, "result").len == 0 && s.subs[i].said.len > 0 {
+            s.subs[i].task = t3.wire.with(s.subs[i].task, [("result", t3.wire.q(s.subs[i].said)), ("updatedAt", t3.wire.q(t3.core.now_iso()))])
+            emit(s, "subagent.updated", [("subagent", s.subs[i].task.clone())])
+        }
+        if !kids_answered(s, i) && step < 9 { after_ms(mut s, trail_ms(step + 1), "trail", native, step + 1); return }
+    }
+    emit(s, "subagent.updated", [("subagent", s.subs[i].task.clone())])
+}
+
+// ---- asked for by a client
+
+/// What the subagents behind a thread did, as `orchestration.getNativeChildWork` answers; `thread` is its record.
+pub fn child_work(thread: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let none = "{\"children\":[]}"
+    let parent = thread.str("lineage.parentThreadId")
+    if parent.len == 0 || thread.str("forkedFrom.type") != "node" || thread.str("lineage.relationshipToParent") != "subagent" || thread.str("creationSource") != "provider" { return none }
+    let subs = t3.orch.rows("select payload_json from orchestration_v2_projection_subagents where thread_id = ?", [.Text(parent.clone())])?
+    let node = thread.str("forkedFrom.nodeId")
+    let own: Option<t3.V> = .None
+    for x in subs { if x.str("id") == node && x.str("childThreadId") == thread.str("id") { own = .Some(x.clone()) } }
+    let me = own ?? return none
+    let native = me.str("nativeTaskRef.nativeId")
+    if me.str("driver") != "antigravity" || me.str("origin") != "provider_native" || me.str("runId").len == 0 || native.len == 0 { return none }
+    let (root, at) = session_ran(me.str("runId"))?
+    if root.len == 0 || at != me.str("providerInstanceId") { return none }
+    let others: Vec<Launch> = []
+    for x in subs {
+        if x.str("id") == node || x.str("driver") != "antigravity" || x.str("origin") != "provider_native" || x.str("providerInstanceId") != at || x.str("nativeTaskRef.nativeId").len == 0 { continue }
+        let (home, _) = session_ran(x.str("runId"))?
+        if home == root { others.push(launch_of(x.json(), x.str("nativeTaskRef.nativeId"))) }
+    }
+    let id = t3.wire.own(at)
+    let profile = "${t3.core.Cfg.get().state}/providers/antigravity/${std.enc.hex_32(std.crypto.sha256(id.view_of()))}"
+    let kids = google_kids(profile, root, launch_of(me.json(), native), "", others)
+    let out: Vec<str> = []
+    for k in kids {
+        let got = kid_tail(profile, k, share(kids.len()))
+        let steps = if got is .Some((text, _)) { t3.wire.list(kid_steps(text, k.prompt.trim())) } else { "null" }
+        let cut = if got is .Some((_, c)) { c } else { false }
+        out.push("{\"conversationId\":${t3.wire.q(k.id)},\"role\":${t3.wire.q(k.role)},\"prompt\":${t3.wire.q(k.prompt)},\"steps\":$steps,\"truncated\":$cut}")
+    }
+    "{\"children\":${t3.wire.list(out)}}"
+}
+
+/// The agent's session a run went to, and its instance. A rollback moves the thread on; the run stays where it was.
+priv fn session_ran(run: str) -> (str, str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    if run.len == 0 { return ("", "") }
+    let r = t3.orch.one("runs", "run_id", run)?
+    let p = t3.orch.one("provider_threads", "provider_thread_id", r.str("providerThreadId"))?
+    let own = if r.str("activeAttemptId").len > 0 { t3.orch.one("run_attempts", "attempt_id", r.str("activeAttemptId"))?.str("nativeThreadId") } else { "" }
+    (either(own, p.str("nativeThreadRef.nativeId")), p.str("providerInstanceId"))
+}
+
+priv fn kid_steps(text: str, prompt: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in steps_of(text) {
+        if int_of(s, "step_index") == .Some(0) && peek(s, "type") == "SYSTEM_MESSAGE" && prompt.len > 0 && (peek(s, "content").contains(prompt) || cut_prompt(s, prompt)) { continue }
+        let said = first_string(s, ["content", "error"])
+        let calls: Vec<str> = []
+        for c in list_of(s, "tool_calls") { calls.push("{\"name\":${peek_raw(c, "name")},\"input\":${t3.wire.q(capped(google_args(peek_raw(c, "args")), 1_000))}}") }
+        out.push("{\"index\":${int_of(s, "step_index") ?? 0},\"type\":${peek_raw(s, "type")},\"status\":${t3.wire.or_null(peek_raw(s, "status"))},\"text\":${if said is .Some(t) { t3.wire.q(capped(t, 4_000)) } else { "null" }},\"toolCalls\":${t3.wire.list(calls)}}")
+    }
+    out
+}

@@ -1,0 +1,124 @@
+/// Which responses are compressed and how, by the original server's rules, and the reverse for request bodies.
+namespace t3.compress
+
+priv const MIN: u64 = 512
+
+/// Text and the few binary types that shrink. `kind` may carry parameters.
+priv fn compressible(kind: str) -> bool {
+    let t = std.text.ascii_lower_str(kind[0..t3.cut.at(kind, kind.find(";") ?? kind.len)].trim().clone())
+    match t {
+        "application/json" | "application/javascript" | "application/xml" | "application/wasm" | "image/svg+xml" => true
+        _ => t.starts_with("text/") || t.ends_with("+json") || t.ends_with("+xml")
+    }
+}
+
+/// A header token's quality in thousandths, `None` when it is not written as RFC 9110 has it.
+priv fn quality(text: str) -> Option<u64> {
+    if text == "0" || text == "0." { return .Some(0) }
+    if text == "1" || text == "1." || text == "1.0" || text == "1.00" || text == "1.000" { return .Some(1000) }
+    if !text.starts_with("0.") || text.len > 5 { return .None }
+    let n: u64 = 0
+    for i in 2..5 {
+        let digit: u8 = if i < text.len { text.byte(i) } else { 48 }
+        if digit < 48 || digit > 57 { return .None }
+        n = n * 10 + (digit - 48).to_u64()
+    }
+    .Some(n)
+}
+
+/// The coding to answer an `Accept-Encoding` with, "" for none. One bad member voids the whole header.
+// ponytail: no `br`; Blood has no Brotli encoder, and every browser that takes it over HTTP takes gzip.
+priv fn choose(accept: str) -> str {
+    let q: [u64; 3] = [0, 0, 0]
+    let named = [false, false, false]
+    let any: u64 = 0
+    let names = ["zstd", "gzip", "deflate"]
+    let at: u64 = 0
+    while at <= accept.len {
+        let end = accept.find_from(",", at) ?? accept.len
+        let part = std.text.ascii_lower_str(accept[t3.cut.from(accept, at, end)..t3.cut.at(accept, end)].trim().clone())
+        at = end + 1
+        let semi = part.find(";") ?? part.len
+        let name = part[0..t3.cut.at(part, semi)].trim()
+        if name.len == 0 { return "" }
+        let value: u64 = 1000
+        if semi < part.len {
+            let rest = part[t3.cut.at(part, semi + 1)..part.len].trim()
+            if !rest.starts_with("q=") { return "" }
+            value = quality(rest[t3.cut.at(rest, 2)..rest.len].clone()) ?? return ""
+        }
+        if name == "*" { any = value }
+        for i in 0..3 { if names[i] == name { q[i] = value; named[i] = true } }
+    }
+    for i in 0..3 { if (if named[i] { q[i] } else { any }) > 0 { return names[i].clone() } }
+    ""
+}
+
+priv fn encode(coding: str, body: [u8]) -> std.bytes.Bytes {
+    std.bytes.Bytes.from_vec(match coding {
+        "zstd" => std.compress.zstd.compress(body)
+        "gzip" => std.compress.gzip.compress_level(body, 6)
+        _ => std.compress.deflate.deflate_zlib_level(body, 6)
+    })
+}
+
+/// Compresses `res` when the client takes it and it is worth it. A response with a `version` is a file whose
+/// bytes never change under that name, so each coding of it is made once and kept.
+pub fn apply(mut res: t3.server.Response, req: t3.server.Request) needs { t3.memory.Memory } {
+    if res.status < 200 || res.status == 204 || res.status == 206 || res.status == 304 || !compressible(res.content_type) { return }
+    let headers = std.text.ascii_lower_str(res.headers)
+    if headers.contains("content-encoding:") || headers.contains("no-transform") || (res.body.len() == 0 && res.stream.len == 0) { return }
+    if !headers.contains("accept-encoding") { res.headers = "${res.headers}vary: Accept-Encoding\r\n" }
+    // ponytail: streams go out as they are; a streaming encoder per connection would shrink the large ones.
+    if res.stream.len > 0 || res.body.len() < MIN { return }
+    let coding = choose(req.header("accept-encoding") ?? return)
+    if coding == "" { return }
+    res.headers = "${res.headers.replace("etag: \"", "etag: W/\"")}content-encoding: $coding\r\n"
+    if req.method is .Head { res.body = std.bytes.Bytes.new(); return }
+    if res.version.len == 0 { res.body = encode(coding, res.body.view_of()); return }
+    let slot = "http:$coding:${res.version[0..t3.cut.at(res.version, res.version.find("|") ?? res.version.len)]}|"
+    let key = "http:$coding:${res.version}"
+    if t3.memory.Memory.get(key) is .Some(b) { res.body = b; return }
+    res.body = encode(coding, res.body.view_of())
+    for old in t3.memory.Memory.keys(slot) { let _ = t3.memory.Memory.remove(old) }
+    t3.memory.Memory.put(key, res.body.view_of())
+}
+
+/// The request's body with its `Content-Encoding` undone, at most `max` bytes, or the response that refuses it.
+pub fn decoded(req: t3.server.Request, max: u64) -> Result<std.bytes.Bytes, t3.server.Response> {
+    let raw = std.bytes.Bytes.new()
+    match std.text.ascii_lower_str((req.header("content-encoding") ?? "identity").trim().clone()) {
+        "identity" | "" => raw.push_bytes(req.body())
+        "gzip" | "x-gzip" => {
+            let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max })
+            let out: Vec<u8> = []
+            if (try d.push_bounded(req.body(), 0, mut out)) is .Err(_) { return .Err(t3.auth.empty(400)) }
+            if (try d.finish(mut out)) is .Err(_) { return .Err(t3.auth.empty(400)) }
+            raw = std.bytes.Bytes.from_vec(move out)
+        }
+        "deflate" => {
+            let out = std.compress.deflate.inflate_zlib(req.body(), std.compress.deflate.Options { max_out: max }) catch { _ => return .Err(t3.auth.empty(400)) }
+            raw = std.bytes.Bytes.from_vec(move out)
+        }
+        _ => {
+            let no = t3.auth.empty(415)
+            no.headers = "accept-encoding: gzip, deflate\r\n"
+            return .Err(no)
+        }
+    }
+    if raw.len() > max { .Err(t3.auth.empty(413)) } else { .Ok(raw) }
+}
+
+test "the coding is the original's choice" {
+    assert choose("gzip, deflate, br, zstd") == "zstd"
+    assert choose("gzip, deflate, br") == "gzip"
+    assert choose("zstd;q=0, gzip;q=0.5") == "gzip"
+    assert choose("*") == "zstd"
+    assert choose("*;q=0, deflate") == "deflate"
+    assert choose("identity") == ""
+    assert choose("gzip;q=2") == ""
+    assert choose("gzip;level=1") == ""
+    assert compressible("text/html; charset=utf-8")
+    assert compressible("application/ld+json")
+    assert !compressible("image/png")
+}

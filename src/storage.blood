@@ -1,0 +1,888 @@
+/// Storage cleanup: removes worktrees nobody needs by the rules in the settings, old browser
+/// artifacts and logs, and the checkpoints of deleted threads. Whatever cannot be checked is kept.
+/// It runs once an hour, when its settings change, after `wake`, and when a client asks.
+namespace t3.storage
+
+const REPORT: str = "vcs:cleanup-report"
+const TOPIC: str = "vcs.cleanup"
+const DAY: i64 = 86_400_000
+const ENTRIES_MAX: u64 = 200
+
+/// Why something stays. "" stays without a line in the report.
+struct Keep { why: str }
+
+struct Entry {
+    kind: str = "worktree",
+    outcome: str = "kept",
+    why: str,
+    path: str = "",
+    project: str = "",
+    thread: str = "",
+    title: str = "",
+    /// -1 for unknown.
+    bytes: i64 = -1,
+    files: i64 = -1,
+}
+
+struct Row {
+    id: str,
+    project: str,
+    /// The project's folder; "" when the project is gone.
+    root: str,
+    title: str,
+    branch: str,
+    path: str,
+    parent: str,
+    rel: str,
+    top: str,
+    pin: str,
+    gone: bool,
+    archived: bool,
+    side: bool,
+    busy: bool,
+    settled: i64,
+    updated: i64,
+    active: i64,
+    /// The real path of `path`.
+    key: str = "",
+}
+
+struct Rules {
+    keep: str,
+    after: i64,
+    settled: i64,
+    merge: bool,
+    delete: bool,
+    unchanged: bool,
+}
+
+struct Sweep {
+    now: i64,
+    rows: Vec<Row>,
+    /// Folders worktrees may be removed from.
+    roots: Vec<str>,
+    scratch: str,
+    /// Every project's folder, as stored and as it really is.
+    projects: Vec<str>,
+}
+
+// ---- Requests
+
+/// `server.getStorageCleanupReport`: the last report, or null, and every new one.
+pub fn subscribe(c: t3.rpc.Call) -> t3.rpc.Reply needs { t3.World } {
+    t3.hub.Hub.hold(c.slot, c.rid, TOPIC)
+    let now = t3.memory.Memory.get(REPORT)
+    let seq = t3.memory.Memory.add("vcs:cleanup-seq", 0)
+    let first = "null"
+    if now is .Some(b) { first = std.text.from_utf8_lossy(b.view_of()) }
+    t3.hub.Hub.release(c.slot, c.rid, std.bytes.of_str(first), seq)
+    .Stream
+}
+
+/// Asks for a sweep soon: call it when a thread is deleted, and when a provider session of a deleted
+/// thread has stopped.
+pub fn wake() needs { t3.World } { if t3.memory.Memory.claim("vcs:cleanup-queued", []) { t3.jobs.Jobs.start("vcs.cleanup", "") } }
+
+/// The job behind `wake`.
+pub fn background() needs { t3.World } {
+    let _ = t3.memory.Memory.remove("vcs:cleanup-queued")
+    let _ = sweep(false)
+}
+
+/// Every second: starts the hourly sweep, and one when the cleanup settings change.
+pub fn tick(now: i64) needs { t3.World } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat("${t3.core.Cfg.get().state}/settings.json")
+    let mark = if st is .Some(s) { "${s.modified.ns}" } else { "" }
+    let due = now >= number("vcs:cleanup-next")
+    if !due && text_at("vcs:cleanup-file") == mark { return }
+    t3.memory.Memory.put("vcs:cleanup-file", std.bytes.of_str(mark))
+    let rules = query("select coalesce(json_extract(?1,'$.storageCleanup'),'') || coalesce(json_extract(?1,'$.worktreeCleanup'),'') || coalesce((select group_concat(key || coalesce(json_extract(value,'$.worktreeCleanup'),'')) from json_each(?1,'$.projectSettingsOverrides')),'')", [text(settings())])
+    if !due && text_at("vcs:cleanup-rules") == rules { return }
+    t3.memory.Memory.put("vcs:cleanup-rules", std.bytes.of_str(rules))
+    t3.memory.Memory.put("vcs:cleanup-next", std.bytes.of_str("${now + 3_600_000}"))
+    wake()
+}
+
+fn text_at(key: str) -> str needs { t3.memory.Memory } { if t3.memory.Memory.get(key) is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" } }
+fn number(key: str) -> i64 needs { t3.memory.Memory } { std.text.parse_i64(text_at(key)) ?? 0 }
+fn text(s: str) -> t3.sqlite.Val { t3.sqlite.Val.Text(s.clone()) }
+
+/// One text from the database; "" for none.
+fn query(sql: str, args: Vec<t3.sqlite.Val>) -> str needs { t3.World } {
+    let r: Option<str> = t3.store.text(t3.store.Store.reader(), sql, args) catch { t3.sqlite.SqlError { .. } => .None }
+    r ?? ""
+}
+
+fn settings() -> str needs { t3.World } {
+    t3.settings.file().encode()
+}
+
+/// The rows of a query whose one column is a JSON array of texts and numbers.
+fn table(sql: str, args: Vec<t3.sqlite.Val>) -> Vec<Vec<str>> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let st = t3.store.Store.reader().prepare(sql)?
+    defer st.finish()
+    st.bind_all(args)?
+    let out: Vec<Vec<str>> = []
+    while st.step()? {
+        let doc = t3.json.bytes(st.text(0))
+        let row: Vec<str> = []
+        let ok: Option<()> = try {
+            let c = std.json.Cursor.new(doc.view_of())
+            while c.next_elem()? is .Some(e) { row.push(e.as_str()?) }
+        }
+        if ok is .None { fail t3.sqlite.SqlError { code: 1, message: "unreadable row" } }
+        out.push(row)
+    }
+    out
+}
+
+// ---- One sweep
+
+/// Runs a whole cleanup and returns its report. One at a time.
+pub fn sweep(manual: bool) -> std.bytes.Bytes needs { t3.World } {
+    t3.git.lock("cleanup")
+    let began = t3.core.now_iso()
+    let entries: Vec<Entry> = []
+    for k in t3.memory.Memory.keys("vcs:cleanup-fetched:") { let _ = t3.memory.Memory.remove(k) }
+    let _ = try forget_checkpoints()
+    let r: Result<(), t3.sqlite.SqlError> = try worktrees(mut entries, manual)
+    if r is .Err(e) { entries.push(Entry { outcome: "failed", why: e.message.clone() }) }
+    let state = t3.core.Cfg.get().state.clone()
+    files(mut entries, "browser-artifacts", "$state/browser-artifacts", "browser artifact")
+    files(mut entries, "logs", "$state/logs", "rotated log")
+    let b = report(manual, began, entries)
+    let seq = t3.memory.Memory.add("vcs:cleanup-seq", 1)
+    t3.memory.Memory.put(REPORT, b.view_of())
+    t3.hub.Hub.publish(TOPIC, seq + 1, b.view_of())
+    t3.git.unlock("cleanup")
+    b
+}
+
+fn report(manual: bool, began: str, entries: Vec<Entry>) -> std.bytes.Bytes needs { t3.World } {
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "trigger", if manual { "manual" } else { "automatic" })
+    t3.json.kstr(mut b, "startedAt", began)
+    t3.json.kstr(mut b, "finishedAt", t3.core.now_iso())
+    t3.json.key(mut b, "entries")
+    t3.json.arr(mut b)
+    let shown: u64 = 0
+    // What went wrong or away first, then folders nobody owns.
+    for rank in 0..4 {
+        for e in entries {
+            let mine = if e.outcome == "failed" { 0 } else if e.outcome == "removed" { 1 } else if e.kind == "worktree" && e.thread.len == 0 { 2 } else { 3 }
+            if mine != rank || shown == ENTRIES_MAX { continue }
+            shown += 1
+            t3.json.obj(mut b)
+            t3.json.kstr(mut b, "kind", e.kind)
+            t3.json.kstr(mut b, "outcome", e.outcome)
+            t3.json.kstr(mut b, "reason", e.why)
+            for (k, v) in [("path", e.path.clone()), ("projectPath", e.project.clone()), ("threadId", e.thread.clone()), ("threadTitle", e.title.clone())] {
+                t3.json.key(mut b, k)
+                if v.len > 0 || (k == "threadTitle" && e.thread.len > 0) { t3.json.str(mut b, v) } else { t3.json.null(mut b) }
+            }
+            for (k, n) in [("bytes", e.bytes), ("files", e.files)] { t3.json.key(mut b, k); if n >= 0 { t3.json.int(mut b, n) } else { t3.json.null(mut b) } }
+            t3.json.end_obj(mut b)
+        }
+    }
+    t3.json.end_arr(mut b)
+    t3.json.key(mut b, "counts")
+    t3.json.obj(mut b)
+    let freed: i64 = 0
+    for k in ["removed", "kept", "failed"] {
+        let n: i64 = 0
+        for e in entries { if e.outcome == k { n += 1; if k != "kept" && e.bytes > 0 { freed += e.bytes } } }
+        t3.json.kint(mut b, k, n)
+    }
+    t3.json.end_obj(mut b)
+    t3.json.kint(mut b, "omittedCount", (entries.len() - shown).to_i64())
+    t3.json.kint(mut b, "bytesFreed", freed)
+    t3.json.end_obj(mut b)
+    b
+}
+
+// ---- Rules
+
+/// The rules of a project, "" for those without one.
+fn rules(settings: str, project: str) -> Rules needs { t3.World } {
+    let off = Rules { keep: "any-local-files", after: -1, settled: -1, merge: false, delete: false, unchanged: false }
+    let sql = "with o(own) as (select '$.projectSettingsOverrides.\"' || ?2 || '\".worktreeCleanup'), w(w) as (select case when json_type(?1, own) is not null then json_extract(?1, own) else json_extract(?1, '$.worktreeCleanup') end from o), s(mode, r, k) as (select json_extract(w, '$.mode'), case when json_extract(w, '$.mode') = 'custom' then json_extract(w, '$.rules') when json_extract(w, '$.mode') = 'off' then '{}' else coalesce(json_extract(?1, '$.storageCleanup'), '{}') end, json_extract(?1, '$.storageCleanup.worktreeKeepWhen') from w) select json_array(coalesce(case when mode = 'off' then k else json_extract(r, '$.worktreeKeepWhen') end, 'uncommitted-changes'), cast(coalesce(json_extract(r, '$.worktreeAfterDays'), -1) as text), cast(coalesce(json_extract(r, '$.worktreeSettledAfterDays'), -1) as text), cast(coalesce(json_extract(r, '$.worktreeOnMerge'), 0) as text), cast(coalesce(json_extract(r, '$.worktreeOnDelete'), 0) as text), cast(coalesce(json_extract(r, '$.worktreeUnchanged'), 0) as text)) from s"
+    let rows: Option<Vec<Vec<str>>> = try table(sql, [text(settings), text(project)])
+    let .Some(all) = rows else { return off }
+    if all.len() == 0 || all[0].len() < 6 { return off }
+    let r = all[0].clone()
+    let after = std.text.parse_i64(r[1]) ?? -1
+    Rules { keep: r[0].clone(), after: if after < 1 { -1 } else { after }, settled: std.text.parse_i64(r[2]) ?? -1, merge: r[3] == "1", delete: r[4] == "1", unchanged: r[5] == "1" }
+}
+
+fn any(r: Rules) -> bool { r.after >= 0 || r.settled >= 0 || r.merge || r.delete || r.unchanged }
+
+fn same(a: Rules, b: Rules) -> bool { a.keep == b.keep && a.after == b.after && a.settled == b.settled && a.merge == b.merge && a.delete == b.delete && a.unchanged == b.unchanged }
+
+// ---- Threads
+
+priv fn of(k: str) -> str { "json_extract(t.payload_json, '$.$k')" }
+priv fn ms(x: str) -> str { "coalesce(cast(round((julianday($x) - 2440587.5) * 86400000) as integer), 0)" }
+
+const OVER: str = "('completed','interrupted','failed','cancelled','rolled_back')"
+
+/// Every thread, archived ones last.
+// ponytail: "busy" asks for any unfinished step or a usage limit hit in the last day, without the
+// original's exceptions for steps a lost provider left open; it keeps such a worktree longer.
+fn threads(now: i64) -> Vec<Row> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let last = "(select r.run_id from orchestration_v2_projection_runs r where r.thread_id = t.thread_id order by r.ordinal desc limit 1)"
+    let ran = "coalesce((select max(max(${ms("r.requested_at")}, ${ms("r.completed_at")}, ${ms("json_extract(r.payload_json, '$.startedAt')")})) from orchestration_v2_projection_runs r where r.thread_id = t.thread_id), 0)"
+    let said = "coalesce((select max(${ms("m.created_at")}) from orchestration_v2_projection_messages m where m.thread_id = t.thread_id and m.role = 'user'), 0)"
+    let busy = std.text.join([
+        "exists (select 1 from orchestration_v2_projection_runs r where r.thread_id = t.thread_id and r.status not in $OVER)",
+        "exists (select 1 from orchestration_v2_projection_runtime_requests q where q.thread_id = t.thread_id and q.status = 'pending')",
+        "exists (select 1 from orchestration_v2_projection_turn_items i where i.thread_id = t.thread_id and i.type in ('command_execution','dynamic_tool','subagent') and i.status not in $OVER and not exists (select 1 from orchestration_v2_projection_runs r where r.run_id = i.run_id and r.status = 'rolled_back'))",
+        "exists (select 1 from orchestration_v2_projection_provider_threads v where v.thread_id = t.thread_id and json_array_length(v.payload_json, '$.pendingBackgroundTasks') > 0)",
+        "($said > ?1 - 120000 and $said > $ran)",
+        "(t.archived_at is null and coalesce(${of("settledOverride")}, '') <> 'settled' and exists (select 1 from orchestration_v2_projection_runs r where r.run_id = $last and r.status = 'failed' and ((${of("limitRecovery.runId")} = r.run_id and ${of("limitRecovery.autoResume")} = 1) or (${ms("r.completed_at")} > ?1 - $DAY and exists (select 1 from orchestration_v2_projection_turn_items i where i.run_id = r.run_id and json_extract(i.payload_json, '$.failure.class') = 'usage_limit')))))",
+    ], " or ")
+    let fields: Vec<str> = [
+        "t.thread_id", "coalesce(t.project_id, '')", "coalesce(p.workspace_root, '')", "coalesce(t.title, '')", "coalesce(${of("branch")}, '')", "coalesce(${of("worktreePath")}, '')",
+        "coalesce(${of("lineage.parentThreadId")}, '')", "coalesce(${of("lineage.relationshipToParent")}, '')", "coalesce(${of("lineage.rootThreadId")}, '')", "coalesce(${of("settledOverride")}, '') || case when ${of("pinnedAt")} is null then '' else ' pinned' end",
+        "cast(t.deleted_at is not null as text)", "cast(t.archived_at is not null as text)", "cast(coalesce(${of("lineage.sideChat")}, 0) as text)", "cast(($busy) as text)",
+        "cast(${ms(of("settledAt"))} as text)", "cast(${ms("t.updated_at")} as text)", "cast(max(${ms("t.created_at")}, $said, $ran) as text)",
+    ]
+    let out: Vec<Row> = []
+    for r in table("select json_array(${std.text.join(fields, ", ")}) from orchestration_v2_projection_threads t left join projection_projects p on p.project_id = t.project_id and (p.deleted_at is null or t.deleted_at is not null) where json_valid(t.payload_json) order by t.archived_at is not null, t.updated_at, t.thread_id", [t3.sqlite.Val.Int(now)])? {
+        let row = Row {
+            id: r[0].clone(), project: r[1].clone(), root: r[2].clone(), title: r[3].clone(), branch: r[4].clone(), path: "", parent: r[6].clone(), rel: r[7].clone(), top: r[8].clone(), pin: r[9].clone(),
+            gone: r[10] == "1", archived: r[11] == "1", side: r[12] == "1", busy: r[13] == "1", settled: std.text.parse_i64(r[14]) ?? 0, updated: std.text.parse_i64(r[15]) ?? 0, active: std.text.parse_i64(r[16]) ?? 0,
+        }
+        if r[5].starts_with("/") { row.path = std.path.normalize(r[5]); row.key = real(row.path) }
+        out.push(row)
+    }
+    out
+}
+
+fn up(path: str) -> str { std.path.parent(path) ?? "/" }
+fn leaf(path: str) -> str { std.path.file_name(path) ?? "" }
+fn real(path: str) -> str needs { t3.World } { std.sys.Fs.resolve(path) ?? path.clone() }
+fn inside(root: str, path: str) -> bool { path.starts_with(if root.ends_with("/") { root.clone() } else { "$root/" }) }
+fn at_or_in(roots: Vec<str>, path: str) -> bool {
+    for r in roots { if path == r || inside(r, path) { return true } }
+    false
+}
+fn there(path: str) -> bool needs { t3.World } { (try std.sys.Fs.lstat(path)) is .Ok(_) }
+fn is_dir(path: str) -> bool needs { t3.World } { if (try std.sys.Fs.lstat(path)) is .Ok(s) { s.kind is .Dir } else { false } }
+fn linked(path: str) -> bool needs { t3.World } { if (try std.sys.Fs.stat("$path/.git")) is .Ok(s) { s.kind is .File } else { false } }
+
+fn one_of(rows: Vec<Row>, group: Vec<u64>, id: str) -> Option<u64> {
+    for i in group { if rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The thread a shared worktree belongs to: the one the others are subagents or side chats of.
+fn owner(rows: Vec<Row>, group: Vec<u64>) -> Option<u64> {
+    if group.len() == 1 { return .Some(group[0]) }
+    let top: Option<u64> = .None
+    for i in group { if one_of(rows, group, rows[i].parent) is .None { if top is .Some(_) { return .None }; top = .Some(i) } }
+    let t = top?
+    for i in group {
+        let at = i
+        let steps: u64 = 0
+        while at != t {
+            steps += 1
+            if steps > group.len() || (rows[at].rel != "subagent" && !rows[at].side) || rows[at].top != rows[t].top { return .None }
+            at = one_of(rows, group, rows[at].parent)?
+        }
+    }
+    .Some(t)
+}
+
+/// `at` and the ancestors a subagent inherits being settled from; empty when it is not settled.
+fn settlement(rows: Vec<Row>, at: u64) -> Vec<u64> {
+    let chain: Vec<u64> = [at]
+    let now = at
+    while rows[now].settled == 0 {
+        let r = rows[now].clone()
+        if r.rel != "subagent" || r.pin.len > 0 && (r.pin.starts_with("active") || r.pin.ends_with(" pinned")) { return [] }
+        let up: Option<u64> = .None
+        for i in 0..rows.len() { if rows[i].id == r.parent && !rows[i].gone { up = .Some(i) } }
+        let .Some(p) = up else { return [] }
+        for c in chain { if c == p { return [] } }
+        if rows[p].project != rows[at].project || rows[p].top != rows[at].top || rows[p].busy { return [] }
+        chain.push(p)
+        now = p
+    }
+    chain
+}
+
+// ---- Worktrees
+
+fn cap(s: str) -> str { if s.len == 0 { s.clone() } else { "${std.text.ascii_upper_str(s[0..t3.cut.at(s, 1)].clone())}${s[t3.cut.at(s, 1)..s.len]}" } }
+fn days(n: i64) -> str { if n == 1 { "1 day" } else { "$n days" } }
+
+fn failure(command: str, detail: str, reason: str) -> str { "$command: ${std.text.split(detail, "\n")[0].trim()}${if reason.len > 0 { " ($reason)" } else { "" }}" }
+
+fn projects() -> Vec<str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let out: Vec<str> = []
+    for r in table("select json_array(workspace_root) from projection_projects where deleted_at is null", [])? {
+        let p = std.path.normalize(r[0])
+        out.push(real(p))
+        out.push(p)
+    }
+    out
+}
+
+fn worktrees(mut entries: Vec<Entry>, manual: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let set = settings()
+    let on = any(rules(set, ""))
+    for r in table("select json_array(key) from json_each(?1, '$.projectSettingsOverrides')", [text(set)])? { if any(rules(set, r[0])) { on = true } }
+    if !on { return }
+    let c = t3.core.Cfg.get()
+    let s = Sweep { now: t3.core.now_ms(), rows: [], roots: [], scratch: "", projects: projects()? }
+    s.rows = threads(s.now)?
+    let dirs: Vec<str> = ["${c.base}/worktrees"]
+    // The home of a checkout under development holds copies of real threads: never leave it.
+    if !(leaf(c.base) == ".t3" && linked(up(c.base))) {
+        for r in table("select json_array(value) from (select json_extract(?1, '$.worktreesDirectory') value union all select value from json_each(?1, '$.previousWorktreesDirectories')) where typeof(value) = 'text' and value <> ''", [text(set)])? {
+            let d = if r[0] == "~" || r[0].starts_with("~/") { "${c.home}${r[0][t3.cut.at(r[0], 1)..r[0].len]}" } else { r[0].clone() }
+            if d.starts_with("/") { dirs.push(std.path.normalize(d)) }
+        }
+    }
+    for d in dirs { if (try std.sys.Fs.resolve(d)) is .Ok(p) { if p != "/" && !s.roots.contains(p) { s.roots.push(p.clone()) } } }
+    if (try std.sys.Fs.resolve("${c.base}/scratch")) is .Ok(p) { s.scratch = p.clone() }
+
+    let seen: Vec<str> = []
+    for i in 0..s.rows.len() {
+        let me = s.rows[i].clone()
+        if me.key.len == 0 { continue }
+        // A deleted thread without a branch owns nothing but a scratch folder.
+        if me.gone && me.branch.len == 0 && (s.scratch.len == 0 || up(me.key) != s.scratch) { continue }
+        let group: Vec<u64> = []
+        for k in 0..s.rows.len() { if !s.rows[k].gone && s.rows[k].key == me.key { group.push(k) } }
+        let who = i
+        if me.gone { if group.len() > 0 { continue } } else {
+            if seen.contains(me.key) { continue }
+            seen.push(me.key.clone())
+            who = owner(s.rows, group) ?? group[0]
+            // A deleted thread still owns the worktree its subagents are left in.
+            for k in 0..s.rows.len() {
+                let d = s.rows[k].clone()
+                if !d.gone || d.key != me.key || !rules(set, d.project).delete { continue }
+                let all: Vec<u64> = [k]
+                for g in group { all.push(g) }
+                if owner(s.rows, all) == .Some(k) { who = k; break }
+            }
+        }
+        let t = s.rows[who].clone()
+        let r = rules(set, t.project)
+        if !any(r) { continue }
+        let e = Entry { why: "", path: t.path.clone(), project: t.root.clone(), thread: t.id.clone(), title: t.title.clone() }
+        try {
+            let (why, bytes) = judge(s, who, group, r)?
+            e.outcome = "removed"
+            e.why = why.clone()
+            e.bytes = bytes
+        } catch {
+            Keep { why } => e.why = why.clone()
+            t3.git.Failed { command, detail, reason, .. } => { e.outcome = "failed"; e.why = failure(command, detail, reason) }
+            t3.sqlite.SqlError { message, .. } => { e.outcome = "failed"; e.why = message.clone() }
+            std.sys.IoError { path, .. } => { e.outcome = "failed"; e.why = "Could not delete $path" }
+        }
+        if e.outcome != "failed" { e.why = cap(e.why) }
+        if e.why.len > 0 { entries.push(e) }
+    }
+    orphans(mut entries, s, manual)?
+}
+
+/// Decides about one worktree and removes it: the reason and the bytes freed.
+fn judge(s: Sweep, who: u64, group: Vec<u64>, r: Rules) -> (str, i64) needs { t3.World } fails { Keep, t3.git.Failed, t3.sqlite.SqlError, std.sys.IoError } {
+    let me = s.rows[who].clone()
+    if !there(me.path) { fail Keep { why: "" } }
+    if me.gone && !r.delete { fail Keep { why: "no rules apply" } }
+    let all: Vec<u64> = if me.gone { [who] } else { [] }
+    for g in group { all.push(g) }
+    let elsewhere = guests(s.rows, me.key)
+    if elsewhere > 0 || owner(s.rows, all) is .None { fail Keep { why: "shared by ${all.len() + elsewhere} threads" } }
+    if me.root.len == 0 { fail Keep { why: "project is unavailable" } }
+    for g in group { if s.rows[g].busy { fail Keep { why: "thread is running or has pending work" } } }
+    let scratch = me.branch.len == 0 && s.scratch.len > 0 && up(me.key) == s.scratch
+    if me.branch.len == 0 && !scratch { fail Keep { why: "thread has no branch" } }
+    for g in group { if s.rows[g].branch != me.branch { fail Keep { why: "a subagent thread's branch differs from this worktree's branch" } } }
+    if occupied(me) { fail Keep { why: "open terminal" } }
+    scripts(s.rows, all)?
+    let active = me.active
+    for g in group { if s.rows[g].active > active { active = s.rows[g].active } }
+    if me.gone && group.len() == 0 { active = 0 }
+    let chain = if me.gone { [] } else { settlement(s.rows, who) }
+    let near = chain.clone()
+    for g in group { near.push(g) }
+    for i in near { if s.rows[i].settled != 0 && s.now - max(s.rows[i].updated, active) < 60_000 { fail Keep { why: "settled moments ago" } } }
+    for t in table("select json_array(real_root) from task_folders", [])? { if at_or_in([t[0].clone()], me.key) { fail Keep { why: "part of a task folder" } } }
+
+    let idle = (s.now - active) / DAY
+    let old = !me.gone && r.after >= 0 && active < s.now - r.after * DAY
+    let since: i64 = if chain.len() == 0 { -1 } else { s.now - max(s.rows[chain[chain.len() - 1]].settled, active) }
+    let settled = since >= 0 && r.settled >= 0 && since >= r.settled * DAY
+    let untouched = r.unchanged && (chain.len() > 0 || me.archived)
+    let why = if me.gone { "thread was deleted" } else if old { "inactive for ${days(idle)}" } else { "settled for ${days(since / DAY)}" }
+    let not_due = if !me.gone && r.after >= 0 { "inactive for $idle of ${days(r.after)}" }
+        else if r.settled >= 0 { if since < 0 { "not settled" } else { "settled for ${since / DAY} of ${days(r.settled)}" } }
+        else if r.merge { "not merged" }
+        else if untouched { "has commits beyond the default branch" }
+        else if r.unchanged { "not settled" }
+        else { "no rules apply" }
+    let due = me.gone || old || settled
+    if scratch {
+        if !due { fail Keep { why: if r.after >= 0 || r.settled >= 0 { not_due } else { "no rules apply" } } }
+        return (why, scrap(s, who, group, r)?)
+    }
+    if !due && !untouched && !r.merge { fail Keep { why: not_due } }
+    placed(s, me.path)?
+    if holds_project(s.projects, me) { fail Keep { why: "contains a project checkout" } }
+    settled_branch(me.path, me.branch)?
+    let head = t3.git.line("StorageCleanup.head", me.path, ["rev-parse", "--verify", "HEAD^{commit}"])?
+    if !due { why = shipped(me, r, head, untouched, chain.len() > 0, not_due)? }
+    clean(me.path, r.keep)?
+    blocked(me, all)?
+    let bytes = measure(me.path, false)?
+
+    let key = t3.vcs.hold(me.path)
+    defer t3.git.unlock(key)
+    // Everything again: nothing may have changed while the folder was measured.
+    placed(s, me.path)?
+    recheck(s, who, group, r)?
+    settled_branch(me.path, me.branch)?
+    if t3.git.line("StorageCleanup.head", me.path, ["rev-parse", "--verify", "HEAD^{commit}"])? != head { fail Keep { why: "commit changed since check" } }
+    clean(me.path, r.keep)?
+    let common = t3.git.line("StorageCleanup.worktreeRepository", me.path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    let repo = if common.ends_with("/.git") { common[0..t3.cut.at(common, t3.cut.less(common.len, 5))].clone() } else { common }
+    t3.worktrees.remove(repo, me.path, false, r.keep == "tracked-changes")?
+    t3.vcs_status.moved(me.root)
+    (why, bytes)
+}
+
+fn max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// Live threads that work in a folder below `key`.
+fn guests(rows: Vec<Row>, key: str) -> u64 {
+    let n: u64 = 0
+    for r in rows { if !r.gone && inside(key, r.key) { n += 1 } }
+    n
+}
+
+fn holds_project(projects: Vec<str>, me: Row) -> bool {
+    let mine: Vec<str> = [me.path.clone(), me.key.clone()]
+    for p in projects { if at_or_in(mine, p) { return true } }
+    at_or_in(mine, me.root)
+}
+
+fn scripts(rows: Vec<Row>, all: Vec<u64>) needs { t3.World } fails { Keep, t3.sqlite.SqlError } {
+    for i in all { if t3.store.int(t3.store.Store.reader(), "select count(*) from pending_settle_scripts where thread_id = ?1", [text(rows[i].id)])? > 0 { fail Keep { why: "settle script is queued" } } }
+}
+
+/// Whether a terminal that runs was opened for the folder or in it.
+fn occupied(me: Row) -> bool needs { t3.World } {
+    for k in t3.memory.Memory.keys(t3.terminal.PLACES) {
+        for at in std.text.split(std.text.from_utf8_lossy((t3.memory.Memory.get(k) ?? continue).view_of()), "\0") {
+            if at.len > 0 && (at_or_in([me.path.clone(), me.key.clone()], at) || at_or_in([me.key.clone()], real(at))) { return true }
+        }
+    }
+    false
+}
+
+/// What else keeps a folder: a project in it, unfinished deletion work, a live agent.
+fn blocked(me: Row, all: Vec<u64>) needs { t3.World } fails { Keep, t3.sqlite.SqlError } {
+    let _ = all
+    if me.gone && t3.store.int(t3.store.Store.reader(), "select count(*) from orchestration_v2_effect_outbox where thread_id = ?1 and status not in ('succeeded', 'cancelled')", [text(me.id)])? > 0 { fail Keep { why: "thread deletion is still pending" } }
+    for r in table("select json_array(provider_session_id, coalesce(json_extract(payload_json, '$.cwd'), '')) from orchestration_v2_projection_provider_sessions where status <> 'stopped'", [])? {
+        if r[1].len > 0 && (at_or_in([me.path.clone(), me.key.clone()], r[1]) || at_or_in([me.key.clone()], real(r[1]))) && t3.jobs.Jobs.names("session:${r[0]}").len() > 0 { fail Keep { why: "provider session is still open" } }
+    }
+}
+
+fn print(rows: Vec<Row>, which: Vec<u64>) -> str {
+    let t = ""
+    for i in which { let x = rows[i].clone(); t = "$t\n${x.id} ${x.branch} ${x.key} ${x.settled} ${if x.settled == 0 { 0 } else { x.updated }} ${x.active} ${x.busy} ${x.gone}" }
+    t
+}
+
+/// Fails unless threads, projects, terminals and settings are as they were when the sweep began.
+fn recheck(s: Sweep, who: u64, group: Vec<u64>, r: Rules) needs { t3.World } fails { Keep, t3.sqlite.SqlError } {
+    let me = s.rows[who].clone()
+    let rows = threads(t3.core.now_ms())?
+    let all: Vec<u64> = []
+    let at: Option<u64> = .None
+    for i in 0..rows.len() {
+        if rows[i].id == me.id { at = .Some(i) }
+        if rows[i].key == me.key && !rows[i].gone { all.push(i) }
+    }
+    let .Some(now) = at else { fail Keep { why: "thread or cleanup settings changed since check" } }
+    if holds_project(projects()?, me) { fail Keep { why: "contains a project checkout" } }
+    let below = guests(rows, me.key)
+    if below > 0 { fail Keep { why: "shared by ${all.len() + below} threads" } }
+    if print(rows, all) != print(s.rows, group) || rows[now].gone != me.gone { fail Keep { why: "thread activity or shared worktree changed since check" } }
+    if !me.gone && print(rows, settlement(rows, now)) != print(s.rows, settlement(s.rows, who)) { fail Keep { why: "parent settlement changed since check" } }
+    if occupied(me) { fail Keep { why: "open terminal" } }
+    if me.gone { all.push(now) }
+    scripts(rows, all)?
+    blocked(me, all)?
+    if !same(rules(settings(), me.project), r) { fail Keep { why: "settings changed since check" } }
+}
+
+/// Fails unless the path is a linked worktree in a managed folder, not a link to one.
+fn placed(s: Sweep, path: str) needs { t3.World } fails { Keep } {
+    let at = real(path)
+    if at != std.path.join(real(up(path)), leaf(path)) { fail Keep { why: "worktree is a symbolic link" } }
+    let managed = false
+    for r in s.roots { if inside(r, at) { managed = true } }
+    if !managed { fail Keep { why: "outside the managed worktree folder" } }
+    if !linked(path) { fail Keep { why: "not a linked worktree" } }
+}
+
+/// Fails unless the checkout is on `branch`, or on a commit some branch holds, with no merge,
+/// rebase or bisect under way.
+fn settled_branch(path: str, branch: str) needs { t3.World } fails { Keep, t3.git.Failed } {
+    let changed = Keep { why: "repository or branch changed" }
+    let o = t3.git.run("StorageCleanup.branchChanged", path, ["rev-parse", "--path-format=absolute", "--git-path", "index", "--git-path", "rebase-merge", "--git-path", "rebase-apply", "--git-path", "MERGE_HEAD", "--git-path", "MERGE_AUTOSTASH", "--git-path", "BISECT_LOG"], t3.git.Options { any_exit: true })?
+    let at = std.text.split(t3.git.text(o).trim(), "\n")
+    if o.code != 0 || at.len() != 6 { fail changed }
+    if there("${at[0]}.lock") { fail t3.git.Failed { op: "StorageCleanup.branchChanged", cwd: path.clone(), detail: "Git index is locked. Status will resume when the index lock is removed." } }
+    for i in 1..6 { if there(at[i]) { fail changed } }
+    let ref = t3.git.ask(path, ["symbolic-ref", "--quiet", "HEAD"])
+    if ref.len == 0 {
+        // Removal keeps branches but drops a detached commit.
+        if t3.git.line("StorageCleanup.branchChanged", path, ["rev-list", "--max-count=1", "HEAD", "--not", "--branches", "--remotes"])?.len > 0 { fail changed }
+        return
+    }
+    if !t3.git.holds(path, ["rev-parse", "--verify", "--quiet", ref.clone()]) { fail Keep { why: "branch ref is missing" } }
+    if ref != "refs/heads/$branch" { fail changed }
+}
+
+/// Fails when removing the checkout would lose files the rules protect.
+fn clean(path: str, keep: str) needs { t3.World } fails { Keep, t3.git.Failed } {
+    let o = t3.git.run("StorageCleanup.localChanges", path, ["status", "--porcelain=v1", "-z", "--ignore-submodules=none", if keep == "tracked-changes" { "--untracked-files=no" } else { "--untracked-files=normal" }], t3.git.Options { max: 65_536, cut: true, timeout_ms: 120_000 })?
+    if o.cut { fail Keep { why: "local changes exceed the inspection limit" } }
+    let n: u64 = 0
+    let skip = false
+    for f in t3.git.split0(o.out.view_of()) {
+        if skip { skip = false; continue }
+        n += 1
+        skip = f.len > 1 && (f.byte(0) == 82 || f.byte(0) == 67 || f.byte(1) == 82 || f.byte(1) == 67)
+    }
+    if n > 0 { fail Keep { why: "has uncommitted changes ($n ${if n == 1 { "file" } else { "files" }})" } }
+
+    // Files marked assume-unchanged or skip-worktree, which status and removal both pass over.
+    let admin = t3.git.line("StorageCleanup.submodules", path, ["rev-parse", "--path-format=absolute", "--absolute-git-dir"])?
+    if there("$admin/modules") { fail Keep { why: "submodules could not be inspected" } }
+    let sparse = t3.git.ask(path, ["config", "--type=bool", "core.sparseCheckout"]) == "true"
+    let index = t3.git.run("StorageCleanup.hiddenTrackedChanges", path, ["ls-files", "-s", "-v", "-z"], t3.git.Options { max: 268_435_456, timeout_ms: 120_000 })?
+    let hidden: Vec<str> = []
+    let ids: Vec<str> = []
+    for e in t3.git.split0(index.out.view_of()) {
+        let tab = e.find("\t") ?? continue
+        let file = e[t3.cut.at(e, tab + 1)..e.len].clone()
+        let w = std.text.split(e[0..t3.cut.at(e, tab)].clone(), " ")
+        if w.len() < 3 { continue }
+        // ponytail: a worktree with files in a submodule is kept; look into submodules once
+        // `t3.worktrees.remove` can remove them.
+        if w[1] == "160000" { if (std.sys.Fs.list("$path/$file") ?? []).len() > 0 { fail Keep { why: "submodules could not be inspected" } }; continue }
+        let tag = w[0].byte(0)
+        if !(tag >= 97 && tag <= 122) && (sparse || tag != 83) { continue }
+        let st = std.sys.Fs.lstat("$path/$file") catch { std.sys.IoError { .. } => continue }
+        if !(st.kind is .File) || w[1] == "120000" || file.contains("\n") || file.contains("\"") { fail Keep { why: "has uncommitted changes hidden from git status ($file)" } }
+        hidden.push(file)
+        ids.push(w[2].clone())
+    }
+    if hidden.len() > 0 {
+        let h = t3.git.run("StorageCleanup.hiddenTrackedChanges", path, ["hash-object", "--stdin-paths"], t3.git.Options { stdin: "${std.text.join(hidden, "\n")}\n", max: 16_000_000, timeout_ms: 120_000 })?
+        let now = std.text.split(t3.git.text(h), "\n")
+        for i in 0..hidden.len() { if i >= now.len() || now[i] != ids[i] { fail Keep { why: "has uncommitted changes hidden from git status (${hidden[i]})" } } }
+    }
+    if keep != "any-local-files" { return }
+    let i = t3.git.run("StorageCleanup.ignoredFiles", path, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], t3.git.Options { max: 67_108_864, timeout_ms: 120_000 })?
+    for f in t3.git.split0(i.out.view_of()) { if f != "node_modules/" && !f.ends_with("/node_modules/") { fail Keep { why: "has ignored files ($f)" } } }
+}
+
+fn find(path: str, args: Vec<str>, each: |u8, [u8]|) -> t3.git.Out needs { t3.World } fails { Keep } {
+    let v: Vec<str> = ["/usr/bin/find", path.clone()]
+    for a in args { v.push(a.clone()) }
+    let r: Option<t3.git.Out> = try t3.git.exec(v, "/", t3.git.Options { max: 16_000_000, timeout_ms: 1_800_000, cut: true }, each)
+    let .Some(o) = r else { fail Keep { why: "worktree could not be fully inspected" } }
+    if o.late || o.code != 0 { fail Keep { why: "worktree could not be fully inspected" } }
+    o
+}
+
+/// The bytes removing the folder frees. Fails when another repository is inside: its commits may
+/// be nowhere else. `plain` folders are no checkout themselves.
+fn measure(path: str, plain: bool) -> i64 needs { t3.World } fails { Keep } {
+    let root = real(path)
+    let o = find(root, ["(", "-iname", ".git", "-o", "-iname", "head", ")", "-print0"], { _, _ => () })?
+    if o.cut { fail Keep { why: "worktree could not be fully inspected" } }
+    for f in t3.git.split0(o.out.view_of()) {
+        if !plain && f == "$root/.git" { continue }
+        let dir = std.path.parent(f) ?? continue
+        if std.text.ascii_lower_str(leaf(f)) == "head" {
+            let n: u64 = 0
+            for e in std.sys.Fs.list(dir) ?? [] { let l = std.text.ascii_lower_str(e.name); if l == "objects" || l == "refs" { n += 1 } }
+            if n < 2 { continue }
+        } else if dangling(f, dir) { continue }
+        fail Keep { why: "contains a nested Git repository" }
+    }
+    size(root)?
+}
+
+/// A `.git` file that points nowhere holds nothing.
+fn dangling(file: str, dir: str) -> bool needs { t3.World } {
+    let st = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return false }
+    if !(st.kind is .File) || st.len > 4096 { return false }
+    let t = (std.sys.Fs.read_text(file) ?? "").trim()
+    if !t.starts_with("gitdir: ") || t.len == 8 { return false }
+    let to = t[t3.cut.at(t, 8)..t.len].clone()
+    (try std.sys.Fs.exists(if to.starts_with("/") { to.clone() } else { "$dir/$to" })) is .Ok(false)
+}
+
+/// Bytes of the files only this folder holds. Hard links and what pnpm shares with its store free nothing.
+fn size(root: str) -> i64 needs { t3.World } fails { Keep } {
+    let args: Vec<str> = []
+    let shared = store(root)
+    if shared.len > 0 { args = ["-path", shared.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\["), "-prune", "-o"] }
+    for a in ["-type", "f", "-links", "1", "-exec", "/usr/bin/stat", if there("/System/Library") { "-f" } else { "-c" }, "%b", "{}", "+"] { args.push(a.clone()) }
+    let blocks: i64 = 0
+    let n: i64 = 0
+    let _ = find(root, args) { which, piece => if which == 1 { for c in piece { if c >= 48 && c <= 57 { n = n * 10 + (c - 48).to_i64() } else { blocks += n; n = 0 } } } }?
+    (blocks + n) * 512
+}
+
+fn yaml(t: str, k: str) -> str {
+    for l in std.text.split(t, "\n") {
+        let x = l.trim().replace("\"", "")
+        if x.starts_with("$k:") { return x[t3.cut.at(x, k.len + 1)..x.len].trim().replace(",", "").replace("'", "") }
+    }
+    ""
+}
+
+/// pnpm's folder of files shared with its store, "" when there is none.
+fn store(root: str) -> str needs { t3.World } {
+    let t = std.sys.Fs.read_text("$root/node_modules/.modules.yaml") ?? return ""
+    let from = yaml(t, "storeDir")
+    let to = yaml(t, "virtualStoreDir")
+    let at = std.path.normalize(if to.starts_with("/") { to } else { "$root/node_modules/${if to.len == 0 { ".pnpm" } else { to }}" })
+    let a = std.sys.Fs.stat(from) catch { std.sys.IoError { .. } => return "" }
+    let b = std.sys.Fs.stat(at) catch { std.sys.IoError { .. } => return "" }
+    if a.dev == b.dev && inside(root, at) { at } else { "" }
+}
+
+/// Why the branch's work is safe elsewhere, or fails with why it is not.
+// ponytail: looks at the branch's own pull request only; the original also follows a finished
+// subagent's work through its parent's, and a checkout of somebody else's under another name.
+fn shipped(me: Row, r: Rules, head: str, untouched: bool, finished: bool, not_due: str) -> str needs { t3.World } fails { Keep, t3.git.Failed } {
+    let repo = me.root.clone()
+    let remote = t3.refs.primary(t3.refs.remotes(repo))
+    let main = ""
+    let ref = ""
+    if remote.len == 0 {
+        if !untouched { fail Keep { why: if r.unchanged { not_due.clone() } else { "no remote is configured for merged-worktree cleanup" } } }
+        ref = t3.git.ask(repo, ["symbolic-ref", "--quiet", "HEAD"])
+        if ref.len == 0 { fail Keep { why: "project branch is unavailable" } }
+    } else {
+        main = t3.refs.default_branch(repo, remote)
+        if main.len == 0 {
+            for l in std.text.split(t3.git.ask(repo, ["ls-remote", "--symref", "--", remote.clone(), "HEAD"]), "\n") { if l.starts_with("ref: refs/heads/") && l.trim().ends_with("\tHEAD") { main = l[t3.cut.from(l, 16, l.find("\t") ?? l.len)..t3.cut.at(l, l.find("\t") ?? l.len)].clone() } }
+        }
+        if main.len == 0 { fail Keep { why: "default branch is unavailable" } }
+        ref = "refs/remotes/$remote/$main"
+        // Once in a sweep, however many worktrees ask.
+        let done = "vcs:cleanup-fetched:$repo\0$ref"
+        let before = text_at(done)
+        if before.len == 0 {
+            let f: Result<t3.git.Out, t3.git.Failed> = try t3.git.run("GitVcsDriver.fetchRemoteTrackingBranch", repo, ["fetch", "--quiet", "--no-tags", "--", remote.clone(), "+refs/heads/$main:$ref"], t3.git.Options { timeout_ms: 120_000 })
+            before = if f is .Err(e) { "!${e.detail}" } else { "ok" }
+            t3.memory.Memory.put(done, std.bytes.of_str(before))
+        }
+        if before != "ok" { fail t3.git.Failed { op: "GitVcsDriver.fetchRemoteTrackingBranch", cwd: repo, detail: before[t3.cut.at(before, 1)..before.len].clone() } }
+    }
+    let base = t3.git.line("StorageCleanup.base", me.path, ["rev-parse", "--verify", "$ref^{commit}"])?
+    let within = t3.git.holds(me.path, ["merge-base", "--is-ancestor", head.clone(), base.clone()])
+    if !within {
+        let p = t3.git.run("StorageCleanup.integratedPatches", me.path, ["rev-list", "--cherry-pick", "--right-only", "$base...$head"], t3.git.Options { any_exit: true, cut: true })?
+        within = p.code == 0 && p.out.len() == 0
+    }
+    if within && untouched { return if remote.len == 0 { "no commits beyond the project branch" } else { "no commits beyond the default branch" } }
+    if remote.len == 0 { fail Keep { why: if within { not_due.clone() } else { "has commits beyond the project branch" } } }
+    if r.merge {
+        if within && me.rel == "subagent" && finished { return "work is on the default branch" }
+        let up = t3.git.ask(me.path, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "${me.branch}@{upstream}"])
+        let h = t3.pulls.head_of(me.path, me.branch, up)
+        let found = t3.pulls.latest(me.path, h)?
+        if found is .None { found = t3.pulls.merged_at_home(me.path, h)? }
+        if found is .Some(p) {
+            if p.state == "merged" && (within || (p.head == me.branch && p.base == main && p.sha == head)) { return "pull request was merged" }
+        }
+    }
+    fail Keep { why: not_due.clone() }
+}
+
+fn scrap_ready(s: Sweep, me: Row, group: Vec<u64>, r: Rules) needs { t3.World } fails { Keep, t3.sqlite.SqlError } {
+    if real(me.path) != std.path.join(real(up(me.path)), leaf(me.path)) { fail Keep { why: "folder is a symbolic link" } }
+    if r.keep != "tracked-changes" { for e in std.sys.Fs.list(me.path) ?? [] { if e.name != "node_modules" { fail Keep { why: "has local files (${e.name})" } } } }
+    for g in group { if t3.store.int(t3.store.Store.reader(), "select count(*) from scheduled_tasks where enabled = 1 and thread_id = ?1", [text(s.rows[g].id)])? > 0 { fail Keep { why: "thread has a scheduled task" } } }
+}
+
+/// Removes a folder of a thread without a project; nothing brings its files back.
+fn scrap(s: Sweep, who: u64, group: Vec<u64>, r: Rules) -> i64 needs { t3.World } fails { Keep, t3.sqlite.SqlError, std.sys.IoError } {
+    let me = s.rows[who].clone()
+    scrap_ready(s, me, group, r)?
+    if holds_project(s.projects, me) { fail Keep { why: "contains a project checkout" } }
+    let _ = measure(me.path, true)?
+    let key = t3.vcs.hold(me.path)
+    defer t3.git.unlock(key)
+    let bytes = measure(me.path, true)?
+    scrap_ready(s, me, group, r)?
+    recheck(s, who, group, r)?
+    std.sys.Fs.remove_tree(me.path)?
+    bytes
+}
+
+// ---- Folders no thread uses: only reported
+
+fn orphans(mut entries: Vec<Entry>, s: Sweep, manual: bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let used: Vec<str> = []
+    for r in s.rows { if r.key.len > 0 { used.push(r.key.clone()); used.push(r.path.clone()) } }
+    let known: Vec<str> = []
+    for r in table("select json_array(workspace_root) from projection_projects", [])? { known.push(real(r[0])); known.push(std.path.normalize(r[0])) }
+    let found: Vec<(str, str)> = []
+    let taken = used.clone()
+    for k in known { taken.push(k.clone()) }
+    for root in s.roots {
+        for top in folders(root) {
+            if within_project(known, root, top) || used.contains(top) { continue }
+            if there("$top/.git") { if linked(top) { note(mut found, taken, s.now, top, "") }; continue }
+            for f in folders(top) {
+                if within_project(known, root, f) { continue }
+                if there("$f/.git") { note(mut found, taken, s.now, f, "No thread uses this folder, and it isn't a git worktree"); continue }
+                // Branch names with slashes, and worktrees somebody put deeper.
+                let deeper = false
+                for k in known { for (_, w) in t3.refs.worktrees(k) { if inside(f, w) && linked(w) { deeper = true; note(mut found, taken, s.now, w, "") } } }
+                if !deeper { note(mut found, taken, s.now, f, "No thread uses this folder, and it isn't a git worktree") }
+            }
+        }
+    }
+    if s.scratch.len > 0 { for f in folders(s.scratch) { note(mut found, taken, s.now, f, "No thread uses this folder") } }
+
+    let until = t3.core.now_ms() + 30_000
+    for (path, why) in found {
+        let k = "vcs:orphan-size:$path"
+        if (manual || t3.memory.Memory.get(k) is .None) && t3.core.now_ms() < until {
+            let n: Option<i64> = try size(path)
+            t3.memory.Memory.put(k, std.bytes.of_str("${n ?? -1}"))
+        }
+        entries.push(Entry { why: why.clone(), path: path.clone(), bytes: if text_at(k).len > 0 { number(k) } else { -1 } })
+    }
+}
+
+/// Adds a folder to `found` unless a thread or project is in it, or it is new.
+fn note(mut found: Vec<(str, str)>, taken: Vec<str>, now: i64, path: str, folder: str) needs { t3.World } {
+    for t in taken { if t == path || inside(path, t) { return } }
+    for f in found { if f.0 == path { return } }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return }
+    // A worktree is there before its thread is.
+    if st.modified.ns / 1_000_000 <= now - 3_600_000 { found.push((path.clone(), if linked(path) { "No thread uses this worktree" } else { folder.clone() })) }
+}
+
+fn within_project(known: Vec<str>, root: str, path: str) -> bool {
+    for k in known { if !inside(k, root) && at_or_in([k.clone()], path) { return true } }
+    false
+}
+
+/// The real folders in a folder, as full paths.
+fn folders(dir: str) -> Vec<str> needs { t3.World } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { if is_dir("$dir/${e.name}") { out.push("$dir/${e.name}") } }
+    out
+}
+
+// ---- Old files
+
+/// Removes browser artifacts, or rotated logs in any folder below `root`, past their days.
+// ponytail: a deleted thread's own provider log goes only once it was rotated.
+fn files(mut entries: Vec<Entry>, kind: str, root: str, one: str) needs { t3.World } {
+    let path = if kind == "logs" { "$.storageCleanup.logsAfterDays" } else { "$.storageCleanup.browserArtifactsAfterDays" }
+    let keep = std.text.parse_i64(t3.git.setting(path)) ?? 0
+    if keep < 1 { return }
+    let e = Entry { kind: kind.clone(), why: "No expired files" }
+    let gone: i64 = 0
+    let bytes: i64 = 0
+    // The folder itself may not be a link to somewhere else.
+    if is_dir(root) {
+        let before = t3.core.now_ms() - keep * DAY
+        let dirs: Vec<str> = [root.clone()]
+        while (try dirs.pop()) is .Ok(d) {
+            for f in std.sys.Fs.list(d) ?? [] {
+                let at = "$d/${f.name}"
+                let st = std.sys.Fs.lstat(at) catch { std.sys.IoError { .. } => continue }
+                if st.kind is .Dir { if kind == "logs" { dirs.push(at) }; continue }
+                if !(st.kind is .File) || st.modified.ns / 1_000_000 >= before || (kind == "logs" && !rotated(f.name)) { continue }
+                if (std.text.parse_i64(t3.git.setting(path)) ?? 0) != keep { break }
+                try { std.sys.Fs.remove(at)?; gone += 1; bytes += st.len.to_i64() } catch { std.sys.IoError { .. } => { e.outcome = "failed"; e.why = "Could not delete $at" } }
+            }
+        }
+    }
+    if gone > 0 {
+        e.bytes = bytes
+        e.files = gone
+        if e.outcome != "failed" { e.outcome = "removed"; e.why = "Removed $gone $one${if gone == 1 { "" } else { "s" }}" }
+    }
+    entries.push(e)
+}
+
+fn digits(s: str) -> bool {
+    for i in 0..s.len { if s.byte(i) < 48 || s.byte(i) > 57 { return false } }
+    s.len > 0
+}
+
+/// `name.log.3` or `name.ndjson.3`.
+fn rotated(name: str) -> bool {
+    let i = name.rfind(".") ?? return false
+    if i + 1 == name.len || !digits(name[t3.cut.at(name, i + 1)..name.len].clone()) { return false }
+    name[0..t3.cut.at(name, i)].ends_with(".log") || name[0..t3.cut.at(name, i)].ends_with(".ndjson")
+}
+
+// ---- Checkpoints of deleted threads
+
+/// Deletes the checkpoint refs of deleted threads, and their rows once the refs are gone. Threads
+/// whose history a live fork still shows are left alone.
+fn forget_checkpoints() needs { t3.World } fails { t3.sqlite.SqlError } {
+    let sql = "with recursive kept(id) as (select json_extract(payload_json, '$.forkedFrom.threadId') from orchestration_v2_projection_threads where deleted_at is null and json_valid(payload_json) and json_extract(payload_json, '$.forkedFrom.type') = 'run' union select json_extract(t.payload_json, '$.forkedFrom.threadId') from orchestration_v2_projection_threads t join kept on kept.id = t.thread_id where json_extract(t.payload_json, '$.forkedFrom.type') = 'run') select json_array(s.scope_id, coalesce(json_extract(s.payload_json, '$.cwd'), ''), coalesce(json_extract(t.payload_json, '$.worktreePath'), ''), coalesce(p.workspace_root, ''), coalesce(json_type(s.payload_json, '$.repositoryPath'), '')) from orchestration_v2_projection_threads t join orchestration_v2_projection_checkpoint_scopes s on s.thread_id = t.thread_id left join projection_projects p on p.project_id = t.project_id where t.deleted_at is not null and json_valid(t.payload_json) and t.thread_id not in (select id from kept where id is not null) and not exists (select 1 from orchestration_v2_effect_outbox e where e.thread_id = t.thread_id and e.status in ('pending', 'running'))"
+    for r in table(sql, [])? {
+        let refs = "${t3.checkpoints.ref(r[0], 0)[0..t3.checkpoints.ref(r[0], 0).len - 1]}"
+        let sure = false
+        let seen: Vec<str> = []
+        for cwd in [r[1].clone(), r[2].clone(), r[3].clone()] {
+            if cwd.len == 0 || seen.contains(cwd) || !is_dir(real(cwd)) { continue }
+            seen.push(cwd.clone())
+            let list: Option<t3.git.Out> = try t3.git.run("StorageCleanup.listCheckpointRefs", cwd, ["for-each-ref", "--format=%(refname)", refs[0..t3.cut.at(refs, t3.cut.less(refs.len, 1))].clone()], t3.git.Options { max: 16_000_000 })
+            let .Some(o) = list else { continue }
+            let del = ""
+            for f in std.text.split(t3.git.text(o), "\n") {
+                if !f.starts_with(refs) { continue }
+                let n = f[t3.cut.at(f, refs.len)..f.len].clone()
+                if n.ends_with("-start") { n = n[0..t3.cut.at(n, t3.cut.less(n.len, 6))].clone() }
+                if digits(n) { del = "${del}delete $f\n" }
+            }
+            if del.len > 0 {
+                let ok: Option<t3.git.Out> = try t3.git.run("StorageCleanup.deleteCheckpointRefs", cwd, ["update-ref", "--no-deref", "--stdin"], t3.git.Options { stdin: del })
+                if ok is .None { continue }
+                sure = true
+            }
+            // No refs in the repository that would hold them: they are gone for good.
+            let top = t3.git.ask(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel"])
+            if top.len > 0 && real(top) == real(cwd) && (cwd == r[1] || (r[4] != "text" && r[2] == r[1] && !there(r[1]))) { sure = true }
+        }
+        if !sure { continue }
+        t3.store.tx { db =>
+            for t in ["checkpoints", "checkpoint_scopes"] {
+                let name = "orchestration_v2_projection_$t"
+                let st = db.prepare("delete from $name where scope_id = ?1 and exists (select 1 from orchestration_v2_projection_threads t where t.thread_id = $name.thread_id and t.deleted_at is not null)")?
+                defer st.finish()
+                st.bind_all([text(r[0])])?
+                let _ = st.step()?
+            }
+        }?
+    }
+}

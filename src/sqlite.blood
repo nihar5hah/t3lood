@@ -1,0 +1,191 @@
+/// SQLite through the system library: T3's schema uses expression indexes and FTS5 tables with
+/// triggers, which Blood's own `bsqlite` refuses to write.
+namespace t3.sqlite
+
+pub const ROW: i32 = 100
+priv const DONE: i32 = 101
+priv const CANTOPEN: i32 = 14
+priv const OPEN_READONLY: i32 = 0x1
+priv const OPEN_READWRITE: i32 = 0x2
+priv const OPEN_CREATE: i32 = 0x4
+priv const OPEN_FULLMUTEX: i32 = 0x10000
+/// `SQLITE_TRANSIENT`: SQLite copies the bytes before the bind returns.
+priv const TRANSIENT: u64 = 0xffff_ffff_ffff_ffff
+
+pub shareable extern service Lib {
+    priv fn open_v2(@ptr path: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    priv fn close_v2(db: u64) -> i32 = "sqlite3_close_v2";
+    priv fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    priv fn prepare_v2(db: u64, @ptr sql: [u8], n: i32, mut stmt: u64, tail: u64) -> i32 = "sqlite3_prepare_v2";
+    priv fn step(stmt: u64) -> i32 = "sqlite3_step";
+    priv fn reset(stmt: u64) -> i32 = "sqlite3_reset";
+    priv fn finalize(stmt: u64) -> i32 = "sqlite3_finalize";
+    priv fn bind_text(stmt: u64, i: i32, @ptr text: [u8], n: i32, free: u64) -> i32 = "sqlite3_bind_text";
+    priv fn bind_int64(stmt: u64, i: i32, v: i64) -> i32 = "sqlite3_bind_int64";
+    priv fn bind_double(stmt: u64, i: i32, v: f64) -> i32 = "sqlite3_bind_double";
+    priv fn bind_null(stmt: u64, i: i32) -> i32 = "sqlite3_bind_null";
+    priv fn column_type(stmt: u64, i: i32) -> i32 = "sqlite3_column_type";
+    priv fn column_count(stmt: u64) -> i32 = "sqlite3_column_count";
+    priv fn column_int64(stmt: u64, i: i32) -> i64 = "sqlite3_column_int64";
+    priv fn column_double(stmt: u64, i: i32) -> f64 = "sqlite3_column_double";
+    priv fn column_blob(stmt: u64, i: i32) -> std.ffi.Ptr<u8> = "sqlite3_column_blob";
+    priv fn column_bytes(stmt: u64, i: i32) -> i32 = "sqlite3_column_bytes";
+    priv fn errmsg(db: u64) -> std.ffi.Ptr<u8> = "sqlite3_errmsg";
+    priv fn changes(db: u64) -> i32 = "sqlite3_changes";
+    priv fn txn_state(db: u64, schema: u64) -> i32 = "sqlite3_txn_state";
+    priv fn exec(db: u64, @ptr sql: [u8], callback: u64, arg: u64, err: u64) -> i32 = "sqlite3_exec";
+    priv fn strlen(s: std.ffi.Ptr<u8>) -> u64 = "strlen";
+    priv fn memcpy(@ptr mut dst: [u8], src: std.ffi.Ptr<u8>, n: u64) -> u64 = "memcpy";
+}
+
+@derive(std.Show)
+pub struct SqlError {
+    pub code: i32,
+    pub message: str,
+}
+
+@derive(Copy)
+pub struct Db {
+    priv raw: u64,
+}
+
+/// One prepared statement. `finish` it exactly once.
+pub linear struct Stmt {
+    priv raw: u64,
+    priv db: u64,
+}
+
+pub enum Val {
+    Text(str)
+    Int(i64)
+    Real(f64)
+    Null
+}
+
+priv fn failure(db: u64, code: i32) -> SqlError needs { Lib } {
+    let p = Lib.errmsg(db)
+    let b = std.bytes.Bytes.new()
+    if !p.is_null() {
+        let n = Lib.strlen(p)
+        b.resize(n, 0)
+        if n > 0 { let _ = Lib.memcpy(mut b.slice_mut(0, n), p, n) }
+    }
+    SqlError { code, message: std.bytes.Bytes.into_str_lossy(move b) }
+}
+
+pub fn Db.open(path: str, readonly: bool) -> Db needs { Lib } fails { SqlError } {
+    let db = Db.with(path, if readonly { OPEN_READONLY } else { OPEN_READWRITE | OPEN_CREATE })?
+    if !readonly { return db }
+    // The system's library cannot start reading a database in WAL mode whose writer has gone and took the `-shm` file along.
+    let asleep = try db.script("pragma schema_version")
+    if asleep is .Err(e) { if e.code == CANTOPEN { db.close(); db = Db.with(path, OPEN_READWRITE)?; db.script("pragma query_only = 1")? } }
+    db
+}
+/// Only to read, and never waiting for whoever has it locked.
+pub fn Db.peek(path: str) -> Db needs { Lib } fails { SqlError } {
+    let db = Db.with(path, OPEN_READONLY)?
+    let _ = Lib.busy_timeout(db.raw, 0)
+    db
+}
+priv fn Db.with(path: str, how: i32) -> Db needs { Lib } fails { SqlError } {
+    let z = std.bytes.Bytes.new()
+    z.push_str(path)
+    z.push_byte(0)
+    let raw: u64 = 0
+    let rc = Lib.open_v2(z.view_of(), mut raw, how | OPEN_FULLMUTEX, 0)
+    if rc != 0 {
+        let _ = Lib.close_v2(raw)
+        fail SqlError { code: rc, message: "cannot open $path (SQLite error $rc)" }
+    }
+    let _ = Lib.busy_timeout(raw, 5000)
+    Db { raw }
+}
+
+pub fn Db.close(db: Db) needs { Lib } {
+    let _ = Lib.close_v2(db.raw)
+}
+
+/// Whether a statement is still reading or writing: until it ends, everything on this connection sees the
+/// database as it was when that one began.
+pub fn Db.busy(db: Db) -> bool needs { Lib } { Lib.txn_state(db.raw, 0) > 0 }
+
+/// Runs every statement in `sql`.
+pub fn Db.script(db: Db, sql: str) needs { Lib } fails { SqlError } {
+    let z = std.bytes.Bytes.new()
+    z.push_str(sql)
+    z.push_byte(0)
+    let rc = Lib.exec(db.raw, z.view_of(), 0, 0, 0)
+    if rc != 0 { fail failure(db.raw, rc) }
+}
+
+pub fn Db.prepare(db: Db, sql: str) -> Stmt needs { Lib } fails { SqlError } {
+    let raw: u64 = 0
+    let bytes = std.bytes.of_str(sql)
+    let rc = Lib.prepare_v2(db.raw, bytes.view_of(), bytes.len().to_i32(), mut raw, 0)
+    if rc != 0 { fail failure(db.raw, rc) }
+    Stmt { raw, db: db.raw }
+}
+
+pub fn Db.exec(db: Db, sql: str, args: [Val]) -> u64 needs { Lib } fails { SqlError } {
+    let st = db.prepare(sql)?
+    defer st.finish()
+    st.bind_all(args)?
+    while st.step()? {}
+    Lib.changes(db.raw).to_u64()
+}
+
+pub fn Stmt.finish(move st: Stmt) needs { Lib } {
+    let Stmt { raw, db: _ } = move st
+    let _ = Lib.finalize(raw)
+}
+
+pub fn Stmt.reset(st: Stmt) needs { Lib } {
+    let _ = Lib.reset(st.raw)
+}
+
+pub fn Stmt.bind_all(st: Stmt, args: [Val]) needs { Lib } fails { SqlError } {
+    for i in 0..args.len() {
+        st.bind((i + 1).to_i32(), args[i])?
+    }
+}
+
+pub fn Stmt.bind(st: Stmt, i: i32, v: Val) needs { Lib } fails { SqlError } {
+    let rc = match v {
+        .Text(s) => {
+            let b = std.bytes.of_str(s)
+            // An empty slice may carry a null pointer, which SQLite reads as NULL.
+            let empty: [u8; 1] = [0]
+            if b.len() == 0 { Lib.bind_text(st.raw, i, empty, 0, TRANSIENT) } else { Lib.bind_text(st.raw, i, b.view_of(), b.len().to_i32(), TRANSIENT) }
+        }
+        .Int(n) => Lib.bind_int64(st.raw, i, n),
+        .Real(x) => Lib.bind_double(st.raw, i, x),
+        .Null => Lib.bind_null(st.raw, i),
+    }
+    if rc != 0 { fail failure(st.db, rc) }
+}
+
+/// Steps to the next row: `true` while there is one.
+pub fn Stmt.step(st: Stmt) -> bool needs { Lib } fails { SqlError } {
+    let rc = Lib.step(st.raw)
+    if rc == ROW { true } else if rc == DONE { false } else { fail failure(st.db, rc) }
+}
+
+pub fn Stmt.is_null(st: Stmt, col: i32) -> bool needs { Lib } { Lib.column_type(st.raw, col) == 5 }
+pub fn Stmt.i64(st: Stmt, col: i32) -> i64 needs { Lib } { Lib.column_int64(st.raw, col) }
+pub fn Stmt.f64(st: Stmt, col: i32) -> f64 needs { Lib } { Lib.column_double(st.raw, col) }
+
+/// Appends column `col`'s text or blob bytes to `out` without an intermediate copy.
+pub fn Stmt.push_into(st: Stmt, col: i32, mut out: std.bytes.Bytes) needs { Lib } {
+    let n = Lib.column_bytes(st.raw, col).to_u64()
+    // SQLite gives a null pointer for NULL and for empty values, which traps here.
+    if n == 0 { return }
+    let at = out.len()
+    out.resize(at + n, 0)
+    let _ = Lib.memcpy(mut out.slice_mut(at, at + n), Lib.column_blob(st.raw, col), n)
+}
+
+pub fn Stmt.text(st: Stmt, col: i32) -> str needs { Lib } {
+    let b = std.bytes.Bytes.new()
+    st.push_into(col, mut b)
+    std.bytes.Bytes.into_str_lossy(move b)
+}

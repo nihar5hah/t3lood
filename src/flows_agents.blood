@@ -1,0 +1,394 @@
+/// Agent steps of a workflow as threads: a step's turn is an ordinary turn that was asked for a
+/// result, here or in a linked environment. Ids come from the step's key, so a start asked for
+/// again after a crash finds the turn it already started.
+namespace t3.flows_agents
+
+priv fn bad(reason: str) -> t3.flows_read.Wrong { t3.flows_read.wrong("WorkflowAgentError", "reason", reason) }
+priv fn over(status: str) -> bool { status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted" || status == "rolled_back" }
+priv fn text_of(r: t3.orch.Refused) -> str { t3.orch.Refused.text(r) }
+priv fn elsewhere(e: str) -> bool needs { t3.World } { e.len > 0 && e != t3.core.Cfg.get().environment_id }
+priv const CONTINUED: str = "`workspace`, `runtimeMode` and `interactionMode` shape a new thread. A continued `thread` keeps how it started."
+priv const NEEDS: str = "An agent step needs a `project` to start in, or a `thread` to continue."
+
+priv fn turn(thread: str, run: str) -> t3.V {
+    let o = t3.js("{}")
+    o.sets("threadId", thread)
+    o.sets("turnId", run)
+    o
+}
+
+/// Starts a step's turn, in a new thread or the one it continues: `{threadId, turnId, environment?}`.
+pub fn start(x: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let id = "workflow:${std.enc.hex_32(std.crypto.sha256(x.str("key")))}"
+    if x.has("thread") && x.has("launch") { fail bad(CONTINUED) }
+    if !x.has("thread") && !x.has("project") { fail bad(NEEDS) }
+    let made = if elsewhere(x.str("environment")) { return far_start(x, id)? } else if x.has("thread") { again(x, id)? } else { fresh(x, id)? }
+    if x.has("issue") {
+        let job = t3.js("{}")
+        job.set("issue", x.get("issue"))
+        job.set("threadId", made.get("threadId"))
+        t3.jobs.Jobs.start("flows.issue", job.json())
+    }
+    made
+}
+
+priv fn again(x: t3.V, id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let thread = x.str("thread")
+    let t = t3.orch.thread(thread)?
+    if t.is_null() || t.has("deletedAt") { fail bad("Thread $thread no longer exists, so it cannot be continued.") }
+    if t.has("archivedAt") { fail bad("Could not send to the thread: Thread $thread is archived.") }
+    let c = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"queue_after_active"},"explicitQueue":true,"createdBy":"system","creationSource":"server"}"#)
+    c.sets("commandId", id)
+    c.sets("threadId", thread)
+    c.sets("messageId", id)
+    c.set("text", x.get("prompt"))
+    if x.has("outputSchema") { c.set("outputSchema", x.get("outputSchema")) }
+    if t3.commands.dispatch(c)? is .Err(e) { fail bad("Could not send to the thread: ${text_of(e)}") }
+    let run = t3.orch.one("messages", "message_id", id)?.str("runId")
+    if run.len == 0 { fail bad("Could not send to the thread: It took the message without a turn for it.") }
+    turn(thread, run)
+}
+
+/// The id of the project a step names by its id or its folder.
+pub fn project_at(named: str) -> str needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    if !named.starts_with("/") { return named.clone() }
+    let at = std.path.normalize(named.trim())
+    if at.len > 1 && at.ends_with("/") { at = at[0..t3.cut.at(at, t3.cut.less(at.len, 1))].clone() }
+    if !t3.projects.is_dir(at) { fail bad("Could not read the project: Project operation 'normalize-workspace' failed.") }
+    let id = t3.projects.owner(at)?
+    if id.len == 0 { fail bad("No project is registered at $named.") }
+    id
+}
+
+priv fn fresh(x: t3.V, id: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    let named = x.str("project")
+    let project = project_at(named)?
+    let row = t3.projects.row(project)?
+    if row.is_null() || row.has("deletedAt") { fail bad("Project $project was not found.") }
+    let model = if x.has("model") { x.get("model") } else { t3.tool_launch.preferred(project) }
+    if model.is_null() { fail bad("Project $named has no default model. Give the agent step a `model`.") }
+    let c = t3.js(r#"{"titleRenamed":true,"interactionMode":"default","workspaceStrategy":{"type":"root"},"createdBy":"system","creationSource":"server"}"#)
+    c.sets("commandId", id)
+    c.sets("threadId", id)
+    c.sets("projectId", project)
+    c.set("title", x.get("title"))
+    c.set("modelSelection", model)
+    let how = x.get("launch")
+    c.set("runtimeMode", if how.has("runtimeMode") { how.get("runtimeMode") } else { t3.V { raw: t3.settings.project_value(project, "defaultRuntimeMode") } })
+    if how.has("interactionMode") { c.set("interactionMode", how.get("interactionMode")) }
+    if how.has("workspace") { c.set("workspaceStrategy", how.get("workspace")) }
+    let m = t3.js(r#"{"attachments":[]}"#)
+    m.sets("messageId", id)
+    m.set("text", x.get("prompt"))
+    if x.has("outputSchema") { m.set("outputSchema", x.get("outputSchema")) }
+    c.set("initialMessage", m)
+    c.set("workflowRun", origin(x))
+    let done = t3.launch.launch(c) catch {
+        t3.launch.Failed { message, cause, .. } => fail bad("Could not start the thread: ${if cause.len > 0 { cause } else { message }}")
+        _ => ?
+    }
+    let thread = done.str("threadId")
+    let run = t3.orch.one("messages", "message_id", id)?.str("runId")
+    if run.len == 0 { fail bad("Thread $thread started without a turn for its first message.") }
+    turn(thread, run)
+}
+priv fn origin(x: t3.V) -> t3.V needs { t3.World } {
+    let o = t3.js("{}")
+    o.sets("environmentId", t3.core.Cfg.get().environment_id)
+    o.merge(x.get("origin"))
+    o
+}
+
+/// Job: links a step's thread to the issue it is about. A slow or down tracker holds nothing up.
+pub fn show_issue(arg: str) needs { t3.World } {
+    let a = t3.js(arg)
+    let one = t3.js("[]")
+    one.push(a.get("issue"))
+    let why = try {
+        let (d, _) = t3.flows_forge.call("issues.read", one)?
+        let c = t3.js(r#"{"type":"thread.issue.link","source":"agent"}"#)
+        c.sets("commandId", "command:workflow-issue:${t3.core.uuid()}")
+        c.set("threadId", a.get("threadId"))
+        let r = t3.js("{}")
+        for k in ["projectId", "tracker", "host", "scope", "key"] { r.set(k, d.get(k)) }
+        c.set("ref", r)
+        for k in ["url", "displayKey", "title"] { c.set(k, d.get(k)) }
+        if t3.commands.dispatch(c)? is .Err(e) { text_of(e) } else { "" }
+    } catch { t3.flows_read.Wrong { error } => error.str("reason"), t3.sqlite.SqlError { message, .. } => message }
+    if why.len > 0 { t3.flows_worker.warn("Could not link a workflow agent's thread to its issue: $why") }
+}
+
+// Waiting for a turn.
+
+/// The run that answers for `run` now: the turn its message was moved into, then the last one a
+/// server restart continued it as.
+priv fn answering(run: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let r = t3.orch.one("runs", "run_id", run)?
+    if r.str("status") == "cancelled" {
+        let moved = t3.orch.one("messages", "message_id", r.str("userMessageId"))?.str("runId")
+        if moved.len > 0 && moved != run { r = t3.orch.one("runs", "run_id", moved)? }
+    }
+    loop {
+        let next = t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? and json_extract(payload_json, '$$.restartContinuationOfRunId') = ? order by ordinal desc limit 1", [.Text(r.str("threadId")), .Text(r.str("id"))])?
+        if next.is_null() { return r }
+        r = next
+    }
+}
+priv fn newest(thread: str) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } { t3.orch.row("select payload_json from orchestration_v2_projection_runs where thread_id = ? order by ordinal desc limit 1", [.Text(thread.clone())])? }
+
+/// Waits until the turn is over, and with `output` until it has handed in its result. `null` when
+/// `ms` ran out first (0: no limit) or nobody waits any more.
+// ponytail: looks at one row four times a second; listen to the thread's events when many steps wait at once.
+priv fn wait(call: i64, thread: str, run: str, output: bool, ms: i64) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let end = t3.core.now_ms() + ms
+    loop {
+        let r = if run.len > 0 { answering(run)? } else { newest(thread)? }
+        if r.is_null() { return r }
+        let owes = output && r.str("status") == "completed" && r.has("outputSchema") && !r.has("output")
+        if over(r.str("status")) && !owes && !t3.recover.pending(r.str("id"))? { return r }
+        if (ms > 0 && t3.core.now_ms() >= end) || !t3.flows_worker.wanted(call) { return t3.js_null() }
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+/// How the turn ended and what it said: `{ending, detail, reply, output?, refs}`. With `quiet`, a
+/// turn that ended without the output it owes is waited past until the thread was still that long.
+pub fn result(call: i64, x: t3.V, quiet: t3.V) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    if elsewhere(x.str("environment")) { return far_result(call, x, quiet)? }
+    let thread = x.str("threadId")
+    let t = t3.orch.thread(thread)?
+    if t.is_null() || t.has("deletedAt") { fail bad("Thread $thread no longer exists.") }
+    if t3.orch.one("runs", "run_id", x.str("turnId"))?.is_null() { fail bad("Could not wait for the turn: Run ${x.str("turnId")} was not found in thread $thread.") }
+    let r = wait(call, thread, x.str("turnId"), false, 0)?
+    let seen: i64 = -1
+    while r.str("status") == "completed" && r.has("outputSchema") && !r.has("output") && !quiet.is_null() {
+        let still = quiet.raw.as_i64() ?? 0
+        let next = wait(call, thread, r.str("id"), true, if still > 0 { still } else { 1 })?
+        if !next.is_null() { r = next; continue }
+        // Quiet is counted from the thread's last turn, so one under way is waited out first.
+        let last = wait(call, thread, "", false, 0)?
+        if last.is_null() || last.str("id") == r.str("id") || last.int("ordinal") <= seen { break }
+        seen = last.int("ordinal")
+    }
+    if r.is_null() { fail bad("Nobody waits for the turn any more.") }
+    let o = t3.js("{}")
+    o.set("refs", linked(t3.orch.thread(thread)?, x.int("startedAt")))
+    let status = r.str("status")
+    if status == "completed" {
+        o.sets("ending", "completed")
+        o.sets("detail", "")
+        o.sets("reply", t3.delegate.says(r, status)?.0)
+        if r.has("output") { o.set("output", r.get("output").get_key("value")) }
+        return o
+    }
+    // Interrupted or cancelled is someone stopping it; the rest is the turn dying.
+    o.sets("ending", if status == "failed" { "failed" } else { "stopped" })
+    let why = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where run_id = ? and json_extract(payload_json,'$$.type') = 'error' order by ordinal desc limit 1", [.Text(r.str("id"))])?.str("failure.message")
+    o.sets("detail", if why.len > 0 { "$status: $why" } else { status })
+    o.sets("reply", "")
+    o
+}
+/// The pull requests the thread was linked to since then: part of what its step touched.
+priv fn linked(t: t3.V, since: i64) -> t3.V {
+    let out = t3.js("[]")
+    let all = t3.links.of(t)
+    for i in 0..all.len() {
+        let l = all.item(i)
+        if l.str("source") == "stack-dismissed" || t3.core.parse_iso(l.str("linkedAt")) < since { continue }
+        let r = l.clone()
+        r.set("projectId", t.get("projectId"))
+        let e = t3.flows_read.pull_request(r, l.str("url"))
+        e.set("url", l.get("url"))
+        for k in ["title", "state"] { if l.has("snapshot.$k") { e.set(k, l.get("snapshot.$k")) } }
+        out.push(e)
+    }
+    out
+}
+
+/// Stops the step's own turn; somebody else's on the same thread is left alone.
+pub fn interrupt(x: t3.V, once: bool) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError, t3.flows_read.Wrong } {
+    if elsewhere(x.str("environment")) { return t3.js_str(far_stop(x, once)?) }
+    let thread = x.str("threadId")
+    if t3.orch.thread(thread)?.is_null() { return t3.js_str("ended") }
+    let r = if x.has("turnId") { answering(x.str("turnId"))? } else { newest(thread)? }
+    if r.is_null() && x.has("turnId") { fail bad("Could not stop the thread: Run ${x.str("turnId")} was not found in thread $thread.") }
+    if r.is_null() || over(r.str("status")) { return t3.js_str("ended") }
+    let c = t3.js("{}")
+    let queued = r.str("status") == "queued"
+    c.sets("type", if queued { "queued-run.cancel" } else { "run.interrupt" })
+    c.sets("commandId", "workflow:interrupt:$thread:${x.str("turnId")}:${t3.core.now_ms()}")
+    c.sets("threadId", thread)
+    c.set("runId", r.get("id"))
+    if !queued { c.sets("reason", "Its workflow run was cancelled") }
+    if t3.commands.dispatch(c)? is .Err(e) { fail bad("Could not stop the thread: ${text_of(e)}") }
+    t3.js_str("stopped")
+}
+
+// The same in a linked environment, as that environment's T3 tools.
+
+/// The link is gone or the thread is: asking again cannot help.
+priv fn final_code(c: str) -> bool { c == "capability_denied" || c == "thread_not_found" || c == "run_not_found" || c == "invalid_request" }
+priv fn once_far(environment: str, tool: str, a: t3.V) -> t3.V needs { t3.World } fails { t3.flows_read.Wrong } {
+    let r = t3.peers.call(environment, tool, a)
+    if !r.has("error") { return r.get("ok") }
+    let e = bad("Environment $environment refused $tool: ${r.str("error.message")}")
+    e.error.set("code", r.get("error.code"))
+    if final_code(r.str("error.code")) { e.error.setb("final", true) }
+    fail e
+}
+/// The other machine asleep or a dropped route is worth a few more tries before the run pauses.
+priv fn far(environment: str, tool: str, a: t3.V) -> t3.V needs { t3.World } fails { t3.flows_read.Wrong } {
+    let rest: i64 = 2000
+    loop {
+        let e = once_far(environment, tool, a) catch {
+            t3.flows_read.Wrong { error } => {
+                if error.bool("final") || rest > 32_000 || t3.jobs.Jobs.stopped() { error.del("code"); error.del("final"); fail t3.flows_read.Wrong { error } }
+                std.sys.Clock.sleep(std.time.millis(rest))
+                rest *= 2
+                continue
+            }
+        }
+        return e
+    }
+}
+priv fn args(pairs: [(str, t3.V)]) -> t3.V { let o = t3.js("{}"); for (k, v) in pairs { if !v.is_null() { o.set(k, v) } }; o }
+
+/// The project at a folder there; a folder that is not one yet is registered.
+priv fn far_project(environment: str, path: str) -> str needs { t3.World } fails { t3.flows_read.Wrong } {
+    let known = far_listed(environment, path)?
+    if known.len > 0 { return known }
+    let clean = if path.len > 1 && path.ends_with("/") { path[0..t3.cut.at(path, t3.cut.less(path.len, 1))].clone() } else { path.clone() }
+    let made = far(environment, "t3_project_create", args([("title", t3.js_str(t3.worktrees.base_name(clean))), ("workspaceRoot", t3.js_str(path))])) catch {
+        t3.flows_read.Wrong { error } => {
+            // Two steps may register it at once; the one refused finds the other's.
+            let other = far_listed(environment, path)?
+            if other.len > 0 { return other }
+            fail t3.flows_read.Wrong { error }
+        }
+    }
+    made.str("id")
+}
+priv fn far_listed(environment: str, path: str) -> str needs { t3.World } fails { t3.flows_read.Wrong } {
+    let cursor = t3.js_int(0)
+    while !cursor.is_null() {
+        let page = far(environment, "t3_project_list", args([("cursor", cursor), ("limit", t3.js_int(100))]))?
+        for i in 0..page.get("projects").len() {
+            let p = page.get("projects").item(i)
+            if std.path.normalize(p.str("workspaceRoot")) == std.path.normalize(path) { return p.str("id") }
+        }
+        cursor = page.get("nextCursor")
+    }
+    ""
+}
+
+priv fn far_start(x: t3.V, id: str) -> t3.V needs { t3.World } fails { t3.flows_read.Wrong } {
+    let environment = x.str("environment")
+    let off = t3.peers_links.disabled()
+    if off.len > 0 { fail bad(off) }
+    if x.has("thread") {
+        let sent = far(environment, "t3_thread_send", args([("threadId", x.get("thread")), ("message", x.get("prompt")), ("mode", t3.js_str("queue")), ("outputSchema", x.get("outputSchema")), ("clientRequestId", t3.js_str(id))]))?
+        let o = turn(sent.str("threadId"), sent.str("runId"))
+        o.sets("environment", environment)
+        return o
+    }
+    let project = x.str("project")
+    if project.starts_with("/") || (project.len > 2 && (project[t3.cut.from(project, 1, 3)..t3.cut.at(project, 3)] == ":\\" || project[t3.cut.from(project, 1, 3)..t3.cut.at(project, 3)] == ":/")) { project = far_project(environment, project)? }
+    let how = x.get("launch")
+    let made = far(environment, "t3_thread_launch", args([("projectId", t3.js_str(project)), ("title", x.get("title")), ("modelSelection", x.get("model")), ("runtimeMode", how.get("runtimeMode")), ("interactionMode", how.get("interactionMode")), ("workspaceStrategy", how.get("workspace")), ("message", x.get("prompt")), ("outputSchema", x.get("outputSchema")), ("clientRequestId", t3.js_str(id)), ("workflowRun", origin(x))]))?
+    if !made.has("runId") { fail bad("Thread ${made.str("threadId")} in $environment started without a turn for its first message.") }
+    let o = turn(made.str("threadId"), made.str("runId"))
+    o.sets("environment", environment)
+    o
+}
+
+priv fn far_result(call: i64, x: t3.V, quiet: t3.V) -> t3.V needs { t3.World } fails { t3.flows_read.Wrong } {
+    let environment = x.str("environment")
+    let thread = x.get("threadId")
+    while t3.flows_worker.wanted(call) {
+        let waited = far(environment, "t3_thread_wait", args([("threadId", thread.clone()), ("runId", x.get("turnId")), ("timeoutMs", t3.js_int(45_000))]))?
+        if waited.bool("timedOut") { continue }
+        // The wait follows restart continuations, so the run it names may be a later one.
+        let run = if waited.has("runId") { waited.str("runId") } else { x.str("turnId") }
+        let read = far(environment, "t3_thread_read", args([("threadId", thread.clone()), ("view", t3.js_str("activity")), ("limit", t3.js_int(10)), ("runLimit", t3.js_int(50))]))?
+        let status = waited.str("status")
+        for i in 0..read.get("recentRuns").len() { let r = read.get("recentRuns").item(i); if r.str("runId") == run { status = r.str("status") } }
+        if !over(status) { std.sys.Clock.sleep(std.time.millis(5000)); continue }
+        let o = t3.js(r#"{"ending":"stopped","detail":"","reply":""}"#)
+        if status == "completed" {
+            o.sets("ending", "completed")
+            o.sets("reply", far_reply(environment, thread, run)?)
+            let given = waited.clone()
+            if !given.defined("output") && !quiet.is_null() { given = far_owed(call, environment, thread, run, quiet.raw.as_i64() ?? 0)? }
+            if given.defined("output") { o.set("output", given.get("output")) }
+            return o
+        }
+        if status == "failed" { o.sets("ending", "failed") }
+        o.sets("detail", status)
+        for i in 0..read.get("items").len() { let e = read.get("items").item(i); if e.str("type") == "error" && e.str("runId") == run && e.str("text").len > 0 { o.sets("detail", "$status: ${e.str("text")}") } }
+        return o
+    }
+    fail bad("Nobody waits for the turn any more.")
+}
+/// The wait that brought the output a later turn hands in, or `{}` once the thread has been quiet.
+priv fn far_owed(call: i64, environment: str, thread: t3.V, run: str, quiet: i64) -> t3.V needs { t3.World } fails { t3.flows_read.Wrong } {
+    let left = quiet
+    let counted = run.clone()
+    while t3.flows_worker.wanted(call) {
+        let piece = if left < 45_000 { left } else { 45_000 }
+        let waited = far(environment, "t3_thread_wait", args([("threadId", thread.clone()), ("runId", t3.js_str(run)), ("untilOutput", t3.js_bool(true)), ("timeoutMs", t3.js_int(piece))]))?
+        // An environment that does not know `untilOutput` answers at once: nothing to wait on.
+        if waited.defined("output") || !waited.bool("timedOut") { return waited }
+        left -= piece
+        if left > 0 { continue }
+        let last = far(environment, "t3_thread_read", args([("threadId", thread.clone()), ("limit", t3.js_int(1)), ("runLimit", t3.js_int(1))]))?.get("recentRuns").item(0)
+        if last.is_null() || last.str("runId") == counted { break }
+        if over(last.str("status")) { counted = last.str("runId") }
+        left = quiet
+    }
+    t3.js("{}")
+}
+/// The whole text of the run's last assistant message.
+priv fn far_reply(environment: str, thread: t3.V, run: str) -> str needs { t3.World } fails { t3.flows_read.Wrong } {
+    let last = t3.js_null()
+    let before = t3.js_null()
+    let after = t3.js_null()
+    loop {
+        let read = far(environment, "t3_thread_read", args([("threadId", thread.clone()), ("view", t3.js_str("messages")), ("limit", t3.js_int(100)), ("beforePosition", before.clone()), ("afterPosition", after.clone())]))?
+        let here = t3.js_null()
+        for i in 0..read.get("items").len() { let m = read.get("items").item(i); if m.str("type") == "assistant_message" && m.str("runId") == run { here = m } }
+        if !here.is_null() { last = here }
+        // Backward pages are chronological too, and `hasMore` points toward newer items.
+        if after.is_null() && read.has("earlierPosition") {
+            if !last.is_null() || (!before.is_null() && read.int("earlierPosition") >= (before.raw.as_i64() ?? 0)) { break }
+            before = read.get("earlierPosition")
+            continue
+        }
+        if !before.is_null() || !read.bool("hasMore") || !read.has("nextPosition") || read.int("nextPosition") <= (after.raw.as_i64() ?? -1) { break }
+        after = read.get("nextPosition")
+    }
+    let text = last.str("text")
+    let at = if last.bool("textTruncated") { last.get("nextTextOffset") } else { t3.js_null() }
+    while !at.is_null() {
+        let part = far(environment, "t3_thread_read", args([("threadId", thread.clone()), ("itemId", last.get("itemId")), ("textOffset", at.clone()), ("maxCharsPerItem", t3.js_int(50_000)), ("runLimit", t3.js_int(1))]))?.get("items").item(0)
+        text = "$text${part.str("text")}"
+        at = if part.bool("textTruncated") { part.get("nextTextOffset") } else { t3.js_null() }
+    }
+    text
+}
+priv fn far_stop(x: t3.V, once: bool) -> str needs { t3.World } fails { t3.flows_read.Wrong } {
+    let a = args([("threadId", x.get("threadId")), ("runId", x.get("turnId")), ("reason", t3.js_str("Its workflow run was cancelled"))])
+    let rest: i64 = if once { 64_000 } else { 2000 }
+    loop {
+        let r = once_far(x.str("environment"), "t3_thread_interrupt", a) catch {
+            t3.flows_read.Wrong { error } => {
+                let code = error.str("code")
+                if code == "thread_not_found" || code == "run_not_found" { return "ended" }
+                if error.bool("final") || rest > 32_000 { error.del("code"); fail t3.flows_read.Wrong { error } }
+                std.sys.Clock.sleep(std.time.millis(rest))
+                rest *= 2
+                continue
+            }
+        }
+        return if r.str("status") == "interrupt_requested" { "stopped" } else { "ended" }
+    }
+}

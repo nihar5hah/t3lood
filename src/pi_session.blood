@@ -1,0 +1,926 @@
+/// Pi's session job: opening it, its mailbox and the operations that runs ask of it.
+namespace t3.agents
+
+priv const PI_CAPABILITIES: str = "{\"runtimePolicy\":{\"enforcement\":\"client-boundary\"},\"sessions\":{\"supportsMultipleProviderThreadsPerSession\":false,\"supportsModelSwitchInSession\":true,\"supportsProviderSwitchingViaHandoff\":true,\"supportsRuntimeModeSwitchInSession\":false,\"pendingRequestsSurviveRestart\":false},\"threads\":{\"canCreateEmptyThread\":true,\"canReadThreadSnapshot\":true,\"canRollbackThread\":true,\"canForkThread\":true,\"canForkFromTurn\":true,\"canForkFromSubagentThread\":false,\"exposesNativeThreadId\":true},\"turns\":{\"exposesNativeTurnId\":false,\"emitsTurnStarted\":true,\"emitsTurnCompleted\":true,\"supportsInterrupt\":true,\"supportsNativeResume\":false,\"supportsActiveSteering\":true,\"supportsSteeringByInterruptRestart\":false,\"supportsQueuedMessages\":true,\"terminalStatusQuality\":\"strong\"},\"streaming\":{\"streamsAssistantText\":true,\"streamsReasoning\":true,\"streamsToolOutput\":true,\"streamsPlanText\":false,\"emitsMessageCompleted\":true},\"tools\":{\"exposesToolItemIds\":true,\"emitsToolStarted\":true,\"emitsToolCompleted\":true,\"emitsToolOutput\":true,\"supportsMcpTools\":true,\"supportsDynamicToolCallbacks\":false},\"approvals\":{\"supportsCommandApproval\":true,\"supportsFileReadApproval\":false,\"supportsFileChangeApproval\":true,\"supportsApplyPatchApproval\":false,\"approvalsHaveNativeRequestIds\":true,\"approvalCallbacksAreLiveOnly\":true,\"approvalsCanOriginateFromSubagents\":false},\"planning\":{\"emitsPlanUpdated\":false,\"emitsTodoList\":false,\"emitsProposedPlan\":false,\"supportsStructuredQuestions\":true,\"planDeltasHaveItemIds\":false},\"subagents\":{\"supportsSubagents\":true,\"exposesSubagentThreadIds\":false,\"emitsSubagentLifecycle\":true,\"canWaitForSubagents\":false,\"canCloseSubagents\":false,\"canForkSubagentThread\":false},\"context\":{\"acceptsSystemContext\":false,\"acceptsDeveloperContext\":false,\"acceptsSyntheticUserContext\":true,\"canGenerateSummaries\":false,\"canConsumeHandoffSummaries\":true,\"supportsDeltaHandoff\":true,\"supportsFullThreadHandoff\":true,\"maxRecommendedHandoffChars\":null},\"checkpointing\":{\"appCanCheckpointFilesystem\":true,\"supportsNestedCheckpointScopes\":false,\"providerCanRollbackConversation\":true,\"providerRollbackReturnsSnapshot\":true,\"providerCanReadConversationSnapshot\":true},\"identity\":{\"nativeThreadIds\":\"strong\",\"nativeTurnIds\":\"weak\",\"nativeItemIds\":\"strong\",\"nativeRequestIds\":\"strong\"}}"
+
+priv fn pi_session(id: str) needs { t3.World } {
+    let box = "session:$id"
+    if !t3.jobs.Jobs.open(box) { return }
+    let first = json_of(t3.adapter.first(box))
+    let input = raw(first, "input")
+    let w = Who { session: id.clone(), driver: "pi", instance: dig(input, "modelSelection.instanceId") }
+    if peek(first, "op") != "open" { t3.jobs.Jobs.close(box); answer(w, first, .Err(pi_no("The Pi session is not open."))); return }
+    let policy = or_null(raw(input, "runtimePolicy"))
+    let cwd = peek(policy, "cwd")
+    let s = Pi { w, box, cwd: if cwd.len > 0 { cwd } else { t3.core.Cfg.get().home }, policy, selection: or_null(raw(input, "modelSelection")), thread: peek(input, "threadId") }
+    let from = peek(input, "initialNativeThreadId")
+    if from.len > 0 && pi_at_home(s, from) { s.fresh = true; s.tried = true; s.file = from.clone() } else { from = "" }
+    let r: Result<(), No> = if peek(s.policy, "interactionMode") == "plan" { .Err(pi_no("Pi does not support dedicated Plan mode")) } else { try pi_wake(mut s, from) }
+    if r is .Err(e) { t3.jobs.Jobs.close(s.box); answer(s.w, first, .Err(No { cause: e.cause.clone() })); return }
+    s.json = with(session_json(s.w, s.cwd, peek(s.selection, "model"), PI_CAPABILITIES), [("extensionStatuses", "[]")])
+    answer(s.w, first, .Ok(s.json.clone()))
+    let bye = ""
+    while !s.over {
+        pi_catch_up(mut s)
+        if s.over { break }
+        if s.queue.len() > 0 {
+            let m = s.queue[0].clone()
+            let _ = try s.queue.remove(0)
+            if peek(m, "op") == "close" { bye = m; break }
+            pi_perform(mut s, m)
+            continue
+        }
+        pi_mail(mut s, 60_000)
+    }
+    pi_close(mut s, bye)
+}
+
+/// Handles what Pi said so far.
+priv fn pi_catch_up(mut s: Pi) needs { t3.World } { while s.said.len() > 0 && !s.over { let m = s.said[0].clone(); let _ = try s.said.remove(0); pi_hear(mut s, m) } }
+
+priv fn pi_close(mut s: Pi, bye: str) needs { t3.World } {
+    s.closing = true
+    t3.memory.Memory.put("pi:suggest:${s.thread}", std.bytes.of_str(""))
+    pi_stop(mut s)
+    while t3.jobs.Jobs.try_take(s.box) is .Some(m) { let v = m.view_of(); if v.len > 0 && v[0] == 123 { s.queue.push(std.text.from_utf8_lossy(v)) } }
+    t3.jobs.Jobs.close(s.box)
+    if bye.len > 0 { answer(s.w, bye, .Ok("null")) }
+    for m in s.queue.clone() { if peek(m, "op") == "close" { answer(s.w, m, .Ok("null")) } else { answer(s.w, m, .Err(pi_no("The Pi session is closed."))) } }
+}
+
+priv fn pi_perform(mut s: Pi, m: str) needs { t3.World } {
+    let op = peek(m, "op")
+    let input = or_null(raw(m, "input"))
+    if op == "compactThread" { input = with(input, [("message", with(or_null(raw(input, "message")), [("text", "\"/compact\"")]))]) }
+    if op == "t3.packed" { pi_packed(mut s, input); return }
+    if op == "prepareCompaction" { let r: Result<(), No> = try pi_prepare(mut s, m, input); if r is .Err(e) { answer(s.w, m, .Err(No { cause: e.cause.clone() })) }; return }
+    let r: Result<str, No> = try pi_do(mut s, op, input)
+    answer(s.w, m, r)
+}
+
+priv fn pi_do(mut s: Pi, op: str, input: str) -> str needs { t3.World } fails { No } {
+    let provider = raw(input, "providerThread")
+    let id = peek(provider, "id")
+    match op {
+        "ensure" | "ensureThread" => { let given = raw(input, "existingProviderThread"); let known = if given == "null" { "" } else { given.clone() }; pi_register(mut s, peek(input, "threadId"), known)? }
+        "resume" | "resumeThread" => {
+            let own = peek(input, "threadId")
+            if own.len == 0 { own = peek(provider, "appThreadId") }
+            pi_register(mut s, if own.len > 0 { own } else { s.thread.clone() }, provider)?
+        }
+        "turn" | "startTurn" | "compactThread" => { pi_start(mut s, input)?; "null" }
+        "steer" | "steerTurn" => { pi_steer(mut s, input)?; "null" }
+        "interrupt" | "interruptTurn" => { pi_interrupt(mut s, input)?; "null" }
+        "respond" | "respondToRuntimeRequest" => { pi_respond(mut s, input)?; "null" }
+        "readThreadSnapshot" => pi_snapshot(mut s, provider)?
+        "rollbackThread" => pi_rollback(mut s, input)?
+        "forkThread" => pi_fork(mut s, input)?
+        "hasPendingBackgroundWork" => yes(s.wake is .Some(_) || s.tasks.len() > 0 || s.holds.len() > 0 || pi_outlived(s, ""))
+        "hasPendingBackgroundWorkForThread" => {
+            let any = (s.wake is .Some(_) && peek(s.provider, "id") == id) || pi_outlived(s, id)
+            if flag(raw(input, "probe"), "includeSubagents") || flag(input, "includeSubagents") {
+                for a in s.tasks { if s.turns[a.turn].place.provider_thread == id { any = true } }
+                for (turn, home) in s.holds { let _ = turn; if home == id { any = true } }
+            }
+            yes(any)
+        }
+        "retireWake" => { pi_drop_wake(mut s); "null" }
+        "discardPreparedCompaction" => { pi_uninstall(mut s); "null" }
+        "resumeTurn" => fail No { cause: ob([("_tag", "\"ProviderResumeUnsupportedError\""), ("driver", q(s.w.driver)), ("providerThreadId", raw(provider, "id"))]) }
+        _ => fail pi_no("The Pi adapter has no operation '$op'.")
+    }
+}
+
+/// Whether a call outlives its turn, of thread `id` or of any.
+priv fn pi_outlived(s: Pi, id: str) -> bool { for (call, t) in s.tools { let _ = call; if t.to_i64() != s.live && (id.len == 0 || s.turns[t].place.provider_thread == id) { return true } }; false }
+
+/// `sessionHeaderNamesCwd`: whether the session's file was made for this folder.
+priv fn pi_at_home(s: Pi, file: str) -> bool needs { t3.World } {
+    let text = std.sys.Fs.read_text(file) catch { _ => return true }
+    let line = text[0..t3.cut.at(text, text.find("\n") ?? text.len)].clone()
+    if !line.starts_with("{") || !t3.acp.is_string(raw(line, "cwd")) { return true }
+    let cwd = peek(line, "cwd")
+    cwd == s.cwd || cwd == (std.sys.Fs.resolve(s.cwd) catch { _ => s.cwd.clone() })
+}
+
+// ---- the session's file
+
+/// A request that moves Pi to another session. Its extensions' statuses go unless it was refused.
+priv fn pi_lifecycle(mut s: Pi, record: str) -> str needs { t3.World } fails { No } {
+    pi_catch_up(mut s)
+    s.settled = -1
+    s.reset = .Some(PiReset { before: s.statuses.clone() })
+    if s.statuses.len() > 0 { s.statuses = []; let status = s.status.clone(); pi_put_session(mut s, status, "") }
+    let r: Result<str, No> = try pi_ask(mut s, record, 60_000)
+    let reset = s.reset.clone()
+    s.reset = .None
+    match r {
+        .Err(e) => { let tag = peek(e.cause, "_tag"); if tag == "PiRpcError" || tag == "PiRpcTimeoutError" { pi_stop(mut s) }; fail No { cause: e.cause.clone() } }
+        .Ok(v) => {
+            if flag(v, "cancelled") && !s.stopping && reset is .Some(b) {
+                let list: Vec<(str, str)> = []
+                for (k, t) in b.before { if !has(b.touched, k) { list.push((k.clone(), t.clone())) } else if t3.acp.get(s.statuses, k) is .Some(n) { list.push((k.clone(), n)) } }
+                for (k, t) in s.statuses { if t3.acp.get(b.before, k) is .None { list.push((k.clone(), t.clone())) } }
+                while list.len() > 32 { let _ = try list.remove(32) }
+                let same = list.len() == s.statuses.len()
+                for i in 0..list.len() { if same && (list[i].0 != s.statuses[i].0 || list[i].1 != s.statuses[i].1) { same = false } }
+                if !same { s.statuses = list; let status = s.status.clone(); pi_put_session(mut s, status, "") }
+            }
+            v.clone()
+        }
+    }
+}
+
+/// The first question to a process started on a session file: when it does not stand up, another starts without the file.
+priv fn pi_state(mut s: Pi, ms: i64) -> str needs { t3.World } fails { No } {
+    if !s.fresh { return pi_ask(mut s, "{\"type\":\"get_state\"}", ms)? }
+    let r: Result<str, No> = try pi_ask(mut s, "{\"type\":\"get_state\"}", ms)
+    s.fresh = false
+    match r {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            if peek(e.cause, "operation") != "read" || s.closing || s.stopping || s.invisible { fail No { cause: e.cause.clone() } }
+            pi_replace(mut s)?
+            pi_ask(mut s, "{\"type\":\"get_state\"}", ms)?
+        }
+    }
+}
+
+priv fn pi_window(mut s: Pi, model: str) -> i64 {
+    let n = pi_count(model, "contextWindow") ?? 0
+    let name = pi_slug(model)
+    if name.len == 0 || n <= 0 { return 0 }
+    s.windows.retain(|w| w.0 != name)
+    s.windows.push((name, n))
+    n
+}
+/// `provider/id` of a model Pi names, "" when it does not.
+priv fn pi_slug(model: str) -> str { if t3.acp.is_string(raw(model, "provider")) && t3.acp.is_string(raw(model, "id")) { "${peek(model, "provider")}/${peek(model, "id")}" } else { "" } }
+
+priv fn pi_discover(mut s: Pi) needs { t3.World } {
+    let m = raw(pi_try(mut s, "{\"type\":\"get_available_models\"}", 15_000), "models")
+    if !t3.acp.is_array(m) { return }
+    let list = t3.acp.array_of(m)
+    for v in list { let _ = pi_window(mut s, v) }
+    s.models = .Some(list)
+}
+
+priv fn pi_register(mut s: Pi, thread: str, known: str) -> str needs { t3.World } fails { No } {
+    if s.live >= 0 { fail pi_no("Cannot register a Pi thread while a turn is active") }
+    let from = dig(known, "nativeThreadRef.nativeId")
+    if s.wake is .Some(_) {
+        if s.provider.len > 0 && peek(s.provider, "appThreadId") == thread && (known.len == 0 || from == pi_file_of(s)) { return s.provider.clone() }
+        fail pi_no("Cannot switch Pi threads while native work is awaiting a turn")
+    }
+    s.registering = true
+    let r: Result<str, No> = try pi_registered(mut s, thread, known, from)
+    s.registering = false
+    match r { .Ok(v) => v.clone(), .Err(e) => fail No { cause: e.cause.clone() } }
+}
+
+priv fn pi_registered(mut s: Pi, thread: str, known: str, from: str) -> str needs { t3.World } fails { No } {
+    let anew = from.len == 0 && s.tried
+    s.tried = true
+    let state = if from.len > 0 || s.fresh { pi_state(mut s, 60_000)? } else { "" }
+    let there = from.len > 0 && state.len > 0 && pi_state_file(s, state) == pi_full(s, from)
+    if !there && (from.len > 0 || anew) {
+        if s.wake is .Some(_) { fail pi_no("Cannot switch Pi threads while native work is awaiting a turn") }
+        if from.len > 0 { s.file = from.clone() }
+        s.provider = ""
+        s.model = .None
+        s.thinking = .None
+        s.name = .None
+        s.base_model = ""
+        s.base_thinking = .None
+        s.window = 0
+        s.point = .None
+        pi_limit(s)
+        let r: Result<str, No> = .Ok("")
+        if from.len > 0 {
+            pi_put_phase(mut s, "resume")
+            r = try pi_switch(mut s, from, peek(known, "createdAt"))
+            pi_put_phase(mut s, "")
+        } else { r = try pi_lifecycle(mut s, "{\"type\":\"new_session\"}") }
+        match r {
+            .Ok(v) => if flag(v, "cancelled") { fail pi_no("A Pi extension cancelled the session switch") }
+            .Err(e) => {
+                let tag = peek(e.cause, "_tag")
+                if (tag == "PiRpcError" || tag == "PiRpcTimeoutError") && !s.closing && !s.stopping && !s.invisible { let again: Result<(), No> = try pi_replace(mut s); let _ = again }
+                fail No { cause: e.cause.clone() }
+            }
+        }
+        state = ""
+    }
+    if state.len == 0 { state = pi_state(mut s, 15_000)? }
+    if s.models is .None { pi_discover(mut s) }
+    s.window = pi_window(mut s, raw(state, "model"))
+    if s.base_model.len == 0 && s.model is .None { let name = pi_slug(raw(state, "model")); if name.len > 0 { s.base_model = ob([("provider", raw(raw(state, "model"), "provider")), ("modelId", raw(raw(state, "model"), "id"))]) } }
+    if s.base_thinking is .None && s.thinking is .None { s.base_thinking = pi_level(state); s.thinking = s.base_thinking.clone() }
+    let file = pi_state_file(s, state)
+    if file.len == 0 { fail No { cause: with(refusal(s.w.driver, "get_state returned no persisted sessionFile"), [("payload", state)]) } }
+    if anew && file == s.file { fail pi_no("Pi did not create a distinct session file") }
+    s.file = file.clone()
+    let now = q(t3.core.now_iso())
+    let home = q(s.w.session)
+    let native = ref_to(s.w, file, "strong")
+    let provider = if known.len > 0 { with(pi_filled(known), [("providerSessionId", home), ("nativeThreadRef", native), ("nativeConversationHeadRef", if anew { "null" } else { "" }), ("contextUsage", if anew { "null" } else { "" }), ("status", "\"idle\""), ("updatedAt", now)]) } else { ob([
+        ("id", q(t3.wire.thread_id(s.w.driver, file))), ("driver", q(s.w.driver)), ("providerInstanceId", q(s.w.instance)), ("providerSessionId", home), ("appThreadId", q(thread)), ("ownerNodeId", "null"), ("nativeThreadRef", native), ("nativeConversationHeadRef", "null"),
+        ("status", "\"idle\""), ("firstRunOrdinal", "null"), ("lastRunOrdinal", "null"), ("handoffIds", "[]"), ("forkedFrom", "null"), ("pendingBackgroundTasks", "[]"), ("createdAt", now.clone()), ("updatedAt", now),
+    ]) }
+    if s.provider.len == 0 || peek(s.provider, "id") != peek(provider, "id") || peek(s.provider, "appThreadId") != thread || pi_file_of(s) != from {
+        if s.wake is .Some(_) { fail pi_no("Cannot switch Pi threads while native work is awaiting a turn") }
+        s.older = []
+        s.settled = -1
+    }
+    s.provider = provider.clone()
+    let entries = pi_try(mut s, "{\"type\":\"get_entries\"}", 15_000)
+    s.leaf = if t3.acp.is_string(raw(entries, "leafId")) { .Some(peek(entries, "leafId")) } else { .None }
+    s.stale = entries.len == 0
+    provider
+}
+
+/// A stored thread as the original reads it: with the fields that were never set.
+priv fn pi_filled(thread: str) -> str {
+    let out = thread.clone()
+    for k in ["goal", "contextUsage", "nativeMetadata", "pendingBackgroundTasks"] { if raw(out, k).len == 0 { out = with(out, [(k.clone(), if k == "pendingBackgroundTasks" { "[]" } else { "null" })]) } }
+    out
+}
+
+priv fn pi_level(state: str) -> Option<str> { if t3.acp.is_string(raw(state, "thinkingLevel")) { .Some(peek(state, "thinkingLevel")) } else { .None } }
+
+priv fn pi_switch(mut s: Pi, file: str, created: str) -> str needs { t3.World } fails { No } {
+    let path = pi_file_here(s, file, created)?
+    pi_lifecycle(mut s, ob([("type", "\"switch_session\""), ("sessionPath", q(path))]))?
+}
+
+/// `sessionFileInCwd`: the file itself, or a copy when it belongs to another folder.
+priv fn pi_file_here(s: Pi, file: str, created: str) -> str needs { t3.World } fails { No } { if pi_at_home(s, file) { file.clone() } else { pi_split(s, file, PiCut {}, created)? } }
+
+// ---- another process for one job
+
+priv struct PiCopy { box: str, pid: i32, stdin: i32, next: i64 = 0, said: Vec<str> = [], gone: bool = false }
+
+priv fn pi_copy(s: Pi, kind: PiKind, more: [str], extra: [(str, str)]) -> PiCopy needs { t3.World } fails { No } {
+    let (argv, env) = pi_command(s, "", kind)?
+    for a in more { argv.push(a.clone()) }
+    for (k, v) in extra { if v.len > 0 { t3.program.set(mut env, k, v) } }
+    let box = "pi.copy:${t3.core.uuid()}"
+    let _ = t3.jobs.Jobs.open(box)
+    let started: Result<t3.child.Child, std.os.Errno> = try t3.agent_scopes.spawn("pi", argv, s.cwd, env)
+    let c = match move started { .Ok(c) => c, .Err(_) => { t3.jobs.Jobs.close(box); fail No { cause: pi_error("spawn", "") } } }
+    let out = PiCopy { box: box.clone(), pid: c.pid, stdin: c.stdin }
+    t3.program.watch("agents.reader", box, c, false, true)
+    out
+}
+/// The next thing it says, "" when nothing came.
+priv fn pi_copy_next(mut c: PiCopy, ms: i64) -> str needs { t3.World } {
+    let b = t3.jobs.Jobs.take_for(c.box, std.num.max(ms, 1).to_u64()) ?? return ""
+    let v = b.view_of()
+    if v.len == 0 || v[0] == 88 { c.gone = true; return "" }
+    let text = std.text.from_utf8_lossy(v)
+    if v[0] == 76 && text[t3.cut.at(text, 1)..text.len].trim().starts_with("{") { text[t3.cut.at(text, 1)..text.len].trim().clone() } else { "" }
+}
+/// With `box` it is given up once that mailbox is gone, or the compaction `token` of provider thread `home` was dropped.
+priv fn pi_copy_ask(mut c: PiCopy, record: str, ms: i64, box: str = "", home: str = "", token: str = "") -> str needs { t3.World } fails { No } {
+    let op = peek(record, "type")
+    let id = "t3-${c.next}"
+    c.next += 1
+    let line = with(record, [("id", q(id))])
+    let _ = t3.child.write(c.stdin, std.bytes.of_str("$line\n"))
+    let until = t3.core.now_ms() + ms
+    while !c.gone && t3.core.now_ms() < until {
+        let left = until - t3.core.now_ms()
+        let m = pi_copy_next(mut c, if box.len > 0 { std.num.min(left, 1000i64) } else { left })
+        if m.len == 0 { if box.len > 0 && (t3.jobs.Jobs.names(box).len() == 0 || !t3.compaction.stands(home, token)) { break }; continue }
+        if peek(m, "type") != "response" || peek(m, "id") != id { c.said.push(m); continue }
+        if flag(m, "success") { return or_null(raw(m, "data")) }
+        fail No { cause: pi_error(op, t3.wire.head_units(peek(m, "error"), 200)) }
+    }
+    fail No { cause: if c.gone { pi_error("read", "pi process closed stdout") } else { ob([("_tag", "\"PiRpcTimeoutError\""), ("operation", q(op)), ("timeoutMs", "$ms")]) } }
+}
+priv fn pi_copy_end(mut c: PiCopy) needs { t3.World } {
+    if !c.gone { t3.child.signal(c.pid, t3.child.TERM); let until = t3.core.now_ms() + 1000; while !c.gone && t3.core.now_ms() < until { let _ = pi_copy_next(mut c, 200) } }
+    if !c.gone { t3.child.signal(c.pid, t3.child.KILL) }
+    t3.child.close(c.stdin)
+    t3.jobs.Jobs.close(c.box)
+}
+
+/// `forkSessionIntoCwd`: a copy of `source` that ends before `cut`; its file.
+priv fn pi_split(s: Pi, source: str, cut: PiCut, created: str) -> str needs { t3.World } fails { No } {
+    let c = pi_copy(s, .Bare, ["--fork", source.clone()], [])?
+    let r: Result<str, No> = try pi_split_in(s, mut c, source, cut, created)
+    pi_copy_end(mut c)
+    match r { .Ok(v) => v.clone(), .Err(e) => fail No { cause: e.cause.clone() } }
+}
+priv fn pi_split_in(s: Pi, mut c: PiCopy, source: str, cut: PiCut, created: str) -> str needs { t3.World } fails { No } {
+    if cut.turn.len > 0 {
+        let entry = cut.entry.clone()
+        if entry.len == 0 { entry = pi_uncaptured(pi_copy_ask(mut c, "{\"type\":\"get_entries\"}", 15_000)?, cut, created)? }
+        if flag(pi_copy_ask(mut c, ob([("type", "\"fork\""), ("entryId", q(entry))]), 15_000)?, "cancelled") { fail pi_no("A Pi extension cancelled the session fork") }
+    }
+    let file = pi_state_file(s, pi_copy_ask(mut c, "{\"type\":\"get_state\"}", 15_000)?)
+    if file.len == 0 || file == source { fail pi_no("Pi fork did not create a distinct session file") }
+    file
+}
+priv fn pi_uncaptured(data: str, cut: PiCut, created: str) -> str fails { No } {
+    let id = if pi_listing(data) is .Some(t) { pi_guess(t, cut, created) } else { "" }
+    if id.len == 0 { fail pi_no("Pi turn ${num(cut.turn, "ordinal") ?? 0} has no captured session-tree entry and none was found in the session tree") }
+    id
+}
+
+// ---- turns
+
+priv fn pi_option(selection: str, id: str) -> str { for o in rows(selection, "options") { if peek(o, "id") == id && t3.acp.is_string(raw(o, "value")) { return peek(o, "value") } }; "" }
+
+priv fn pi_put_model(mut s: Pi, model: str) needs { t3.World } {
+    s.json = with(s.json, [("model", q(model)), ("updatedAt", q(t3.core.now_iso()))])
+    tell(s.w, "provider_session.updated", [("providerSession", s.json.clone())])
+}
+
+/// `applySelection`: the model, thinking level and service tier, when they are not the ones in use.
+priv fn pi_select(mut s: Pi, selection: str) needs { t3.World } fails { No } {
+    let model = peek(selection, "model")
+    let thinking = pi_option(selection, "thinking")
+    let cached = model != "default" && s.model == .Some(model.clone())
+    let drifted = false
+    if cached || (thinking.len > 0 && s.thinking == .Some(thinking.clone())) {
+        let state = pi_ask(mut s, "{\"type\":\"get_state\"}", 15_000)?
+        drifted = cached && pi_slug(raw(state, "model")) != model
+        s.thinking = pi_level(state)
+    }
+    if model == "default" {
+        if s.model is .Some(_) && s.base_model.len > 0 {
+            let r = pi_ask(mut s, with("{\"type\":\"set_model\"}", [("provider", raw(s.base_model, "provider")), ("modelId", raw(s.base_model, "modelId"))]), 60_000)?
+            s.thinking = .None
+            s.window = pi_window(mut s, r)
+            s.model = .None
+            pi_put_model(mut s, "default")
+        }
+        if thinking.len == 0 && s.base_thinking is .Some(base) && s.thinking != s.base_thinking {
+            let level = base.clone()
+            let _ = pi_ask(mut s, ob([("type", "\"set_thinking_level\""), ("level", q(level))]), 15_000)?
+            s.thinking = s.base_thinking.clone()
+        }
+    } else if drifted || !cached {
+        if !pi_reported(s, model) { pi_discover(mut s) }
+        let cut = model.find("/") ?? 0
+        if !pi_reported(s, model) && (cut == 0 || cut + 1 == model.len) { fail pi_no("Pi model '$model' must use provider/model format") }
+        let provider = model[0..t3.cut.at(model, cut)].clone()
+        for m in s.models ?? [] { if pi_slug(m) == model { provider = peek(m, "provider") } }
+        let r = pi_ask(mut s, ob([("type", "\"set_model\""), ("provider", q(provider)), ("modelId", q(model[t3.cut.at(model, provider.len + 1)..model.len]))]), 60_000)?
+        s.thinking = .None
+        s.window = pi_window(mut s, r)
+        s.model = .Some(model.clone())
+        pi_put_model(mut s, model)
+    }
+    if has(["off", "minimal", "low", "medium", "high", "xhigh", "max"], thinking) && s.thinking != .Some(thinking.clone()) {
+        let _ = pi_ask(mut s, ob([("type", "\"set_thinking_level\""), ("level", q(thinking))]), 15_000)?
+        s.thinking = .Some(thinking)
+    }
+    let tier = pi_option(selection, "serviceTier")
+    if tier == "default" { tier = "" }
+    if tier.len == 0 && !s.tiered { return }
+    s.tiered = true
+    let r = pi_ask(mut s, ob([("type", "\"prompt\""), ("message", q("/t3-service-tier $tier".trim()))]), 15_000)?
+    if present(r, "disposition") && peek(r, "disposition") != "handled" { fail pi_no("T3 Code's Pi extension did not apply the service tier") }
+    s.tiered = tier.len > 0
+}
+priv fn pi_reported(s: Pi, slug: str) -> bool { for m in s.models ?? [] { if pi_slug(m) == slug { return true } }; false }
+
+/// `resolvePromptPayload` as the record that sends it.
+priv fn pi_prompt_of(s: Pi, message: str) -> str needs { t3.World } fails { No } {
+    let files = rows(message, "attachments")
+    let text = t3.wire.with_attachments(peek(message, "text"), files)
+    let images: Vec<str> = []
+    for a in files {
+        let b = t3.wire.own(a)
+        let path = t3.wire.attachment_path(std.json.Cursor.new(b.view_of())) ?? continue
+        if !peek(a, "mimeType").starts_with("image/") { continue }
+        let read: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, 64_000_000)
+        let bytes = move read ?? fail pi_no("Failed to read attachment '${peek(a, "id")}'.")
+        let v = bytes.view_of()
+        let named = t3.codex.image_type(v)
+        images.push(ob([("type", "\"image\""), ("data", q(std.enc.base64_str(v, .Standard))), ("mimeType", q(if named.len > 0 { named } else { peek(a, "mimeType") }))]))
+    }
+    let _ = s
+    ob([("type", "\"prompt\""), ("message", q(text)), ("streamingBehavior", "\"steer\""), ("images", if images.len() > 0 { t3.wire.list(images) } else { "" })])
+}
+
+priv fn pi_compact(mut s: Pi, t: u64, how: str, steer: bool) needs { t3.World } {
+    pi_send(mut s, ob([("type", "\"compact\""), ("customInstructions", opt(how))]))
+    s.compacts.push((t.to_i64(), steer))
+}
+
+/// Waits until every prompt on its way was answered.
+priv fn pi_drained(mut s: Pi) needs { t3.World } fails { No } {
+    while s.sent.len() > 0 && !s.over && !s.stopping {
+        pi_catch_up(mut s)
+        for m in s.queue { if peek(m, "op") == "close" { fail pi_no("Pi session closed while awaiting prompt acknowledgment") } }
+        if s.sent.len() > 0 && s.said.len() == 0 { pi_mail(mut s, 1000) }
+    }
+}
+
+priv fn pi_active(s: Pi, input: str) fails { No } {
+    if s.live >= 0 { fail No { cause: with(refusal(s.w.driver, "Pi provider thread ${dig(input, "providerThread.id")} already has an active turn"), [("reason", "\"previous_turn_active\"")]) } }
+    if s.over || s.stopping || s.pid <= 0 { fail pi_no("Cannot start a Pi turn after session closure") }
+}
+
+priv fn pi_start(mut s: Pi, input: str) needs { t3.World } fails { No } {
+    let policy = raw(input, "runtimePolicy")
+    if peek(policy, "interactionMode") == "plan" { fail pi_no("Pi does not support dedicated Plan mode") }
+    if s.provider.len == 0 { fail pi_no("Pi session has no registered thread") }
+    let given = raw(input, "providerThread")
+    pi_active(s, input)?
+    pi_drained(mut s)?
+    pi_active(s, input)?
+    let native = dig(given, "nativeThreadRef.nativeId")
+    if native != pi_file_of(s) && !has(s.older, native) { fail pi_no("Pi turn requested for a different native session") }
+    let message = raw(input, "message")
+    let going = peek(message, "createdBy") == "agent" && peek(message, "creationSource") == "provider"
+    if !going { pi_select(mut s, raw(input, "modelSelection"))? }
+    pi_sync(mut s, going)
+    let title = dig(input, "appThread.title")
+    if s.name != .Some(title.clone()) { if pi_try(mut s, ob([("type", "\"set_session_name\""), ("name", q(title))]), 15_000).len > 0 { s.name = .Some(title) } }
+    let how: Option<str> = if going { .None } else { pi_compacts(peek(message, "text")) }
+    let record = if going || how is .Some(_) { "" } else { pi_prompt_of(s, message)? }
+    let id = peek(s.provider, "id")
+    let turn_native = "$id:attempt:${peek(input, "attemptId")}"
+    let turn = t3.wire.turn_id(s.w.driver, turn_native)
+    pi_drained(mut s)?
+    pi_active(s, input)?
+    pi_catch_up(mut s)
+    pi_active(s, input)?
+    if s.provider.len == 0 || (native != pi_file_of(s) && !has(s.older, native)) { fail pi_no("Pi turn ownership changed before it could start") }
+    let thread = peek(input, "threadId")
+    if s.wake is .Some(_) && peek(s.provider, "appThreadId") != thread { fail pi_no("Pi native wake belongs to a different app thread") }
+    let now = t3.core.now_iso()
+    let run_ordinal = num(input, "runOrdinal") ?? 1
+    let wake = s.wake.clone()
+    s.wake = .None
+    s.provider = with(if raw(given, "goal").len == 0 { with(given, [("goal", "null")]) } else { given.clone() }, [("nativeThreadRef", raw(s.provider, "nativeThreadRef"))])
+    s.turns.push(PiTurn {
+        place: t3.wire.Place { thread, run: or_null(raw(input, "runId")), node: or_null(raw(input, "rootNodeId")), provider_thread: peek(given, "id"), provider_turn: turn.clone() },
+        input: input.clone(), run_ordinal, base: (num(input, "providerTurnOrdinal") ?? 1) * 100, started: now.clone(), adopted: wake is .Some(_) && !going, command: how is .Some(_) || peek(record, "message").trim().starts_with("/"), manual: how is .Some(_),
+        json: ob([
+            ("id", q(turn)), ("providerThreadId", raw(given, "id")), ("nodeId", or_null(raw(input, "rootNodeId"))), ("runAttemptId", or_null(raw(input, "attemptId"))), ("nativeTurnRef", ref_to(s.w, turn_native, "weak")), ("nativeThreadRef", raw(s.provider, "nativeThreadRef")),
+            ("ordinal", or_null(raw(input, "providerTurnOrdinal"))), ("status", "\"running\""), ("startedAt", q(now)), ("completedAt", "null"),
+        ]),
+    })
+    let t = s.turns.len() - 1
+    s.live = t.to_i64()
+    pi_release(mut s, "")
+    s.hearing += 1
+    if how is .Some(h) { pi_compact(mut s, t, h, false) } else if record.len > 0 { pi_prompt(mut s, PiSent { id: "", turn: t.to_i64(), steer: false, record }) }
+    tell(s.w, "provider_turn.updated", [("threadId", q(s.turns[t].place.thread)), ("providerTurn", s.turns[t].json.clone())])
+    pi_put_thread(mut s, [("status", "\"active\""), ("firstRunOrdinal", if num(s.provider, "firstRunOrdinal") is .Some(n) { "$n" } else { "$run_ordinal" }), ("lastRunOrdinal", "$run_ordinal")], "")
+    pi_put_session(mut s, "running", "null")
+    if wake is .Some(events) {
+        for e in events {
+            if !going && peek(e, "type") == "agent_settled" { s.turns[t].aborted = flag(e, "aborted"); s.turns[t].settling = true; continue }
+            pi_event(mut s, peek(e, "type"), e)
+        }
+    } else if going { pi_finalize(mut s, true) }
+    if s.errors.len() > 0 { s.said.push("{\"type\":\"t3.errors\"}") }
+    s.hearing -= 1
+}
+
+/// The turn that runs, when it is the one asked for.
+priv fn pi_own(s: Pi, input: str) -> u64 fails { No } {
+    let turn = peek(input, "providerTurnId")
+    if s.live < 0 || s.turns[s.live.to_u64()].place.provider_turn != turn { fail pi_no("Pi turn $turn is not active") }
+    s.live.to_u64()
+}
+
+priv fn pi_steer(mut s: Pi, input: str) needs { t3.World } fails { No } {
+    let t = pi_own(s, input)?
+    let message = raw(input, "message")
+    let how = pi_compacts(peek(message, "text"))
+    if how is .Some(h) { s.turns[t].manual = true; let own = h.clone(); pi_compact(mut s, t, own, true) }
+    else { let record = pi_prompt_of(s, message)?; pi_prompt(mut s, PiSent { id: "", turn: t.to_i64(), steer: true, record, message: message.clone() }) }
+    s.turns[t].generation += 1
+}
+
+/// `clearNativeQueue`: takes back what Pi has not read, and says so.
+priv fn pi_unqueue(mut s: Pi, t: u64) needs { t3.World } {
+    let r = pi_try(mut s, "{\"type\":\"clear_queue\"}", 2000)
+    let texts: Vec<str> = []
+    for k in ["steering", "followUp"] { for v in rows(r, k) { if t3.acp.is_string(v) { texts.push(t3.wire.plain(v) ?? "") } } }
+    let n = texts.len()
+    if n == 0 || s.live != t.to_i64() { return }
+    texts.retain(|x| x.len > 0)
+    let native = "queue-cleared:${s.turns[t].place.provider_turn}"
+    let head = "Stop cleared $n queued ${if n == 1 { "message" } else { "messages" }} Pi had not read:"
+    pi_notice(mut s, t, native, t3.wire.head_units(if texts.len() > 0 { "$head\n\n${std.text.join(texts, "\n\n")}" } else { head }, 2000), "")
+}
+
+priv fn pi_interrupt(mut s: Pi, input: str) needs { t3.World } fails { No } {
+    let restart = flag(input, "requestRuntimeRestart")
+    if s.live < 0 && restart { pi_drop_wake(mut s); return }
+    let t = pi_own(s, input)?
+    s.turns[t].interrupted = true
+    if restart || s.turns[t].settling || s.turns[t].compaction is .Some(_) || s.turns[t].manual || s.compacting {
+        s.stopping = true
+        if restart && !s.turns[t].settling { pi_unqueue(mut s, t); let _ = pi_try(mut s, "{\"type\":\"abort\"}", 2000) }
+        s.hearing += 1
+        if s.live == t.to_i64() {
+            s.turns[t].generation += 1
+            let state = pi_try(mut s, "{\"type\":\"get_state\"}", 2000)
+            pi_adopt(mut s, state)
+            if !s.turns[t].known { let refs = pi_refs(mut s, 2000); s.turns[t].refs = refs; s.turns[t].known = true }
+        }
+        s.hearing -= 1
+        pi_stop(mut s)
+        return
+    }
+    pi_unqueue(mut s, t)
+    let r: Result<str, No> = try pi_ask(mut s, "{\"type\":\"abort\"}", 15_000)
+    if r is .Err(e) { s.turns[t].interrupted = false; fail No { cause: e.cause.clone() } }
+}
+
+priv fn pi_respond(mut s: Pi, input: str) needs { t3.World } fails { No } {
+    let id = peek(input, "requestId")
+    let k = s.asks.len()
+    for i in 0..s.asks.len() { if s.asks[i].a.id == id { k = i } }
+    if k == s.asks.len() { fail pi_no("No pending Pi extension request $id") }
+    let a = s.asks[k].clone()
+    let _ = try s.asks.remove(k)
+    if a.until > 0 && t3.core.now_ms() >= a.until { pi_cancel(mut s, a); fail pi_no("Pi extension request $id has expired") }
+    let decision = peek(input, "decision")
+    let said = raw(raw(input, "answers"), a.a.native)
+    let reply = ("cancelled", "true")
+    if a.method == "confirm" { if decision == "accept" || decision == "acceptForSession" { reply = ("confirmed", "true") } else if decision == "decline" { reply = ("confirmed", "false") } }
+    else if t3.acp.is_string(said) {
+        reply = ("value", said.clone())
+        let words = t3.wire.plain(said) ?? ""
+        if a.route is .Some(r) { if words.trim().len > 0 && !has(r.lines, words) { s.follow.push((r.prefix.clone(), words)); reply = ("value", q(r.sentinel)) } }
+    }
+    pi_send(mut s, ob([("type", "\"extension_ui_response\""), ("id", q(a.a.native)), (reply.0.clone(), reply.1.clone())]))
+    if a.method == "confirm" && decision == "acceptForSession" { s.allowed.push(a.key.clone()) }
+    end_quest(s.w, a.a, true)
+}
+
+// ---- the conversation
+
+priv fn pi_whole(provider: str, messages: Vec<str>) -> str { ob([("providerThread", provider.clone()), ("messages", t3.wire.list(messages)), ("runtimeRequests", "[]")]) }
+
+priv fn pi_snapshot(mut s: Pi, provider: str) -> str needs { t3.World } fails { No } {
+    let native = dig(provider, "nativeThreadRef.nativeId")
+    if s.provider.len == 0 || native.len == 0 || native != pi_file_of(s) { fail pi_no("Pi snapshot requested for a thread this session does not host") }
+    let all = pi_ask(mut s, "{\"type\":\"get_messages\"}", 15_000)?
+    let own = peek(s.provider, "appThreadId")
+    let thread = if own.len > 0 { own } else { s.thread.clone() }
+    let out: Vec<str> = []
+    let i: i64 = -1
+    for m in rows(all, "messages") {
+        i += 1
+        let role = peek(m, "role")
+        let text = pi_text(raw(m, "content"))
+        if (role != "user" && role != "assistant") || text.len == 0 { continue }
+        let at = if num(m, "timestamp") is .Some(n) { q(t3.core.iso(n)) } else { raw(s.provider, "createdAt") }
+        out.push(ob([
+            ("id", q(t3.wire.message_of(s.w.driver, "$native:snapshot-message:$i"))), ("threadId", q(thread)), ("runId", "null"), ("nodeId", "null"), ("role", q(role)), ("text", q(text)), ("attachments", "[]"), ("streaming", "false"),
+            ("createdBy", if role == "user" { "\"user\"" } else { "\"agent\"" }), ("creationSource", "\"provider\""), ("createdAt", at.clone()), ("updatedAt", at),
+        ]))
+    }
+    pi_whole(s.provider, out)
+}
+
+/// The other session files beside `file`, newest name first.
+priv fn pi_siblings(file: str) -> Vec<str> needs { t3.World } {
+    let dir = std.path.parent(file) ?? return []
+    let out: Vec<str> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { if e.name.ends_with(".jsonl") && "$dir/${e.name}" != file { out.push("$dir/${e.name}") } }
+    out.sort()
+    out.reverse()
+    out
+}
+
+/// `findHistoricalForkSession`: an older file that still holds where the turn began.
+priv fn pi_old_fork(current: str, cut: PiCut) -> str needs { t3.World } {
+    let target = pi_turn_entry(cut.target)
+    let from = pi_turn_at(cut.target, "startedAt") ?? return ""
+    let between = pi_turn_at(cut.target, "completedAt") ?? return ""
+    let to = pi_turn_at(cut.turn, "completedAt") ?? return ""
+    if target.len == 0 || cut.entry.len == 0 { return "" }
+    for file in pi_siblings(current) {
+        let t = pi_file(file) ?? continue
+        if pi_within(t, target, from, between) && pi_within(t, cut.entry, between, to) && pi_reaches(t, t.leaf, .Some(cut.entry.clone())) && pi_reaches(t, .Some(cut.entry.clone()), .Some(target.clone())) { return file.clone() }
+    }
+    ""
+}
+
+priv struct PiOld { file: str, tree: PiTree, kept: PiKept }
+
+/// `findHistoricalCheckpointSession`: the older file that ends where the turn did.
+priv fn pi_old_point(beside: str, target: str, from: i64, to: i64) -> Option<PiOld> needs { t3.World } fails { No } {
+    let best: Option<PiOld> = .None
+    for file in pi_siblings(beside) {
+        let t = pi_file(file) ?? continue
+        if !pi_within(t, target, from, to) { continue }
+        let kept = pi_kept(t, target, .Some(to)) ?? continue
+        let better = true
+        if best is .Some(b) {
+            if !pi_same(t, .Some(kept.head.clone()), b.tree, .Some(b.kept.head.clone())) { fail pi_no("Pi rollback found conflicting histories for the checkpoint") }
+            better = b.kept.fork.len > 0 && kept.fork.len == 0
+        }
+        if better { best = .Some(PiOld { file: file.clone(), tree: t, kept }) }
+    }
+    best
+}
+
+priv const PI_UNSURE: str = "Pi rollback could not verify the retained session head"
+
+priv fn pi_rollback(mut s: Pi, input: str) -> str needs { t3.World } fails { No } {
+    let given = raw(input, "providerThread")
+    if s.provider.len == 0 && dig(given, "nativeThreadRef.nativeId").len > 0 { let own = peek(given, "appThreadId"); let _ = pi_register(mut s, if own.len > 0 { own } else { s.thread.clone() }, given)? }
+    if s.provider.len == 0 { fail pi_no("Pi session has no registered thread") }
+    if peek(s.provider, "id") != peek(given, "id") { fail pi_no("Pi rollback requested for a thread this session does not host") }
+    pi_catch_up(mut s)
+    if s.live >= 0 { fail pi_no("Cannot roll back while a Pi turn is active") }
+    if s.wake is .Some(_) { fail pi_no("Cannot roll back while native Pi work awaits a turn") }
+    if s.over || s.stopping || s.pid <= 0 { fail pi_no("Pi rollback ownership changed before its fork could start") }
+    s.rolling = true
+    let moved = false
+    let r: Result<str, No> = try pi_rolled(mut s, input, given, mut moved)
+    s.rolling = false
+    match r { .Ok(v) => v.clone(), .Err(e) => { if moved { pi_stop(mut s) }; fail No { cause: e.cause.clone() } } }
+}
+
+priv fn pi_live_tree(mut s: Pi) -> Option<PiTree> needs { t3.World } fails { No } { pi_listing(pi_ask(mut s, "{\"type\":\"get_entries\"}", 15_000)?) }
+
+priv fn pi_rolled(mut s: Pi, input: str, given: str, mut moved: bool) -> str needs { t3.World } fails { No } {
+    let turns = rows(input, "providerThreadTurns")
+    let goal = raw(input, "target")
+    let target = if peek(goal, "type") == "provider_turn" { raw(goal, "providerTurn") } else { "" }
+    let target_file = pi_turn_file(target)
+    let target_path = pi_full(s, target_file)
+    let target_id = pi_turn_entry(target)
+    let nth = num(target, "ordinal") ?? 0
+    let created = peek(given, "createdAt")
+    let done = pi_turn_at(target, "completedAt")
+    let current = pi_file_of(s)
+    let here = pi_full(s, current)
+    let cut = pi_cut(target, turns, "")
+    let cut_file = pi_turn_file(cut.turn)
+    let source = if target_file.len > 0 { target_file.clone() } else { cut_file.clone() }
+    if target_file.len > 0 && cut_file.len > 0 && pi_full(s, cut_file) != target_path {
+        let tree: Option<PiTree> = if target_id.len == 0 { .None } else if pi_full(s, cut_file) == here { pi_live_tree(mut s)? } else { pi_file(pi_full(s, cut_file)) }
+        let same = false
+        if tree is .Some(t) {
+            let entry: Option<str> = if cut.entry.len > 0 { .Some(cut.entry.clone()) } else { .None }
+            same = pi_node(t, target_id) is .Some(_) && (entry is .None || (pi_node(t, cut.entry) is .Some(_) && pi_reaches(t, t.leaf, entry))) && pi_reaches(t, if entry is .None { t.leaf.clone() } else { entry.clone() }, .Some(target_id.clone()))
+        }
+        if same { source = cut_file.clone() } else { cut = pi_cut(target, turns, target_file) }
+    }
+    if source.len == 0 && current.len > 0 && cut.entry.len > 0 && pi_turn_entry(cut.target).len > 0 {
+        if pi_file(here) is .Some(t) { if pi_node(t, cut.entry) is .None { source = pi_old_fork(current, cut) } }
+    }
+    let old: Option<PiOld> = .None
+    let candidate = if source.len > 0 { source.clone() } else { current.clone() }
+    if target_file.len == 0 && candidate.len > 0 && target_id.len > 0 && done is .Some(to) && pi_turn_at(target, "startedAt") is .Some(began) {
+        let path = pi_full(s, candidate)
+        let tree: Option<PiTree> = if path == here { pi_live_tree(mut s)? } else { pi_file(path) }
+        let t = tree ?? fail pi_no(PI_UNSURE)
+        let entry = cut.entry.clone()
+        if pi_node(t, target_id) is .None || (if entry.len == 0 { !pi_reaches(t, t.leaf, .Some(target_id.clone())) } else { pi_node(t, entry) is .None }) {
+            let before: i64 = -1
+            let from = pi_ms(created) ?? 0
+            for v in turns { let n = num(v, "ordinal") ?? 0; if n < nth && n > before { before = n; from = pi_turn_at(v, "completedAt") ?? (pi_ms(created) ?? 0) } }
+            old = pi_old_point(path, target_id, std.num.min(from, began), to)?
+            if old is .Some(o) { source = o.file.clone(); cut = PiCut {} } else { fail pi_no("Pi rollback entry was not found in a session") }
+        } else if entry.len > 0 && (entry == target_id || !pi_reaches(t, .Some(entry.clone()), .Some(target_id.clone()))) { fail pi_no(PI_UNSURE) }
+    }
+    let switched = ""
+    if source.len > 0 && pi_full(s, source) != here {
+        switched = pi_file_here(s, source, created)?
+        moved = true
+        if flag(pi_lifecycle(mut s, ob([("type", "\"switch_session\""), ("sessionPath", q(switched))]))?, "cancelled") { moved = false; fail pi_no("A Pi extension cancelled the session switch") }
+        if pi_state_file(s, pi_ask(mut s, "{\"type\":\"get_state\"}", 15_000)?) != pi_full(s, switched) { fail pi_no("Pi rollback did not attach the source session file") }
+    }
+    let left = false
+    if target.len > 0 && target_file.len > 0 && source.len > 0 && pi_full(s, source) == target_path { for v in turns { let f = pi_turn_file(v); if (num(v, "ordinal") ?? 0) > nth && f.len > 0 && pi_full(s, f) != target_path { left = true } } }
+    let nothing = cut.turn.len == 0
+    let check = left || (nothing && switched.len > 0)
+    if nothing && !check && old is .None { return pi_whole(s.provider, []) }
+    let entry = ""
+    if old is .Some(o) {
+        let t = pi_live_tree(mut s)? ?? fail pi_no(PI_UNSURE)
+        let kept = pi_kept(t, target_id, done) ?? fail pi_no(PI_UNSURE)
+        if !pi_same(t, .Some(kept.head.clone()), o.tree, .Some(o.kept.head.clone())) { fail pi_no(PI_UNSURE) }
+        entry = kept.fork.clone()
+    } else if check {
+        let t = pi_live_tree(mut s)? ?? fail pi_no(PI_UNSURE)
+        let anchor = target_id.clone()
+        if anchor.len == 0 { let best: i64 = -1; for v in turns { let n = num(v, "ordinal") ?? 0; let f = pi_turn_file(v); if target.len > 0 && n < nth && n > best && f.len > 0 && pi_full(s, f) == target_path && pi_turn_entry(v).len > 0 { best = n; anchor = pi_turn_entry(v) } } }
+        if anchor.len > 0 && pi_node(t, anchor) is .None { fail pi_no(PI_UNSURE) }
+        let stop: Option<str> = if anchor.len > 0 { .Some(anchor.clone()) } else { .None }
+        let walk = pi_walk(t, t.leaf, stop) ?? fail pi_no(PI_UNSURE)
+        if !walk.reached { fail pi_no(PI_UNSURE) }
+        let k = walk.users.len()
+        while k > 0 {
+            k -= 1
+            let u = walk.users[k].clone()
+            if u == cut.entry { entry = u; break }
+            let e = pi_node(t, u) ?? fail pi_no(PI_UNSURE)
+            let at = e.at ?? fail pi_no(PI_UNSURE)
+            let to = done ?? fail pi_no(PI_UNSURE)
+            if at >= to { entry = u; break }
+        }
+    }
+    if entry.len == 0 && !nothing { entry = if cut.entry.len > 0 { cut.entry.clone() } else { pi_uncaptured(pi_ask(mut s, "{\"type\":\"get_entries\"}", 15_000)?, cut, created)? } }
+    if entry.len > 0 && flag(pi_lifecycle(mut s, ob([("type", "\"fork\""), ("entryId", q(entry))]))?, "cancelled") { fail pi_no("A Pi extension cancelled the session fork") }
+    let kept = s.provider.clone()
+    s.provider = ""
+    let file = pi_state_file(s, pi_ask(mut s, "{\"type\":\"get_state\"}", 15_000)?)
+    if file.len == 0 { fail pi_no("Pi fork did not return a persisted session file") }
+    let data = pi_try(mut s, "{\"type\":\"get_entries\"}", 15_000)
+    let leaf: Option<str> = if t3.acp.is_string(raw(data, "leafId")) { .Some(peek(data, "leafId")) } else { .None }
+    if old is .Some(o) { let t = pi_listing(data) ?? fail pi_no(PI_UNSURE); if !pi_same(t, leaf, o.tree, .Some(o.kept.head.clone())) { fail pi_no(PI_UNSURE) } }
+    s.provider = kept
+    pi_catch_up(mut s)
+    if s.stopping || s.over || s.live >= 0 { fail pi_no("Native Pi work started while rollback was changing the session") }
+    s.file = file.clone()
+    s.model = .None
+    s.thinking = .None
+    s.name = .None
+    s.leaf = leaf.clone()
+    s.stale = data.len == 0
+    pi_put_thread(mut s, [("nativeThreadRef", ref_to(s.w, file, "strong")), ("nativeConversationHeadRef", if leaf is .Some(l) { ref_to(s.w, l, "strong") } else { "null" })], "")
+    pi_whole(s.provider, [])
+}
+
+priv fn pi_fork(mut s: Pi, input: str) -> str needs { t3.World } fails { No } {
+    if s.live >= 0 { fail pi_no("Cannot fork while a Pi turn is active") }
+    let source = raw(input, "sourceProviderThread")
+    let current = dig(source, "nativeThreadRef.nativeId")
+    if current.len == 0 { fail pi_no("Pi fork source has no session file") }
+    let turns: Vec<str> = []
+    let target = ""
+    let wanted = peek(input, "providerTurnId")
+    for t in rows(input, "sourceProviderTurns") { if peek(t, "providerThreadId") != peek(source, "id") { continue }; if peek(t, "id") == wanted { target = t.clone() }; turns.push(t.clone()) }
+    if wanted.len > 0 && target.len == 0 { fail pi_no("Pi fork target turn is missing") }
+    let own = pi_turn_file(target)
+    let cut = if target.len == 0 { PiCut {} } else { pi_cut(target, turns, own) }
+    let cut_file = pi_turn_file(cut.turn)
+    let created = peek(source, "createdAt")
+    let r: Result<str, No> = try pi_split(s, if own.len > 0 { own } else if cut_file.len > 0 { cut_file.clone() } else { current.clone() }, cut, created)
+    let native = match r {
+        .Ok(v) => v.clone()
+        .Err(e) => {
+            let old = if cut.entry.len > 0 && cut_file.len == 0 && peek(e.cause, "operation") == "fork" && peek(e.cause, "detail") == "Invalid entry ID for forking" { pi_old_fork(current, cut) } else { "" }
+            if old.len == 0 { fail No { cause: e.cause.clone() } }
+            pi_split(s, old, cut, created)?
+        }
+    }
+    let now = q(t3.core.now_iso())
+    let thread = peek(input, "targetThreadId")
+    let made = with(source, [
+        ("id", q(t3.wire.thread_id(s.w.driver, native))), ("appThreadId", q(thread)), ("providerSessionId", q(s.w.session)), ("providerInstanceId", q(s.w.instance)), ("ownerNodeId", or_null(raw(input, "ownerNodeId"))), ("nativeThreadRef", ref_to(s.w, native, "strong")),
+        ("nativeConversationHeadRef", "null"), ("firstRunOrdinal", "null"), ("lastRunOrdinal", "null"), ("handoffIds", "[]"), ("pendingBackgroundTasks", "[]"), ("forkedFrom", ob([("providerThreadId", raw(source, "id")), ("providerTurnId", opt(wanted))])), ("createdAt", now.clone()), ("updatedAt", now),
+    ])
+    pi_register(mut s, thread, made)?
+}
+
+// ---- what the user may say next
+
+/// After a turn: asks what Pi runs, for a copy that predicts the next prompt.
+priv fn pi_suggest(mut s: Pi, t: u64) needs { t3.World } {
+    t3.memory.Memory.put("pi:suggest:${s.thread}", std.bytes.of_str(s.turns[t].place.provider_turn))
+    let i = s.turns[t].input.clone()
+    let steer = s.turns[t].steer.clone()
+    let m = if steer.len > 0 { steer.clone() } else { raw(i, "message") }
+    let from = peek(m, "creationSource")
+    if !s.turns[t].modeled || !t3.dom.flag(t3.settings.now(), "promptSuggestionsEnabled") || peek(m, "createdBy") != "user" || (from != "web" && from != "mobile") || present(m, "scheduledTaskId") || peek(m, "text").trim().starts_with("/") { return }
+    if (steer.len == 0 && (flag(i, "resume") || present(i, "restartContinuationOfRunId"))) || t3.codex.delegated(raw(i, "appThread")) { return }
+    pi_wait(mut s, "{\"type\":\"get_state\"}", 15_000, ob([("type", "\"t3.suggest\""), ("turn", "$t"), ("message", m), ("inline", if steer.len == 0 { raw(i, "inlineContextLength") } else { "" }), ("file", q(pi_file_of(s)))]))
+}
+
+priv fn pi_sample(mut s: Pi, e: str) needs { t3.World } {
+    let state = raw(e, "data")
+    let model = raw(state, "model")
+    if flag(e, "failed") || pi_state_file(s, state) != peek(e, "file") || pi_slug(model).len == 0 { return }
+    let t = (num(e, "turn") ?? 0).to_u64()
+    let _ = t3.jobs.Jobs.start("pi.suggest", ob([
+        ("session", q(s.w.session)), ("instance", q(s.w.instance)), ("cwd", q(s.cwd)), ("thread", q(s.thread)), ("turnThread", q(s.turns[t].place.thread)), ("run", s.turns[t].place.run.clone()), ("turn", q(s.turns[t].place.provider_turn)), ("message", raw(e, "message")), ("inline", raw(e, "inline")),
+        ("file", raw(e, "file")), ("provider", raw(model, "provider")), ("model", raw(model, "id")), ("level", raw(state, "thinkingLevel")), ("id", raw(state, "sessionId")),
+    ]))
+}
+
+priv fn pi_wanted(a: str) -> bool needs { t3.World } { if t3.memory.Memory.get("pi:suggest:${peek(a, "thread")}") is .Some(b) { json_of(b) == peek(a, "turn") } else { false } }
+
+priv fn pi_suggestion(a: str) needs { t3.World } {
+    let s = Pi { w: Who { session: peek(a, "session"), driver: "pi", instance: peek(a, "instance") }, box: "", cwd: peek(a, "cwd"), policy: "{}", selection: "{}", thread: peek(a, "thread") }
+    let dir = pi_folder(s, "t3-pi-suggestion-")
+    let r: Result<str, No> = try pi_predict(s, a, dir)
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let text = match r { .Ok(v) => v.clone(), .Err(_) => return }
+    let inline = (num(a, "inline") ?? 0).to_u64()
+    if text.len == 0 || !t3.codex.suggestible(raw(a, "message"), inline, text) || !pi_wanted(a) { return }
+    tell(s.w, "prompt_suggestion.updated", [("threadId", raw(a, "turnThread")), ("runId", raw(a, "run")), ("text", q(text))])
+}
+
+priv fn pi_predict(s: Pi, a: str, dir: str) -> str needs { t3.World } fails { No } {
+    if !pi_snap(peek(a, "file"), dir, "suggestion-guard.ts", PI_GUARD) { return "" }
+    let c = pi_copy(s, .Copy, ["--extension", "$dir/suggestion-guard.ts", "--session-dir", dir.clone(), "--fork", "$dir/snapshot.jsonl"], [("T3_PI_CACHE_SESSION_ID", peek(a, "id"))])?
+    let r: Result<str, No> = try pi_predicted(mut c, a)
+    pi_copy_end(mut c)
+    match r { .Ok(v) => v.clone(), .Err(e) => fail No { cause: e.cause.clone() } }
+}
+
+priv fn pi_folder(s: Pi, name: str) -> str needs { t3.World } {
+    let tmp = t3.program.env_of(t3.program.find(s.w.instance, "pi", "pi").env, "TMPDIR")
+    "${if tmp.len > 0 { if tmp.ends_with("/") { tmp[0..t3.cut.at(tmp, t3.cut.less(tmp.len, 1))].clone() } else { tmp } } else { "/tmp" }}/$name${t3.core.uuid()}"
+}
+/// Puts a copy of a session file, for its owner's eyes and whole lines only as Pi mends a torn one in place, and an extension into `dir`; `false` when it could not.
+priv fn pi_snap(file: str, dir: str, name: str, source: str) -> bool needs { std.sys.Fs } {
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(file)
+    let whole = move read ?? return false
+    let end = whole.len()
+    while end > 0 && whole[end - 1] != 10 { end -= 1 }
+    if end == 0 { return false }
+    whole.truncate(end)
+    let ready: Result<(), std.sys.IoError> = try { std.sys.Fs.create_dir_mode(dir, 0o700)?; std.sys.Fs.write("$dir/snapshot.jsonl", whole)?; std.sys.Fs.write("$dir/$name", std.bytes.of_str(source))? }
+    ready is .Ok(_)
+}
+
+/// What the copy answers, "" for nothing worth showing.
+priv fn pi_predicted(mut c: PiCopy, a: str) -> str needs { t3.World } fails { No } {
+    let until = t3.core.now_ms() + 120_000
+    let _ = pi_copy_ask(mut c, ob([("type", "\"set_model\""), ("provider", raw(a, "provider")), ("modelId", raw(a, "model"))]), 15_000)?
+    if present(a, "level") { let _ = pi_copy_ask(mut c, ob([("type", "\"set_thinking_level\""), ("level", raw(a, "level"))]), 15_000)? }
+    let _ = pi_copy_ask(mut c, ob([("type", "\"prompt\""), ("message", q(t3.codex.SUGGEST))]), 15_000)?
+    let parts: Vec<(i64, str)> = []
+    let reply = ""
+    while !c.gone && t3.core.now_ms() < until {
+        if !pi_wanted(a) { return "" }
+        let e = if c.said.len() > 0 { let m = c.said[0].clone(); let _ = try c.said.remove(0); m } else { pi_copy_next(mut c, 1000) }
+        if e.len == 0 { continue }
+        let role = dig(e, "message.role")
+        match peek(e, "type") {
+            "extension_ui_request" => if has(["select", "confirm", "input", "editor"], peek(e, "method")) {
+                let no = ob([("type", "\"extension_ui_response\""), ("id", raw(e, "id")), ("cancelled", "true")])
+                let _ = t3.child.write(c.stdin, std.bytes.of_str("$no\n"))
+            }
+            "message_update" => {
+                let u = raw(e, "assistantMessageEvent")
+                let kind = peek(u, "type")
+                if !has(["text_start", "text_delta", "text_end"], kind) { continue }
+                let at = num(u, "contentIndex") ?? 0
+                let k = parts.len()
+                for i in 0..parts.len() { if parts[i].0 == at { k = i } }
+                if k == parts.len() { parts.push((at, "")) }
+                if kind == "text_start" { parts[k].1 = "" } else if kind == "text_delta" { parts[k].1.push(peek(u, "delta")) } else if peek(u, "content").len > 0 { parts[k].1 = peek(u, "content") }
+            }
+            "message_start" => if role == "assistant" { parts = []; reply = "" }
+            "message_end" => if role == "assistant" {
+                reply = ""
+                if dig(e, "message.stopReason") == "stop" {
+                    if parts.len() == 0 { reply = pi_text(raw(raw(e, "message"), "content")) }
+                    // Parts come in the order of their index.
+                    for (at, t) in parts { let _ = at; reply.push(t) }
+                }
+                parts = []
+            }
+            "agent_settled" => {
+                for i in 0..reply.len { let b = reply.byte(i); if b == 127 || (b < 32 && b != 9 && b != 10 && b != 13) || (b == 194 && i + 1 < reply.len && reply.byte(i + 1) < 160) { return "" } }
+                return reply.trim().clone()
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// `PI_T3_SUGGESTION_GUARD_EXTENSION_SOURCE`.
+priv const PI_GUARD: str = r####"const LIVE_SESSION_ID = process.env["T3_PI_CACHE_SESSION_ID"];
+
+export default function t3SuggestionGuard(pi) {
+  pi.on("tool_call", () => ({
+    block: true,
+    reason: "Tools are unavailable while predicting the next prompt.",
+  }));
+  if (!LIVE_SESSION_ID) return;
+  const own = (ctx) => ctx.sessionManager.getSessionId();
+  pi.on("before_provider_request", (event, ctx) =>
+    event.payload?.prompt_cache_key === own(ctx)
+      ? { ...event.payload, prompt_cache_key: LIVE_SESSION_ID }
+      : undefined,
+  );
+  pi.on("before_provider_headers", (event, ctx) => {
+    for (const [name, value] of Object.entries(event.headers)) {
+      if (value === own(ctx)) event.headers[name] = LIVE_SESSION_ID;
+    }
+  });
+}
+"####
+
+test "pi: the copy of a conversation is for its owner alone" {
+    provide { std.sys.Host } {
+        let at = "/tmp/t3b-pi-snap-${t3.core.uuid()}"
+        defer { let _ = try std.sys.Fs.remove_tree(at); let _ = try std.sys.Fs.remove("$at.jsonl") }
+        std.sys.Fs.write("$at.jsonl", std.bytes.of_str("{}\n{\"torn"))?
+        assert pi_snap("$at.jsonl", at, "x.ts", "x")
+        assert std.sys.Fs.lstat(at)?.mode.to_u32() & 0o777 == 0o700
+        assert std.sys.Fs.read_text("$at/snapshot.jsonl")? == "{}\n"
+    }
+}

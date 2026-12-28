@@ -1,0 +1,308 @@
+/// Projects whose repository is still being cloned: the original's `ProjectCloneTracker`.
+/// Each is a record under `clones:entry:<project>`: the snapshot clients see and, beside it, what git is given.
+namespace t3.clones
+
+priv const TOPIC: str = "projectClones"
+
+fn entry(project: str) -> t3.V needs { t3.World } { if t3.memory.Memory.get("clones:entry:$project") is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js_null() } }
+
+/// What clients see of a project's clone; `null` when there is none. The files part shows no icon of a project whose
+/// `destinationPath` is its folder until `phase` is `done`.
+pub fn get(project: str) -> t3.V needs { t3.World } { entry(project).get("snapshot") }
+
+fn all() -> Vec<t3.V> needs { t3.World } {
+    let out: Vec<t3.V> = []
+    for k in t3.memory.Memory.keys("clones:entry:") { if t3.memory.Memory.get(k) is .Some(b) { out.push(t3.js_bytes(b.view_of())) } }
+    out.sort_by({ a, b => if a.int("order") < b.int("order") { std.Ordering.Less } else { std.Ordering.Greater } })
+    out
+}
+fn snapshots() -> str needs { t3.World } {
+    let l: Vec<str> = []
+    for e in all() { l.push(e.get("snapshot").json()) }
+    "[${std.text.join(l, ",")}]"
+}
+/// Shows everybody the list as it is now. Call it with `clones:list` held.
+fn show() needs { t3.World } { t3.hub.Hub.publish(TOPIC, t3.memory.Memory.add("clones:shown", 1), std.bytes.of_str(snapshots())) }
+
+fn put(project: str, e: t3.V) needs { t3.World } { t3.memory.Memory.put("clones:entry:$project", e.bytes().view_of()) }
+
+/// Changes a snapshot and tells the clients; `false` when it is gone.
+fn change(project: str, with: t3.V) -> bool needs { t3.World } {
+    t3.git.lock("clones:list")
+    defer t3.git.unlock("clones:list")
+    let e = entry(project)
+    if e.is_null() { return false }
+    let s = e.get("snapshot")
+    s.merge(with)
+    s.seti("sequence", t3.memory.Memory.add("clones:sequence", 1))
+    e.set("snapshot", s)
+    put(project, e)
+    show()
+    true
+}
+fn remove(project: str) needs { t3.World } {
+    t3.git.lock("clones:list")
+    defer t3.git.unlock("clones:list")
+    if t3.memory.Memory.remove("clones:entry:$project") { show() }
+}
+
+pub fn subscribe(c: t3.rpc.Call) -> t3.rpc.Reply needs { t3.World } {
+    t3.hub.Hub.hold(c.slot, c.rid, TOPIC)
+    t3.git.lock("clones:list")
+    defer t3.git.unlock("clones:list")
+    t3.hub.Hub.release(c.slot, c.rid, std.bytes.of_str(snapshots()), t3.memory.Memory.add("clones:shown", 0))
+    .Stream
+}
+
+fn launch(project: str) needs { t3.World } {
+    // A cancel that came as the last run ended leaves its stop behind.
+    let _ = t3.memory.Memory.remove("clones:stop:$project")
+    t3.memory.Memory.put("clones:running:$project", [])
+    t3.jobs.Jobs.start("clones.run", project)
+}
+
+/// `projectClone.start`: makes the project at once, for its clone to fill.
+pub fn start(i: t3.V) -> t3.V needs { t3.World } fails { t3.repositories.Refused, t3.issues.Refused, t3.sqlite.SqlError } {
+    let project = i.str("projectId")
+    let p = t3.repositories.prepare(i)?
+    let busy = t3.repositories.Refused { op: "cloneRepository", provider: if i.str("provider") == "" { "unknown" } else { i.str("provider") }, detail: "A clone into this destination is already in progress." }
+    let e = t3.js("{}")
+    let s = t3.js("{}")
+    s.sets("projectId", project)
+    s.sets("remoteUrl", p.shown)
+    s.sets("destinationPath", p.path)
+    s.set("repository", p.repository)
+    s.merge(fresh())
+    s.seti("sequence", t3.memory.Memory.add("clones:sequence", 1))
+    e.set("snapshot", s)
+    e.sets("cloneUrl", p.url)
+    e.sets("protocol", if i.str("protocol") == "" { "auto" } else { i.str("protocol") })
+    e.sets("subdirectory", i.str("subdirectory").trim())
+    {
+        t3.git.lock("clones:list")
+        defer t3.git.unlock("clones:list")
+        // Only a running clone owns its folder; one that ended is replaced.
+        let old = all()
+        old.retain({ o => o.str("snapshot.projectId") == project || o.str("snapshot.destinationPath") == p.path })
+        if old.any({ o => o.str("snapshot.phase") == "running" }) { fail busy }
+        for o in old { let _ = t3.memory.Memory.remove("clones:entry:${o.str("snapshot.projectId")}") }
+        e.seti("order", t3.memory.Memory.add("clones:order", 1))
+        put(project, e)
+    }
+    // Before the project exists, so that a thread made in it right away already meets the clone.
+    let m = t3.js("{}")
+    m.sets("commandId", "project-clone-create:$project")
+    m.sets("projectId", project)
+    m.set("title", i.get("title"))
+    m.sets("workspaceRoot", p.path)
+    m.setb("createWorkspaceRootIfMissing", true)
+    let _ = t3.projects.create(m) catch {
+        t3.projects.Refused { name, message, cause: _ } => {
+            if name != "ProjectConflictError" { remove(project); fail t3.issues.Refused { json: "{\"_tag\":\"OrchestrationDispatchCommandError\",\"message\":\"Failed to create clone project.\",\"cause\":{\"name\":${t3.q(name)},\"message\":${t3.q(message)}}}" } }
+            // A failed clone's project keeps its empty folder after a restart forgot the clone: clone for that one.
+            let to = t3.projects.owner(p.path)?
+            t3.git.lock("clones:list")
+            let moved = to != "" && entry(to).is_null()
+            if moved {
+                let _ = t3.memory.Memory.remove("clones:entry:$project")
+                s.sets("projectId", to)
+                e.set("snapshot", s)
+                e.seti("order", t3.memory.Memory.add("clones:order", 1))
+                put(to, e)
+            }
+            t3.git.unlock("clones:list")
+            if !moved { remove(project); fail busy }
+            project = to
+            t3.js_null()
+        }
+        t3.sqlite.SqlError { code, message } => { remove(project); fail t3.sqlite.SqlError { code, message } }
+    }
+    t3.git.lock("clones:list")
+    show()
+    t3.git.unlock("clones:list")
+    launch(project)
+    let v = t3.js("{}")
+    v.sets("projectId", project)
+    v.sets("cwd", p.path)
+    v.sets("remoteUrl", p.shown)
+    v.set("repository", p.repository)
+    v
+}
+
+fn fresh() -> t3.V needs { t3.World } { t3.js("{\"phase\":\"running\",\"stage\":\"connecting\",\"percent\":null,\"detail\":null,\"stalled\":false,\"error\":null,\"startedAt\":\"${t3.core.now_iso()}\",\"endedAt\":null}") }
+
+/// The job: clones, points the project at the result and says how it ended.
+pub fn run(project: str) needs { t3.World } {
+    let stop = "clones:stop:$project"
+    defer { let _ = t3.memory.Memory.remove(stop); let _ = t3.memory.Memory.remove("clones:running:$project") }
+    let e = entry(project)
+    let i = t3.js("{}")
+    i.set("protocol", e.get("protocol"))
+    let path = e.str("snapshot.destinationPath")
+    // The lookup is over: only its addresses matter now.
+    let p = t3.repositories.Prepared { path: path.clone(), shown: t3.repositories.plain(e.str("cloneUrl")), url: e.str("cloneUrl"), repository: t3.js_null() }
+    let heard = t3.core.now_ms()
+    let quiet = false
+    let r = try t3.repositories.clone(i, p, 0, stop) { s =>
+        let now = t3.core.now_ms()
+        if s.stage == "" {
+            // Git says nothing while a transfer waits; without this its last speed would look current.
+            if !quiet && now - heard >= 20_000 { quiet = true; let _ = change(project, t3.js("{\"stalled\":true}")) }
+        } else {
+            heard = now
+            quiet = false
+            let d = t3.js("{}")
+            d.sets("stage", s.stage)
+            if s.percent < 0 { d.setn("percent") } else { d.seti("percent", s.percent) }
+            d.setq("detail", short(s.detail, 200))
+            d.setb("stalled", false)
+            let _ = change(project, d)
+        }
+    }
+    if r is .Err(why) {
+        if t3.jobs.Jobs.stopped() || (t3.memory.Memory.get(stop) is .Some(_)) {
+            // Also when the server ends: nothing knows this clone after that, and only an empty folder can be cloned into.
+            let _: Option<()> = try t3.repositories.discard(path)
+            finish(project, "cancelled", "")
+        } else { finish(project, "failed", why.detail) }
+        return
+    }
+    // From here on a late Cancel finds it done and keeps the files.
+    settle(project, path, e.str("subdirectory"))
+    finish(project, "done", "")
+}
+
+fn finish(project: str, phase: str, error: str) needs { t3.World } {
+    let d = t3.js("{}")
+    d.sets("phase", phase)
+    d.sets("endedAt", t3.core.now_iso())
+    if phase == "done" { d.seti("percent", 100) }
+    d.setb("stalled", false)
+    d.setq("error", short(error, 1000))
+    let _ = change(project, d)
+}
+
+/// `ProjectService.finishClone`: opens the project at the folder asked for, now that it is there.
+fn settle(project: str, path: str, below: str) needs { t3.World } {
+    let root = path.clone()
+    if below != "" { let at = t3.paths.join(path, below); if t3.projects.within(at, path) && t3.projects.is_dir(at) { root = at } }
+    t3.forge.renew(root)
+    t3.favicon.forget(root)
+    let m = t3.js("{}")
+    m.sets("commandId", "project-clone-done:$project")
+    m.sets("projectId", project)
+    m.sets("workspaceRoot", root)
+    let _ = t3.projects.update(m) catch { _ => return }
+    t3.vcs_status.moved(root)
+}
+
+/// At most `max` UTF-16 units, an ellipsis included.
+fn short(s: str, max: u64) -> str { if t3.textgen.units(s, max) == s.len { s.clone() } else { "${s[0..t3.cut.at(s, t3.textgen.units(s, max - 1))]}…" } }
+
+/// Waits for the job to notice its stop key and end.
+fn halt(project: str) needs { t3.World } {
+    if t3.memory.Memory.get("clones:running:$project") is .None { return }
+    t3.memory.Memory.put("clones:stop:$project", [])
+    while t3.memory.Memory.get("clones:running:$project") is .Some(_) { std.sys.Clock.sleep(std.time.millis(20)) }
+}
+
+/// `projectClone.cancel`: ends a running clone and empties its folder.
+pub fn cancel(project: str) -> bool needs { t3.World } {
+    if get(project).str("phase") != "running" { return false }
+    halt(project)
+    true
+}
+
+/// `projectClone.retry`: starts a clone that ended without its files again.
+pub fn retry(project: str) -> bool needs { t3.World } fails { t3.repositories.Refused } {
+    let s = get(project)
+    if s.str("phase") != "failed" && s.str("phase") != "cancelled" { return false }
+    halt(project)
+    t3.repositories.discard(s.str("destinationPath"))?
+    if !change(project, fresh()) { return false }
+    launch(project)
+    true
+}
+
+/// For the end of a project: stops its clone, removes what there is of it, and forgets it.
+pub fn discard(project: str) needs { t3.World } {
+    t3.git.lock("clones:act")
+    defer t3.git.unlock("clones:act")
+    if entry(project).is_null() { return }
+    halt(project)
+    let s = get(project)
+    if s.str("phase") != "done" { let _: Option<()> = try t3.repositories.discard(s.str("destinationPath")) }
+    remove(project)
+}
+
+/// Why no thread can start in a project yet; "" when one can. `t3.launch` asks.
+pub fn refusal(project: str) -> str needs { t3.World } {
+    match get(project).str("phase") { "running" => "The repository is still being cloned.", "failed" | "cancelled" => "The repository was not cloned. Retry the clone first.", _ => "" }
+}
+
+/// Forgets clones that have been done for half a minute.
+pub fn tick(now: i64) needs { t3.World } {
+    for k in t3.memory.Memory.keys("clones:entry:") {
+        let id = k[t3.cut.at(k, 13)..k.len].clone()
+        let s = get(id)
+        if s.str("phase") == "done" && now - t3.core.parse_iso(s.str("endedAt")) >= 30_000 { remove(id) }
+    }
+}
+
+/// Older clients wait for the answer, so it needs an end; git stops, and removes what it made, once its client gave up or left.
+priv fn awaited(c: t3.rpc.Call, i: t3.V) -> t3.V needs { t3.World } fails { t3.repositories.Refused } {
+    let key = "clones:asked:${c.slot} ${c.rid}"
+    t3.hub.Hub.hold(c.slot, c.rid, key)
+    defer { let _ = t3.hub.Hub.unsubscribe(c.slot, c.rid); let _ = t3.memory.Memory.remove(key) }
+    t3.repositories.clone_now(i, 120, key, { _ => left(key) })?
+}
+priv fn left(key: str) needs { t3.World } { if !t3.hub.Hub.subs(key).any({ s => s.topic == key }) { t3.memory.Memory.put(key, []) } }
+
+/// Answers `projectClone.*` and `sourceControl.*`.
+pub fn rpc(c: t3.rpc.Call, i: t3.V) -> t3.rpc.Reply needs { t3.World } fails { t3.sqlite.SqlError } {
+    if move t3.sign_in.rpc(c, i) is .Some(r) { return move r }
+    try {
+        let v = match c.tag {
+            "projectClone.start" | "projectClone.cancel" | "projectClone.retry" => act(c.tag, i)?
+            "sourceControl.lookupRepository" => t3.repositories.lookup(i)?
+            "sourceControl.cloneRepository" => awaited(c, i)?
+            "sourceControl.publishRepository" => published(i)?
+            // Only hosts with a choice of servers name one.
+            "sourceControl.publishHost" => { let h = t3.source.publish_host(t3.source.of_kind(i.str("provider"), i.str("cwd"), "")); t3.js("{\"host\":${t3.qn(h)}}") }
+            _ => return .Unknown
+        }
+        .Ok(v.bytes())
+    } catch {
+        t3.repositories.Refused { op, provider, detail, reason, cause } => .Fail(t3.json.bytes(t3.repositories.Refused { op, provider, detail, reason, cause }.json()))
+        t3.issues.Refused { json } => .Fail(t3.json.bytes(json))
+        t3.sqlite.SqlError { code, message } => fail t3.sqlite.SqlError { code, message }
+    }
+}
+
+/// One at a time: a retry must not race a cancel for the folder.
+fn act(tag: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.repositories.Refused, t3.issues.Refused, t3.sqlite.SqlError } {
+    t3.git.lock("clones:act")
+    defer t3.git.unlock("clones:act")
+    if tag == "projectClone.start" { return start(i)? }
+    let did = if tag == "projectClone.cancel" { cancel(i.str("projectId")) } else { retry(i.str("projectId"))? }
+    t3.js("{\"applied\":$did}")
+}
+
+fn published(i: t3.V) -> t3.V needs { t3.World } fails { t3.repositories.Refused } {
+    let r = try t3.repositories.publish(i)
+    // A push that failed still added the remote.
+    t3.forge.renew(i.str("cwd"))
+    t3.vcs_status.moved(i.str("cwd"))
+    r?
+}
+
+/// The `t3_project_clone` agent tool.
+pub fn tool(i: t3.V) -> t3.tools.Answer needs { t3.World } {
+    let v = t3.repositories.clone_now(i, 0, "", { _ => () }) catch { e => return t3.tools.failed("orchestration_error", e.detail) }
+    .Ok(v.bytes())
+}
+
+test "details are cut at the original's length" {
+    assert(short("abc", 3) == "abc")
+    assert(short("abcd", 3) == "ab…")
+}

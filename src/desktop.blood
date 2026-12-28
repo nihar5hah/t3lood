@@ -1,0 +1,267 @@
+/// The desktop app that started this server, over four pipes of its own: what it measures and its shell's
+/// environment (`FIGURES`), what it is told (`ORDERS`), what its browser tabs say (`PAGES`) and what they
+/// are told (`HANDS`), one JSON object a line. A tab the app draws is a browser of its own to
+/// `t3.browser_cdp`, with one page: `cdp:d1`.
+// ponytail: the app's own updates cannot be asked for from another device (`requestDesktopUpdate`), so the
+// server does not offer it (`desktopAppUpdate`); its window still updates itself.
+namespace t3.desktop
+
+priv const FIGURES: u64 = 0
+priv const ORDERS: u64 = 1
+priv const PAGES: u64 = 2
+priv const HANDS: u64 = 3
+/// How long the app may stay silent.
+priv const SILENT: i64 = 90_000
+
+priv fn pipe(n: u64) -> i32 needs { t3.core.Cfg } { let p = t3.core.Cfg.get().pipes; if n < p.len() { p[n] } else { -1 } }
+
+/// Whether an app is there that draws browser tabs.
+pub fn draws() -> bool needs { t3.core.Cfg } { pipe(PAGES) >= 0 && pipe(HANDS) >= 0 }
+
+pub fn start() needs { t3.World } {
+    for n in 0..4u64 {
+        let fd = pipe(n)
+        if fd < 0 { continue }
+        // Not for programs this server starts, never the end of this server, and waits that the runtime sees.
+        let _ = try std.os.Libc.fcntl(fd, 2, 1)
+        let _ = try t3.child.quiet(fd)
+    }
+    t3.memory.Memory.put("desktop:heard", std.bytes.of_str("${t3.core.now_ms()}"))
+    if pipe(FIGURES) >= 0 { put_health("starting", 0, ""); t3.jobs.Jobs.start("desktop.read", "$FIGURES") }
+    if draws() { t3.jobs.Jobs.start("desktop.read", "$PAGES") }
+    paces()
+}
+
+/// The server accepts requests: only now does the app open its window on it.
+pub fn ready() needs { t3.World } { order("{\"version\":1,\"type\":\"serverReady\"}") }
+
+pub fn order(line: str) needs { t3.World } { let _ = say(ORDERS, line) }
+
+priv fn say(n: u64, line: str) -> bool needs { t3.World } {
+    let fd = pipe(n)
+    if fd < 0 { return false }
+    let lock = "desktop:saying:$n"
+    while !t3.memory.Memory.claim(lock, []) { std.sys.Clock.sleep(std.time.millis(1)) }
+    defer { let _ = t3.memory.Memory.remove(lock) }
+    t3.child.write(fd, std.bytes.of_str("$line\n"))
+}
+
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    match kind {
+        "desktop.read" => read(std.text.parse_u64(arg) ?? 0)
+        "desktop.attached" => attached(arg)
+        "desktop.path" => t3.provider_store.refresh_all(true)
+        _ => return false
+    }
+    true
+}
+
+/// Reads one of the app's pipes until it closes.
+priv fn read(n: u64) needs { t3.World } {
+    let fd = pipe(n)
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let p = std.os.poll_batch(fd, std.os.POLLIN)
+        if t3.child.ready(mut p, 1, 500) == 0 {
+            if t3.jobs.Jobs.stopped() { return }
+            continue
+        }
+        let seen = buf.len()
+        if t3.child.read(fd, mut buf) == 0 { break }
+        let from: u64 = 0
+        for i in seen..buf.len() {
+            if buf.byte(i) != 10 { continue }
+            if i > from { let v = t3.js_bytes(buf.view_range(from, i)); if n == FIGURES { figure(v) } else { page(v) } }
+            from = i + 1
+        }
+        buf.consume(from)
+    }
+    if n == FIGURES { put_health("stopped", health().int("at"), "Desktop telemetry stream on fd $fd closed.") }
+}
+
+// ---- figures, power and environment
+
+/// `{status, at, error}`: how the app's figures come in; `at` is the last sample's time, 0 for none.
+pub fn health() -> t3.V needs { t3.World } {
+    let v = t3.js("{\"status\":\"unavailable\",\"at\":0}")
+    v.sets("error", "Desktop telemetry descriptor is unavailable in '${t3.core.Cfg.get().mode}' mode.")
+    if t3.memory.Memory.get("desktop:health") is .Some(b) { t3.js_bytes(b.view_of()) } else { v }
+}
+
+priv fn put_health(status: str, at: i64, error: str) needs { t3.World } {
+    let v = t3.js("{}")
+    v.sets("status", status)
+    v.seti("at", at)
+    v.sets("error", error)
+    t3.memory.Memory.put("desktop:health", v.bytes().view_of())
+}
+
+/// The app's last sample; `null` before the first.
+pub fn sample() -> t3.V needs { t3.memory.Memory } { if t3.memory.Memory.get("desktop:sample") is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js("null") } }
+
+priv fn figure(v: t3.V) needs { t3.World } {
+    if v.int("version") != 1 { put_health("degraded", health().int("at"), "Desktop telemetry protocol ${v.int("version")} is incompatible with expected protocol 1."); return }
+    t3.memory.Memory.put("desktop:heard", std.bytes.of_str("${t3.core.now_ms()}"))
+    match v.str("type") {
+        "desktopTelemetryHello" => put_health("healthy", health().int("at"), "")
+        "desktopTelemetry" => {
+            t3.memory.Memory.put("desktop:sample", v.bytes().view_of())
+            put_health("healthy", v.int("sampledAtUnixMs"), "")
+        }
+        "shellEnvironment" => {
+            if v.str("platform") != t3.here.OS { return }
+            let old = t3.core.Cfg.get().env
+            let new = patched(old, v.get("environment"))
+            t3.core.Cfg.set_env(new)
+            // Agents may have been looked for on a bare path.
+            if t3.cli_shell.value(old, "PATH") != t3.cli_shell.value(new, "PATH") { t3.jobs.Jobs.start("desktop.path", "") }
+        }
+        _ => {}
+    }
+}
+
+/// `env` with the changes of `patch`, where `null` takes a variable away.
+pub fn patched(env: Vec<str>, patch: t3.V) -> Vec<str> {
+    let out = env.clone()
+    for name in patch.keys() {
+        out.retain { e => !e.starts_with("$name=") }
+        if !patch.get_key(name).is_null() { out.push("$name=${patch.get_key(name).text()}") }
+    }
+    out
+}
+
+/// Tells the app how often to look at the battery and the lock. Call it when settings change.
+pub fn paces() needs { t3.World } {
+    if pipe(ORDERS) < 0 { return }
+    let (_, v) = t3.settings.activity_in_force()
+    let (active, idle) = (pace(v, "hostPowerMonitorActiveInterval"), pace(v, "hostPowerMonitorIdleInterval"))
+    let said = "{\"version\":1,\"type\":\"setHostPowerIntervals\",\"activeIntervalMs\":$active,\"idleIntervalMs\":$idle}"
+    if t3.memory.Memory.get("desktop:paces") is .Some(b) { if b.view_of() == std.bytes.of_str(said) { return } }
+    t3.memory.Memory.put("desktop:paces", std.bytes.of_str(said))
+    t3.memory.Memory.put("desktop:late", std.bytes.of_str("${std.num.max(SILENT, std.num.max(active, idle) + 30_000)}"))
+    order(said)
+}
+priv fn pace(v: std.json.Value, name: str) -> i64 { std.num.max(1, (t3.shape.number(t3.shape.at(v, name)) ?? 1.0).to_i64()) }
+
+priv fn kept(key: str) -> i64 needs { t3.memory.Memory } { if t3.memory.Memory.get(key) is .Some(b) { std.text.parse_i64(std.text.from_utf8_lossy(b.view_of())) ?? 0 } else { 0 } }
+
+pub fn tick(now: i64) needs { t3.World } {
+    if now / 1000 % 2 == 0 { rest() }
+    if now / 1000 % 30 != 0 || pipe(FIGURES) < 0 { return }
+    let h = health()
+    if h.str("status") == "stopped" { return }
+    let s = sample()
+    let (fd, late) = (pipe(FIGURES), kept("desktop:late"))
+    if s.is_null() {
+        if now - kept("desktop:heard") >= SILENT { put_health("degraded", 0, "Desktop telemetry on fd $fd has not updated for ${SILENT}ms.") }
+    } else if !s.bool("power.stale") && now - s.int("sampledAtUnixMs") >= late {
+        let p = s.get("power")
+        p.setb("stale", true)
+        s.set("power", p)
+        t3.memory.Memory.put("desktop:sample", s.bytes().view_of())
+        put_health("degraded", h.int("at"), "Desktop telemetry on fd $fd has not updated for ${late}ms.")
+    }
+}
+
+/// Whether the computer should be left alone: asleep, hot, locked or on a battery, as far as `values` mind.
+pub fn constrained(power: t3.V, values: std.json.Value) -> bool {
+    if power.is_null() || power.bool("stale") { return false }
+    let hot = power.str("thermalState") == "serious" || power.str("thermalState") == "critical"
+    power.bool("suspended") || hot || (t3.shape.bool_at(values, "pauseWhenHostLocked") && power.str("locked") == "true") || (t3.shape.bool_at(values, "pauseWhenHostLowPower") && power.str("lowPowerMode") == "true")
+        || (t3.shape.bool_at(values, "pauseWhenOnBattery") && power.str("onBattery") == "true")
+}
+
+// ---- browser tabs
+
+priv fn page(v: t3.V) needs { t3.World } {
+    let k = t3.browser.key(v.str("threadId"), v.str("tabId"))
+    match v.str("type") {
+        "cdp" => { if tab(k) is .Some(b) { t3.browser_cdp.handle(b, std.bytes.of_str(v.str("message"))) } }
+        "attached" => {
+            if tab(k) is .Some(_) { return }
+            let b = "d${t3.memory.Memory.add("desktop:pages", 1)}"
+            let r = t3.js("{\"desktop\":true}")
+            r.sets("thread", v.str("threadId"))
+            r.sets("tab", v.str("tabId"))
+            t3.memory.Memory.put("cdp:$b", r.bytes().view_of())
+            t3.memory.Memory.put("desktop:tab:$k", std.bytes.of_str(b))
+            t3.jobs.Jobs.start("desktop.attached", v.json())
+        }
+        "detached" => {
+            for of in ["desktop:hidden:$k", "desktop:failed:$k"] { let _ = t3.memory.Memory.remove(of) }
+            if t3.memory.Memory.take("desktop:tab:$k") is .Some(b) { t3.browser_cdp.lost(std.text.from_utf8_lossy(b.view_of())) }
+        }
+        "loadFailed" => {
+            let e = t3.js("{\"code\":${v.int("code")}}")
+            e.sets("url", t3.wire.head_units(t3.browser.bare(v.str("url")), 2048))
+            e.sets("description", v.str("description"))
+            t3.memory.Memory.put("desktop:failed:$k", e.bytes().view_of())
+            t3.browser.not_loaded(k)
+        }
+        "shown" => { if v.bool("shown") { let _ = t3.memory.Memory.remove("desktop:hidden:$k") } else { t3.memory.Memory.put("desktop:hidden:$k", []) } }
+        _ => {}
+    }
+}
+
+/// The browser that stands for a tab the app draws.
+pub fn tab(k: str) -> Option<str> needs { t3.memory.Memory } { if t3.memory.Memory.get("desktop:tab:$k") is .Some(b) { .Some(std.text.from_utf8_lossy(b.view_of())) } else { .None } }
+
+/// Whether the app has the tab on screen. One it said nothing about counts.
+pub fn shown(k: str) -> bool needs { t3.memory.Memory } { t3.memory.Memory.get("desktop:hidden:$k") is .None }
+
+/// The load the app saw fail, which can be before this server heard the page.
+pub fn failure(k: str) -> t3.V needs { t3.memory.Memory } { if t3.memory.Memory.get("desktop:failed:$k") is .Some(b) { t3.js_bytes(b.view_of()) } else { t3.js("null") } }
+
+/// Waits for the app to take a tab; `None` when it does not. A window that is still loading misses events, so the tab is told of again every second.
+pub fn taken(thread: str, tab_id: str) -> Option<str> needs { t3.World } {
+    let k = t3.browser.key(thread, tab_id)
+    if !draws() { return .None }
+    for i in 0..500u64 {
+        if tab(k) is .Some(b) { return .Some(b) }
+        if t3.jobs.Jobs.stopped() { return .None }
+        if i % 50 == 0 { t3.preview.announce(thread, tab_id) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    tab(k)
+}
+
+/// A page the app shows again is watched again at once, so that all clients keep hearing of it.
+priv fn attached(arg: str) needs { t3.World } {
+    let v = t3.js(arg)
+    let s = t3.preview.get(v.str("threadId"), v.str("tabId")) ?? return
+    if s.str("runtime") != "server" || t3.browser.get(t3.browser.key(v.str("threadId"), v.str("tabId"))) is .Some(_) { return }
+    let _ = t3.browser.ensure(s) catch { t3.browser_cdp.Failed { .. } => return }
+}
+
+/// Tells the app something about one of its tabs. `rest` is JSON fields after a comma, or "".
+pub fn hand(kind: str, thread: str, tab_id: str, rest: str = "") -> bool needs { t3.World } {
+    say(HANDS, "{\"type\":\"$kind\",\"threadId\":${t3.q(thread)},\"tabId\":${t3.q(tab_id)}$rest}")
+}
+
+/// An agent uses a tab: the app keeps it focused until the agent's turn ends.
+pub fn used(thread: str) needs { t3.World } {
+    if draws() && t3.memory.Memory.claim("desktop:turn:$thread", []) { let _ = say(HANDS, "{\"type\":\"turn\",\"threadId\":${t3.q(thread)},\"active\":true}") }
+}
+
+priv fn rest() needs { t3.World } {
+    for k in t3.memory.Memory.keys("desktop:turn:") {
+        let thread = k[t3.cut.at(k, 13)..k.len].clone()
+        let run = t3.mcp_access.active_run(thread) catch { t3.sqlite.SqlError { .. } => return }
+        if run == "" && t3.memory.Memory.remove(k) { let _ = say(HANDS, "{\"type\":\"turn\",\"threadId\":${t3.q(thread)},\"active\":false}") }
+    }
+}
+
+test "the shell's environment replaces, adds and takes away" {
+    let env = patched(["A=1", "PATH=/bin", "AB=2"], t3.js("{\"PATH\":\"/x:/bin\",\"A\":null,\"N\":\"\"}"))
+    assert std.text.join(env, " ") == "AB=2 PATH=/x:/bin N="
+}
+
+test "work waits only for a computer that is known to be busy, hot or locked" {
+    let minds = t3.shape.parse("{\"pauseWhenHostLocked\":true,\"pauseWhenHostLowPower\":false,\"pauseWhenOnBattery\":false}")
+    let on = t3.js("{\"stale\":false,\"suspended\":false,\"locked\":\"false\",\"onBattery\":\"true\",\"lowPowerMode\":\"true\",\"thermalState\":\"nominal\"}")
+    assert !constrained(t3.js("null"), minds) && !constrained(on, minds)
+    on.sets("locked", "true")
+    assert constrained(on, minds)
+    on.setb("stale", true)
+    assert !constrained(on, minds)
+}

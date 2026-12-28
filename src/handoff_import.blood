@@ -1,0 +1,253 @@
+/// Takes in a thread that another environment moves here: its files, its history, and the message
+/// its agent goes on from.
+namespace t3.handoff_import
+
+const PREFIX: str = "thread-import:v1"
+
+priv fn bad(message: str) -> t3.peers_client.Refused { t3.peers_client.no("invalid_request", message) }
+
+priv fn upload(id: str, who: t3.tools.Caller) -> str needs { t3.World } fails { t3.peers_client.Refused } {
+    if !t3.tool_files.pending(id) { fail bad("The file must be a pending upload from t3_attachment_prepare_upload.") }
+    if !t3.tool_files.owns(who, id) { fail bad("Only the caller that prepared a pending upload can import it.") }
+    t3.attachments.find(id) ?? fail bad("The upload was not found. Upload it again.")
+}
+
+// Modes
+
+/// The mode a thread starts in: never above what the caller has, and one its agent offers.
+pub fn mode(most: str, asked: str, offered: Vec<str>) -> str fails { t3.peers_client.Refused } {
+    let want = if asked.len == 0 || asked == "inherit" { most.clone() } else { asked.clone() }
+    if t3.peers_client.rank(want) > t3.peers_client.rank(most) { fail t3.peers_client.no("runtime_mode_escalation_denied", "Child runtime mode $want is broader than parent mode $most.") }
+    if offered.len() == 0 || offered.contains(want) { return want }
+    let best = ""
+    for m in offered { if t3.peers_client.rank(m) <= t3.peers_client.rank(want) && (best.len == 0 || t3.peers_client.rank(m) > t3.peers_client.rank(best)) { best = m.clone() } }
+    if best.len > 0 { best } else { "approval-required" }
+}
+
+/// Only full access may pick the agent's own session mode, which can skip approvals.
+priv fn own_mode(runtime: str, options: t3.V, provider: std.json.Value) fails { t3.peers_client.Refused } {
+    if runtime == "full-access" { return }
+    for i in 0..options.len() {
+        let id = options.item(i).str("id")
+        let picks = id == "_t3/session-mode"
+        for m in t3.dom.items(provider, "models") {
+            for d in t3.dom.items(t3.dom.get(m, "capabilities"), "optionDescriptors") { if t3.dom.text(d, "id") == id && t3.dom.text(d, "role") == "mode" { picks = true } }
+        }
+        if picks { fail t3.peers_client.no("runtime_mode_escalation_denied", "Option $id sets the agent's own mode, which T3 cannot hold to $runtime. Only a full-access caller may set it; leave it out.") }
+    }
+}
+
+// The import
+
+/// The thread a move makes: its ids come from the thread there and the move, so trying again returns the same one.
+pub fn id(source: t3.V) -> str { "thread:import:${t3.git.sha(std.bytes.of_str("${source.str("environmentId")}\n${source.str("threadId")}\n${source.str("handoffId")}"))[0..32]}" }
+
+/// Where the thread works here, and what to take back when it cannot be written.
+priv struct Place { path: str = "", branch: str = "", upload: str = "", back: t3.handoff_apply.Back = t3.handoff_apply.Back {}, folder: str = "" }
+
+priv fn leave(mut p: Place) needs { t3.World } {
+    t3.handoff_apply.undo(mut p.back)
+    if p.folder.len > 0 { let _ = try std.sys.Fs.remove_tree(p.folder) }
+}
+
+/// `t3_thread_import`.
+pub fn import(who: t3.tools.Caller, i: t3.V) -> t3.V needs { t3.World } fails { t3.peers_client.Refused, t3.sqlite.SqlError } {
+    let a = t3.peers_client.asker(who)?
+    let runtime = mode(a.runtime, i.str("runtimeMode"), [])?
+    let interaction = if i.has("interactionMode") && i.str("interactionMode") != "inherit" { i.str("interactionMode") } else { a.interaction.clone() }
+    if interaction != "plan" && a.interaction == "plan" { fail t3.peers_client.no("interaction_mode_escalation_denied", "Child interaction mode $interaction is broader than parent mode plan.") }
+    if !who.linked { fail t3.peers_client.no("capability_denied", "Only a linked environment moving a thread here can import one.") }
+    let said = i.get("messages")
+    for n in 0..said.len() { if t3.core.parse_iso(said.item(n).str("createdAt")) == 0 { fail bad("Every message needs a createdAt that is a date.") } }
+    let scratch = i.has("scratch")
+    let project = i.str("projectId")
+    if scratch {
+        for k in ["projectId", "bundle", "worktreePath", "branch", "subagentBranches"] { if i.defined(k) { fail bad("A No project move picks its own folder and cannot include a Git checkout.") } }
+        project = t3.projects.scratch() catch { t3.projects.Refused { message, .. } => fail bad(message), _ => ? }
+    } else if project.len == 0 { fail bad("A move needs a project or a No project folder.") }
+    let root = t3.projects.root(project)?
+    if root.len == 0 { fail bad("The project was not found.") }
+    let bundle = i.defined("bundle")
+    if i.get("subagentBranches").len() > 0 && !bundle { fail bad("Subagent branches require a Git bundle.") }
+    if i.defined("worktreePath") && bundle { fail bad("A bundle lands in a new worktree; omit worktreePath.") }
+    let at = Place { branch: i.str("branch") }
+    if i.defined("worktreePath") {
+        let want = t3.projects.real(i.str("worktreePath"))
+        let all = t3.handoff_modules.maybe(root, ["worktree", "list", "--porcelain", "-z"]) catch { t3.handoff_modules.Broken { .. } => "" }
+        for w in t3.git.split0(std.bytes.of_str(all)) {
+            if at.path.len == 0 && w.starts_with("worktree ") && t3.projects.is_dir(want) && t3.projects.real(w[t3.cut.at(w, 9)..w.len].clone()) == want { at.path = w[t3.cut.at(w, 9)..w.len].clone() }
+        }
+        if at.path.len == 0 { fail bad("worktreePath must be one of the project's git worktrees. t3_worktree_list shows them.") }
+    }
+    // ponytail: only what the agent offers everywhere is looked at, not models a project's own folder adds.
+    let provider = t3.provider_store.one(i.str("modelSelection.instanceId"))
+    own_mode(runtime, i.get("modelSelection.options"), provider)?
+    let offers: Vec<str> = []
+    for m in t3.dom.items(provider, "supportedRuntimeModes") { if m is .Str { value } { offers.push(value.clone()) } }
+    let origin = t3.js("{}")
+    origin.sets("sessionId", who.client)
+    origin.sets("label", who.label)
+    origin.sets("access", who.access)
+    let source = i.get("source")
+    let id = id(source)
+    let t = i.clone()
+    t.sets("projectId", project)
+    t.sets("runtimeMode", mode(runtime, "", offers)?)
+    t.sets("interactionMode", interaction)
+    let created = false
+    t3.git.lock("import:$id")
+    let done: Result<bool, t3.peers_client.Refused> = try land(who, id, t, root, origin, mut at)
+    t3.git.unlock("import:$id")
+    created = done?
+    let run = if i.defined("continuationPrompt") { go_on(id, t)? } else { "" }
+    let v = t3.js("{}")
+    v.sets("threadId", id)
+    v.sets("projectId", project)
+    v.setb("created", created)
+    if run.len > 0 { v.sets("runId", run) } else { v.setn("runId") }
+    v
+}
+
+/// Makes the thread unless it is there; whether it did.
+priv fn land(who: t3.tools.Caller, id: str, i: t3.V, root: str, origin: t3.V, mut at: Place) -> bool needs { t3.World } fails { t3.peers_client.Refused } {
+    let written = try t3.orch.thread(id)
+    let .Ok(there) = written else { fail unwritten() }
+    if !there.is_null() && !there.has("deletedAt") {
+        if there.str("projectId") != i.str("projectId") { fail t3.peers_client.no("orchestration_error", "This handoff was already imported into another project (${there.str("projectId")}).") }
+        if there.str("linkOrigin.sessionId") != who.client { fail t3.peers_client.no("orchestration_error", "This handoff was already imported over another link.") }
+        return false
+    }
+    if i.has("scratch") || i.defined("bundle") {
+        at.upload = if i.has("scratch") { i.str("scratch") } else { i.str("bundle.attachmentId") }
+        // Nothing was written yet, which `thread_not_found` tells the other side.
+        let file = upload(at.upload, who) catch { t3.peers_client.Refused { message, .. } => fail t3.peers_client.no("thread_not_found", message) }
+        let put: Result<(), t3.peers_client.Refused> = if i.has("scratch") { try scratch(id, i, file, mut at) } else { try checkout(i, root, file, who.access != "full-access", mut at) }
+        if put is .Err(e) {
+            t3.tool_files.erase(at.upload)
+            fail t3.peers_client.no("thread_not_found", e.message)
+        }
+    }
+    let wrote = try t3.events.commit(t3.events.Commit { thread: id.clone(), events: story(id, i, origin, at) }, { _ => })
+    if wrote is .Err(_) {
+        leave(mut at)
+        fail unwritten()
+    }
+    if at.upload.len > 0 { t3.tool_files.erase(at.upload) }
+    true
+}
+priv fn unwritten() -> t3.peers_client.Refused { t3.peers_client.no("orchestration_error", "The thread could not be imported.") }
+
+priv fn scratch(id: str, i: t3.V, file: str, mut at: Place) needs { t3.World } fails { t3.peers_client.Refused } {
+    at.folder = t3.projects.thread_folder(i.str("projectId"), id, i.str("title")) catch {
+        t3.projects.Refused { message, .. } => fail bad(message)
+        t3.sqlite.SqlError { .. } => ""
+    }
+    if at.folder.len == 0 { fail bad("Could not create a No project folder.") }
+    let r: Result<(), t3.peers_client.Refused> = try t3.handoff_scratch.unpack(file, at.folder)
+    if r is .Err(_) { leave(mut at) }
+    r?
+    at.path = at.folder.clone()
+}
+
+priv fn checkout(i: t3.V, root: str, file: str, fenced: bool, mut at: Place) needs { t3.World } fails { t3.peers_client.Refused } {
+    let parent = t3.worktrees.directory() ?? fail bad("This environment's worktree location is not usable. Fix it in Settings → Storage.")
+    let hand = i.str("source.handoffId")
+    let branch = i.str("bundle.branch")
+    let name = std.text.trim(branch.replace("/", "-")).clone()
+    if name.len == 0 || name == "." { name = "handoff-$hand" }
+    let path = "$parent/${t3.worktrees.base_name(root)}/$name"
+    // An earlier move of the same branch may still have its checkout there.
+    if t3.handoff_modules.there(path) { path = "$path-${hand[0..t3.cut.at(hand, hand.floor_char_boundary(std.num.min(hand.len, 8)))]}" }
+    let settings = t3.orch.settings()
+    let own = settings.get("projectSettingsOverrides").get_key(i.str("projectId")).str("worktreeSubmodules")
+    let extras: Vec<(str, str)> = []
+    let more = i.get("subagentBranches")
+    for n in 0..more.len() { extras.push((more.item(n).str("branch"), more.item(n).str("commit"))) }
+    let w = t3.handoff_apply.Want {
+        root: root.clone(), path: path.clone(), id: hand, bundle: file.clone(), branch, tip: i.str("bundle.tip"), snapshot: i.str("bundle.snapshot"),
+        submodules: if own.len > 0 { own } else { settings.str("worktreeSubmodules") }, fenced, extras,
+    }
+    at.branch = t3.handoff_apply.apply(w, mut at.back) catch { t3.handoff_modules.Broken { message, .. } => fail bad(message) }
+    at.path = path
+}
+
+priv fn event(kind: str, thread: str, at: str, id: str, v: t3.V) -> t3.events.Event {
+    t3.events.Event { kind: kind.clone(), thread: thread.clone(), at: at.clone(), id: id.clone(), payload: v.bytes() }
+}
+
+/// The events of a new thread: itself, then two for each message.
+priv fn story(id: str, i: t3.V, origin: t3.V, at: Place) -> Vec<t3.events.Event> needs { t3.World } {
+    let now = t3.core.now_iso()
+    let t = t3.js(r#"{"createdBy":"agent","creationSource":"mcp"}"#)
+    t.sets("id", id)
+    for k in ["projectId", "title"] { t.set(k, i.get(k)) }
+    if i.has("group") && t3.orch.settings().bool("threadGroupsEnabled") { t.set("group", i.get("group")) }
+    t.sets("providerInstanceId", i.str("modelSelection.instanceId"))
+    for k in ["modelSelection", "runtimeMode", "interactionMode"] { t.set(k, i.get(k)) }
+    if at.branch.len > 0 { t.sets("branch", at.branch) } else { t.setn("branch") }
+    if at.path.len > 0 { t.sets("worktreePath", at.path) } else { t.setn("worktreePath") }
+    for k in ["linkedPullRequest", "branchPullRequest", "activeProviderThreadId"] { t.setn(k) }
+    t.sets("historyOrigin", "v1_import")
+    let more = i.get("subagentBranches")
+    if at.upload.len > 0 && more.len() > 0 {
+        let names = t3.js("[]")
+        for n in 0..more.len() { names.push(t3.js_str(more.item(n).str("branch"))) }
+        t.set("movedSubagentBranches", names)
+    }
+    t.set("linkOrigin", origin)
+    let line = t3.js(r#"{"parentThreadId":null,"relationshipToParent":null}"#)
+    line.sets("rootThreadId", id)
+    t.set("lineage", line)
+    t.setn("forkedFrom")
+    t.sets("createdAt", now)
+    t.sets("updatedAt", now)
+    for k in ["archivedAt", "settledOverride", "settledAt", "unsettledAt", "snoozedUntil", "snoozedAt", "pinnedAt", "pinOrderKey", "activeOrderKey", "lastVisitedAt", "deletedAt"] { t.setn(k) }
+    let first = event("thread.created", id, now, "$PREFIX:thread:$id:created", t)
+    first.instance = .Some(i.str("modelSelection.instanceId"))
+    let out: Vec<t3.events.Event> = [first]
+    let said = i.get("messages")
+    for n in 0..said.len() {
+        let m = said.item(n)
+        let user = m.str("role") == "user"
+        let when = t3.core.iso(t3.core.parse_iso(m.str("createdAt")))
+        let k = "$n"
+        while k.len < 6 { k = "0$k" }
+        let (item_id, message) = ("$PREFIX:turn-item:$id:$k", "$id:$k")
+        let v = t3.js(r#"{"creationSource":"server","runId":null,"nodeId":null,"attachments":[],"streaming":false}"#)
+        v.sets("createdBy", if user { "user" } else { "agent" })
+        v.sets("id", message)
+        v.sets("threadId", id)
+        for f in ["role", "text"] { v.set(f, m.get(f)) }
+        for f in ["createdAt", "updatedAt"] { v.sets(f, when) }
+        out.push(event("message.updated", id, when, "$PREFIX:message:$id:$k", v))
+        let e = t3.js(r#"{"runId":null,"nodeId":null,"providerThreadId":null,"providerTurnId":null,"nativeItemRef":null,"parentItemId":null,"status":"completed","title":null}"#)
+        e.sets("id", item_id)
+        e.sets("threadId", id)
+        e.seti("ordinal", n.to_i64() + 1)
+        for f in ["startedAt", "completedAt", "updatedAt"] { e.sets(f, when) }
+        e.sets("messageId", message)
+        e.set("text", m.get("text"))
+        if user { e.merge(t3.js(r#"{"createdBy":"user","creationSource":"server","type":"user_message","inputIntent":"turn_start","attachments":[]}"#)) } else { e.merge(t3.js(r#"{"type":"assistant_message","streaming":false}"#)) }
+        out.push(event("turn-item.updated", id, when, item_id, e))
+    }
+    out
+}
+
+/// Sends the message the agent goes on from, once; the run it started, or "".
+priv fn go_on(id: str, i: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let c = t3.js(r#"{"type":"message.dispatch","attachments":[],"dispatchMode":{"type":"start_immediately"},"createdBy":"agent","creationSource":"mcp"}"#)
+    c.sets("commandId", "command:thread-import:$id:continue")
+    c.sets("threadId", id)
+    c.sets("messageId", "$id:continue")
+    let from = t3.js("{}")
+    for k in ["environmentId", "threadId"] { from.set(k, i.get("source.$k")) }
+    from.set("title", i.get("title"))
+    c.set("linkedSender", from)
+    c.set("text", i.get("continuationPrompt"))
+    c.set("modelSelection", i.get("modelSelection"))
+    // The person here may have given the thread wider modes since it came.
+    let t = t3.orch.thread(id)?
+    let wider = t3.peers_client.rank(t.str("runtimeMode")) > t3.peers_client.rank(i.str("runtimeMode")) || (i.str("interactionMode") == "plan" && t.str("interactionMode") != "plan")
+    if !wider { let _ = t3.commands.dispatch(c)? }
+    t3.store.text(t3.store.Store.reader(), "select run_id from orchestration_v2_projection_runs where thread_id = ?1 and json_extract(payload_json, '$.userMessageId') = ?2", [.Text(id.clone()), .Text("$id:continue")])? ?? ""
+}

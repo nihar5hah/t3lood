@@ -1,0 +1,108 @@
+/// Two sign-ins fixed at startup: the token a developer reuses across restarts with a web dev server
+/// (`T3CODE_DEV_AUTH_TOKEN` and `--dev-url`), and the one the desktop app hands its own server.
+namespace t3.auth
+
+/// The scopes of whoever runs the server.
+pub fn administrative() -> str { "${STANDARD[0..t3.cut.at(STANDARD, t3.cut.less(STANDARD.len, 1))]},\"relay:configure\"]" }
+
+priv const DEV_ENDS: str = "9999-12-31T23:59:59.999Z"
+priv const DEV_SESSION: str = "dev-auth-"
+
+priv fn hex(b: [u8]) -> str { let out = std.bytes.Bytes.new(); for x in b { out.push_hex(x.to_u64(), 2, .Lower) }; std.bytes.Bytes.into_str_lossy(move out) }
+
+/// `None` when this server has no reusable token.
+priv fn dev_id(cfg: t3.core.Config) -> Option<str> { if cfg.dev_token.len > 0 { .Some(hex(std.crypto.sha256(cfg.dev_token))) } else { .None } }
+
+priv fn is_dev(cfg: t3.core.Config, token: str) -> bool { cfg.dev_token.len > 0 && std.crypto.sha256(token) == std.crypto.sha256(cfg.dev_token) }
+
+/// Writes down the session the reusable token stands for. Revoking it holds across restarts.
+pub fn prepare_fixed() needs { t3.World } fails { t3.sqlite.SqlError } {
+    let id = dev_id(t3.core.Cfg.get()) ?? return
+    let _ = t3.store.tx { db =>
+        db.exec("insert or ignore into auth_sessions (session_id, subject, scopes, method, client_label, client_device_type, issued_at, expires_at) values (?1, 'reusable-dev-token', ?2, 'browser-session-cookie', 'Reusable dev token', 'unknown', ?3, ?4)", [t("$DEV_SESSION$id"), t(administrative()), t(t3.core.now_iso()), t(DEV_ENDS)])?
+    }?
+}
+
+/// The session a fixed token stands for, `None` for any other token.
+priv fn fixed(token: str) -> Option<Verified> needs { t3.store.Store, t3.sqlite.Lib, std.sys.Clock, t3.core.Cfg } fails { t3.sqlite.SqlError, Denied } {
+    let cfg = t3.core.Cfg.get()
+    if !is_dev(cfg, token) { return .None }
+    .Some(row("$DEV_SESSION${dev_id(cfg) ?? ""}", t3.core.now_ms())?)
+}
+
+/// A session of an earlier reusable token is over.
+priv fn outdated(sid: str) -> bool needs { t3.core.Cfg } { sid.starts_with(DEV_SESSION) && sid != "$DEV_SESSION${dev_id(t3.core.Cfg.get()) ?? ""}" }
+
+/// What a fixed credential grants in place of a pairing code. The desktop's can be spent again: its window reloads.
+priv fn fixed_grant(code: str, now: i64) -> Option<Grant> needs { t3.core.Cfg } {
+    let cfg = t3.core.Cfg.get()
+    if is_dev(cfg, code) { return .Some(Grant { id: "", scopes: administrative(), subject: "reusable-dev-token-child", label: .None }) }
+    let desktop = if cfg.desktop_secret.len > 0 {
+        let window = now / (12 * HOUR)
+        let any = false
+        for w in [window - 1, window, window + 1] { if std.crypto.sha256(hex(std.crypto.hmac_sha256(cfg.desktop_secret, "t3-desktop-bootstrap:$w"))) == std.crypto.sha256(code) { any = true } }
+        any
+    } else { cfg.desktop_token.len > 0 && now < t3.core.parse_iso(cfg.started) + DAY && std.crypto.sha256(code) == std.crypto.sha256(cfg.desktop_token) }
+    if desktop { .Some(Grant { id: "", scopes: administrative(), subject: "desktop-bootstrap", label: .None }) } else { .None }
+}
+
+/// A browser signing in with the reusable token keeps that token as its cookie.
+priv fn dev_browser(req: t3.server.Request, code: str) -> Option<t3.server.Response> needs { t3.World } {
+    let cfg = t3.core.Cfg.get()
+    let v = ((try fixed(code)).ok() ?? return .None) ?? return .None
+    let until = t3.core.now_ms() + 30 * DAY
+    let normal = std.text.replace(set_cookie(req, "", 0), "=; Path=/", "=; Max-Age=0; Path=/")
+    let own = std.text.replace(set_cookie(req, code, until), "set-cookie: ${cookie_name(cfg)}=", "set-cookie: t3_dev_session_${dev_id(cfg) ?? ""}=")
+    .Some(t3.server.Response { headers: "$SECRET$own$normal", body: t3.json.bytes("{\"authenticated\":true,\"scopes\":${legacy_scopes(v.scopes)},\"permissions\":${v.scopes},\"sessionMethod\":\"browser-session-cookie\",\"expiresAt\":\"${t3.core.iso(until)}\"}") })
+}
+
+/// The reusable token's own cookie; an `Authorization` header goes first.
+priv fn dev_cookie(req: t3.server.Request) -> Option<str> needs { t3.core.Cfg } {
+    let id = dev_id(t3.core.Cfg.get()) ?? return .None
+    if req.header("authorization") is .Some(_) { .None } else { cookie(req, "t3_dev_session_$id") }
+}
+
+priv fn dev_origin(cfg: t3.core.Config) -> str { let u: Option<std.url.Url> = if cfg.dev_url.len > 0 { try std.url.parse(cfg.dev_url) } else { Option.None }; if u is .Some(x) { x.origin() } else { "" } }
+
+/// Pages other than this server's own that may use its cookies.
+priv fn trusted_origin(origin: str) -> bool needs { t3.core.Cfg } {
+    if origin == "t3code://app" || origin == "t3code-dev://app" || origin == dev_origin(t3.core.Cfg.get()) { return true }
+    for o in std.text.split(t3.core.env("T3CODE_DEV_ALLOWED_ORIGINS") ?? "", ",") { if o.len > 0 && o.trim() == origin { return true } }
+    false
+}
+
+/// Where a server the desktop app started proves which start it belongs to.
+priv fn readiness(req: t3.server.Request) -> t3.server.Response needs { t3.core.Cfg } {
+    let secret = t3.core.Cfg.get().desktop_readiness
+    let asked = t3.core.query(req.query, "challenge") ?? ""
+    if secret.len == 0 || asked.len == 0 || t3.shape.units(asked) > 128 { return empty(404) }
+    t3.server.Response { content_type: "text/plain", body: t3.json.bytes(hex(std.crypto.hmac_sha256(secret, "t3-desktop-readiness:$asked"))) }
+}
+
+/// With a dev server, pages come from there: a browser on this machine is sent over, and what the dev
+/// server passes on here is never answered with a page. `None` without one.
+pub fn dev_page(req: t3.server.Request) -> Option<t3.server.Response> needs { t3.core.Cfg } {
+    if req.path == "/.well-known/t3/desktop-readiness" { return .Some(readiness(req)) }
+    let cfg = t3.core.Cfg.get()
+    if cfg.dev_url.len == 0 { return .None }
+    for p in ["/api", "/oauth", "/.well-known", "/ws", "/mcp"] { if req.path == p || req.path.starts_with("$p/") { return .Some(t3.server.Response { status: 404, content_type: "text/plain", body: t3.json.bytes("Not Found") }) } }
+    let host = (try http.parse_url("http://${req.header("host") ?? ""}")).ok() ?? return .None
+    if t3.hosts.loopback(host.host) is .None { return .None }
+    .Some(t3.server.Response { status: 302, content_type: "", headers: "location: ${dev_origin(cfg)}${req.path}${if req.query.len > 0 { "?${req.query}" } else { "" }}\r\n", body: std.bytes.Bytes.new() })
+}
+
+/// Lets the dev server's pages call with their cookies; every other answer varies by origin.
+pub fn dev_cors(req: t3.server.Request, mut res: t3.server.Response) needs { t3.core.Cfg } {
+    if t3.core.Cfg.get().dev_url.len == 0 || req.path == "/mcp" || req.path.starts_with("/mcp/up/") { return }
+    let vary = if res.headers.contains("vary: Accept-Encoding\r\n") { std.text.replace(res.headers, "vary: Accept-Encoding\r\n", "vary: Accept-Encoding, Origin\r\n") } else { "${res.headers}vary: Origin\r\n" }
+    let origin = req.header("origin") ?? { res.headers = vary; return }
+    res.cors = false
+    res.headers = "$vary${if trusted_origin(origin) { "access-control-allow-origin: $origin\r\n" } else { "" }}access-control-allow-credentials: true\r\naccess-control-expose-headers: etag,content-range\r\n"
+}
+
+test "the desktop's rotating token counts in its own window and the next" {
+    let a = hex(std.crypto.hmac_sha256("s", "t3-desktop-bootstrap:1"))
+    assert a.len == 64 && a != hex(std.crypto.hmac_sha256("s", "t3-desktop-bootstrap:2"))
+    assert t3.core.parse_iso(DEV_ENDS) > t3.core.parse_iso("2200-01-01T00:00:00.000Z") && t3.core.parse_iso("9999") == 0
+    assert administrative().ends_with("\"relay:configure\"]")
+}

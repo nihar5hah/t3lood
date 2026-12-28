@@ -1,0 +1,434 @@
+/// Lists of change requests across projects, carried on from cursors, and the numbers and choices shown with them.
+/// The original's `PullRequestService.list`, `listStats` and `filterOptions`.
+namespace t3.forge
+
+priv const AT_ONCE: u64 = 12
+priv const CHUNK: u64 = 100
+
+/// Where one repository's list goes on: `updatedBefore|delivered|seen,seen[|resumeAfter]`.
+priv fn cursor_of(raw: str) -> t3.V {
+    let part = std.text.split(raw, "|")
+    let bad = t3.js_null()
+    if part.len() < 3 || part.len() > 4 || !t3.schemas.all(part[1], { c => std.text.is_ascii_digit(c) }) || part[1].len == 0 || part[1].len > 9 { return bad }
+    let time = part[0].clone()
+    if time.len < 20 || time.byte(10) != 'T' || t3.core.parse_iso(time) == 0 { return bad }
+    let seen = t3.js("[]")
+    if part[2].len > 0 { for n in std.text.split(part[2], ",") { if n.len == 0 || n.len > 9 || !t3.schemas.all(n, { c => std.text.is_ascii_digit(c) }) { return bad }; seen.push(t3.js_int(std.text.parse_i64(n) ?? 0)) } }
+    let o = t3.js("{}")
+    o.sets("updatedBefore", time)
+    o.seti("delivered", std.text.parse_i64(part[1]) ?? 0)
+    o.set("seenAt", seen)
+    if part.len() == 4 {
+        if part[3].len == 0 || part[3].len > 128 || !t3.schemas.all(part[3], { c => std.text.is_ascii_alnum(c) || "_.:~+-".contains(std.text.from_utf8_lossy([c])) }) { return bad }
+        o.sets("resumeAfter", part[3])
+    }
+    o
+}
+
+priv fn seen(cursor: t3.V, n: i64) -> bool { t3.github.items_of(cursor.get("seenAt")).any({ x => x.json() == "$n" }) }
+
+/// The cursor after `fetched`, whose oldest row was updated at `boundary`.
+priv fn cursor_at(before: t3.V, boundary: str, fetched: Vec<t3.V>, delivered: i64, resume: str) -> str {
+    let numbers: Vec<str> = []
+    if before.str("updatedBefore") == boundary { for x in t3.github.items_of(before.get("seenAt")) { numbers.push(x.json()) } }
+    for x in fetched { if x.str("updatedAt") == boundary && !numbers.contains("${x.int("number")}") { numbers.push("${x.int("number")}") } }
+    "$boundary|${before.int("delivered") + delivered}|${std.text.join(numbers, ",")}${if resume.len > 0 { "|$resume" } else { "" }}"
+}
+
+priv fn oldest(items: Vec<t3.V>) -> str { let at = ""; for x in items { let t = x.str("updatedAt"); if at.len == 0 || std.text.cmp(t, at) is .Less { at = t } }; at }
+
+priv fn low(s: str) -> str { std.text.lower(s.trim()) }
+
+/// The filters again on each row: a host's own may be coarser.
+priv fn fits(item: t3.V, filters: t3.V, viewer: str) -> bool {
+    if filters.is_null() { return true }
+    let labels: Vec<str> = []
+    for l in t3.github.items_of(item.get("labels")) { labels.push(low(l.str("name"))) }
+    if filters.has("draft") && item.bool("isDraft") != (filters.str("draft") == "only") { return false }
+    if filters.has("review") && item.defined("reviewDecision") { if filters.str("review") == "none" { if item.has("reviewDecision") { return false } } else if item.str("reviewDecision") != filters.str("review") { return false } }
+    if filters.has("checks") && item.defined("checksState") && item.str("checksState") != filters.str("checks") { return false }
+    for group in t3.github.items_of(filters.get("labels")) { if !t3.github.items_of(group).any({ l => labels.contains(low(l.text())) }) { return false } }
+    if t3.github.items_of(filters.get("excludedLabels")).any({ l => labels.contains(low(l.text())) }) { return false }
+    if filters.has("author") {
+        let a = filters.str("author").trim().clone()
+        let me = std.text.lower(a)
+        let wanted = if (me == "me" || me == "@me") && viewer.trim().len > 0 { viewer.clone() } else { a }
+        if !item.has("author") || std.text.lower(item.str("author.login")) != std.text.lower(wanted) { return false }
+    }
+    true
+}
+
+priv fn entry(p: Place, item: t3.V, viewer: str, at: i64) -> t3.V {
+    let o = picked(item, "stack number title url author headBranch baseBranch state isDraft mergeability rebaseRequired additions deletions createdAt updatedAt visibility labels")
+    for k in ["checksState", "reviewDecision"] { if item.has(k) { o.set(k, item.get_key(k)) } }
+    o.sets("viewer", viewer)
+    o.sets("provider", p.kind)
+    o.sets("host", p.host)
+    o.sets("projectId", p.id)
+    o.sets("projectTitle", p.title)
+    o.sets("repository", p.repository)
+    o.seti("observedAt", at)
+    let me = std.text.lower(viewer)
+    o.setb("viewerReviewRequested", std.text.lower(item.str("author.login")) != me && t3.github.items_of(item.get("reviewRequestLogins")).any({ l => std.text.lower(l.text()) == me }))
+    o
+}
+
+/// What one list asks, for every repository in it.
+priv struct Search { state: str, involvement: str, limit: i64, input: t3.V, cursors: t3.V }
+
+priv fn Search.ask(s: Search, viewer: str, cursor: t3.V) -> t3.V {
+    let o = picked(s.input, "query filters")
+    o.sets("state", s.state)
+    o.sets("involvement", s.involvement)
+    o.sets("viewer", viewer)
+    o.seti("limit", s.limit)
+    if !cursor.is_null() { o.set("cursor", cursor) }
+    o
+}
+priv fn Search.cursor(s: Search, p: Place) -> t3.V { if s.cursors.is_null() || !s.cursors.defined(p.key) { t3.js_null() } else { cursor_of(s.cursors.get_key(p.key).text()) } }
+
+priv fn batch(p: Place, entries: Vec<t3.V>, truncated: bool, next: str) -> t3.V {
+    let o = t3.js("{\"errors\":[],\"truncated\":$truncated}")
+    o.sets("key", p.key)
+    o.sets("next", next)
+    o.set("entries", t3.github.list_of(entries))
+    o
+}
+
+priv fn row_error(p: Place, message: str) -> t3.V { t3.js("{\"projectId\":${t3.q(p.id)},\"projectTitle\":${t3.q(p.title)},\"message\":${t3.q(message)}}") }
+
+priv fn Search.slice(s: Search, p: Place, viewer: str, cursor: t3.V) -> t3.V needs { t3.World } {
+    let at = t3.core.now_ms()
+    let i = s.ask(viewer, cursor)
+    i.sets("repository", p.repository)
+    let r = try perform(p.kind, p.via(), "listChangeRequests", i)
+    match r {
+        .Err(e) => {
+            let o = batch(p, [], !cursor.is_null(), if cursor.is_null() { "" } else { s.cursors.get_key(p.key).text() })
+            let x = row_error(p, unread(p.repository, .Some(e.clone())))
+            if e.kind != "failed" { x.sets("reason", e.kind) }
+            o.set("errors", t3.github.list_of([x]))
+            o
+        }
+        .Ok(page) => {
+            let fetched = t3.github.items_of(page.get("items"))
+            let items: Vec<t3.V> = []
+            for x in fetched { if cursor.is_null() || x.str("updatedAt") != cursor.str("updatedBefore") || !seen(cursor, x.int("number")) { items.push(x.clone()) } }
+            let next = ""
+            let resume = page.str("resumeAfter")
+            if page.bool("continues") && page.bool("truncated") {
+                let boundary = if fetched.len() > 0 { oldest(fetched) } else if resume.len == 0 { "" } else if cursor.is_null() { "1970-01-01T00:00:00.000Z" } else { cursor.str("updatedBefore") }
+                if boundary.len > 0 { next = cursor_at(cursor, boundary, fetched, if page.has("cursorAdvance") { page.int("cursorAdvance") } else { items.len().to_i64() }, resume) }
+            }
+            batch(p, s.rows(p, items, viewer, at), page.bool("truncated"), next)
+        }
+    }
+}
+
+priv fn Search.rows(s: Search, p: Place, items: Vec<t3.V>, viewer: str, at: i64) -> Vec<t3.V> { let out: Vec<t3.V> = []; for x in items { if fits(x, s.input.get("filters"), viewer) { out.push(entry(p, x, viewer, at)) } }; out }
+
+/// One repository, read on while filters leave the page short.
+priv fn Search.repository(s: Search, p: Place, viewer: str) -> t3.V needs { t3.World } {
+    let b = s.slice(p, viewer, s.cursor(p))
+    for _ in 1..5 {
+        if !s.input.has("filters") || b.str("next").len == 0 || b.get("errors").len() > 0 || b.get("entries").len().to_i64() >= s.limit { break }
+        // Without a cursor it would be the first page again.
+        let next = cursor_of(b.str("next"))
+        if next.is_null() { break }
+        let more = s.slice(p, viewer, next)
+        if more.get("errors").len() > 0 { break }
+        let all = t3.github.items_of(b.get("entries"))
+        for x in t3.github.items_of(more.get("entries")) { all.push(x.clone()) }
+        more.set("entries", t3.github.list_of(all))
+        b = more
+    }
+    b
+}
+
+priv fn Search.apart(s: Search, chunk: Vec<Place>, viewer: str) -> Vec<t3.V> needs { t3.World } {
+    let out: Vec<t3.V> = []
+    let at: u64 = 0
+    while at < chunk.len() {
+        let end = std.num.min(at + AT_ONCE, chunk.len())
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for i in at..end { tasks.push_linear(fork { s.repository(chunk[i], viewer).json() }) }
+            std.Vec.drain_with(move tasks) { move t => out.push(t3.js(std.tasks.Task.join_ok(move t))) }
+        }
+        at = end
+    }
+    out
+}
+
+/// Repositories of one account in one search, and those it could not find on their own; one by one on a host without such a search.
+priv fn Search.together(s: Search, chunk: Vec<Place>, viewer: str) -> str needs { t3.World } {
+    let first = chunk[0].clone()
+    let cursor = s.cursor(first)
+    let names = t3.js("[]")
+    let seen_at = t3.js("[]")
+    for p in chunk {
+        names.push(t3.js_str(p.repository))
+        for n in t3.github.items_of(s.cursor(p).get("seenAt")) { seen_at.push(t3.js("{\"repository\":${t3.q(p.repository)},\"number\":${n.json()}}")) }
+    }
+    if !cursor.is_null() { cursor.set("seenAt", seen_at); cursor.del("resumeAfter") }
+    let i = s.ask(viewer, cursor)
+    i.set("repositories", names)
+    let at = t3.core.now_ms()
+    let r = try perform(first.kind, first.via(), "listChangeRequestsAcross", i)
+    let page = match r { .Ok(v) => v.clone(), .Err(_) => return t3.github.list_of(s.apart(chunk, viewer)).json() }
+    let lost: Vec<str> = []
+    for x in t3.github.items_of(page.get("unresolved")) { lost.push(low(x.text())) }
+    let all = t3.github.items_of(page.get("items"))
+    let boundary = oldest(all)
+    let out: Vec<t3.V> = []
+    for p in chunk {
+        let fetched: Vec<t3.V> = []
+        for x in all { if low(x.str("repository")) == low(p.repository) { fetched.push(x.clone()) } }
+        if fetched.len() == 0 && lost.contains(low(p.repository)) { out.push(s.repository(p, viewer)); continue }
+        let own = s.cursor(p)
+        let items: Vec<t3.V> = []
+        for x in fetched { if own.is_null() || x.str("updatedAt") != own.str("updatedBefore") || !seen(own, x.int("number")) { items.push(x.clone()) } }
+        out.push(batch(p, s.rows(p, items, viewer, at), page.bool("truncated"), if page.bool("truncated") && boundary.len > 0 { cursor_at(own, boundary, fetched, items.len().to_i64(), "") } else { "" }))
+    }
+    t3.github.list_of(out).json()
+}
+
+/// Who reads each account's repositories: `(host\nscope, viewer, failure)`.
+priv struct Reader { account: str, host: str, kind: str, viewer: str = "", failed: Option<Failed> = .None }
+
+priv fn account(p: Place) -> str { "${p.host}\n${p.scope}" }
+
+priv fn readers(all: Vec<Place>, roots: Vec<(str, str)>) -> Vec<Reader> needs { t3.World } {
+    let out: Vec<Reader> = []
+    for p in all {
+        if out.any({ r => r.account == account(p) }) { continue }
+        // The first repository by name stands for its account, so that every list asks for the same one.
+        let q = p.clone()
+        for x in all { if account(x) == account(p) && std.text.cmp(x.repository, q.repository) is .Less { q = x.clone() } }
+        let folders: Vec<str> = []
+        for r in roots { let (host, root) = r; if host == p.host { folders.push(root.clone()) } }
+        let r = try viewer_of(q, false, folders)
+        let one = Reader { account: account(p), host: p.host.clone(), kind: p.kind.clone() }
+        match r { .Ok(v) => one.viewer = v.clone(), .Err(e) => one.failed = .Some(e.clone()) }
+        out.push(one)
+    }
+    out
+}
+priv fn reader(all: Vec<Reader>, p: Place) -> Reader { for r in all { if r.account == account(p) { return r.clone() } }; Reader { account: "", host: "", kind: "" } }
+
+priv fn only(input: t3.V) -> t3.V { if input.has("projectId") { let v = t3.js("[]"); v.push(input.get("projectId")); v } else if input.has("projectIds") { input.get("projectIds") } else { t3.js_null() } }
+
+pub fn list(input: t3.V) -> t3.V needs { t3.World } fails { Refusal } {
+    let key = "${listings()} ${picked(input, "state involvement filters projectId projectIds host limit query cursors").json()}"
+    let carried = input.has("cursors")
+    cached("pulls:list", key, 64, { v => if carried && v.get("errors").len() > 0 { 0 } else { 30_000 } }, { _ => try list_now(input) })?
+}
+
+priv fn list_now(input: t3.V) -> t3.V needs { t3.World } fails { Refusal } {
+    let cursors = if input.has("cursors") { input.get("cursors") } else { t3.js_null() }
+    if !cursors.is_null() { for k in cursors.keys() { if cursor_of(cursors.get_key(k).text()).is_null() { fail no("list", "The list could not be carried on from where it left off.") } } }
+    let began = t3.memory.Memory.add("pulls:marks", 0)
+    let found = places(if input.has("projectId") || input.has("projectIds") { only(input) } else { t3.js_null() }, input.str("host"))?
+    let who = readers(found.places, found.roots)
+    let viewers = t3.js("{}")
+    for r in who { if r.viewer.len > 0 && !viewers.defined(r.host) { viewers.set(r.host, t3.js_str(r.viewer)) } }
+    let hosts = t3.js("[]")
+    let told_of: Vec<str> = []
+    for r in who {
+        if told_of.contains(r.host) { continue }
+        told_of.push(r.host.clone())
+        let count: i64 = 0
+        for p in found.places { if p.host == r.host { count += 1 } }
+        let bad: Option<Failed> = .None
+        for x in who { if x.host == r.host && bad is .None { bad = x.failed.clone() } }
+        let ok = viewers.defined(r.host)
+        let can = capabilities(r.kind)
+        hosts.push(host_row(r.host, r.kind, can.bool("search"), can.get("actions"), count, found.refined, ok, if ok { "" } else if bad is .Some(e) { host_detail(e) } else { "" }))
+    }
+    for o in found.others { let (h, k, n) = o; hosts.push(host_row(h, k, false, t3.js("[]"), n, found.refined, false, "This host cannot be browsed here yet.")) }
+    let picked_places: Vec<Place> = []
+    for p in found.places { if cursors.is_null() || cursors.defined(p.key) { picked_places.push(p.clone()) } }
+    let errors: Vec<t3.V> = []
+    let ready: Vec<Place> = []
+    let nexts = t3.js("{}")
+    for p in picked_places {
+        let r = reader(who, p)
+        if r.viewer.len > 0 { ready.push(p.clone()); continue }
+        errors.push(row_error(p, unread(p.repository, r.failed)))
+        if !cursors.is_null() { nexts.set(p.key, cursors.get_key(p.key)) }
+    }
+    let out = t3.js("{\"entries\":[],\"truncated\":false,\"nextCursors\":{}}")
+    out.set("viewers", viewers)
+    out.set("providers", hosts)
+    out.set("errors", t3.github.list_of(errors))
+    if ready.len() == 0 {
+        let blocking: Option<Failed> = .None
+        for r in who {
+            if r.failed is .Some(e) {
+                if !picked_places.any({ p => account(p) == r.account }) { continue }
+                if blocking is .None { blocking = .Some(e.clone()) }
+                if unusable(e) { blocking = .Some(e.clone()); break }
+            }
+        }
+        if blocking is .Some(e) { let r = told("list", e); r.wire.del("cause"); r.wire.set("listResult", out); fail r }
+        return out
+    }
+    let s = Search { state: input.str("state"), involvement: if input.has("involvement") { input.str("involvement") } else { "all" }, limit: if input.has("limit") { input.int("limit") } else { 99 }, input: input.clone(), cursors }
+    let batches: Vec<t3.V> = []
+    let groups: Vec<Vec<Place>> = []
+    let names: Vec<str> = []
+    for p in ready {
+        let name = "${account(p)}\n${s.cursor(p).str("updatedBefore")}"
+        let at = names.len()
+        for i in 0..names.len() { if names[i] == name && groups[i].len() < CHUNK { at = i } }
+        if at == names.len() { names.push(name); groups.push([p.clone()]) } else { groups[at].push(p.clone()) }
+    }
+    let at: u64 = 0
+    while at < groups.len() {
+        let end = std.num.min(at + AT_ONCE, groups.len())
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for i in at..end { tasks.push_linear(fork { s.together(groups[i], reader(who, groups[i][0]).viewer) }) }
+            std.Vec.drain_with(move tasks) { move t => for b in t3.github.items_of(t3.js(std.tasks.Task.join_ok(move t))) { batches.push(b.clone()) } }
+        }
+        at = end
+    }
+    let entries: Vec<t3.V> = []
+    let truncated = false
+    for b in batches {
+        for x in t3.github.items_of(b.get("entries")) { entries.push(x.clone()) }
+        for x in t3.github.items_of(b.get("errors")) { errors.push(x.clone()) }
+        if b.bool("truncated") { truncated = true }
+        if b.str("next").len > 0 { nexts.set(b.str("key"), b.get("next")) }
+    }
+    entries.sort_by({ a, b => std.text.cmp(b.str("updatedAt"), a.str("updatedAt")) })
+    if t3.memory.Memory.add("pulls:marks", 0) == began {
+        for i in 0..std.num.min(entries.len(), 64) { for p in found.places { if p.id == entries[i].str("projectId") && p.host == entries[i].str("host") && p.repository == entries[i].str("repository") { seed_preview(p, entries[i].int("number"), entries[i]); break } } }
+    }
+    out.set("entries", t3.github.list_of(entries))
+    out.set("errors", t3.github.list_of(errors))
+    out.setb("truncated", truncated || nexts.keys().len() > 0)
+    out.set("nextCursors", nexts)
+    out
+}
+
+priv fn host_row(host: str, kind: str, search: bool, actions: t3.V, count: i64, refined: Vec<(str, str)>, ok: bool, detail: str) -> t3.V {
+    let o = t3.js("{\"searchesOnHost\":$search,\"projectCount\":$count,\"configured\":$ok}")
+    o.sets("host", host)
+    o.sets("kind", kind)
+    o.set("actions", if actions.is_null() { t3.js("[]") } else { actions.clone() })
+    let ids = t3.js("[]")
+    for r in refined { let (h, id) = r; if h == host { ids.push(t3.js_str(id)) } }
+    if ids.len() > 0 { o.set("projectIds", ids) } else { o.set("projectIds", t3.js_null()) }
+    o.setq("detail", detail)
+    o
+}
+
+/// Added and removed lines of many change requests, for lists whose host leaves them out: `{stats:[…]}`.
+pub fn list_stats(refs: Vec<t3.V>) -> t3.V needs { t3.World } fails { Refusal } {
+    let all = t3.js("[]")
+    let wanted: Vec<(Place, i64, str)> = []
+    let seen: Vec<str> = []
+    let own: Vec<(str, Vec<Place>)> = []
+    for r in refs {
+        let id = r.str("projectId")
+        if !own.any({ o => o.0 == id }) { own.push((id.clone(), own_places(id)?)) }
+        let mine = own.find({ o => o.0 == id }) ?? continue
+        // Only the project's own repositories: a row of another one is left without numbers.
+        let p = named_in(mine.1, r) ?? continue
+        let n = r.int("number")
+        let key = "${listings()} ${Ctx { place: p.clone(), number: n, via: Via { host: p.host.clone() } }.key()}"
+        if peek("pulls:stats", key) is .Some(v) { all.push(stat(p, n, v)); continue }
+        if seen.contains(key) { continue }
+        seen.push(key.clone())
+        wanted.push((p, n, key))
+    }
+    wanted.sort_by({ a, b => t3.git.locale_cmp(stat_name(a.0, a.1), stat_name(b.0, b.1)) })
+    let done: Vec<str> = []
+    for w in wanted {
+        let (first, _, _) = w
+        if done.contains(account(first)) { continue }
+        done.push(account(first))
+        let ask = t3.js("[]")
+        let keys: Vec<str> = []
+        let asked: Vec<str> = []
+        for x in wanted {
+            let (p, n, k) = x
+            if account(p) != account(first) { continue }
+            keys.push(k.clone())
+            if asked.contains("${low(p.repository)} $n") { continue }
+            asked.push("${low(p.repository)} $n")
+            ask.push(t3.js("{\"repository\":${t3.q(p.repository)},\"number\":$n}"))
+        }
+        let i = t3.js("{}")
+        i.set("changeRequests", ask)
+        let got = cached("pulls:stats-read", std.text.join(keys, "\n"), 32, { _ => MINUTE }, { _ => try stats_now(first, i) })?
+        for s in t3.github.items_of(got) {
+            for x in wanted {
+                let (p, n, k) = x
+                if account(p) != account(first) || n != s.int("number") || low(p.repository) != low(s.str("repository")) { continue }
+                t3.github.note("pulls:stats\t$k", MINUTE, picked(s, "additions deletions"), 2048)
+                all.push(stat(p, n, s))
+            }
+        }
+    }
+    let o = t3.js("{}")
+    o.set("stats", all)
+    o
+}
+/// A failure leaves the numbers out, and is remembered as any answer.
+priv fn stat_name(p: Place, n: i64) -> str { "${p.id} ${p.host} ${p.repository} $n" }
+priv fn stats_now(p: Place, i: t3.V) -> t3.V needs { t3.World } fails { Refusal } { let r: Option<t3.V> = try perform(p.kind, p.via(), "listChangeRequestStats", i); r ?? t3.js("[]") }
+priv fn stat(p: Place, n: i64, v: t3.V) -> t3.V { let o = picked(v, "additions deletions"); o.sets("projectId", p.id); o.sets("host", p.host); o.sets("repository", p.repository); o.seti("number", n); o }
+
+priv fn folded(s: str) -> str { t3.rank.text(t3.rank.fold_units(t3.rank.units(s))).replace("ς", "σ") }
+
+/// The labels, authors or references to choose from, over all repositories, best matches first.
+pub fn filter_options(input: t3.V) -> t3.V needs { t3.World } fails { Refusal } {
+    let kind = input.str("kind")
+    let (what, name, texts) = match kind { "labels" => ("listRepositoryLabels", "name", "name"), "authors" => ("searchRepositoryAuthors", "login", "login name"), _ => ("searchRepositoryReferences", "reference", "number title") }
+    let all = places(if input.has("projectId") || input.has("projectIds") { only(input) } else { t3.js_null() }, input.str("host"))?.places
+    let i = picked(input, "query sigil")
+    let pages: Vec<t3.V> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.num.min(at + AT_ONCE, all.len())
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+            for k in at..end { tasks.push_linear(fork { options_now(all[k], what, i) }) }
+            std.Vec.drain_with(move tasks) { move t => pages.push(t3.js(std.tasks.Task.join_ok(move t))) }
+        }
+        at = end
+    }
+    let words = folded(input.str("query").trim())
+    let truncated = false
+    let known: Vec<str> = []
+    let ranked: Vec<(i64, str, t3.V)> = []
+    for page in pages {
+        if page.bool("truncated") { truncated = true }
+        for x in t3.github.items_of(page.get("items")) {
+            let key = x.get(name).text()
+            if known.contains(std.text.lower(key)) { continue }
+            known.push(std.text.lower(key))
+            let score: i64 = if words.len == 0 { 0 } else { 3 }
+            if words.len > 0 {
+                for t in std.text.split(texts, " ") {
+                    let v = x.get(t)
+                    let s = folded(if v.text().len > 0 { v.text() } else if v.is_null() { "" } else { v.json() })
+                    if s.len == 0 || s == "\"\"" { continue }
+                    score = std.num.min(score, if s == words { 0 } else if s.starts_with(words) { 1 } else if s.contains(words) { 2 } else { 3 })
+                }
+            }
+            if score < 3 { ranked.push((score, key, x.clone())) }
+        }
+    }
+    let by_name = kind != "references"
+    ranked.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if by_name { t3.git.locale_cmp(t3.git.fold(a.1), t3.git.fold(b.1)) } else { .Equal } })
+    let items = t3.js("[]")
+    for k in 0..std.num.min(ranked.len(), 100) { let (_, _, v) = ranked[k].clone(); items.push(v) }
+    let o = t3.js("{\"labels\":[],\"authors\":[],\"references\":[]}")
+    o.set(kind, items)
+    o.setb("truncated", truncated || ranked.len() > 100)
+    o
+}
+priv fn options_now(p: Place, what: str, i: t3.V) -> str needs { t3.World } { let r: Option<t3.V> = try perform(p.kind, Via { interactive: true, ..p.via() }, what, i); if r is .Some(v) { v.json() } else { "{}" } }

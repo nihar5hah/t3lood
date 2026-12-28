@@ -1,0 +1,446 @@
+/// Runs of scheduled tasks: when they are due, what they send, and how they ended.
+namespace t3.tasks_run
+
+const HELD: str = "A previous occurrence is held in the thread queue. Resume or remove it to run this task again."
+const CUT_OFF: str = "Run was interrupted by a server restart."
+/// The thread of a first webhook run that was cut off before the task was bound to it.
+pub const RECOVERED: str = """
+    case when last_run_status = 'running' and thread_id is null and thread_mode != 'new_thread' and enabled = 1 and updated_at = last_run_at and last_run_webhook_delivery_id is not null then (
+      select t.thread_id from orchestration_command_receipts r join orchestration_v2_projection_threads t on t.thread_id = r.aggregate_id
+      where r.command_id = 'scheduled-task:' || scheduled_tasks.task_id || ':webhook:' || scheduled_tasks.last_run_webhook_delivery_id and r.status = 'accepted' and r.command_type = 'thread.create' and t.project_id = scheduled_tasks.project_id and t.deleted_at is null
+    ) else thread_id end
+    """
+
+/// How a run went. `why` is set when it was refused or broke off.
+pub struct Ran {
+    task: t3.V,
+    /// The thread that took the message; "" when none did.
+    thread: str = "",
+    /// The thread took nothing: the task says why.
+    failed: bool = false,
+    why: str = "",
+    /// Whether `why` is a decision, such as a pause, rather than a fault.
+    skipped: bool = false,
+    /// Whether the thread took the message.
+    dispatched: bool = false,
+}
+
+fn opt(s: str) -> t3.sqlite.Val { if s.len == 0 { .Null } else { .Text(s.clone()) } }
+
+/// Runs a task once. `trigger` is `scheduled`, `manual` or `webhook`; `slot` is the time a scheduled run is for.
+pub fn run(task: t3.V, trigger: str, delivery: str = "", prompt: str = "", slot: i64 = 0) -> Ran needs { t3.World } {
+    let started = t3.core.now_ms()
+    let id = task.str("id")
+    let key = "tasks:active:$id"
+    if !t3.memory.Memory.claim(key, []) { return Ran { task: task.clone(), why: if trigger == "scheduled" { "" } else { "Schedule task is already running." } } }
+    let r = Ran { task: task.clone() }
+    let why = try { go(task, trigger, delivery, prompt, slot, started, mut r)?; "" } catch {
+        t3.tasks_store.Failed { message, .. } => message.clone()
+        t3.sqlite.SqlError { message, .. } => "Could not run schedule task: $message"
+    }
+    if why.len > 0 && r.why.len == 0 { r.why = why; let _: Option<()> = try unstick(task, started, r.why, trigger == "scheduled", delivery) }
+    let _ = t3.memory.Memory.remove(key)
+    r
+}
+
+priv fn go(task: t3.V, trigger: str, delivery: str, prompt: str, slot: i64, started: i64, mut r: Ran) needs { t3.World } fails { t3.tasks_store.Failed, t3.sqlite.SqlError } {
+    let at = t3.core.iso(started)
+    let id = task.str("id")
+    let hook = trigger == "webhook"
+    let timed = trigger == "scheduled"
+    // The task as it is now: deleted, paused or postponed ones do not run.
+    let row = t3.tasks_store.row(t3.store.Store.reader(), id)?
+    if row.is_null() {
+        if hook { r.skipped = true; r.why = "The task was deleted before this delivery ran." } else if !timed { fail t3.tasks_store.Failed { message: "Schedule task not found.", task: id } }
+        return
+    }
+    let relay = t3.tasks_store.relay_base()
+    let t = t3.tasks_store.task(row, relay) ?? fail t3.tasks_store.Failed { message: "Could not decode schedule task row.", task: id }
+    r.task = t.clone()
+    if hook && t3.orch.count("select 1 from scheduled_task_webhook_pending where delivery_id = ? and state = 'completed'", [.Text(delivery.clone())])? == 1 { return }
+    if timed && (!t.bool("enabled") || (t3.tasks_schedule.parse(t.str("nextRunAt")) ?? started + 1) > started || slot > started) { return }
+    let thread = t.str("threadId")
+    let mode = t3.tasks_store.thread_mode(t)
+    let auto = t3.tasks_store.send_mode(t) == "auto"
+    let checks = timed && t.str("schedule.type") != "once" && thread.len > 0
+    // A thread that stays busy would otherwise collect one copy of the prompt per run.
+    if checks {
+        if row.has("_pending") && auto && unread(thread, row.str("_pending"))? { missed(t, started)?; return }
+        let had = unfinished(id, thread, mode == "fresh_session")?
+        if !had.is_null() {
+            if had.str("state") == "queued" && mode == "continue" && auto && !t3.send.slash(had.get("message")) {
+                if changed_since(t)? { return }
+                promote(thread, had.str("run"), at)?
+            }
+            missed(t, started, if had.str("state") == "held" { HELD } else { "" })?
+            return
+        }
+    }
+    if timed && t.has("gateScript") {
+        let g = gate(t)?
+        if g != "passed" {
+            let now = t3.core.now_ms()
+            missed(t, if now > started { now } else { started }, if g == "skipped" { "" } else { g })?
+            return
+        }
+    }
+    // A pause or an edit while the checks above took their time wins.
+    if (checks || (timed && t.has("gateScript"))) && changed_since(t)? { return }
+    if hook {
+        let why = if t.str("createdAt") != task.str("createdAt") { "The task was replaced before this delivery ran." }
+            else if t.str("schedule.type") != "webhook" { "The task's trigger changed before this delivery ran." }
+            else if t.has("blockedByPolicy") { t.str("blockedByPolicy") }
+            else if !t.bool("enabled") { "The task was paused before this delivery ran." } else { "" }
+        if why.len > 0 { r.skipped = true; r.why = why; return }
+    }
+    let marked = t3.store.tx { db =>
+        let n = db.exec("update scheduled_tasks set updated_at = ?1, last_run_at = ?1, last_run_webhook_delivery_id = ?2, last_run_status = 'running', last_run_error = null, last_run_queued = 0, pending_outcome_thread_id = null, pending_outcome_message_id = null where task_id = ?3", [.Text(at.clone()), opt(delivery), .Text(id.clone())])?
+        // Which window a run belongs to, should the server stop now.
+        if hook { let _ = db.exec("update scheduled_task_webhook_pending set state = 'running' where delivery_id = ?", [.Text(delivery.clone())])? }
+        n
+    }?
+    if marked == 0 { fail t3.tasks_store.Failed { message: "Schedule task not found.", task: id } }
+    t3.tasks_store.changed()
+
+    let key = if hook { "$id:webhook:$delivery" } else { "$id:$started:$trigger" }
+    let command = "scheduled-task:$key"
+    let message = "scheduled-task-message:$key"
+    let text = if hook { prompt.clone() } else { t.str("prompt") }
+    let to = thread.clone()
+    let queued = false
+    let error = ""
+    let moved = false
+    if thread.len == 0 {
+        match launch(t, command, message, text)? { .Ok(new) => { to = new; if mode != "new_thread" { bind(t, to)? } }, .Err(why) => { error = why } }
+    } else {
+        match send(t, thread, command, message, text, mode == "fresh_session", auto)? { .Ok(how) => { queued = how == "queued" }, .Err(why) => { error = why; moved = departed(thread)? } }
+    }
+    // A command can go through although its answer was lost.
+    if error.len > 0 && hook {
+        let took = t3.orch.row("select json_object('id', aggregate_id) from orchestration_command_receipts where command_id = ? and status = 'accepted'", [.Text(command.clone())])?
+        if took.has("id") { to = took.str("id"); error = "" }
+    }
+    let ok = error.len == 0
+    r.dispatched = ok
+    if ok { r.thread = to.clone() }
+    r.failed = !ok
+    let done = t3.core.now_ms()
+    let written = t3.store.tx { db =>
+        if hook && ok && thread.len == 0 && mode != "new_thread" { let _ = db.exec("update scheduled_tasks set thread_id = $RECOVERED where task_id = ? and thread_id is null and last_run_webhook_delivery_id = ?", [.Text(id.clone()), .Text(delivery.clone())])? }
+        let now = t3.tasks_store.find(db, id, relay)?
+        if now.is_null() { return false }
+        // A run nobody scheduled starts a fresh interval, unless an edit meanwhile saved a new time.
+        let keep = timed || !t3.tasks_schedule.same(t.get("schedule"), now.get("schedule"))
+        let off = moved && now.str("threadId") == thread
+        let next = if off { "" } else { t3.tasks_schedule.after_run(now, at, done, if keep { now.str("nextRunAt") } else { "" }) }
+        if hook && t3.store.int(db, "select count(*) from scheduled_task_webhook_pending where delivery_id = ?", [.Text(delivery.clone())])? > 0 {
+            if db.exec("update scheduled_task_webhook_pending set state = ? where delivery_id = ? and state not in ('completed', 'failed')", [.Text(if ok { "completed" } else { "failed" }), .Text(delivery.clone())])? == 0 { return false }
+        }
+        // Only the row this run marked: one deleted and made again under the same id is another task's.
+        db.exec("""
+            update scheduled_tasks set updated_at = ?1, enabled = iif(?2 = 1, 0, enabled), next_run_at = ?3, last_run_status = ?4, last_run_error = ?5, last_run_queued = ?6, pending_outcome_thread_id = ?7, pending_outcome_message_id = ?8, run_count = run_count + 1
+            where task_id = ?9 and last_run_status = 'running' and last_run_at = ?10
+            """, [.Text(t3.core.iso(done)), .Int(if off { 1 } else { 0 }), opt(next), .Text(if ok { "succeeded" } else { "failed" }), if ok { .Null } else { .Text(error.clone()) }, .Int(if queued { 1 } else { 0 }), if ok { .Text(to.clone()) } else { .Null }, if ok { .Text(message.clone()) } else { .Null }, .Text(id.clone()), .Text(at.clone())])? > 0
+    }?
+    let stored = t3.tasks_store.find(t3.store.Store.reader(), id, relay)?
+    if !stored.is_null() { r.task = stored }
+    if written {
+        // What this run did, whatever became of it since.
+        let count = r.task.get("runCount")
+        for k in ["runCount", "lastRunQueued", "lastRunInProgress"] { r.task.del(k) }
+        r.task.setb("lastRunQueued", queued)
+        r.task.setb("lastRunInProgress", ok)
+        r.task.set("runCount", count)
+        t3.tasks_store.changed()
+    }
+}
+
+/// Whether the task was saved or switched since `t` was read.
+priv fn changed_since(t: t3.V) -> bool needs { t3.World } fails { t3.sqlite.SqlError } { t3.tasks_store.row(t3.store.Store.reader(), t.str("id"))?.str("updatedAt") != t.str("updatedAt") }
+
+/// Whether the agent has not read a message that was steered into its turn.
+priv fn unread(thread: str, message: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    t3.orch.count("""
+        select exists (select 1 from orchestration_v2_effect_outbox where thread_id = ?1 and effect_type = 'provider-turn.steer' and status in ('pending', 'running') and json_extract(payload_json, '$.messageId') = ?2)
+          or exists (select 1 from orchestration_v2_projection_turn_items where thread_id = ?1 and type = 'user_message' and status = 'pending' and json_extract(payload_json, '$.messageId') = ?2 and json_extract(payload_json, '$.inputIntent') in ('steer', 'promoted_queued_to_steer'))
+        """, [.Text(thread.clone()), .Text(message.clone())])? == 1
+}
+
+/// The task's run that still waits in its thread: `{state: held|queued|awaiting, run, message}`, or `null`.
+priv fn unfinished(task: str, thread: str, fresh: bool) -> t3.V needs { t3.World } fails { t3.sqlite.SqlError } {
+    let own = "select json_object('run', json(r.payload_json), 'message', json(m.payload_json)) from orchestration_v2_projection_runs r join orchestration_v2_projection_messages m on m.message_id = json_extract(r.payload_json, '$.userMessageId') where r.thread_id = ?1 and json_extract(m.payload_json, '$.scheduledTaskId') = ?2"
+    let list = t3.orch.rows("$own and r.status = 'queued' order by r.ordinal", [.Text(thread.clone()), .Text(task.clone())])?
+    let out = t3.js("{}")
+    if list.len() > 0 {
+        out.sets("state", "queued")
+        for x in list { if x.bool("run.queueHeld") { out.sets("state", "held") } }
+        out.sets("run", list[0].str("run.id"))
+        out.set("message", list[0].get("message"))
+        return out
+    }
+    if !fresh { return t3.js_null() }
+    // The session before the fresh one lives on, and would answer beside the next.
+    for p in t3.orch.all("provider_threads", thread)? {
+        let work = p.get("pendingBackgroundTasks")
+        for i in 0..work.len() {
+            let w = work.item(i)
+            if !w.has("runId") || !(w.bool("awaited") || w.str("kind") == "subagent" || w.str("kind") == "background_task") { continue }
+            if t3.orch.rows("$own and r.run_id = ?3", [.Text(thread.clone()), .Text(task.clone()), .Text(w.str("runId"))])?.len() > 0 { out.sets("state", "awaiting"); return out }
+        }
+    }
+    t3.js_null()
+}
+
+/// The run a scheduled message may join as it is: one that waits for nobody, runs the same model, takes words
+/// without stopping its tools, and whose queue nobody holds. "" when there is none.
+priv fn joins(thread: str, model: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let on = t3.send.running(thread)?
+    if on.is_null() { return "" }
+    let can = on.get("session.capabilities.turns")
+    if !can.bool("supportsActiveSteering") || can.bool("activeSteeringInterruptsTools") || !t3.send.same_model(on.get("run.modelSelection"), model) { return "" }
+    let first = std.text.ascii_lower_str(t3.shape.trim(t3.orch.one("messages", "message_id", on.str("run.userMessageId"))?.str("text")))
+    if first == "/compact" || first == "/logout" || t3.send.stopping(on.str("run.id"))? { return "" }
+    if t3.orch.count("select (select count(*) from orchestration_v2_projection_runtime_requests where thread_id = ?1 and status = 'pending') + (select count(*) from orchestration_v2_projection_runs where thread_id = ?1 and status = 'queued' and json_extract(payload_json, '$.queueHeld') = 1)", [.Text(thread.clone())])? > 0 { return "" }
+    on.str("run.id")
+}
+
+/// Sends the waiting copy into the running turn instead of adding another.
+priv fn promote(thread: str, run: str, at: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let target = joins(thread, t3.orch.one("runs", "run_id", run)?.get("modelSelection"))?
+    if target.len == 0 { return }
+    let c = t3.js(r#"{"type":"queued-message.promote-to-steer","unattended":true}"#)
+    c.sets("commandId", "scheduled-task-steer-queued:$run:$at")
+    c.sets("threadId", thread)
+    c.sets("queuedRunId", run)
+    c.sets("targetRunId", target)
+    let _ = t3.commands.dispatch(c)?
+}
+
+/// Sends the prompt to the task's own thread: `started`, `queued` or `steered`, or why not.
+priv fn send(t: t3.V, thread: str, command: str, message: str, text: str, fresh: bool, auto: bool) -> Result<str, str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let on = t3.orch.thread(thread)?
+    if on.is_null() || on.has("deletedAt") { return .Err("Thread $thread was not found in project ${t.str("projectId")}.") }
+    if on.has("archivedAt") { return .Err("Thread $thread is archived and cannot receive messages.") }
+    let c = t3.js(r#"{"type":"message.dispatch","attachments":[]}"#)
+    c.sets("commandId", command)
+    c.sets("threadId", thread)
+    c.sets("messageId", message)
+    c.sets("scheduledTaskId", t.str("id"))
+    c.sets("text", text)
+    if fresh { c.setb("freshContext", true) }
+    let how = t3.js(r#"{"type":"queue_after_active"}"#)
+    if auto {
+        c.sets("deliveryIntent", "auto")
+        let target = if t3.send.slash(c) { "" } else { joins(thread, on.get("modelSelection"))? }
+        if target.len > 0 { how.sets("type", "steer_active"); how.sets("targetRunId", target) } else if t3.send.running(thread)?.is_null() { how.sets("type", "start_immediately") }
+    } else { c.setb("explicitQueue", true) }
+    c.set("dispatchMode", how)
+    c.set("createdBy", t.get("createdBy"))
+    c.set("creationSource", t.get("creationSource"))
+    let gone = t3.restore.unsendable(on, c)?
+    if gone.len > 0 { return .Err(gone) }
+    match t3.commands.dispatch(c)? {
+        .Ok(_) => {}
+        .Err(e) => { let s = t3.commands.said(e); return .Err(if s.len > 0 { s } else { e.message.clone() }) }
+    }
+    let item = t3.orch.row("select payload_json from orchestration_v2_projection_turn_items where turn_item_id = ?", [.Text(t3.ids.message_item(message))])?
+    .Ok(match item.str("inputIntent") { "" | "queued_turn" => "queued", "turn_start" => "started", _ => "steered" })
+}
+
+/// Starts a new thread with the prompt: its id, or why not.
+priv fn launch(t: t3.V, command: str, message: str, text: str) -> Result<str, str> needs { t3.World } fails { t3.sqlite.SqlError } {
+    let c = t3.js(r#"{"titleRenamed":true}"#)
+    c.sets("commandId", command)
+    for k in ["projectId", "title", "modelSelection", "runtimeMode", "interactionMode", "createdBy", "creationSource"] { c.set(k, t.get(k)) }
+    c.set("workspaceStrategy", t3.tasks_store.workspace(t.str("projectId"), t.get("workspaceStrategy"))?)
+    let m = t3.js(r#"{"attachments":[]}"#)
+    m.sets("messageId", message)
+    m.sets("scheduledTaskId", t.str("id"))
+    m.sets("text", text)
+    c.set("initialMessage", m)
+    let v = t3.launch.launch(c, false) catch {
+        t3.launch.Failed { message, cause, .. } => return .Err(if cause.len > 0 { cause.clone() } else { message.clone() })
+        _ => ?
+    }
+    .Ok(v.str("threadId"))
+}
+
+/// Keeps the task to its first thread, or ends it with a thread that is gone already.
+priv fn bind(t: t3.V, thread: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let _ = t3.store.tx { db => db.exec("update scheduled_tasks set thread_id = ? where task_id = ? and created_at = ? and project_id = ? and thread_id is null and thread_mode != 'new_thread'", [.Text(thread.clone()), .Text(t.str("id")), .Text(t.str("createdAt")), .Text(t.str("projectId"))])? }?
+    let on = t3.orch.thread(thread)?
+    if on.is_null() || on.has("deletedAt") { t3.tasks_store.remove_for(thread)? }
+}
+/// Whether the thread lives on another machine now, which refuses every later run too.
+priv fn departed(thread: str) -> bool needs { t3.World } fails { t3.sqlite.SqlError } {
+    let on = t3.orch.thread(thread)?
+    try { t3.send.moved(on)?; false } catch { t3.orch.Refused { .. } => on.str("handoff.state") == "departed" }
+}
+
+/// Moves a run that will not happen to its next time. `why` marks the task as failed, unless it says something newer.
+priv fn missed(t: t3.V, now: i64, why: str = "") needs { t3.World } fails { t3.sqlite.SqlError } {
+    let n = t3.store.tx { db => db.exec("""
+        update scheduled_tasks set next_run_at = ?1, updated_at = ?2,
+          last_run_error = iif(?3 is not null and last_run_status is ?4 and last_run_error is ?5, ?3, last_run_error), last_run_status = iif(?3 is not null and last_run_status is ?4 and last_run_error is ?5, 'failed', last_run_status)
+        where task_id = ?6 and next_run_at is ?7 and last_run_at is ?8 and updated_at = ?9
+        """, [opt(t3.tasks_schedule.next_run(t, now, t.str("nextRunAt"))), .Text(t3.core.iso(now)), opt(why), .Text(t.str("lastRunStatus")), if t.has("lastRunError") { .Text(t.str("lastRunError")) } else { .Null }, .Text(t.str("id")), opt(t.str("nextRunAt")), opt(t.str("lastRunAt")), .Text(t.str("updatedAt"))])? }?
+    if n > 0 { t3.tasks_store.changed() }
+}
+
+/// Ends a run that broke off between its start and its record: rows left running are never due again.
+priv fn unstick(task: t3.V, started: i64, why: str, keep: bool, delivery: str) needs { t3.World } fails { t3.tasks_store.Failed, t3.sqlite.SqlError } {
+    let now = t3.core.now_ms()
+    let t = t3.tasks_store.find(t3.store.Store.reader(), task.str("id"), "")?
+    if t.is_null() { return }
+    let next = t3.tasks_schedule.after_run(t, t3.core.iso(started), now, if keep { t.str("nextRunAt") } else { "" })
+    let n = t3.store.tx { db => db.exec("update scheduled_tasks set last_run_status = 'failed', last_run_error = ?1, thread_id = $RECOVERED, next_run_at = ?2, updated_at = ?3, run_count = run_count + iif(exists (select 1 from scheduled_task_webhook_pending where delivery_id = ?4 and state = 'running'), 0, 1) where task_id = ?5 and last_run_status = 'running'", [.Text(why.clone()), opt(next), .Text(t3.core.iso(now)), opt(delivery), .Text(task.str("id"))])? }?
+    if n > 0 { t3.tasks_store.changed() }
+}
+
+/// Asks the task's gate script: `passed`, `skipped`, or why it could not answer.
+priv fn gate(t: t3.V) -> str needs { t3.World } fails { t3.sqlite.SqlError } {
+    let on = if t.has("threadId") { t3.orch.thread(t.str("threadId"))? } else { t3.js_null() }
+    if t.has("threadId") && on.is_null() { return "Could not find the thread for the gate script." }
+    let root = t3.projects.root(if on.is_null() { t.str("projectId") } else { on.str("projectId") })?
+    let tree = if !on.is_null() { on.str("worktreePath") } else if t.str("workspaceStrategy.type") == "existing_worktree" { t.str("workspaceStrategy.worktreePath") } else { "" }
+    let cwd = if tree.len > 0 { tree } else { root.clone() }
+    if cwd.len == 0 { return "Could not find the project folder for the gate script." }
+    // Storage cleanup takes a thread's worktree but not its path; only the run makes it again.
+    if !on.is_null() && root.len > 0 && !t3.projects.is_dir(cwd) { cwd = root }
+    let c = std.sys.command("/bin/sh")
+    c.args.push("-c")
+    c.args.push(t.str("gateScript"))
+    c.cwd = cwd.clone()
+    c.stdout = .Null
+    c.stderr = .Null
+    c.timeout_ns = 60_000_000_000
+    let o = std.sys.Process.run_status(c) catch {
+        std.sys.IoError { kind, .. } => return if kind is .TimedOut { "Gate script timed out after 60 seconds." } else { "Gate script could not run: Failed to spawn process '/bin/sh' in '$cwd'" }
+    }
+    match o.status {
+        .Code { code } => if code == 0 { "passed" } else { "skipped" },
+        _ => "Gate script could not run: Failed to read exitCode for process '/bin/sh' in '$cwd'",
+    }
+}
+
+/// Every second: starts what is due, and follows the runs that have not ended.
+pub fn tick(now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    // Text compares like the times do, but for years past 9999, which sort first and are read again below.
+    for r in t3.orch.rows("select json_object('id', task_id, 'at', next_run_at) from scheduled_tasks where enabled = 1 and next_run_at is not null and next_run_at <= ? and last_run_status <> 'running'", [.Text(t3.core.iso(now))])? {
+        let at = t3.tasks_schedule.parse(r.str("at")) ?? continue
+        if at <= now && t3.memory.Memory.claim("tasks:due:${r.str("id")}", []) { t3.jobs.Jobs.start("scheduled-tasks.run", r.str("id")) }
+    }
+    outcomes("", now)?
+}
+/// Whoever waits for a task's outcome sees it with the end of its run, not a second later.
+pub fn watch(events: Vec<t3.events.Event>) needs { t3.World } {
+    for e in events { if e.kind == "run.created" || e.kind == "run.updated" { let _ = try outcomes(e.thread, t3.core.now_ms()) } }
+}
+/// Follows the runs whose outcome is not known yet, in one thread or in all.
+priv fn outcomes(thread: str, now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    for r in t3.orch.rows("select json_object('task', task_id, 'at', last_run_at, 'thread', pending_outcome_thread_id, 'message', pending_outcome_message_id, 'queued', last_run_queued, 'status', last_run_status, 'error', last_run_error) from scheduled_tasks where pending_outcome_message_id is not null and last_run_at is not null and ?1 in ('', pending_outcome_thread_id)", [.Text(thread.clone())])? { follow(r, now)? }
+}
+
+/// The job `scheduled-tasks.run`: a task whose time has come.
+pub fn due(id: str) needs { t3.World } {
+    let _: Option<i64> = try {
+        let t = t3.tasks_store.find(t3.store.Store.reader(), id, "")?
+        let now = t3.core.now_ms()
+        if t3.tasks_schedule.parse(t.str("nextRunAt")) is .Some(at) {
+            // Being late for one time does not skip a later one that can still be met.
+            let slot: Option<i64> = if t3.tasks_schedule.missed(t.get("schedule"), at, now) { t3.tasks_schedule.slot(t.get("schedule"), now) } else { .Some(at) }
+            if slot is .Some(s) { let _ = run(t, "scheduled", "", "", s) } else { missed(t, now, "Missed a scheduled run because the server was not running at that time.")? }
+        }
+        0
+    }
+    let _ = t3.memory.Memory.remove("tasks:due:$id")
+}
+
+/// Looks once at how a run is going, and records its end. A message can move to another run while it waits.
+priv fn follow(r: t3.V, now: i64) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let message = r.str("message")
+    let run = t3.orch.one("runs", "run_id", t3.orch.one("messages", "message_id", message)?.str("runId"))?
+    let status = run.str("status")
+    let own: [t3.sqlite.Val] = [.Text(r.str("task")), .Text(r.str("at")), .Text(message.clone())]
+    let mine = "where task_id = ?1 and last_run_at = ?2 and pending_outcome_message_id = ?3"
+    if run.is_null() || t3.orch.thread(r.str("thread"))?.is_null() { settle(own, "update scheduled_tasks set last_run_queued = 0, pending_outcome_thread_id = null, pending_outcome_message_id = null $mine", "")?; return }
+    let held = r.str("error") == HELD
+    if status == "queued" || t3.orch.active(status) {
+        let waits = status == "queued"
+        if waits != (r.int("queued") == 1) || (!waits && held) {
+            settle(own, "update scheduled_tasks set last_run_queued = ${if waits { "1" } else { "0" }}, last_run_status = iif(${if waits { "0" } else { "1" }} and last_run_error = '$HELD', 'succeeded', last_run_status), last_run_error = iif(${if waits { "0" } else { "1" }} and last_run_error = '$HELD', null, last_run_error) $mine", "")?
+        }
+        return
+    }
+    let lost = false
+    let wait = "tasks:unread:$message"
+    if run.str("userMessageId") != message && unread(r.str("thread"), message)? {
+        // The turn ended first. What it did not read may still start a turn of its own.
+        let since = std.text.parse_i64(std.text.from_utf8_lossy((t3.memory.Memory.get(wait) ?? std.bytes.Bytes.new()).view_of())) ?? 0
+        if since == 0 { t3.memory.Memory.put(wait, std.bytes.of_str("$now")); return }
+        if now - since < 30000 { return }
+        lost = true
+    }
+    let _ = t3.memory.Memory.remove(wait)
+    let end = "pending_outcome_thread_id = null, pending_outcome_message_id = null"
+    if status == "completed" && !lost {
+        settle(own, "update scheduled_tasks set last_run_queued = 0, $end, last_run_status = iif(last_run_error = '$HELD', 'succeeded', last_run_status), last_run_error = iif(last_run_error = '$HELD', null, last_run_error) $mine",
+            "delete from scheduled_tasks $mine and last_run_status = 'succeeded' and next_run_at is null and json_extract(schedule_json, '$.type') = 'once' and julianday(last_run_at) >= julianday(json_extract(schedule_json, '$.runAt'))")?
+        return
+    }
+    let why = t3.queue.failure(run)?.str("message")
+    if why.len == 0 { why = match status { "completed" => "The turn ended without reading this prompt.", "interrupted" => "The run was stopped.", "cancelled" => "The run was cancelled.", "rolled_back" => "The run was rolled back.", _ => "The run failed." } }
+    let args: [t3.sqlite.Val] = [.Text(r.str("task")), .Text(r.str("at")), .Text(message.clone()), .Text(why)]
+    settle(args, "update scheduled_tasks set last_run_queued = 0, $end, last_run_error = iif(last_run_status = 'succeeded' or last_run_error = '$HELD', ?4, last_run_error), last_run_status = iif(last_run_status = 'succeeded' or last_run_error = '$HELD', 'failed', last_run_status) $mine", "")?
+}
+/// Runs `first`, where given, and `sql` when that did nothing; tells clients when either did.
+priv fn settle(args: [t3.sqlite.Val], sql: str, first: str) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let n = t3.store.tx { db =>
+        let gone: u64 = 0
+        if first.len > 0 { gone = db.exec(first, args)? }
+        if gone > 0 { gone } else { db.exec(sql, args)? }
+    }?
+    if n > 0 { t3.tasks_store.changed() }
+}
+
+/// Before the first connection: ends runs that were under way when the server stopped, or lets them run again
+/// when nothing was sent.
+pub fn recover() needs { t3.World } fails { t3.sqlite.SqlError } {
+    let now = t3.core.now_ms()
+    for row in t3.orch.rows("${t3.tasks_store.rows_sql()} where last_run_status = 'running'", [])? {
+        let once = "run_count = run_count + case when ?4 = 1 then 0 when exists (select 1 from scheduled_task_webhook_pending where task_id is ?1 and state = 'running' and delivery_id = scheduled_tasks.last_run_webhook_delivery_id) then 0 else 1 end"
+        let id = row.str("id")
+        let (next, again, known) = match t3.tasks_store.task(row, "") { .Some(t) => { let (n, a) = resume(t, now)?; (n, a, true) }, .None => ("", false, false) }
+        let set = if known { "thread_id = $RECOVERED, next_run_at = ?5," } else { "" }
+        let args: Vec<t3.sqlite.Val> = [.Text(id), .Text(CUT_OFF), .Text(t3.core.iso(now)), .Int(if again { 1 } else { 0 })]
+        if known { args.push(opt(next)) }
+        let _ = t3.store.tx { db => db.exec("update scheduled_tasks set last_run_status = 'failed', last_run_error = ?2, $set updated_at = ?3, $once where task_id is ?1 and last_run_status = 'running'", args)? }?
+    }
+}
+/// When a task that was cut off runs next, and whether that is the same run again.
+priv fn resume(t: t3.V, now: i64) -> (str, bool) needs { t3.World } fails { t3.sqlite.SqlError } {
+    let s = t.get("schedule")
+    let on = t.bool("enabled")
+    let started = t3.tasks_schedule.parse(t.str("lastRunAt"))
+    let begun = started ?? 0
+    // The clock may have stepped back over the time that was cut off.
+    let slot: Option<i64> = if on { t3.tasks_schedule.slot(s, if begun > now { begun } else { now }) } else { .None }
+    let planned = t3.tasks_schedule.parse(t.str("nextRunAt"))
+    let next = t3.tasks_schedule.after_run(t, t.str("lastRunAt"), now, "")
+    if slot is .Some(x) { if started is .Some(_) { if begun < x {
+        // A time that came after the cut-off run began was never sent, unless a later one was saved since.
+        let later = t3.tasks_schedule.next(s, x)
+        if !(later is .Some(_) && planned is .Some(_) && (planned ?? 0) >= (later ?? 0)) { next = t3.core.iso(x) }
+    } } }
+    let interval = on && s.str("type") == "interval" && planned is .Some(_)
+    let retry: Option<i64> = .None
+    if next.len == 0 && on && s.str("type") == "once" { retry = t3.tasks_schedule.parse(s.str("runAt")) }
+    else if slot is .Some(x) && started is .Some(_) && begun >= (slot ?? 0) && planned is .Some(_) && (planned ?? 0) <= (slot ?? 0) { retry = slot }
+    else if interval && started is .Some(_) && (planned ?? 0) <= begun { retry = planned }
+    if (retry is .None && !interval) || started is .None { return (next, false) }
+    let key = "scheduled-task:${t.str("id")}:$begun"
+    let sent = t3.orch.rows("select json_quote(command_id) from orchestration_command_receipts where status = 'accepted' and command_id in (?, ?)", [.Text("$key:scheduled"), .Text("$key:manual")])?
+    if sent.len() == 0 { if retry is .Some(x) { return (t3.core.iso(x), true) } }
+    for c in sent { if c.text().ends_with(":scheduled") { return (t3.tasks_schedule.after_run(t, t.str("lastRunAt"), now, t.str("nextRunAt")), false) } }
+    (next, false)
+}

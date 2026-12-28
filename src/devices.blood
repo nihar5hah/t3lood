@@ -1,0 +1,148 @@
+/// iOS simulators and Android emulators.
+namespace t3.devices
+
+priv const DEVICE: str = "hostId?:n<128,deviceId:n<256,platform:'ios|'android"
+
+/// Answers this module's RPC methods; `.Unknown` for any other.
+pub fn rpc(c: t3.rpc.Call, p: std.json.Cursor) -> t3.rpc.Reply needs { t3.World } fails { std.json.Bad, t3.sqlite.SqlError } {
+    if !c.tag.starts_with("device.") && c.tag != "subscribeDeviceState" { return .Unknown }
+    let v = std.json.Value.parse_bytes(p.raw()?)?
+    if c.tag == "subscribeDeviceState" {
+        t3.hub.Hub.hold(c.slot, c.rid, TOPIC)
+        let now = state()
+        t3.hub.Hub.release(c.slot, c.rid, wire(now).bytes().view_of(), now.int("revision"))
+        return .Stream
+    }
+    let i = match c.tag {
+        "device.list" => shaped("(updateTool?:'hub|'agent,inspectOnly?:bool,retryHostId?:n<128)", v)?
+        "device.configure" => shaped("(enabled?:bool,agentAccessEnabled?:bool,onboardingCompleted?:bool)", v)?
+        "device.open" => shaped("(threadId:n,$DEVICE,boot?:bool)", v)?
+        "device.close" => shaped("(threadId:n,hostId?:n<128,deviceId?:n<256,shutdown?:bool)", v)?
+        "device.shutdown" => shaped("($DEVICE)", v)?
+        "device.detail" => shaped("($TARGET)", v)?
+        "device.action" => action_of(v)?
+        "device.testHost" => { let one = t3.js("{}"); one.set("hosts", list_of([t3.V { raw: v.clone() }])); shaped("(hosts:ssh)", one.raw)?.get("hosts").item(0) }
+        "device.easAccount" => shaped("(hostId?:n<128,accessToken?:secret)", v)?
+        "device.simlockIdentity" => shaped("(gatewayUrl?:t,hostId?:n<128,agentToken?:secret)", v)?
+        _ => return .Unknown
+    }
+    if c.tag == "device.list" && (i.has("updateTool") || (i.has("retryHostId") && !i.bool("inspectOnly"))) && !t3.auth.has(c.session.scopes, "orchestration:operate") { return t3.app.missing("orchestration:operate") }
+    if wants_store(c, i) is .Some(no) { return no }
+    let folder = if c.tag == "device.open" { folder_of(i.str("threadId"))? } else { "" }
+    // An install takes minutes and other calls wait for it. They wait on tasks of their own: a few on the workers
+    // every client shares would stop all else.
+    // ponytail: past 64 waiting calls the shared workers wait after all; threads are scarcer still.
+    if t3.memory.Memory.keys("devices:call:").len() >= 64 { return answered(c.tag, i, folder) }
+    let topic = "devices:call:${t3.core.uuid()}"
+    t3.memory.Memory.put(topic, [])
+    let _ = t3.rpc.stream(c, topic, [])
+    let job = t3.js("{}")
+    for (key, x) in [("topic", topic), ("rid", c.rid.clone()), ("tag", c.tag.clone()), ("folder", folder)] { job.sets(key, x) }
+    job.seti("slot", c.slot.to_i64())
+    job.set("input", i)
+    t3.jobs.Jobs.start("devices.call", job.json())
+    .Stream
+}
+
+/// Does a call on a task of its own and answers it, unless its client left or let go of it.
+priv fn call(a: t3.V) needs { t3.World } {
+    let topic = a.str("topic")
+    let r = answered(a.str("tag"), a.get("input"), a.str("folder"))
+    t3.memory.Memory.remove(topic)
+    let slot = a.int("slot").to_u64()
+    if t3.hub.Hub.subs(topic).len() > 0 && t3.hub.Hub.unsubscribe(slot, a.str("rid")) { t3.rpc.answer(slot, a.str("rid"), move r) }
+}
+priv fn answered(tag: str, i: t3.V, folder: str) -> t3.rpc.Reply needs { t3.World } {
+    let r = match tag {
+        "device.list" => try listing(i)
+        "device.configure" => try configure(i)
+        "device.open" => try open(i, folder)
+        "device.close" => try closed(i)
+        "device.shutdown" => try turned_off(i)
+        "device.detail" => try detail(i.str("hostId"), i.str("deviceId"))
+        "device.action" => try action(i)
+        "device.testHost" => try test_host(i)
+        "device.easAccount" => try eas_account(i)
+        _ => try simlock_identity(i)
+    }
+    match r {
+        .Ok(x) => if x.is_null() { .Done } else { .Ok(if x.has("revision") { wire(x).bytes() } else { x.bytes() }) }
+        .Err(e) => .Fail(e.body.bytes())
+    }
+}
+
+/// A payload that names a secret in a store needs more: reading one can unlock it.
+priv fn wants_store(c: t3.rpc.Call, i: t3.V) -> Option<t3.rpc.Reply> {
+    if !i.has("accessToken.reference") && !i.has("agentToken.reference") { return .None }
+    for s in ["settings:write", "providers:manage"] { if !t3.auth.has(c.session.scopes, s) { return .Some(t3.app.missing(s)) } }
+    .None
+}
+priv fn closed(i: t3.V) -> t3.V needs { t3.World } fails { Failed } { close(i)?; t3.js_null() }
+priv fn turned_off(i: t3.V) -> t3.V needs { t3.World } fails { Failed } { shutdown(i)?; t3.js_null() }
+
+/// `device.list`: every device, one host again, only the hosts' tools, or a newer tool.
+priv fn listing(i: t3.V) -> t3.V needs { t3.World } fails { Failed } {
+    if i.has("updateTool") { return update_tool(i.str("updateTool"))? }
+    if i.bool("inspectOnly") { for_hosts("inspect"); return state() }
+    if i.has("retryHostId") { retry_host(i.str("retryHostId"))? } else { list() }
+}
+
+/// The directory a thread works in, "" when it is gone.
+priv fn folder_of(thread: str) -> str needs { t3.World } fails { t3.sqlite.SqlError } { t3.store.text(t3.store.Store.reader(), t3.find.PLACE, [.Text(thread.clone())])? ?? "" }
+
+/// Runs this module's background job; `false` when `kind` is not its own.
+pub fn background(kind: str, arg: str) -> bool needs { t3.World } {
+    match kind {
+        "devices" => keep_hosts()
+        "devices.call" => call(t3.js(arg))
+        "devices.hub" => watch_hub(arg)
+        "devices.ssh" => watch_ssh(arg)
+        "devices.eas" => sweep(arg)
+        "devices.ask" => ask_gateway(arg)
+        "devices.lease" => renew_lease(t3.js(arg))
+        _ => return false
+    }
+    true
+}
+
+/// Follows the settings while the server runs, then stops every helper.
+priv fn keep_hosts() needs { t3.World } {
+    if !t3.jobs.Jobs.open("devices") { return }
+    defer t3.jobs.Jobs.close("devices")
+    // Sessions live in memory, so every launcher an earlier run left goes.
+    prune_launchers()
+    loop {
+        hold("life")
+        let _ = apply()
+        free("life")
+        reconcile()
+        if t3.jobs.Jobs.take("devices").len() == 0 { break }
+    }
+    for_hosts("stop")
+}
+
+/// Runs once before the server accepts connections.
+pub fn start() needs { t3.World } {
+    first_state()
+    let _ = t3.settings.changed("devices")
+    t3.jobs.Jobs.start("devices", "")
+}
+
+/// Runs once a second, on one shared task: start a job for anything slow.
+pub fn tick(now: i64) needs { t3.World } {
+    let _ = now
+    if t3.settings.changed("devices") { let _ = t3.jobs.Jobs.post("devices", [1]) }
+}
+
+/// Ends a thread's sessions, as `device_close` does; the devices stay booted. Every one is tried; the first
+/// failure's sentence comes back, "" for none.
+pub fn release_thread(thread: str) -> str needs { t3.World } {
+    let first = ""
+    for x in of_thread(state(), thread) {
+        let one = t3.js("{}")
+        for k in ["threadId", "hostId", "deviceId"] { one.set(k, x.get(k)) }
+        let r: Result<t3.V, Failed> = try closed(one)
+        if r is .Err(e) { if first.len == 0 { first = e.message.clone() } }
+    }
+    first
+}

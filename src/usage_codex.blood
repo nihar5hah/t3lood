@@ -1,0 +1,317 @@
+/// What Codex session files say was used: `provider/Drivers/codexUsage.ts`. Its counters carry no model or tier, repeat
+/// themselves, start over when a session is resumed, and are copied into forks, so each is checked against the last one.
+namespace t3.usage_codex
+
+@derive(Copy)
+priv struct Use { input: f64 = 0.0, cached: f64 = 0.0, written: f64 = 0.0, output: f64 = 0.0, reasoning: f64 = 0.0, total: f64 = 0.0 }
+
+/// A request no counter has reported yet, with what it is billed as.
+priv struct Req { at: f64, model: str, turn: str, speed: u8, told: bool, u: Use }
+
+pub struct State {
+    priv model: str = "",
+    priv speed: u8 = 0,
+    priv session: str = "",
+    /// The last request the counters named, and the totals after it.
+    priv last: Option<Use> = .None,
+    priv total: Option<Use> = .None,
+    priv total_at: Option<f64> = .None,
+    /// Where the counters last started over.
+    priv start: Option<Use> = .None,
+    priv start_at: f64 = 0.0,
+    priv waiting: Vec<Req>,
+    /// Whether the session names each request itself, which beats the counters.
+    priv ledger: bool = false,
+    /// When the records that make no sense were written.
+    pub bad: Vec<f64>,
+    priv meta: bool = false,
+    priv maker: str = "",
+    priv turn: str = "",
+    /// Whether the session says which tier it runs on.
+    priv told: bool = false,
+    /// While the parent's history is copied into a fork, and when its last line came.
+    priv copying: bool = false,
+    priv copied_at: f64 = 0.0,
+}
+pub fn State.new() -> State { State { waiting: [], bad: [] } }
+
+priv fn Use.parts(u: Use) -> [f64; 6] { [u.input, u.cached, u.written, u.output, u.reasoning, u.total] }
+priv fn same(a: Use, b: Use) -> bool { a.input == b.input && a.cached == b.cached && a.written == b.written && a.output == b.output && a.reasoning == b.reasoning && a.total == b.total }
+priv fn add(a: Use, b: Use) -> Use { Use { input: a.input + b.input, cached: a.cached + b.cached, written: a.written + b.written, output: a.output + b.output, reasoning: a.reasoning + b.reasoning, total: a.total + b.total } }
+priv fn less(a: Use, b: Use) -> Use { Use { input: a.input - b.input, cached: a.cached - b.cached, written: a.written - b.written, output: a.output - b.output, reasoning: a.reasoning - b.reasoning, total: a.total - b.total } }
+/// The counts when they fit together.
+priv fn sound(u: Use) -> Option<Use> {
+    for x in u.parts() { if !(x >= 0.0 && x <= 9007199254740991.0 && x == x.trunc()) { return .None } }
+    if u.cached + u.written <= u.input && u.reasoning <= u.output && u.total >= u.input + u.output { .Some(u) } else { .None }
+}
+priv fn usage(from: std.json.Value, key: str) -> Option<Use> {
+    if from.get_view(key) is .Some(v) {
+        if !v.is_object() { return .None }
+        let input = field(v, "input_tokens", -1.0)
+        let output = field(v, "output_tokens", -1.0)
+        return sound(Use {
+            input, output, cached: field(v, "cached_input_tokens", 0.0), written: field(v, "cache_write_input_tokens", 0.0),
+            reasoning: field(v, "reasoning_output_tokens", 0.0), total: field(v, "total_tokens", input + output),
+        })
+    }
+    .None
+}
+/// -1, which is no count, for a field that is there but no number.
+priv fn field(v: std.json.Value, key: str, absent: f64) -> f64 { if v.get_view(key) is .Some(x) { x.as_f64() ?? -1.0 } else { absent } }
+
+priv fn dated(mut s: State, at: f64) { s.total_at = .Some(std.num.max(s.total_at ?? at, at)) }
+priv fn rebase(mut s: State, total: Use, at: f64) {
+    s.total = .Some(total)
+    dated(mut s, at)
+    s.waiting = []
+    if total.input + total.output == 0.0 { s.start = .None }
+}
+priv fn advanced(before: Option<Use>, u: Use) -> Option<Use> { sound(add(before ?? Use {}, u)) }
+
+/// Whether this belongs to the parent's history. A fork writes that in one burst; its own usage comes a model turn later.
+priv fn copied(mut s: State, at: f64) -> bool {
+    if !s.copying { return false }
+    if at - s.copied_at < 1000.0 { s.copied_at = at; return true }
+    s.copying = false
+    s.last = .None
+    false
+}
+priv fn forked(p: std.json.Value) -> bool {
+    if p.get_view("forked_from_id") is .Some(x) { if x.is_str() { return true } }
+    let v = p.clone()
+    for key in ["source", "subagent", "thread_spawn"] { v = t3.dom.get(v, key) }
+    t3.dom.opt(v, "parent_thread_id") is .Some(_)
+}
+
+priv fn request(s: State, at: f64, u: Use) -> Req { Req { at, model: s.model.clone(), turn: s.turn.clone(), speed: s.speed, told: s.told, u } }
+priv fn record(s: State, r: Req) -> t3.usage_records.Rec {
+    t3.usage_records.Rec {
+        at: r.at, model: r.model.clone(), session: s.session.clone(), speed: r.speed,
+        t: t3.usage_records.Totals { input: r.u.input - r.u.cached - r.u.written, cached: r.u.cached, written: r.u.written, output: r.u.output, reasoning: r.u.reasoning },
+        turn: if !r.told && s.maker == "openai" && s.session.len > 0 { r.turn.clone() } else { "" },
+    }
+}
+pub fn tier(name: str) -> u8 { if name == "priority" || name == "fast" { 1 } else if name == "ultrafast" { 2 } else { 0 } }
+
+/// The requests an interrupted turn made before a counter told of the last of them, when they explain the whole gap.
+priv fn bridge(before: Option<Use>, total: Use, last: Use, waiting: Vec<Req>) -> Option<Vec<Req>> {
+    let from = before?
+    if waiting.len() == 0 { return .None }
+    let sum = Use {}
+    for r in waiting { sum = add(sum, r.u) }
+    if !same(less(total, from), sum) { return .None }
+    let out: Vec<Req> = []
+    for i in 0..waiting.len() {
+        let r = waiting[i].clone()
+        if i + 1 == waiting.len() { r.u = sound(less(r.u, last))? }
+        if r.u.input + r.u.output > 0.0 { out.push(r) }
+    }
+    .Some(out)
+}
+
+pub fn line(v: std.json.Value, mut s: State, mut out: Vec<t3.usage_records.Rec>) needs { std.sys.Clock } {
+    let kind = t3.usage_formats.str_of(v, "type")
+    let p = if v.get_view("payload") is .Some(x) { x.to_owned() } else { return }
+    if !p.is_object() { return }
+    let inner = t3.usage_formats.str_of(p, "type")
+    if kind == "session_meta" {
+        // Only the first names this session; the others were copied from its ancestors.
+        if s.meta { return }
+        s.meta = true
+        let id = p.get_view("id") is .Some(x) && !x.is_null()
+        let own = t3.usage_formats.str_of(p, if id { "id" } else { "session_id" })
+        if own.len > 0 { s.session = own }
+        let maker = t3.usage_formats.str_of(p, "model_provider")
+        if maker.len > 0 { s.maker = maker }
+        if t3.usage_records.stamp(v, "timestamp") is .Some(at) { if forked(p) { s.copying = true; s.copied_at = at } }
+        return
+    }
+    if kind == "turn_context" {
+        s.ledger = false
+        let model = t3.usage_formats.str_of(p, "model")
+        if p.get_view("model") is .Some(x) { if x.is_str() { s.model = model.clone() } }
+        s.turn = if model.len > 0 { t3.usage_formats.str_of(p, "turn_id") } else { "" }
+        return
+    }
+    if kind == "token_usage_record" {
+        let at = t3.usage_records.stamp(v, "timestamp") ?? return
+        let u = usage(p, "usage") ?? return
+        if s.model.len == 0 || copied(mut s, at) { return }
+        let answer = t3.usage_formats.str_of(p, "response_id")
+        s.ledger = answer.len > 0
+        let r = request(s, at, u)
+        if answer.len == 0 { s.waiting.push(r); return }
+        for w in s.waiting { s.total = advanced(s.total, w.u) }
+        s.total = advanced(s.total, u)
+        dated(mut s, at)
+        for w in s.waiting { out.push(record(s, w)) }
+        s.waiting = []
+        let named = record(s, r)
+        named.key = "[\"codex\",${t3.q(s.session)},${t3.q(answer)}]"
+        out.push(named)
+        return
+    }
+    if inner == "thread_settings_applied" {
+        s.told = true
+        if p.get_view("thread_settings") is .Some(x) { if x.is_object() || x.is_array() { s.speed = tier(t3.usage_formats.str_of(x, "service_tier")) } }
+        return
+    }
+    if inner != "token_count" { return }
+    let info = if p.get_view("info") is .Some(x) { x.to_owned() } else { return }
+    if !info.is_object() { return }
+    // Codex may tell these again once the model or the time is known.
+    let at = t3.usage_records.stamp(v, "timestamp") ?? return
+    if s.model.len == 0 { return }
+    counters(mut s, at, usage(info, "last_token_usage"), usage(info, "total_token_usage"), info.get_view("total_token_usage") is .Some(x) && !x.is_null(), mut out)
+}
+
+priv fn counters(mut s: State, at: f64, last: Option<Use>, total: Option<Use>, has_total: bool, mut out: Vec<t3.usage_records.Rec>) {
+    if copied(mut s, at) {
+        // Billed in the parent, but it is where this session's own counting starts.
+        if total is .Some(t) { rebase(mut s, t, at) }
+        else if !has_total { if last is .Some(u) { if !(s.last is .Some(l) && same(l, u)) { s.total = advanced(s.total, u); dated(mut s, at) } } }
+        s.last = last
+        return
+    }
+    if s.ledger { if total is .Some(t) { rebase(mut s, t, at) }; return }
+    let before = s.total
+    let before_at = s.total_at
+    let waiting = s.waiting.clone()
+    // A sound total is the next one's base even when the request beside it is not.
+    if total is .Some(t) { rebase(mut s, t, at) }
+    let u = if last is .Some(u) { u } else { s.bad.push(at); return }
+    if has_total && total is .None { s.bad.push(at); return }
+    // No request but the size of the context, as after a compaction.
+    if u.input + u.output == 0.0 { s.last = .None; return }
+    if total is .Some(t) { if before is .Some(b) { if same(t, b) { return } } }
+    if u.total != u.input + u.output { s.bad.push(at); return }
+    let more: Vec<Req> = []
+    if total is .Some(t) {
+        // A session resumed by another process counts from this request on.
+        let restarted = same(t, u)
+        if restarted && s.start_at == at && (s.start is .Some(x) && same(x, u)) {
+            s.total = before
+            if before_at is .None { s.total_at = .None }
+            return
+        }
+        let lowered = false
+        if before is .Some(b) { let d = less(t, b); for x in d.parts() { if x < 0.0 { lowered = true } } }
+        let later = if before_at is .Some(x) { at > x } else { false }
+        let rewound = lowered && later
+        // A fork can go on from totals it never saw, and a session from an earlier one: only the last request is billed then.
+        let fits = if before is .Some(b) { if rewound { sound(less(t, u)) is .Some(_) } else { same(less(t, b), u) } } else { sound(less(t, u)) is .Some(_) }
+        if !restarted && !fits {
+            if bridge(before, t, u, waiting) is .Some(found) { more = found } else {
+                let replayed = if before_at is .Some(x) { at < x || (at == x && lowered && t.input + t.output > 0.0) } else { false }
+                if replayed {
+                    s.total = before
+                    if waiting.len() > 0 { s.waiting = waiting }
+                }
+                s.bad.push(at)
+                return
+            }
+        } else if !restarted && rewound && waiting.len() > 0 {
+            let known: u64 = if same(waiting[waiting.len() - 1].u, u) { 1 } else { 0 }
+            for _ in 0..waiting.len() - known { s.bad.push(at) }
+        }
+        if restarted { s.start = .Some(u); s.start_at = at }
+    } else {
+        if s.last is .Some(l) { if same(l, u) { return } }
+        if advanced(before, u) is .Some(t) { s.total = .Some(t) } else { s.bad.push(at); return }
+        dated(mut s, at)
+    }
+    s.last = .Some(u)
+    for r in more { out.push(record(s, r)) }
+    out.push(record(s, request(s, at, u)))
+}
+
+priv fn put(mut b: std.bytes.Bytes, u: Option<Use>) {
+    if u is .Some(x) { for n in x.parts() { t3.usage_records.num(mut b, n) } } else { b.push_str("-1 ") }
+}
+priv fn take(b: [u8], mut at: t3.usage_records.At) -> Option<Use> {
+    let input = t3.usage_records.read(b, mut at)
+    if input < 0.0 { return .None }
+    .Some(Use {
+        input, cached: t3.usage_records.read(b, mut at), written: t3.usage_records.read(b, mut at),
+        output: t3.usage_records.read(b, mut at), reasoning: t3.usage_records.read(b, mut at), total: t3.usage_records.read(b, mut at),
+    })
+}
+priv fn flag(b: bool) -> f64 { if b { 1.0 } else { 0.0 } }
+
+/// The state as text, to go on from when the file has grown.
+pub fn State.pack(s: State) -> str {
+    let b = std.bytes.Bytes.new()
+    for x in [s.model.clone(), s.session.clone(), s.maker.clone(), s.turn.clone()] { t3.usage_records.text(mut b, x, "") }
+    for x in [s.speed.to_f64(), flag(s.ledger), flag(s.meta), flag(s.told), flag(s.copying), s.copied_at, s.start_at, flag(s.total_at is .Some(_)), s.total_at ?? 0.0] { t3.usage_records.num(mut b, x) }
+    for u in [s.last, s.total, s.start] { put(mut b, u) }
+    t3.usage_records.num(mut b, s.waiting.len().to_f64())
+    for r in s.waiting {
+        for x in [r.model.clone(), r.turn.clone()] { t3.usage_records.text(mut b, x, "") }
+        for x in [r.at, r.speed.to_f64(), flag(r.told)] { t3.usage_records.num(mut b, x) }
+        put(mut b, .Some(r.u))
+    }
+    for x in s.bad { t3.usage_records.num(mut b, x) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+pub fn State.unpack(b: [u8]) -> State {
+    let s = State.new()
+    if b.len == 0 { return s }
+    let at = t3.usage_records.At {}
+    s.model = t3.usage_records.word(b, mut at, "")
+    s.session = t3.usage_records.word(b, mut at, "")
+    s.maker = t3.usage_records.word(b, mut at, "")
+    s.turn = t3.usage_records.word(b, mut at, "")
+    s.speed = t3.usage_records.read(b, mut at).to_u8()
+    s.ledger = t3.usage_records.read(b, mut at) > 0.0
+    s.meta = t3.usage_records.read(b, mut at) > 0.0
+    s.told = t3.usage_records.read(b, mut at) > 0.0
+    s.copying = t3.usage_records.read(b, mut at) > 0.0
+    s.copied_at = t3.usage_records.read(b, mut at)
+    s.start_at = t3.usage_records.read(b, mut at)
+    let has = t3.usage_records.read(b, mut at) > 0.0
+    let when = t3.usage_records.read(b, mut at)
+    if has { s.total_at = .Some(when) }
+    s.last = take(b, mut at)
+    s.total = take(b, mut at)
+    s.start = take(b, mut at)
+    let n = t3.usage_records.read(b, mut at)
+    while n > 0.0 && at.i < b.len {
+        n -= 1.0
+        let model = t3.usage_records.word(b, mut at, "")
+        let turn = t3.usage_records.word(b, mut at, "")
+        let when = t3.usage_records.read(b, mut at)
+        let speed = t3.usage_records.read(b, mut at).to_u8()
+        let told = t3.usage_records.read(b, mut at) > 0.0
+        s.waiting.push(Req { at: when, model, turn, speed, told, u: take(b, mut at) ?? Use {} })
+    }
+    while at.i < b.len { s.bad.push(t3.usage_records.read(b, mut at)) }
+    s
+}
+
+/// Keeps what asking for a suggestion used, `usage/CodexSampleUsage.ts`: Codex writes no session file for it, so the
+/// answer becomes lines like a session's, where `t3.usage_places` reads them. `answer` is Codex's.
+pub fn sampled(instance: str, thread: str, turn: str, model: str, tier: str, answer: str) needs { t3.World } {
+    let v = t3.dom.parse(answer)
+    let id = t3.dom.text(v, "responseId")
+    let input = field(v, "inputTokens", -1.0)
+    let cached = field(v, "cachedInputTokens", -1.0)
+    let output = field(v, "outputTokens", -1.0)
+    if id.len == 0 || sound(Use { input, cached, output, total: input + output }) is .None { return }
+    let lines = [
+        t3.wire.ob([("type", "\"session_meta\""), ("payload", t3.wire.ob([("id", t3.wire.q(thread))]))]),
+        t3.wire.ob([("type", "\"turn_context\""), ("payload", t3.wire.ob([("model", t3.wire.q(model)), ("turn_id", t3.wire.q(turn))]))]),
+        t3.wire.ob([("type", "\"event_msg\""), ("payload", t3.wire.ob([("type", "\"thread_settings_applied\""), ("thread_settings", t3.wire.ob([("service_tier", if tier.len > 0 { t3.wire.q(tier) } else { "null" })]))]))]),
+        t3.wire.ob([("type", "\"token_usage_record\""), ("timestamp", t3.wire.q(t3.core.now_iso())), ("payload", t3.wire.ob([
+            ("response_id", t3.wire.q(id)),
+            ("usage", t3.wire.ob([("input_tokens", "${input.to_u64()}"), ("cached_input_tokens", "${cached.to_u64()}"), ("output_tokens", "${output.to_u64()}")])),
+        ]))]),
+    ]
+    let dir = samples(instance)
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let b = std.bytes.Bytes.new()
+    for l in lines { b.push_str("$l\n") }
+    t3.spans.append("$dir/${t3.ids.enc(thread)}.jsonl", b.view_of(), 1 << 40, 0)
+}
+
+/// Where those lines are; instances may differ by case only, so the folder is named by bytes.
+pub fn samples(instance: str) -> str needs { t3.World } { "${t3.core.Cfg.get().state}/usage/codex-samples/${std.enc.hex_str(std.bytes.of_str(instance))}" }

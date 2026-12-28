@@ -1,0 +1,455 @@
+/// The conversation on a pull request, its diff and files, and what a filter or picker offers.
+namespace t3.github
+
+// Conversation.
+
+priv struct Told {
+    threads: Vec<t3.V>, cut: bool, threads_cut: bool, count: i64,
+    dismissals: Map<str, str>, reactions: t3.V, reacted: Map<str, str>, edited: Map<str, str>,
+    reviewers: t3.V, avatars: Map<str, str>, bots: Vec<str>, commits: Vec<t3.V>,
+}
+
+priv fn nothing_told() -> Told {
+    Told { threads: [], cut: true, threads_cut: true, count: 0, dismissals: Map.new(), reactions: t3.js("[]"), reacted: Map.new(), edited: Map.new(), reviewers: t3.js("[]"), avatars: Map.new(), bots: [], commits: [] }
+}
+
+priv fn meet(mut t: Told, a: t3.V) {
+    let login = trimmed(a, "login")
+    if login.len == 0 { return }
+    if trimmed(a, "avatarUrl").len > 0 { t.avatars.insert(login.clone(), trimmed(a, "avatarUrl")) }
+    if a.str("__typename") == "Bot" && !t.bots.contains(login) { t.bots.push(login) }
+}
+
+priv fn meet_threads(mut t: Told, connection: t3.V) { for n in nodes(connection) { for c in nodes(n.get("comments")) { meet(mut t, c.get("author")) } } }
+
+/// Threads, reactions and people: `ReviewThreads` and the pages after it.
+priv fn told(v: t3.forge.Via, repository: str, number: i64) -> Told needs { t3.World } fails { t3.forge.Failed } {
+    let op = "listReviewThreadComments"
+    let held = t3.forge.choose(v)?
+    let key = "github:no-reviewers\t${held.fingerprint}\t${v.host}\t${std.text.lower(repository)}\t$number"
+    let (d, errors) = with_reviewers(v, "ReviewThreads", numbered(repository, number), 50, key)?
+    if errors.len() > 0 { fail t3.forge.refused(v.host, errors, held) }
+    let pr = d.get("repository.pullRequest")
+    if d.is_null() { fail unreadable(op, "") }
+    if pr.is_null() { fail missing(v) }
+    let viewer = trimmed(d, "viewer.login")
+    let t = nothing_told()
+    t.threads = threads_of(pr.get("reviewThreads"), viewer)
+    let asked: Vec<t3.V> = []
+    for n in nodes(pr.get("reviewRequests")) { asked.push(n.get("requestedReviewer")) }
+    let latest: Vec<t3.V> = []
+    for n in nodes(pr.get("latestReviews")) { if !n.bool("isMinimized") { latest.push(n.get("author")) } }
+    meet(mut t, pr.get("author"))
+    let said = nodes(pr.get("comments"))
+    for n in nodes(pr.get("reviews")) { said.push(n.clone()) }
+    for n in said { meet(mut t, n.get("author")) }
+    for a in asked { meet(mut t, a) }
+    for a in latest { meet(mut t, a) }
+    meet_threads(mut t, pr.get("reviewThreads"))
+    let reviewers: Vec<t3.V> = []
+    let seen: Vec<str> = []
+    for a in latest { asked.push(a.clone()) }
+    for a in asked {
+        let who = actor(a)
+        if who.is_null() { who = team(a) }
+        if who.is_null() || seen.contains(who.str("login")) { continue }
+        seen.push(who.str("login"))
+        reviewers.push(who)
+    }
+    t.reviewers = list_of(reviewers)
+    t.commits = commits_of(pr)
+    for n in said {
+        let id = trimmed(n, "id")
+        if id.len == 0 { continue }
+        if trimmed(n, "lastEditedAt").len > 0 { t.edited.insert(id.clone(), trimmed(n, "lastEditedAt")) }
+        let r = reactions(n.get("reactionGroups"), viewer)
+        if r.len() > 0 { t.reacted.insert(id, r.json()) }
+    }
+    t.reactions = reactions(pr.get("reactionGroups"), viewer)
+    note_dismissals(mut t.dismissals, pr.get("reviewDismissals"))
+    let after = next_of(pr.get("reviewThreads"))
+    let page: i64 = 1
+    while after.len > 0 && page < 10 {
+        let vars = numbered(repository, number)
+        vars.sets("after", after)
+        let c = found(v, op, "ReviewThreadPages", vars, "repository.pullRequest.reviewThreads")?.get("repository.pullRequest.reviewThreads")
+        for x in threads_of(c, viewer) { t.threads.push(x.clone()) }
+        meet_threads(mut t, c)
+        after = next_of(c)
+        page += 1
+    }
+    let why = next_of(pr.get("reviewDismissals"))
+    let been: Vec<str> = []
+    while why.len > 0 && been.len() < 10 && !been.contains(why) {
+        been.push(why.clone())
+        let vars = numbered(repository, number)
+        vars.sets("after", why)
+        let c = found(v, op, "ReviewDismissals", vars, "repository.pullRequest.timelineItems")?.get("repository.pullRequest.timelineItems")
+        note_dismissals(mut t.dismissals, c)
+        why = next_of(c)
+    }
+    t.threads_cut = after.len > 0
+    t.cut = after.len > 0
+    for x in t.threads { t.count += x.int("commentCount"); if x.has("nextCommentsCursor") { t.cut = true } }
+    t
+}
+
+priv struct Written { author: t3.V, comments: Vec<t3.V>, commits: Vec<t3.V>, cut: bool }
+
+/// Comments, reviews and commits with their sizes: `PullRequestActivity` and `PullRequestCommitStats`.
+priv fn written(v: t3.forge.Via, repository: str, number: i64) -> Written needs { t3.World } fails { t3.forge.Failed } {
+    let first = activity_page(v, repository, number, true, .None, .None)?
+    let w = Written { author: actor(first.get("author")), comments: remarks(first), commits: commits_of(first), cut: false }
+    let ids: Vec<t3.V> = []
+    for n in nodes(first.get("commits")) { if n.int("commit.parents.totalCount") <= 1 { ids.push(n.get("commit.id")) } }
+    let sizes = t3.js_null()
+    let rest: Result<Vec<t3.V>, t3.forge.Failed> = .Ok([])
+    let (comments, reviews) = (next_of(first.get("comments")), next_of(first.get("reviews")))
+    let cut = false
+    scope {
+        let t = fork { if ids.len() > 0 { commit_sizes(v, ids) } else { t3.js_null() } }
+        let r = try later_remarks(v, repository, number, comments, reviews)
+        rest = match r { .Ok((more, left)) => { cut = left; .Ok(more) }, .Err(e) => .Err(e) }
+        sizes = std.tasks.Task.join_ok(move t)
+    }
+    for x in rest? { w.comments.push(x.clone()) }
+    by_time(mut w.comments)
+    w.cut = cut
+    for i in 0..w.commits.len() {
+        let c = w.commits[i].clone()
+        let s = sizes.get_key(c.str("oid"))
+        if !s.is_null() { c.merge(s) }
+        w.commits[i] = c
+    }
+    w
+}
+
+priv fn commit_sizes(v: t3.forge.Via, ids: Vec<t3.V>) -> t3.V needs { t3.World } {
+    let vars = t3.js("{}")
+    vars.set("ids", list_of(ids))
+    let r = try data(v, "getPullRequestActivity", "PullRequestCommitStats", vars)
+    let o = t3.js("{}")
+    if r is .Ok(d) {
+        for c in items_of(d.get("nodes")) {
+            if c.str("__typename") != "Commit" { continue }
+            let s = t3.js("{\"additions\":${std.num.max(c.int("additions"), 0)},\"deletions\":${std.num.max(c.int("deletions"), 0)}}")
+            if c.has("changedFilesIfAvailable") { s.seti("changedFiles", std.num.max(c.int("changedFilesIfAvailable"), 0)) }
+            o.set(c.str("oid"), s)
+        }
+    }
+    o
+}
+
+priv fn activity_page(v: t3.forge.Via, repository: str, number: i64, head: bool, comments: Option<str>, reviews: Option<str>) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let vars = numbered(repository, number)
+    vars.setb("head", head)
+    vars.setb("withComments", head || (if comments is .Some(_) { true } else { false }))
+    vars.setq("commentsAfter", comments ?? "")
+    vars.setb("withReviews", head || (if reviews is .Some(_) { true } else { false }))
+    vars.setq("reviewsAfter", reviews ?? "")
+    found(v, "getPullRequestActivity", "PullRequestActivity", vars, "repository.pullRequest")?.get("repository.pullRequest")
+}
+
+priv fn some(s: str) -> Option<str> { if s.len > 0 { .Some(s.clone()) } else { .None } }
+
+priv fn later_remarks(v: t3.forge.Via, repository: str, number: i64, comments: str, reviews: str) -> (Vec<t3.V>, bool) needs { t3.World } fails { t3.forge.Failed } {
+    let out: Vec<t3.V> = []
+    let (c, r) = (comments.clone(), reviews.clone())
+    for _ in 1..10 {
+        if c.len == 0 && r.len == 0 { break }
+        let p = activity_page(v, repository, number, false, some(c), some(r))?
+        for x in remarks(p) { out.push(x.clone()) }
+        c = next_of(p.get("comments"))
+        r = next_of(p.get("reviews"))
+    }
+    (out, c.len > 0 || r.len > 0)
+}
+
+/// `getChangeRequestActivity`: everything said and committed, oldest first. The page still opens when threads cannot be read.
+pub fn activity(v: t3.forge.Via, repository: str, number: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let one: Result<Written, t3.forge.Failed> = .Err(t3.forge.Failed {})
+    let two: Result<Told, t3.forge.Failed> = .Err(t3.forge.Failed {})
+    scope {
+        let t = fork { try told(v, repository, number) }
+        one = try written(v, repository, number)
+        two = std.tasks.Task.join_ok(move t)
+    }
+    let w = match move one { .Ok(x) => move x, .Err(e) => fail e }
+    let t = match move two { .Ok(x) => move x, .Err(e) => if limited(e) { fail e } else { nothing_told() } }
+    let o = t3.js("{}")
+    o.set("author", with_picture(w.author, v.host, t.avatars, t.bots))
+    o.set("reviewers", t.reviewers)
+    o.set("reactions", t.reactions)
+    let commits: Vec<t3.V> = []
+    for c in if t.commits.len() > 0 { t.commits } else { w.commits } {
+        let x = c.clone()
+        for s in w.commits { if s.str("oid") == c.str("oid") { for k in ["additions", "deletions", "changedFiles"] { if s.has(k) { x.set(k, s.get(k)) } } } }
+        let who: Vec<t3.V> = []
+        for a in items_of(c.get("authors")) { who.push(with_picture(a, v.host, t.avatars, t.bots)) }
+        x.set("authors", list_of(who))
+        commits.push(x)
+    }
+    o.set("commits", list_of(commits))
+    let comments: Vec<t3.V> = []
+    for c in w.comments { comments.push(c.clone()) }
+    for c in thread_remarks(t.threads) { comments.push(c.clone()) }
+    for i in 0..comments.len() {
+        let c = comments[i].clone()
+        explain(mut c, t.dismissals)
+        c.set("author", with_picture(c.get("author"), v.host, t.avatars, t.bots))
+        let id = c.str("id")
+        if !c.has("reactions") { c.set("reactions", t3.js((t.reacted.get(id) ?? "[]").clone())) }
+        if (try t.edited.get(id)) is .Ok(at) { c.sets("editedAt", at) }
+        comments[i] = c
+    }
+    by_time(mut comments)
+    o.set("comments", list_of(comments))
+    o.seti("commentCount", w.comments.len().to_i64() + t.count)
+    o.setb("commentsTruncated", w.cut || t.cut)
+    o.setb("reviewThreadsTruncated", t.threads_cut)
+    let threads: Vec<t3.V> = []
+    for x in t.threads {
+        let y = x.clone()
+        let inside: Vec<t3.V> = []
+        for c in items_of(x.get("comments")) { let d = c.clone(); d.set("author", with_picture(c.get("author"), v.host, t.avatars, t.bots)); inside.push(d) }
+        y.set("comments", list_of(inside))
+        threads.push(y)
+    }
+    o.set("reviewThreads", list_of(threads))
+    o
+}
+
+/// `getChangeRequestActivity` for an agent: no reactions or commits, and `cursor {commentsAfter,reviewsAfter}` goes on where it stopped.
+pub fn conversation(v: t3.forge.Via, repository: str, number: i64, cursor: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let op = "getPullRequestConversation"
+    let after = [cursor.str("commentsAfter"), cursor.str("reviewsAfter"), "", ""]
+    let seen: Vec<str> = []
+    for i in 0..4 { seen.push("$i ${after[i]}") }
+    let comments: Vec<t3.V> = []
+    let threads: Vec<t3.V> = []
+    let why: Map<str, str> = Map.new()
+    let read_at: i64 = 0
+    let names = ["comments", "reviews", "reviewThreads", "reviewDismissals"]
+    for page in 0..10 {
+        let start = page == 0 && cursor.is_null()
+        let vars = numbered(repository, number)
+        vars.setb("withComments", start || after[0].len > 0)
+        vars.setq("commentsAfter", after[0])
+        vars.setb("withReviews", start || after[1].len > 0)
+        vars.setq("reviewsAfter", after[1])
+        vars.setb("withThreads", start || after[2].len > 0)
+        vars.setq("threadsAfter", after[2])
+        vars.setb("withDismissals", start || (page == 0 && after[1].len > 0) || after[3].len > 0)
+        vars.setq("dismissalsAfter", after[3])
+        fits(op, "PullRequestConversation", vars)?
+        let r = t3.forge.strict(v, query("PullRequestConversation"), vars.json(), 8388608)?
+        if start { read_at = r.date }
+        let pr = r.data.get("repository.pullRequest")
+        if r.data.is_null() { fail unreadable(op, "") }
+        if pr.is_null() { fail missing(v) }
+        for i in 0..4 {
+            let c = pr.get(names[i])
+            let next = next_of(c)
+            if (c.bool("pageInfo.hasNextPage") && next.len == 0) || (next.len > 0 && seen.contains("$i $next")) { fail unreadable(op, "Invalid conversation cursor.") }
+            if next.len > 0 { seen.push("$i $next") }
+            after[i] = next
+        }
+        for c in remarks(pr) { comments.push(c.clone()) }
+        for t in threads_of(pr.get("reviewThreads"), "") { threads.push(t.clone()) }
+        note_dismissals(mut why, pr.get("reviewDismissals"))
+        if after[0].len + after[1].len + after[2].len + after[3].len == 0 { break }
+    }
+    let count = comments.len().to_i64()
+    let threads_cut = after[2].len > 0
+    let cut = after[0].len > 0 || after[1].len > 0
+    let any_cut = cut || threads_cut
+    for t in threads { count += t.int("commentCount"); if t.has("nextCommentsCursor") { any_cut = true } }
+    for i in 0..comments.len() { let c = comments[i].clone(); explain(mut c, why); comments[i] = c }
+    for c in thread_remarks(threads) { comments.push(c.clone()) }
+    by_time(mut comments)
+    let o = t3.js("{}")
+    o.set("comments", list_of(comments))
+    o.seti("commentCount", count)
+    o.setb("commentsTruncated", any_cut)
+    if read_at > 0 { o.seti("remarksReadAt", read_at) }
+    if cut { o.set("nextRemarks", t3.js("{\"commentsAfter\":${t3.qn(after[0])},\"reviewsAfter\":${t3.qn(after[1])}}")) }
+    o.set("reviewThreads", list_of(threads))
+    o.setb("reviewThreadsTruncated", threads_cut)
+    o.set("commits", t3.js("[]"))
+    o
+}
+
+/// `getReviewThreadComments {number,threadId,cursor}` → `{comments,hiddenCount,nextCursor}`.
+pub fn thread_page(v: t3.forge.Via, repository: str, i: t3.V, plain: bool) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let op = "getReviewThreadComments"
+    let vars = numbered(repository, i.int("number"))
+    vars.sets("threadId", i.str("threadId"))
+    vars.setq("after", i.str("cursor"))
+    let d = data(v, op, if plain { "ConversationThreadComments" } else { "ReviewThreadComments" }, vars)?
+    let t = d.get("node")
+    if t.str("__typename") != "PullRequestReviewThread" || !d.has("repository.pullRequest.id") || t.str("pullRequest.id") != d.str("repository.pullRequest.id") { fail scope_error(op) }
+    let loaded = nodes(t.get("comments"))
+    let shown: Vec<t3.V> = []
+    for c in loaded { if !c.bool("isMinimized") { shown.push(thread_comment(c, trimmed(d, "viewer.login"))) } }
+    t3.js("{\"comments\":${list_of(shown).json()},\"hiddenCount\":${loaded.len() - shown.len()},\"nextCursor\":${t3.qn(next_of(t.get("comments")))}}")
+}
+
+// Diffs and files.
+
+pub fn is_sha(s: str) -> bool { s.len >= 7 && s.len <= 64 && t3.schemas.all(s, { c => std.text.is_ascii_hexdigit(c) }) }
+
+priv fn plain_failure(tag: str, detail: str) -> t3.forge.Failed { t3.forge.Failed { tag: tag.clone(), detail: detail.clone() } }
+
+/// `getDiff {number,cursor?,commit?,path?}` → `{patch,truncated,nextCursor,omittedFileStats?,withheldFilesReadable?}`.
+pub fn diff_of(v: t3.forge.Via, repository: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let commit = i.str("commit")
+    if i.has("commit") && !is_sha(commit) { fail plain_failure("GitHubDiffCommitError", "The named commit was not a commit sha.") }
+    if i.has("path") {
+        let path = i.str("path")
+        let r = try whole(v, repository, i, 33554432)
+        let text = match r { .Ok(t) => t, .Err(e) => { fail if e.tag == "TooLarge" { unreadable("getPullRequestDiff", "The diff for $path is too large to load.") } else { e } } }
+        let part = section(text, path)
+        if part.len == 0 { fail unreadable("getPullRequestDiff", "GitHub's diff does not include $path.") }
+        return t3.js("{\"patch\":${t3.q(shortened(part, 1000))},\"truncated\":false,\"nextCursor\":null}")
+    }
+    if i.has("cursor") {
+        let c = i.str("cursor")
+        if c.len == 0 || c.len > 7 || c.starts_with("0") || !t3.schemas.all(c, { x => std.text.is_ascii_digit(x) }) { fail plain_failure("GitHubDiffCursorError", "The diff cursor was not one this pull request handed out.") }
+        return files_page(v, repository, i, std.text.parse_i64(c) ?? 1)?
+    }
+    if !i.has("commit") {
+        let r = try whole(v, repository, i, 8388608)
+        match r {
+            .Ok(t) => return t3.js("{\"patch\":${t3.q(t)},\"truncated\":false,\"nextCursor\":null}")
+            .Err(e) => {
+                if e.tag == "GitHubApiResponseError" {
+                    let p = try files_page(v, repository, i, 1)
+                    return match p { .Ok(x) => x, .Err(_) => fail e }
+                }
+                if e.tag != "TooLarge" { fail e }
+            }
+        }
+    }
+    let p = files_page(v, repository, i, 1)?
+    p.setb("withheldFilesReadable", true)
+    p
+}
+
+priv fn revision_path(repository: str, i: t3.V) -> str { let (owner, name) = halves(repository); if i.has("commit") { "/repos/$owner/$name/commits/${i.str("commit")}" } else { "/repos/$owner/$name/pulls/${i.int("number")}" } }
+
+priv fn whole(v: t3.forge.Via, repository: str, i: t3.V, max: u64) -> str needs { t3.World } fails { t3.forge.Failed } {
+    std.text.from_utf8_lossy(t3.forge.rest(t3.forge.Ask { host: v.host.clone(), path: revision_path(repository, i), accept: "application/vnd.github.diff", max, seconds: 60, via: .Some(v.clone()) })?.body.view_of())
+}
+
+priv fn files_page(v: t3.forge.Via, repository: str, i: t3.V, page: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let r = try t3.forge.rest(t3.forge.Ask { host: v.host.clone(), path: "${revision_path(repository, i)}${if i.has("commit") { "" } else { "/files" }}?per_page=30&page=$page", seconds: 60, via: .Some(v.clone()) })
+    let a = match move r { .Ok(x) => move x, .Err(e) => { fail if e.tag == "TooLarge" { unreadable("getPullRequestDiff", "Page $page of the changed files was too large to read.") } else { e } } }
+    let j = t3.js_bytes(a.body.view_of())
+    if j.is_null() { fail unreadable("getPullRequestDiff", "") }
+    let o = files_patch(if i.has("commit") { j.get("files") } else { j })
+    if o.int("rawCount") >= 30 { o.sets("nextCursor", "${page + 1}") } else { o.setn("nextCursor") }
+    o.del("rawCount")
+    if o.get("omittedFileStats").len() == 0 { o.del("omittedFileStats") }
+    o
+}
+
+/// `getDiffFileContents {number,commit?,changeType,oldPath,newPath}` → `{oldContents,newContents}`.
+pub fn contents(v: t3.forge.Via, repository: str, i: t3.V) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    if i.has("commit") && !is_sha(i.str("commit")) { fail plain_failure("GitHubDiffCommitError", "The named commit was not a commit sha.") }
+    let (owner, name) = halves(repository)
+    let refs = t3.js_bytes(t3.forge.rest(t3.forge.Ask { host: v.host.clone(), path: revision_path(repository, i), seconds: 60, via: .Some(v.clone()) })?.body.view_of())
+    let base = if i.has("commit") { refs.get("parents").item(0).str("sha") } else { refs.str("base.sha") }
+    let head = if i.has("commit") { refs.str("sha") } else { refs.str("head.sha") }
+    let kind = i.str("changeType")
+    if !is_sha(head) || !(is_sha(base) || (i.has("commit") && kind == "new" && base.len == 0 && !refs.is_null())) {
+        fail plain_failure("GitHubDiffRevisionsUnavailableError", if i.has("commit") { "Commit ${i.str("commit")} reported no usable revisions for this file." } else { "Pull request #${i.int("number")} reported no usable base and head revisions." })
+    }
+    let from = base.clone()
+    if !i.has("commit") && kind != "new" {
+        let r = try t3.forge.rest(t3.forge.Ask { host: v.host.clone(), path: "/repos/$owner/$name/compare/$base...$head?per_page=1&page=2", seconds: 60, via: .Some(v.clone()) })
+        if r is .Ok(a) { let sha = t3.js_bytes(a.body.view_of()).str("merge_base_commit.sha"); if is_sha(sha) { from = sha } }
+    }
+    let old: Result<str, t3.forge.Failed> = .Ok("")
+    let new: Result<str, t3.forge.Failed> = .Ok("")
+    let root = "/repos/$owner/$name/contents"
+    scope {
+        let t = fork { try old_file(v, root, i, from) }
+        if kind != "deleted" { new = try file_at(v, root, i.str("newPath"), head) }
+        old = std.tasks.Task.join_ok(move t)
+    }
+    t3.js("{\"oldContents\":${t3.q(old?)},\"newContents\":${t3.q(new?)}}")
+}
+
+priv fn old_file(v: t3.forge.Via, root: str, i: t3.V, ref: str) -> str needs { t3.World } fails { t3.forge.Failed } { if i.str("changeType") == "new" { "" } else { file_at(v, root, i.str("oldPath"), ref)? } }
+
+priv fn file_at(v: t3.forge.Via, root: str, path: str, ref: str) -> str needs { t3.World } fails { t3.forge.Failed } {
+    let parts: Vec<str> = []
+    for p in std.text.split(path, "/") { parts.push(t3.media.component(p)) }
+    let r = try t3.forge.rest(t3.forge.Ask { host: v.host.clone(), path: "$root/${std.text.join(parts, "/")}?ref=${t3.media.component(ref)}", accept: "application/vnd.github.raw+json", max: 1048576, seconds: 60, via: .Some(v.clone()) })
+    let a = match move r { .Ok(x) => move x, .Err(e) => { fail if e.tag == "TooLarge" { plain_failure("GitHubDiffFileContentsUnavailableError", "The diff file '$path' exceeds the 1 MB expansion limit.") } else { e } } }
+    let text = std.text.from_utf8_slice(a.body.view_of()) ?? "\0"
+    if text.contains("\0") { fail plain_failure("GitHubDiffFileContentsUnavailableError", "The diff file '$path' is binary.") }
+    text.clone()
+}
+
+/// The files of a pull request, five pages at most: `{files,truncated}`.
+priv fn files_of(v: t3.forge.Via, repository: str, number: i64, op: str, name: str) -> (Vec<t3.V>, bool) needs { t3.World } fails { t3.forge.Failed } {
+    let out: Vec<t3.V> = []
+    let vars = numbered(repository, number)
+    let seen: Vec<str> = []
+    for _ in 0..5 {
+        let c = data(v, op, name, vars)?.get("repository.pullRequest.files")
+        for n in nodes(c) { if n.str("path").len > 0 { out.push(n.clone()) } }
+        let next = next_of(c)
+        if next.len == 0 { return (out, false) }
+        if seen.contains(next) { break }
+        seen.push(next.clone())
+        vars.sets("after", next)
+    }
+    (out, true)
+}
+
+pub fn files_viewed(v: t3.forge.Via, repository: str, number: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let (files, cut) = files_of(v, repository, number, "getPullRequestFilesViewed", "PullRequestFilesViewed")?
+    let out: Vec<t3.V> = []
+    for f in files { out.push(t3.js("{\"path\":${t3.q(f.str("path"))},\"state\":\"${match std.text.upper(trimmed(f, "viewerViewedState")) { "VIEWED" => "viewed", "DISMISSED" => "dismissed", _ => "unviewed" }}\"}")) }
+    t3.js("{\"files\":${list_of(out).json()},\"truncated\":$cut}")
+}
+
+pub fn file_stats(v: t3.forge.Via, repository: str, number: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let (files, cut) = files_of(v, repository, number, "getPullRequestFileStats", "PullRequestFileStats")?
+    let o = t3.js("{}")
+    o.set("files", list_of(files))
+    o.setb("truncated", cut)
+    o
+}
+
+// Pickers.
+
+pub fn reviewers(v: t3.forge.Via, repository: str, number: i64, words: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let vars = numbered(repository, number)
+    vars.setq("query", words)
+    reviewer_candidates(found(eager(v), "listReviewerCandidates", "ReviewerCandidates", vars, "repository")?, words)
+}
+
+pub fn labels_for(v: t3.forge.Via, repository: str, number: i64) -> t3.V needs { t3.World } fails { t3.forge.Failed } { label_candidates(found(eager(v), "listLabelCandidates", "LabelCandidates", numbered(repository, number), "repository")?) }
+
+/// `labels`, `authors` or `references` a list can be filtered by.
+pub fn options(v: t3.forge.Via, repository: str, kind: str, words: str) -> t3.V needs { t3.World } fails { t3.forge.Failed } {
+    let via = eager(v)
+    let vars = named(repository)
+    if kind != "references" {
+        vars.setq("query", words)
+        return if kind == "labels" { label_options(found(via, "listRepositoryLabels", "RepositoryLabels", vars, "repository")?.get("repository")) } else { author_options(found(via, "searchRepositoryAuthors", "RepositoryAuthors", vars, "repository")?.get("repository")) }
+    }
+    let digits = words.len > 0 && t3.schemas.all(words, { c => std.text.is_ascii_digit(c) })
+    let n = if digits && words.len < 12 { std.text.parse_i64(words) ?? 0 } else { 0 }
+    let exact = n > 0 && n <= 2_147_483_647
+    let text = words.trim()
+    vars.sets("q", "repo:$repository${if text.len == 0 || digits { "" } else { " in:title ${phrase(text)}" }} sort:updated-desc")
+    vars.seti("number", if exact { n } else { 0 })
+    vars.setb("exact", exact)
+    let r = try data(via, "searchRepositoryReferences", "RepositoryReferences", vars)
+    if r is .Err(e) { if exact && e.kind == "not-found" { vars.seti("number", 0); vars.setb("exact", false); return reference_options(data(via, "searchRepositoryReferences", "RepositoryReferences", vars)?) } }
+    reference_options(r?)
+}

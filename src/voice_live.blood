@@ -1,0 +1,196 @@
+/// Dictation while somebody speaks: `/ws/voice`. A client sends `start` with its options, then sound in
+/// chunks, each answered with the text so far, then `finish` for the final text. One socket, one recording.
+namespace t3.voice_live
+
+priv const FAILED: str = "Live transcription failed. Please try recording again."
+/// A client that records never stops sending, so this long without a frame means that it is gone.
+priv const SILENT: u64 = 15_000
+/// How long the model may take for one answer; the client gives up after the same time.
+priv const STUCK: i32 = 120_000
+priv const MOST: u64 = 64_000
+
+/// Accepts the socket: its mailbox, which the server connects to it (`t3.server.Response.talk`).
+pub fn open() -> Option<str> needs { t3.World } {
+    let box = "voice:live:${t3.core.uuid()}"
+    if t3.jobs.Jobs.open(box) {
+        if t3.jobs.Jobs.open("$box:in") {
+            if t3.jobs.Jobs.open("$box:go") { t3.jobs.Jobs.start("voice.live", box); return .Some(box) }
+            t3.jobs.Jobs.close("$box:in")
+        }
+        t3.jobs.Jobs.close(box)
+    }
+    .None
+}
+
+priv struct Broken { message: str }
+
+/// The job that answers one socket.
+pub fn talk(box: str) needs { t3.World } {
+    // The recording, once it started.
+    let live: Vec<Live> = []
+    let _ = try {
+        loop {
+            // The next frame may come; everything before it was answered.
+            let _ = t3.jobs.Jobs.post("$box:go", [1u8])
+            let b = t3.jobs.Jobs.take_for("$box:in", SILENT) ?? { end(box, 1000, ""); break }
+            if b.len() == 0 { break }
+            let frame = b.view_of()[1..b.len()]
+            if b.view_of()[0] == 1 {
+                if frame.len > 300_000 { fail Broken { message: "Invalid speech stream command." } }
+                let v = t3.dom.parse(std.text.from_utf8_lossy(frame))
+                if t3.dom.text(v, "type") == "finish" {
+                    if live.len() == 0 { fail Broken { message: "Start speech transcription before finishing." } }
+                    let text = live[0].finish() catch { t3.voice_speech.Refused { .. } => fail Broken { message: FAILED } }
+                    say(box, "{\"type\":\"finished\",\"text\":${std.json.encode(text)}}")
+                    end(box, 1000, "")
+                    break
+                }
+                let o = command(v) ?? fail Broken { message: FAILED }
+                if live.len() > 0 { fail Broken { message: "Speech stream already started." } }
+                let made: Live = begin(o, t3.dom.text(v, "audioEncoding") != "pcm16", !(t3.dom.get(v, "partialText").as_bool() is .Some(false)), .Live(box.clone())) catch { t3.voice_speech.Refused { .. } => fail Broken { message: FAILED } }
+                live.push(made)
+                say(box, "{\"type\":\"ready\"}")
+            } else {
+                if frame.len > MOST { fail Broken { message: "Speech audio chunk is too large." } }
+                if live.len() == 0 { fail Broken { message: "Start speech transcription before sending audio." } }
+                say(box, live[0].feed(frame) catch { t3.voice_speech.Refused { .. } => fail Broken { message: FAILED } })
+            }
+        }
+    } catch { Broken { message } => { say(box, "{\"type\":\"error\",\"message\":${std.json.encode(message)}}"); end(box, 1008, "Speech stream ended") } }
+    if live.len() > 0 { live[0].close() }
+    let _ = t3.jobs.Jobs.post(box, [])
+    let _ = t3.jobs.Jobs.post("$box:go", [])
+    t3.jobs.Jobs.close("$box:in")
+}
+
+priv fn say(box: str, text: str) needs { t3.World } {
+    let b = std.bytes.Bytes.with_capacity(text.len + 1)
+    b.push_byte(1)
+    b.push_str(text)
+    let _ = t3.jobs.Jobs.post(box, b.view_of())
+}
+priv fn end(box: str, code: u16, why: str) needs { t3.World } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(8)
+    b.push_byte((code >> 8).to_u8())
+    b.push_byte((code & 0xff).to_u8())
+    b.push_str(why)
+    let _ = t3.jobs.Jobs.post(box, b.view_of())
+}
+
+/// The options of a `start` that is well formed.
+priv fn command(v: std.json.Value) -> Option<std.json.Value> {
+    if !t3.shape.fits("(type:'start,options:any,audioEncoding:'float32|'pcm16=\"float32\",partialText:bool=true)", v) { return .None }
+    t3.voice.options(t3.dom.get(v, "options"))
+}
+
+/// A recording under way. It holds the model until `close`.
+pub struct Live {
+    plan: t3.voice_speech.Plan,
+    wide: bool,
+    /// Whether the client wants to see the text before the end.
+    shown: bool,
+    vad: str = "",
+    last_vad: str = "",
+    fix: t3.voice_text.Corrector,
+    /// The sound so far, for the final pass or as long as the processor may have to start over.
+    kept: std.bytes.Bytes,
+    started: bool = false,
+    finished: bool = false,
+    /// Whether the processor may still be tried instead of this device.
+    spare: bool = false,
+    /// Revisions go on counting when the model starts over.
+    base: i64 = 0,
+    revision: i64 = 0,
+    committed: str = "",
+    corrected: str = "",
+}
+
+pub fn begin(options: std.json.Value, wide: bool, shown: bool, client: t3.voice_worker.Client) -> Live needs { t3.World } fails { t3.voice_speech.Refused } {
+    t3.voice_speech.claim()?
+    let made = try {
+        let p = t3.voice_speech.plan(options, client)?
+        p.load(p.acceleration)?
+        let l = Live { plan: p.clone(), wide, shown, vad: p.vad(true), spare: p.retries(), fix: p.corrector(), kept: std.bytes.Bytes.new() }
+        if l.again() { l.last_vad = p.vad(false) }
+        if !l.start() && !l.recover() { t3.voice_speech.dispose(); fail t3.voice_speech.Refused { code: "" } }
+        l
+    }
+    match move made { .Ok(l) => l, .Err(e) => { t3.voice_speech.unclaim(); fail e } }
+}
+
+/// A model that writes as it listens ignores the custom words, so it hears the whole recording once more.
+priv fn Live.again(l: Live) -> bool needs { t3.World } { l.plan.words.len() > 0 && t3.voice_speech.can("streaming") && t3.voice_speech.can("vocabulary") }
+
+priv fn Live.start(mut l: Live) -> bool needs { t3.World } {
+    l.started = t3.voice_speech.ask(l.plan.request("begin", l.vad, true), [], STUCK, l.plan.client) is .Some(_)
+    l.fix = l.plan.corrector()
+    l.started
+}
+
+/// Starts over on the processor with the sound so far.
+priv fn Live.recover(mut l: Live) -> bool needs { t3.World } { l.replay() is .Some(_) }
+priv fn Live.replay(mut l: Live) -> Option<std.json.Value> needs { t3.World } {
+    l.started = false
+    if !l.spare { return .None }
+    l.spare = false
+    if !l.plan.on_cpu(l.vad) || !l.start() { return .None }
+    let told: std.json.Value = .Null
+    let step = MOST
+    let sound = l.kept.view_of()
+    let at: u64 = 0
+    while at < sound.len {
+        let to = std.num.min(at + step, sound.len)
+        told = t3.voice_speech.ask("{\"op\":\"feed\"}", sound[at..to], STUCK, l.plan.client) ?? return .None
+        at = to
+    }
+    if !l.again() { l.kept = std.bytes.Bytes.new() }
+    .Some(told)
+}
+
+/// Takes a chunk; the message for the client.
+pub fn Live.feed(mut l: Live, sound: [u8]) -> str needs { t3.World } fails { t3.voice_speech.Refused } {
+    if !l.started || l.finished { fail t3.voice_speech.Refused { code: "" } }
+    let pcm = t3.voice_speech.floats(sound, l.wide) ?? fail t3.voice_speech.Refused { code: "invalid_audio" }
+    if l.again() || l.spare { l.kept.push_bytes(pcm) }
+    let told = t3.voice_speech.ask("{\"op\":\"feed\"}", pcm, STUCK, l.plan.client) ?? {
+        let a = l.replay() ?? fail t3.voice_speech.Refused { code: "" }
+        l.base += l.revision
+        l.revision = 0
+        l.committed = ""
+        l.corrected = ""
+        a
+    }
+    l.revision = t3.dom.get(told, "revision").as_i64() ?? l.revision
+    let text = t3.dom.get(told, "text")
+    let out = "null"
+    if l.shown && !(text is .Null) {
+        // What is settled grows; it is corrected again only when it did.
+        let settled = t3.dom.text(text, "committed")
+        if settled != l.committed { l.corrected = l.fix.correct(settled); l.committed = settled }
+        out = "{\"committed\":${std.json.encode(l.corrected)},\"tentative\":${std.json.encode(l.fix.correct(t3.dom.text(text, "tentative")))}}"
+    }
+    "{\"type\":\"update\",\"revision\":${l.base + l.revision},\"text\":$out}"
+}
+
+/// The final text.
+pub fn Live.finish(mut l: Live) -> str needs { t3.World } fails { t3.voice_speech.Refused } {
+    if !l.started || l.finished { fail t3.voice_speech.Refused { code: "" } }
+    let told = t3.voice_speech.ask("{\"op\":\"finish\"}", [], STUCK, l.plan.client)
+    if told is .None { if l.recover() { told = t3.voice_speech.ask("{\"op\":\"finish\"}", [], STUCK, l.plan.client) } }
+    let done = told ?? { l.started = false; fail t3.voice_speech.Refused { code: "" } }
+    let text = t3.dom.text(done, "text")
+    if text.len > 0 && l.again() {
+        // When this fails, the text that was written on the way stands.
+        if t3.voice_speech.ask(l.plan.request("transcribe", l.last_vad, true), l.kept.view_of(), -1, l.plan.client) is .Some(a) { if t3.dom.text(a, "text").len > 0 { text = t3.dom.text(a, "text") } }
+    }
+    l.finished = true
+    l.plan.finish(l.fix.correct(text))
+}
+
+/// Ends the recording, finished or not, and lets go of the model.
+pub fn Live.close(mut l: Live) needs { t3.World } {
+    if !l.finished { if l.started { let _ = t3.voice_speech.ask("{\"op\":\"reset\"}", [], 2_500, .Any) } else { t3.voice_speech.dispose() } }
+    l.finished = true
+    t3.voice_speech.unclaim()
+}

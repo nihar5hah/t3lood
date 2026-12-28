@@ -1,0 +1,773 @@
+/// What the CLI's messages mean: tool names, tool output, results and failures as the original reads them.
+namespace t3.claude
+
+priv const DRIVER: str = "claudeAgent"
+
+/// A tool's output: its block content, or the structured result with that content as `fallback`.
+priv struct Out {
+    value: str = "",
+    fallback: str = "",
+    structured: bool = false,
+}
+
+priv fn lower(s: str) -> str { std.text.ascii_lower_str(s) }
+priv fn space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+priv fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn one_of(v: str, xs: [str]) -> bool { for x in xs { if x == v { return true } }; false }
+priv fn cut_from(s: str, at: u64) -> str { s[t3.cut.at(s, at)..s.len].clone() }
+priv fn blank(s: str) -> bool { s.trim().len == 0 }
+
+/// Runs of whitespace become one space, ends are trimmed.
+priv fn squeeze(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len)
+    let gap = false
+    for i in 0..s.len {
+        let c = s.byte(i)
+        if space(c) { gap = b.len() > 0; continue }
+        if gap { b.push_byte(32); gap = false }
+        b.push_byte(c)
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Drops terminal escape sequences.
+priv fn plain(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len)
+    let i: u64 = 0
+    while i < s.len {
+        let c = s.byte(i)
+        i += 1
+        if c != 27 { b.push_byte(c); continue }
+        if i >= s.len { break }
+        let k = s.byte(i)
+        i += 1
+        if k == 91 { while i < s.len { let e = s.byte(i); i += 1; if e >= 64 && e <= 126 { break } } }
+        else if k == 93 {
+            while i < s.len {
+                let e = s.byte(i)
+                i += 1
+                if e == 7 { break }
+                if e == 27 { if i < s.len { i += 1 }; break }
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+// ---- tools ----
+
+priv fn tool_key(name: str) -> str { std.text.replace(std.text.replace(std.text.replace(lower(name), " ", ""), "_", ""), "-", "") }
+
+priv fn item_type(key: str) -> str {
+    match key {
+        "bash" | "powershell" => "command_execution"
+        "edit" | "multiedit" | "notebookedit" | "write" => "file_change"
+        "webfetch" | "websearch" => "web_search"
+        _ => "dynamic_tool"
+    }
+}
+
+priv fn request_kind(name: str) -> str {
+    match tool_key(name) {
+        "edit" | "multiedit" | "notebookedit" | "write" => "file-change"
+        "glob" | "grep" | "ls" | "read" => "file-read"
+        _ => "command"
+    }
+}
+
+/// The first of `keys` that holds a non-blank string.
+priv fn first(input: str, keys: [str]) -> str {
+    for k in keys { let v = text(input, k); if !blank(v) { return v } }
+    ""
+}
+
+priv fn command_of(name: str, input: str) -> str {
+    let c = first(input, ["command", "cmd", "script"])
+    if c.len > 0 { c.trim() } else { "$name: ${or(input, "{}")}" }
+}
+
+priv fn summary_of(name: str, input: str) -> str {
+    let c = first(input, ["command", "cmd", "script"])
+    if c.len > 0 { return "$name: ${cut(c, 400)}" }
+    let p = first(input, ["file_path", "path", "filename", "fileName"])
+    if p.len > 0 { return "$name: ${cut(p, 400)}" }
+    if input.len <= 400 { "$name: $input" } else { "$name: ${cut(input, 397)}..." }
+}
+
+priv fn tail_name(p: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    for i in 0..p.len + 1 {
+        if i < p.len && p.byte(i) != 47 && p.byte(i) != 92 { continue }
+        let part = p[t3.cut.from(p, at, i)..t3.cut.at(p, i)]
+        if part.len > 0 && part != "." { out = part.clone() }
+        at = i + 1
+    }
+    out
+}
+
+/// The row title the original derives from a tool's input; "" when it has none.
+priv fn tool_title(name: str, key: str, input: str) -> str {
+    if key == "read" { let p = first(input, ["file_path", "path"]).trim(); if p.len > 0 { return "Read $p" } }
+    if key == "grep" || key == "glob" || key == "ls" {
+        let query = first(input, ["pattern", "query", "searchTerm", "regex", "grep", "needle"]).trim()
+        let glob = first(input, ["glob", "globPattern", "glob_pattern", "include", "filePattern", "file_pattern"]).trim()
+        let target = tail_name(first(input, ["path", "target_directory", "targetDirectory", "directory", "cwd", "root"]).trim())
+        if query.len > 0 && target.len > 0 { return "Searched $query in $target" }
+        if glob.len > 0 && target.len > 0 { return "Searched files $glob in $target" }
+        if glob.len > 0 { return "Searched files $glob" }
+        if query.len > 0 { return "Searched $query" }
+        if target.len > 0 { return "Searched in $target" }
+    }
+    if name == "Skill" { let s = text(input, "skill").trim(); if s.len > 0 { return "Skill: $s" } }
+    ""
+}
+
+priv const PICTURES: [str; 15] = [".apng", ".avif", ".bmp", ".gif", ".ico", ".heic", ".heif", ".jfif", ".jpeg", ".jpg", ".png", ".svg", ".tif", ".tiff", ".webp"]
+
+priv fn picture(path: str) -> bool {
+    if path.len == 0 || path.len > 4096 || path.contains("\n") || path.contains("\r") { return false }
+    if path.contains("://") && !lower(path).starts_with("file:") { return false }
+    let p = lower(path)
+    for e in PICTURES { if p.ends_with(e) { return true } }
+    false
+}
+
+/// Trimmed with single spaces; "" when empty or longer than 160.
+priv fn label(s: str) -> str { let t = squeeze(s); if t.len > 160 { "" } else { t } }
+
+/// `{title?, toolIcon?, toolSource?}` for a tool; MCP tools name their server.
+priv fn presentation(tool: str, title: str, shown_server: str, icon: str) -> str {
+    let name = tool.clone()
+    if name.starts_with("mcp__claude_ai_") { name = "mcp__${name[t3.cut.at(name, 15)..name.len]}" }
+    let server = ""
+    let short = name.clone()
+    if lower(name).starts_with("mcp__") {
+        let cut_at = std.text.find_from(name, "__", 6) ?? name.len
+        if cut_at + 2 < name.len { server = name[t3.cut.from(name, 5, cut_at)..t3.cut.at(name, cut_at)].clone(); short = name[t3.cut.at(name, cut_at + 2)..name.len].clone() }
+    }
+    server = label(or(server, shown_server))
+    short = label(short)
+    let t3 = lower(server) == "t3-code" || lower(server) == "t3_code"
+    // ponytail: every tool of T3 Code's own server is treated as a known one; the original looks each name up.
+    if t3 { return "{}" }
+    let t = label(title)
+    if t.len == 0 && server.len > 0 && short.len > 0 { t = label(spaced(short)) }
+    let titled = if t.len > 0 { q(t) } else { "" }
+    if server.len == 0 { return o([("title", titled)]) }
+    let shown = or(or(label(shown_server), label(spaced(server))), server)
+    let logo = if icon.len <= 4096 && (icon.starts_with("https://") || icon.starts_with("http://")) { o([("_tag", q("themed-logo")), ("logoUrl", q(icon))]) } else { "" }
+    o([("title", titled), ("toolIcon", logo.clone()),
+        ("toolSource", o([("key", q("mcp:${lower(server)}")), ("name", q(shown)), ("kind", q("integration")), ("icon", logo)]))])
+}
+priv fn spaced(s: str) -> str { std.text.replace(std.text.replace(s, "_", " "), "-", " ") }
+
+// ---- tool output ----
+
+priv fn image_block(b: str) -> bool {
+    if text(b, "type") != "image" { return false }
+    let mime = if has(b, "source") { if text(b, "source.type") != "base64" { return false }; text(b, "source.media_type") } else { text(b, "mimeType") }
+    match lower(mime) { "image/gif" | "image/jpeg" | "image/png" | "image/webp" => true, _ => false }
+}
+
+priv fn has_images(v: str) -> bool {
+    if !v.contains("\"image\"") { return false }
+    let bs = if is_arr(v) { items(v) } else if is_arr(raw(v, "content")) { items(raw(v, "content")) } else { Vec.filled(1, v.clone()) }
+    for b in bs { if image_block(b) { return true } }
+    false
+}
+
+priv fn out_value(x: Out) -> str {
+    if !x.structured || has_images(x.value) { return x.value.clone() }
+    let s = if x.value == "null" || (is_obj(x.value) && fields(x.value).len() == 0) || (is_arr(x.value) && items(x.value).len() == 0) { "" } else { x.value.clone() }
+    if s.len > 0 && has_images(x.fallback) { return o([("content", x.fallback.clone()), ("structuredContent", s)]) }
+    or(s, x.fallback)
+}
+
+/// A string as itself, anything else as JSON.
+priv fn shown(v: str) -> str { if is_str(v) { unq(v) } else { v.clone() } }
+priv fn out_text(x: Out) -> str { shown(out_value(x)) }
+
+priv fn raw_result_text(x: Out) -> str {
+    let v = out_value(x)
+    let parts: Vec<str> = []
+    for p in items(if is_arr(v) { v.clone() } else { raw(v, "content") }) { if text(p, "type") == "text" { parts.push(text(p, "text")) } }
+    let t = join(parts, "\n")
+    if t.len > 0 { t } else { shown(v) }
+}
+
+priv fn drop_note(s: str) -> str {
+    let t = s.trim_start()
+    if !t.starts_with("<tools-used-before-summary>") { return s.clone() }
+    let e = t.find("</tools-used-before-summary>") ?? return s.clone()
+    t[t3.cut.at(t, e + 28)..t.len].trim_start()
+}
+
+/// A subagent's report without the CLI's frame around it.
+priv fn result_text(x: Out) -> str {
+    let t = drop_note(raw_result_text(x))
+    let e = t.trim_end()
+    if e.ends_with("</usage>") {
+        let a = e.rfind("<usage>") ?? 0
+        if e[t3.cut.at(e, a)..e.len].starts_with("<usage>") && (a == 0 || e.byte(a - 1) == 10) { t = e[0..t3.cut.at(e, if a == 0 { 0 } else { a - 1 })].clone() }
+    }
+    let f = t.trim_end()
+    let line = (f.rfind("\n") ?? f.len)
+    let start = if line == f.len { 0 } else { line + 1 }
+    let last = f[t3.cut.at(f, start)..f.len]
+    if last.starts_with("agentId: ") && last.contains(" (use SendMessage with to: '") && last.ends_with(")") { t = f[0..t3.cut.at(f, if start == 0 { 0 } else { start - 1 })].clone() }
+    if t.starts_with("[Subagent hand-back] The text below is the final report of a subagent ") {
+        let nl = t.find("\n") ?? return t
+        if t[0..t3.cut.at(t, nl)].ends_with(" The report follows:") {
+            let out: Vec<str> = []
+            for l in std.text.split(cut_from(t, nl + 1), "\n") { out.push(if l.starts_with("  ") { cut_from(l, 2) } else { l.clone() }) }
+            return join(out, "\n")
+        }
+    }
+    t
+}
+
+priv fn command_text(x: Out) -> str {
+    let v = out_value(x)
+    if is_obj(v) && (is_str(raw(v, "stdout")) || is_str(raw(v, "stderr"))) {
+        let a = text(v, "stdout")
+        let b = text(v, "stderr")
+        if blank(a) { a = "" }
+        if blank(b) { b = "" }
+        let t = if a.len > 0 && b.len > 0 && !a.ends_with("\n") { "$a\n$b" } else { "$a$b" }
+        if t.len > 0 { return t }
+        return if x.structured && x.fallback.len > 0 { result_text(Out { value: x.fallback.clone() }) } else { "" }
+    }
+    shown(v)
+}
+
+/// The code in a leading `Exit code N`, "" when there is none.
+priv fn exit_code(t: str) -> str {
+    let s = if t.starts_with("Error: ") { t[t3.cut.at(t, 7)..t.len] } else { t[0..t.len] }
+    if !s.starts_with("Exit code ") { return "" }
+    let e: u64 = 10
+    while e < s.len && e < 19 && digit(s.byte(e)) { e += 1 }
+    if e == 10 || (e < s.len && s.byte(e) != 10) { return "" }
+    "${std.text.parse_u64(s[t3.cut.from(s, 10, e)..t3.cut.at(s, e)]) ?? 0}"
+}
+
+priv fn fetch_text(x: Out) -> str {
+    let v = out_value(x)
+    if !x.structured || !(is_obj(v) || is_arr(v)) { return shown(v) }
+    if is_str(raw(v, "result")) { return text(v, "result") }
+    if x.fallback.len == 0 { shown(v) } else { raw_result_text(Out { value: x.fallback.clone() }) }
+}
+
+priv fn file_operation(key: str, x: Out) -> str {
+    if key == "edit" || key == "multiedit" || key == "notebookedit" { return q("edit") }
+    if key != "write" || !x.structured { return "" }
+    match text(x.value, "type") { "create" => q("create"), "update" => q("edit"), _ => "" }
+}
+
+priv fn patch_path(p: str) -> str {
+    for i in 0..p.len { let c = p.byte(i); if c < 32 || c == 34 || c == 92 || c >= 127 { return q(p) } }
+    p.clone()
+}
+
+/// A unified diff of an edit, or the output's text when it carries no patch.
+priv fn change_text(x: Out) -> str {
+    let v = x.value
+    if !x.structured || !is_str(raw(v, "filePath")) || !is_arr(raw(v, "structuredPatch")) { return out_text(x) }
+    let path = text(v, "filePath")
+    let hunks = items(raw(v, "structuredPatch"))
+    let created = hunks.len() == 0 && text(v, "type") == "create" && is_str(raw(v, "content"))
+    let b = std.bytes.Bytes.new()
+    if created {
+        let content = text(v, "content")
+        if content.len == 0 { return "" }
+        b.push_str("diff --git ${patch_path("a/$path")} ${patch_path("b/$path")}\nnew file mode 100644\n--- /dev/null\n+++ ${patch_path(path)}\n")
+        let lines = std.text.split(content, "\n")
+        let open = !content.ends_with("\n")
+        let n = if open { lines.len() } else { lines.len() - 1 }
+        b.push_str("@@ -0,0 +1,$n @@\n")
+        for i in 0..n { b.push_str("+"); b.push_str(lines[i]); b.push_str("\n") }
+        if open { b.push_str("\\ No newline at end of file\n") }
+        return std.bytes.Bytes.into_str_lossy(move b)
+    }
+    if hunks.len() == 0 { return "" }
+    b.push_str("--- ${patch_path(path)}\n+++ ${patch_path(path)}\n")
+    for h in hunks {
+        let a = num(h, "oldStart") ?? 0
+        let al = num(h, "oldLines") ?? 0
+        let c = num(h, "newStart") ?? 0
+        let cl = num(h, "newLines") ?? 0
+        if al == 0 { a -= 1 }
+        if cl == 0 { c -= 1 }
+        b.push_str("@@ -$a,$al +$c,$cl @@\n")
+        for l in items(raw(h, "lines")) { b.push_str(unq(l)); b.push_str("\n") }
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn web_output(v: str) -> bool { is_str(raw(v, "query")) && is_arr(raw(v, "results")) }
+
+/// The fields a web search or fetch adds to its item.
+priv fn web_fields(key: str, input: str, x: Out, failed: bool) -> str {
+    let v = out_value(x)
+    let pattern = first(input, ["query", "url", "pattern"])
+    if pattern.len == 0 && web_output(v) { pattern = text(v, "query") }
+    let found: Vec<str> = []
+    if web_output(v) {
+        for r in items(raw(v, "results")) {
+            for c in items(raw(r, "content")) { found.push(o([("title", raw(c, "title")), ("url", raw(c, "url"))])) }
+        }
+    }
+    if found.len() == 0 && (key == "webfetch" || failed) {
+        let t = if key == "webfetch" { fetch_text(x) } else { shown(v) }
+        let url = text(input, "url").trim()
+        if !blank(t) { found.push(o([("url", if url.len > 0 { q(url) } else { "" }), ("snippet", q(cut(t, 8000)))])) }
+    }
+    o([("patterns", if blank(pattern) { "" } else { "[${q(pattern)}]" }), ("results", if found.len() == 0 { "" } else { list(found) })])
+}
+
+priv fn result_failed(r: str) -> bool {
+    if text(r, "type") == "tool_result" || text(r, "type") == "mcp_tool_result" { return flag(r, "is_error") }
+    text(r, "content.type").ends_with("_tool_result_error")
+}
+
+priv fn result_tool(r: str) -> str {
+    match text(r, "type") {
+        "tool_result" => "tool"
+        "mcp_tool_result" => "mcp_tool"
+        "tool_search_tool_result" => "claude_tool_search"
+        x => { let n = x.find("_tool_result") ?? x.len; x[0..t3.cut.at(x, n)].clone() }
+    }
+}
+
+/// The run a Workflow tool started, or "": `{runId, transcriptDir?, scriptPath?, ...}`.
+priv fn run_handles(v: str) -> str {
+    if text(v, "taskType") != "local_workflow" { return "" }
+    o([("runId", raw(v, "runId")), ("transcriptDir", raw(v, "transcriptDir")), ("scriptPath", raw(v, "scriptPath"))])
+}
+
+/// Whether an Agent call's result is its outcome, not a note that it went to the background.
+priv fn settles(r: str, x: Out) -> bool {
+    if result_failed(r) { return true }
+    let v = out_value(x)
+    run_handles(v).len == 0 && !flag(v, "isAsync") && text(v, "status") != "async_launched" && !drop_note(raw_result_text(x)).starts_with("Async agent launched successfully.")
+}
+
+priv struct Entry {
+    result: str,
+    out: Out,
+}
+
+/// The tool results in a message with their output.
+priv fn results(m: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let ty = text(m, "type")
+    if ty != "assistant" && ty != "user" { return out }
+    for b in items(raw(m, "message.content")) {
+        let t = text(b, "type")
+        if !t.ends_with("tool_result") { continue }
+        out.push(Entry { result: b.clone(), out: Out { value: raw(b, "content") } })
+    }
+    let s = raw(m, "tool_use_result")
+    if ty == "user" && out.len() == 1 && s.len > 0 {
+        let e = out[0].result.clone()
+        return [Entry { result: e.clone(), out: Out { value: s, fallback: raw(e, "content"), structured: true } }]
+    }
+    out
+}
+
+priv fn tool_uses(m: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text(m, "type") != "assistant" { return out }
+    for b in items(raw(m, "message.content")) { if one_of(text(b, "type"), ["tool_use", "server_tool_use", "mcp_tool_use"]) { out.push(b.clone()) } }
+    out
+}
+
+priv fn not_run_kind(m: str, id: str) -> str {
+    for e in items(raw(m, "tool_result_meta")) { if text(e, "id") == id { return text(e, "non_execution_kind") } }
+    ""
+}
+
+/// The text blocks of a message's content, joined.
+priv fn content_text(c: str) -> str {
+    if is_str(c) { return unq(c) }
+    let s = ""
+    for b in items(c) { if text(b, "type") == "text" { s.push(text(b, "text")) } }
+    s
+}
+
+priv fn parent_of(m: str) -> str { let t = text(m, "type"); if t == "assistant" || t == "user" { text(m, "parent_tool_use_id") } else { "" } }
+
+// ---- questions, plans and tasks ----
+
+priv fn questions(input: str) -> str {
+    let out: Vec<str> = []
+    for r in items(raw(input, "questions")) {
+        let n = out.len() + 1
+        let question = text(r, "question").trim()
+        if question.len == 0 { continue }
+        let opts: Vec<str> = []
+        for p in items(raw(r, "options")) {
+            let l = text(p, "label").trim()
+            if l.len == 0 { continue }
+            let d = text(p, "description").trim()
+            opts.push(o([("label", q(l)), ("description", q(or(d, l))), ("preview", if is_str(raw(p, "preview")) { raw(p, "preview") } else { "" })]))
+        }
+        let h = text(r, "header").trim()
+        out.push(o([("id", q(question)), ("header", q(or(h, "Question $n"))), ("question", q(question)), ("options", list(opts)), ("multiSelect", yes(flag(r, "multiSelect")))]))
+    }
+    list(out)
+}
+
+/// Answers as the CLI wants them: one string per question.
+priv fn answers(v: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    for (k, a) in fields(v) {
+        let t = shown(a)
+        if is_arr(a) { let ss: Vec<str> = []; for i in items(a) { if is_str(i) { ss.push(unq(i)) } }; t = join(ss, ", ") }
+        if a == "null" { t = "" }
+        put(mut b, k, q(t))
+    }
+    b.push_byte(125)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn step_status(s: str) -> str { match s { "completed" => "completed", "in_progress" => "running", _ => "pending" } }
+
+priv fn todo_steps(input: str) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    for t in items(raw(input, "todos")) {
+        let s = text(t, "content").trim()
+        if s.len > 0 { out.push(o([("id", q("todo-$i")), ("text", q(s)), ("status", q(step_status(text(t, "status"))))])) }
+        i += 1
+    }
+    list(out)
+}
+
+/// One of Claude's tasks, kept as `{"id","text","status"}` with the bare id.
+priv fn task_step(id: str, body: str, status: str) -> str { o([("id", q("task-$id")), ("text", q(body)), ("status", q(status))]) }
+
+/// The task list after a task tool ran; `None` when it changed nothing.
+priv fn apply_task(tasks: Vec<str>, tool: str, input: str, result: str) -> Option<Vec<str>> {
+    let next: Vec<str> = []
+    if tool == "TaskList" {
+        if !is_arr(raw(result, "tasks")) { return .None }
+        for t in items(raw(result, "tasks")) {
+            let id = text(t, "id").trim()
+            let s = text(t, "subject").trim()
+            let st = text(t, "status")
+            if id.len > 0 && s.len > 0 && one_of(st, ["pending", "in_progress", "completed"]) { next.push(task_step(id, s, step_status(st))) }
+        }
+        return if next.len() == 0 && tasks.len() == 0 { .None } else { .Some(next) }
+    }
+    if tool == "TaskCreate" {
+        let id = text(result, "task.id").trim()
+        let s = text(result, "task.subject").trim()
+        let r = unq(result)
+        if r.starts_with("Task #") && r.contains(" created successfully: ") {
+            let e = r.find(" created successfully: ") ?? 0
+            id = or(id, r[t3.cut.from(r, 6, e)..t3.cut.at(r, e)].clone())
+            s = or(s, r[t3.cut.at(r, e + 23)..r.len].trim().clone())
+        }
+        s = or(s, text(input, "subject").trim())
+        if id.len == 0 || s.len == 0 { return .None }
+        let done = false
+        for t in tasks { if text(t, "id") == "task-$id" { next.push(task_step(id, s, "pending")); done = true } else { next.push(t.clone()) } }
+        if !done { next.push(task_step(id, s, "pending")) }
+        return .Some(next)
+    }
+    if raw(result, "success") == "false" || (is_str(result) && !unq(result).starts_with("Updated task #")) { return .None }
+    let id = or(text(input, "taskId").trim(), text(result, "taskId").trim())
+    let st = text(input, "status")
+    let changed = false
+    for t in tasks {
+        if text(t, "id") != "task-$id" { next.push(t.clone()); continue }
+        if st == "deleted" { changed = true; continue }
+        let s = or(text(input, "subject").trim(), text(t, "text"))
+        let now = if one_of(st, ["pending", "in_progress", "completed"]) { step_status(st) } else { text(t, "status") }
+        let step = task_step(id, s, now)
+        if step != t { changed = true }
+        next.push(step)
+    }
+    if changed { .Some(next) } else { .None }
+}
+
+// ---- results ----
+
+priv const FULL: str = "Claude stopped: the prompt exceeds the model's context window. Run /compact or start a new thread."
+
+priv fn terminal_error(reason: str, hint: str) -> str {
+    match reason {
+        "api_error" => or(hint, "Claude gave up after repeated API errors.")
+        "malformed_tool_use_exhausted" => "Claude gave up after repeated malformed tool calls."
+        "budget_exhausted" => "Claude stopped: the turn's token budget was exhausted."
+        "structured_output_retry_exhausted" => "Claude could not produce the requested structured output."
+        "tool_deferred_unavailable" => "Claude could not resume a deferred tool call: the tool is no longer available."
+        "turn_setup_failed" => "Claude could not start the turn."
+        "blocking_limit" => or(hint, FULL)
+        "rapid_refill_breaker" => "Claude stopped: the context refilled too quickly after compaction."
+        "prompt_too_long" => FULL
+        "image_error" => "Claude stopped: an image in the conversation could not be processed."
+        "model_error" => "Claude stopped: the model returned an error."
+        _ => ""
+    }
+}
+
+priv fn errors_of(m: str) -> str {
+    let out: Vec<str> = []
+    for e in items(raw(m, "errors")) { out.push(unq(e)) }
+    join(out, "\n")
+}
+
+/// How a turn ended: completed, interrupted, failed or cancelled.
+priv fn end_status(m: str, hint: str) -> str {
+    let reason = text(m, "terminal_reason")
+    if reason == "aborted_tools" || reason == "aborted_streaming" { return "interrupted" }
+    if text(m, "subtype") == "success" {
+        let st = num(m, "api_error_status") ?? 0
+        return if st == 529 || st == 429 || terminal_error(reason, hint).len > 0 || (flag(m, "is_error") && hint.len > 0) { "failed" } else { "completed" }
+    }
+    let e = lower(errors_of(m))
+    if e.contains("interrupt") { "interrupted" } else if e.contains("cancel") { "cancelled" } else { "failed" }
+}
+
+/// "Xh Ym Zs" inside `(reset after ...)` or `(retry after ...)` as an absolute time; "" when absent.
+priv fn cooldown(s: str, now: i64) -> str {
+    let a = s.rfind(" after ") ?? return ""
+    if !s[0..t3.cut.at(s, a)].ends_with("(reset") && !s[0..t3.cut.at(s, a)].ends_with("(retry") { return "" }
+    let secs: i64 = 0
+    let n: i64 = 0
+    for i in a + 7..s.len {
+        let c = s.byte(i)
+        if digit(c) { if n < 100_000_000 { n = n * 10 + (c - 48).to_i64() } }
+        else if c == 104 { secs += n * 3600; n = 0 }
+        else if c == 109 { secs += n * 60; n = 0 }
+        else if c == 115 { secs += n; n = 0 }
+        else if c == 41 { break }
+        else if c != 32 { return "" }
+    }
+    if secs > 0 { t3.core.iso(now + secs * 1000) } else { "" }
+}
+
+/// A provider failure. `retryable` and `reset` are raw JSON; an absent `reset` leaves the field out.
+priv fn failure(class: str, message: str, code: str, retryable: str, reset: str) -> str {
+    let m = t3.wire.bounded(message, 4096)
+    let t = lower(m).trim_start()
+    let big = m.contains("Request Entity Too Large") || m.contains("Payload Too Large") || m.contains("Content Too Large")
+    for p in ["413", "api error: 413", "error: 413", "http 413", "status 413", "api error 413", "error 413", "status: 413"] { if t.starts_with("$p ") || t == p { big = true } }
+    if big { return o([("class", q(class)), ("message", q("This thread's request is too large for the provider (HTTP 413), so retrying fails the same way. Start a fresh session with /clear, or continue in a new thread.")), ("code", qn(t3.wire.bounded(code, 128))), ("retryable", "false"), ("resetAt", reset.clone())]) }
+    o([("class", q(class)), ("message", q(or(m, "Provider turn failed."))), ("code", qn(t3.wire.bounded(code, 128))), ("retryable", or(retryable, "null")), ("resetAt", reset.clone())])
+}
+
+/// The failure a result reports; "" when it reports none.
+priv fn result_failure(m: str, now: i64, hint: str, limited: bool) -> str {
+    let good = text(m, "subtype") == "success"
+    let st = num(m, "api_error_status") ?? 0
+    let reason = text(m, "terminal_reason")
+    let body = text(m, "result")
+    if hint.len == 0 && good && flag(m, "is_error") && reason == "api_error" && st == 503 && body.starts_with("API Error: 503 [") && body.contains("] [429]: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"") {
+        let at = cooldown(body, now)
+        if at.len > 0 { return failure("usage_limit", "Claude API rate limit reached. Try again later.", "api_error_429", "true", q(at)) }
+    }
+    let class = if (good && st == 429) || limited { "usage_limit" } else { "provider_error" }
+    let listed = ""
+    if !good || flag(m, "is_error") { for e in items(raw(m, "errors")) { let t = unq(e); if listed.len == 0 && !t.starts_with("[ede_diagnostic]") { listed = t } } }
+    let api = if good && reason == "api_error" && body.trim().starts_with("API Error:") { cut(text(failure("unknown", body, "", "", ""), "message"), 500) } else { "" }
+    let structured = if good && st == 529 { "Claude API is overloaded (529). Try again shortly." } else if good && st == 429 { "Claude API rate limit reached. Try again later." } else { terminal_error(reason, or(hint, api)) }
+    if !good { return failure(class, or(or(listed, structured), errors_of(m)), text(m, "subtype"), "", "") }
+    if !flag(m, "is_error") && structured.len == 0 { return "" }
+    let reset = if st == 429 && body.starts_with("API Error:") { cooldown(body, now) } else { "" }
+    let code = if has(m, "api_error_status") { "api_error_$st" } else { or(reason, "sdk_result_error") }
+    failure(class, or(or(or(listed, structured), hint), body), code, if st == 429 || st == 529 { "true" } else { "" }, if reset.len > 0 { q(reset) } else { "" })
+}
+
+priv fn retry_failure(m: str) -> str {
+    let e = text(m, "error")
+    let known = has(m, "error_status")
+    let st = num(m, "error_status") ?? 0
+    failure(if !known { "transport_error" } else if st == 429 { "usage_limit" } else { "provider_error" }, "Claude API ${std.text.replace(e, "_", " ")}.", if known { "api_error_$st" } else { e }, "true", "")
+}
+
+/// A Unix time in seconds as an ISO time; "" when it is not one.
+priv fn reset_at(v: str) -> str {
+    if !is_num(v) { return "" }
+    let ms = std.json.Cursor.new(std.bytes.of_str(v)).as_f64() catch { std.json.Bad { .. } => 0.0 }
+    if ms > 0.0 && ms < 8.64e12 { t3.core.iso((ms * 1000.0).to_i64()) } else { "" }
+}
+
+priv fn limit_notice(info: str, now: i64) -> str {
+    let label = match text(info, "rateLimitType") {
+        "five_hour" => "5-hour "
+        "seven_day" => "7-day "
+        "seven_day_opus" => "7-day Opus "
+        "seven_day_sonnet" => "7-day Sonnet "
+        "seven_day_overage_included" => "7-day model "
+        "overage" => "overage "
+        _ => ""
+    }
+    let wait = ""
+    if num(info, "resetsAt") is .Some(at) {
+        let ms = at * 1000 - now
+        if ms > 0 && ms <= 30 * 86_400_000 {
+            let mins = (ms + 59_999) / 60_000
+            wait = if mins < 60 { " in ${mins}m" } else if mins % 60 == 0 { " in ${mins / 60}h" } else { " in ${mins / 60}h ${mins % 60}m" }
+        }
+    }
+    "Claude usage limit reached. This turn is paused until the ${label}limit resets$wait."
+}
+
+priv fn overage(i: str) -> bool { one_of(text(i, "overageStatus"), ["allowed", "allowed_warning"]) || flag(i, "isUsingOverage") || flag(i, "overageInUse") }
+
+priv fn note_result(m: str) -> bool { text(m, "type") == "result" && text(m, "origin.kind") == "task-notification" }
+/// A lifecycle result that ends no turn.
+priv fn empty_note(m: str) -> bool {
+    note_result(m) && text(m, "subtype") == "success" && !flag(m, "is_error") && (num(m, "num_turns") ?? 1) == 0 && text(m, "result").len == 0 && end_status(m, "") == "completed"
+}
+
+priv fn echoed(m: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if is_arr(raw(m, "user_message_uuids")) { for u in items(raw(m, "user_message_uuids")) { if is_str(u) { out.push(unq(u)) } }; return out }
+    let u = text(m, "user_message_uuid")
+    if u.len > 0 { out.push(u) }
+    out
+}
+
+priv fn root_frame(m: str) -> bool {
+    let t = text(m, "type")
+    if t == "system" { return text(m, "subtype") == "init" }
+    (t == "user" || t == "assistant" || t == "stream_event") && !has(m, "parent_tool_use_id")
+}
+
+/// What a blocking Stop hook told Claude, "" for any other message.
+priv fn hook_feedback(m: str) -> str {
+    if text(m, "type") != "user" || has(m, "parent_tool_use_id") || !flag(m, "isSynthetic") { return "" }
+    let t = content_text(raw(m, "message.content"))
+    if t.starts_with("Stop hook feedback:\n") { t[t3.cut.at(t, 20)..t.len].clone() } else { "" }
+}
+
+/// The goal after a message: "" when unchanged, `null` when cleared.
+priv fn next_goal(current: str, m: str) -> str {
+    let ty = text(m, "type")
+    if ty == "system" && text(m, "subtype") == "informational" && text(m, "content").starts_with("Goal cleared after an unrecoverable error (") { return "null" }
+    if ty == "assistant" {
+        if has(m, "parent_tool_use_id") || text(m, "message.model") != "<synthetic>" { return "" }
+        let t = content_text(raw(m, "message.content")).trim()
+        if t.starts_with("Goal set: ") { let g = t[t3.cut.at(t, 10)..t.len].trim(); return if g.len == 0 { "" } else { o([("objective", q(g)), ("status", q("active")), ("checks", "0")]) } }
+        if t.starts_with("Goal cleared: ") || t.starts_with("No goal set") { return "null" }
+        if t.starts_with("Goal active: ") {
+            let e = t.find(" (not yet evaluated)") ?? t.len
+            let checks = "0"
+            if e == t.len {
+                e = t.rfind(" (") ?? return ""
+                let d = e + 2
+                while d < t.len && digit(t.byte(d)) { d += 1 }
+                if d == e + 2 || !t[t3.cut.at(t, d)..t.len].starts_with(" turn") { return "" }
+                checks = t[t3.cut.from(t, e + 2, d)..t3.cut.at(t, d)].clone()
+            }
+            let g = t[t3.cut.from(t, 13, e)..t3.cut.at(t, e)].clone()
+            return with(if text(current, "objective") == g { current.clone() } else { "{}" }, [("objective", q(g)), ("status", q("active")), ("checks", checks)])
+        }
+        return ""
+    }
+    if !is_obj(current) { return "" }
+    let f = hook_feedback(m)
+    let prefix = "[${text(current, "objective")}]: "
+    if f.len == 0 || !f.starts_with(prefix) { return "" }
+    with(current, [("status", q("active")), ("checks", "${(num(current, "checks") ?? 0) + 1}"), ("lastCheck", q(f[t3.cut.at(f, prefix.len)..f.len].trim()))])
+}
+
+/// Models from 5.1 on write what they are about to do as a second thinking block.
+priv fn updates_as_thinking(model: str) -> bool {
+    let a = model.find("claude-") ?? return false
+    let parts = std.text.split(cut_from(model, a + 7), "-")
+    if parts.len() < 2 { return false }
+    let major = std.text.parse_u64(parts[1]) ?? return false
+    let minor: u64 = 0
+    if parts.len() > 2 && parts[2].len <= 2 { minor = std.text.parse_u64(parts[2]) ?? 0 }
+    major > 5 || (major == 5 && minor >= 1)
+}
+
+// ---- usage ----
+
+priv fn count(j: str, k: str) -> Option<i64> { let n = num(j, k) ?? return .None; if n < 0 { .None } else { .Some(n) } }
+priv fn input_tokens(u: str) -> i64 { (count(u, "input_tokens") ?? 0) + (count(u, "cache_creation_input_tokens") ?? 0) + (count(u, "cache_read_input_tokens") ?? 0) }
+
+priv fn merge_usage(a: str, d: str) -> str {
+    let r = a.clone()
+    if has(d, "iterations") { r = with(r, [("iterations", raw(d, "iterations"))]) }
+    for k in ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"] {
+        if count(d, k) is .Some(n) { r = with(r, [(k.clone(), "$n")]) }
+    }
+    r
+}
+
+priv fn add_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> { if a is .None && b is .None { .None } else { .Some((a ?? 0) + (b ?? 0)) } }
+
+/// A turn's token use. `ledger` is what all models used meanwhile as (input, output), `None` when unknown.
+priv fn turn_usage(result: str, subagents: bool, status: str, earlier: Vec<str>, models: Vec<str>, ledger: Option<(i64, i64)>) -> str {
+    let ms: Vec<str> = []
+    for m in models { ms.push(q(m)) }
+    let seen = if ms.len() > 0 { list(ms) } else { "" }
+    let local = if text(result, "local_command").len > 0 { "true" } else { "" }
+    let u = raw(result, "usage")
+    let fresh = count(u, "input_tokens")
+    let cached = count(u, "cache_read_input_tokens")
+    let made = count(u, "cache_creation_input_tokens")
+    let out = count(u, "output_tokens")
+    let thought = count(u, "output_tokens_details.thinking_tokens")
+    let own = fresh is .Some(_) && out is .Some(_)
+    for e in earlier {
+        fresh = add_opt(fresh, count(e, "input_tokens"))
+        cached = add_opt(cached, count(e, "cache_read_input_tokens"))
+        made = add_opt(made, count(e, "cache_creation_input_tokens"))
+        out = add_opt(out, count(e, "output_tokens"))
+        thought = add_opt(thought, count(e, "output_tokens_details.thinking_tokens"))
+    }
+    let good = text(result, "subtype") == "success"
+    let total = (fresh ?? 0) + (cached ?? 0) + (made ?? 0) + (out ?? 0)
+    let known = fresh is .Some(_) || cached is .Some(_) || made is .Some(_) || out is .Some(_)
+    if !known || (!good && total == 0) {
+        return o([("usageStatus", q("unavailable")), ("usageScope", q("main_agent")), ("hasSubagents", yes(subagents)), ("models", seen), ("localCommand", local)])
+    }
+    let input: Option<i64> = if fresh is .Some(f) { .Some(f + (cached ?? 0) + (made ?? 0)) } else { .None }
+    let other = ""
+    if ledger is .Some((li, lo)) { if input is .Some(i) { if out is .Some(x) { if li >= i && lo >= x { other = "{\"inputTokens\":${li - i},\"outputTokens\":${lo - x}}" } } } }
+    let whole = status == "completed" && good && own
+    o([("models", seen), ("localCommand", local), ("otherUsage", other), ("usageScope", q("main_agent")), ("cachedInputTokens", opt(cached)), ("cacheCreationTokens", opt(made)),
+        ("reasoningTokens", if thought is .Some(t) { if out is .Some(x) { if t < x { "$t" } else { "$x" } } else { "" } } else { "" }),
+        ("hasSubagents", yes(subagents)), ("usageStatus", q(if whole { "complete" } else { "partial" })), ("inputTokens", opt(input)), ("outputTokens", opt(out))])
+}
+priv fn opt(v: Option<i64>) -> str { if v is .Some(n) { "$n" } else { "" } }
+
+/// Each model's running totals as `{model: {input, output}}`; "" when the CLI gave none.
+priv fn model_ledger(usage: str) -> str {
+    let r = "{}"
+    let fs = fields(usage)
+    if fs.len() == 0 { return "" }
+    for (m, e) in fs {
+        let i = count(e, "inputTokens") ?? return ""
+        let x = count(e, "outputTokens") ?? return ""
+        r = with(r, [(m.clone(), "{\"input\":${i + (count(e, "cacheReadInputTokens") ?? 0) + (count(e, "cacheCreationInputTokens") ?? 0)},\"output\":$x}")])
+    }
+    r
+}
+
+priv fn ledger_growth(before: str, after: str) -> Option<(i64, i64)> {
+    if before.len == 0 || after.len == 0 { return .None }
+    let i: i64 = 0
+    let x: i64 = 0
+    let kept: u64 = 0
+    let prior = fields(before)
+    for (m, a) in fields(after) {
+        let pi: i64 = 0
+        let po: i64 = 0
+        for (n, b) in prior { if n == m { pi = num(b, "input") ?? 0; po = num(b, "output") ?? 0; kept += 1 } }
+        let ai = num(a, "input") ?? 0
+        let ao = num(a, "output") ?? 0
+        if ai < pi || ao < po { return .None }
+        i += ai - pi
+        x += ao - po
+    }
+    if kept < prior.len() { .None } else { .Some((i, x)) }
+}

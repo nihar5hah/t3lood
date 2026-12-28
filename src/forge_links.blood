@@ -1,0 +1,138 @@
+/// What the events every thread stores mean for its pull requests: clients hear that linked threads changed, new links are read,
+/// and a command that opened, merged, closed or pushed to one is followed up.
+/// The original's `makeLinkedThreadsChangeDetector` with the loop around it, and the event half of `PullRequestSyncReactor`.
+namespace t3.forge
+
+const LINKS: str = "pulls.linked-threads"
+
+/// Called with stored events, under the writer's lock (`t3.events.commit`).
+pub fn thread_events(events: Vec<t3.events.Stored>) needs { t3.events.Writing } {
+    for s in events {
+        if telling(s.event.kind, s.payload) {
+            let o = t3.js("{}")
+            o.sets("kind", s.event.kind)
+            o.sets("thread", s.event.thread)
+            o.set("part", t3.js(s.payload))
+            let _ = t3.jobs.Jobs.post(LINKS, o.bytes().view_of())
+            continue
+        }
+        let whole = s.event.kind.starts_with("thread.")
+        if whole && !s.payload.contains("\"lineage\"") { continue }
+        let o = t3.js("{}")
+        o.sets("kind", s.event.kind)
+        o.sets("thread", s.event.thread)
+        if whole { o.set("payload", t3.js(s.payload)) }
+        let _ = t3.jobs.Jobs.post(LINKS, o.bytes().view_of())
+    }
+}
+
+/// Whether an event of something smaller than a thread is worth a look. The texts are JSON, so a quote inside an output is escaped and does not match.
+priv fn telling(kind: str, payload: str) -> bool {
+    match kind {
+        "thread.pull-request-link-updated" => payload.contains("\"snapshot\":null")
+        "run.updated" => ["completed", "failed", "cancelled", "interrupted", "rolled_back"].any({ x => payload.contains("\"status\":\"$x\"") })
+        "turn-item.updated" => payload.contains("\"type\":\"command_execution\"") && ["gh ", "glab ", "src ", "cafe ", "origin ", "tea ", "fj ", "gt ", "repos pr ", "push"].any({ x => payload.contains(x) })
+        _ => false
+    }
+}
+
+priv fn keys_of(t: t3.V) -> str {
+    let keys: Vec<str> = []
+    if t.has("deletedAt") || t.bool("lineage.sideChat") { return "" }
+    for l in t3.github.items_of(t.get("pullRequests")) { if l.str("source") != "stack-dismissed" { keys.push(t3.links.key(l)) } }
+    for i in t3.github.items_of(t.get("issues")) { keys.push(low("${i.str("tracker")} ${i.str("host")} ${i.str("scope")} ${i.str("key")}")) }
+    keys.sort()
+    std.text.join(keys, "\n")
+}
+
+/// What `linkedThreads` answers show of a thread; "" for one without links.
+pub fn view_of(t: t3.V) -> str {
+    let keys = keys_of(t)
+    if keys.len == 0 { return "" }
+    "$keys\n\n${t.str("title")}\n${t.str("projectId")}\n${t.has("archivedAt")} ${t.has("settledAt") || t.str("settledOverride") == "settled"}"
+}
+
+/// A change shows at once. Activity only reorders the answers, so it shows at most every ten seconds.
+pub fn watch_links() needs { t3.World } {
+    if !t3.jobs.Jobs.open(LINKS) { return }
+    defer t3.jobs.Jobs.close(LINKS)
+    // ponytail: one short text per thread that changed since the start.
+    let views: Map<str, str> = Map.new()
+    // The threads that merged or closed one in this run, with the commands already followed up.
+    let closers: Map<str, Vec<str>> = Map.new()
+    let moved = false
+    let told_at: i64 = 0
+    while !t3.jobs.Jobs.stopped() {
+        let m = t3.jobs.Jobs.take_for(LINKS, 1000)
+        if m is .Some(b) {
+            if b.len() == 0 { return }
+            let e = t3.js_bytes(b.view_of())
+            let (kind, id) = (e.str("kind"), e.str("thread"))
+            react(kind, id, e, mut closers)
+            t3.reviews_sync.tick()
+            if e.has("part") { continue }
+            let before: Option<str> = try views.get(id)
+            if !e.has("payload") { if before is .Some(v) { if v.len > 0 { moved = true } } else { moved = true } } else {
+                let next = view_of(e.get("payload"))
+                let known = before is .Some(_) || kind == "thread.created"
+                let old = before ?? ""
+                if kind == "thread.deleted" { let _ = views.remove(id) } else { let _ = views.insert(id, next.clone()) }
+                if !known || next != old { linked_changed() } else if next.len > 0 { moved = true }
+            }
+        }
+        if moved && t3.core.now_ms() - told_at >= 10_000 { moved = false; told_at = t3.core.now_ms(); linked_changed() }
+    }
+}
+
+priv fn linked_changed() needs { t3.World } { let n = t3.memory.Memory.add("pulls:linked", 1); t3.hub.Hub.publish("pulls.linked", n, std.bytes.of_str("$n")) }
+
+/// `subscribeLinkedThreadRefreshes`: a number that grows with every change.
+pub fn watch_linked(c: t3.rpc.Call) -> t3.rpc.Reply needs { t3.World } {
+    t3.hub.Hub.hold(c.slot, c.rid, "pulls.linked")
+    let n = t3.memory.Memory.add("pulls:linked", 0)
+    t3.hub.Hub.release(c.slot, c.rid, std.bytes.of_str(if n > 0 { "$n" } else { "" }), n)
+    .Stream
+}
+
+priv fn ask_unread(project: str, links: t3.V) needs { t3.World } { for l in t3.github.items_of(links) { if l.str("source") != "stack-dismissed" && !l.has("snapshot") { ask_sync(project, l) } } }
+
+priv fn row_of(id: str) -> t3.V needs { t3.World } { let t: Option<t3.V> = try t3.orch.thread(id); let v = t ?? t3.js_null(); if v.has("deletedAt") || v.has("archivedAt") { t3.js_null() } else { v } }
+
+/// Reads the links again that are not merged as far as we know.
+priv fn unmerged(id: str) needs { t3.World } { for l in t3.github.items_of(row_of(id).get("pullRequests")) { if l.str("source") != "stack-dismissed" && (l.str("snapshot.state") == "open" || l.str("snapshot.state") == "closed") { ask_sync("", l) } } }
+
+priv fn react(kind: str, id: str, e: t3.V, mut closers: Map<str, Vec<str>>) needs { t3.World } {
+    match kind {
+        "thread.pull-request-link-updated" => { let all = t3.js("[]"); all.push(e.get("part")); ask_unread(row_of(id).str("projectId"), all) }
+        "thread.created" | "thread.pull-request-synced" => ask_unread(e.str("payload.projectId"), e.get("payload.pullRequests"))
+        // Settled threads are not read again, so they settle with what is true now.
+        "thread.settled" => unmerged(id)
+        // `gh pr merge --auto` returns before it merges, so the end of the run asks again.
+        "run.updated" => if closers.remove(id) is .Some(_) { unmerged(id) }
+        "turn-item.updated" => ran(id, e.get("part"), mut closers)
+        _ => {}
+    }
+}
+
+/// After a merge or close: branches are asked for their pull request again, and what waited for it ("" for every thread) settles.
+pub fn ended_somewhere(thread: str) needs { t3.memory.Memory, t3.jobs.Jobs } {
+    for k in t3.memory.Memory.keys("vcs:pr:") { let _ = t3.memory.Memory.remove(k) }
+    if thread.len == 0 { t3.memory.Memory.put("settle:merged", []) }
+    t3.settle.soon(thread)
+}
+
+/// A command an agent ran: what it opened is linked as `link_pull_request` would, a push may start checks, and a merge or close is read at once.
+priv fn ran(id: str, item: t3.V, mut closers: Map<str, Vec<str>>) needs { t3.World } {
+    let (input, state) = (item.str("input"), item.str("status"))
+    let ended = state != "pending" && state != "running" && state != "waiting"
+    if ended {
+        // The command ids are the item's, so one that the user unlinked does not come back.
+        for l in opened_by(input, item.str("output")) { let c = l.clone(); c.sets("source", "created"); let _ = order("thread.pull-request.link", "server:pr-created-link:$id:${item.str("id")}:${t3.links.key(l)}", id, c) }
+        if pushes(input) && t3.github.items_of(row_of(id).get("pullRequests")).any({ l => l.has("watch") }) { let _ = order("thread.pull-request-watch.checks-reopen", "server:pr-push-checks:$id:${item.str("id")}", id, t3.js("{\"afterPush\":true}")) }
+    }
+    if !t3.reviews_shell.closes(input) { return }
+    let was: Option<Vec<str>> = try closers.get(id)
+    let done = was ?? []
+    if ended && !done.contains(item.str("id")) { done.push(item.str("id")); unmerged(id); ended_somewhere(id) }
+    let _ = closers.insert(id.clone(), done)
+}

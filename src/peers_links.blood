@@ -1,0 +1,468 @@
+/// Links from this environment to others (`peer/PeerLinks.ts`). Linking signs this environment in to
+/// the peer's `/mcp` with a pairing code from it, as an outside agent does. The peer's token is kept
+/// among the secrets; the table keeps the rest.
+namespace t3.peers_links
+
+/// The redirect registered for a link. Nothing listens there: the code comes back in the response.
+priv const REDIRECT: str = "http://127.0.0.1/t3code-peer-link"
+priv const STORAGE: str = "Linked environments could not be read or saved here. The server log has details."
+/// What a link's session is called in the peer's Connections, before this environment's name.
+pub const PREFIX: str = "T3 Code · "
+
+/// A `PeerLinkError`.
+pub struct Failed {
+    reason: str,
+    message: str,
+    /// The environment that answered instead of the one the user picked.
+    answered_as: str = "",
+}
+
+pub fn Failed.reply(f: Failed) -> t3.rpc.Reply {
+    let v = t3.js("{\"_tag\":\"PeerLinkError\"}")
+    v.sets("reason", f.reason)
+    v.sets("message", f.message)
+    if f.answered_as.len > 0 { v.sets("answeredAs", f.answered_as) }
+    .Fail(v.bytes())
+}
+
+/// An address that answers as the linked peer, with its token.
+pub struct Resolved {
+    link: t3.V,
+    url: str,
+    token: str,
+    capabilities: t3.V,
+}
+
+/// Why links are off here by an administrator's policy, "" when they are not.
+pub fn disabled() -> str needs { t3.memory.Memory } { t3.policy.denial("linkedEnvironments") ?? "" }
+
+priv fn storage(e: str) -> Failed needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("linked environments: $e")
+    Failed { reason: "storage", message: STORAGE }
+}
+
+/// Seconds a peer may take before an address counts as unreachable. A machine that is waking up takes longer.
+pub fn patience(origin: str) -> u64 {
+    let u = std.url.parse(origin) catch { std.Malformed { .. } => return 10 }
+    if t3.hosts.loopback(u.host) is .Some(_) { 3 } else { 10 }
+}
+
+/// An address reduced to its origin. Credentials travel to it, so plain http only where the network
+/// already encrypts: this machine or a Tailscale address.
+pub fn origin(url: str) -> str fails { Failed } {
+    let bad = Failed { reason: "unreachable", message: "That address is not an http or https address." }
+    let u = std.url.parse(url.trim()) catch { std.Malformed { .. } => fail bad }
+    if u.scheme != "http" && u.scheme != "https" { fail bad }
+    if u.scheme == "http" && t3.hosts.loopback(u.host) is .None && !t3.hosts.is_tailnet(u.host) {
+        fail Failed { reason: "unreachable", message: "${u.origin()} is plain http, which would send the link's credentials unencrypted. Use its https address, or its Tailscale address." }
+    }
+    u.origin()
+}
+
+// Asking a peer who it is
+
+/// Node's name for a failed connection, "" when it is not a common one.
+priv fn code(detail: str) -> str {
+    for (said, name) in [("Connection refused", "ECONNREFUSED"), ("Connection reset", "ECONNRESET"), ("No route to host", "EHOSTUNREACH"), ("Network is unreachable", "ENETUNREACH"), ("timed out", "ETIMEDOUT"), ("assign requested address", "EADDRNOTAVAIL"), ("Broken pipe", "EPIPE"), ("connection ended", "UND_ERR_SOCKET")] { if detail.contains(said) { return name.clone() } }
+    ""
+}
+
+/// The environment at `at`, tried twice within its patience, or why nothing there answers as T3 Code.
+pub fn probe(at: str) -> t3.V needs { t3.World } fails { Failed } {
+    let limit = patience(at)
+    let start = t3.core.now_ms()
+    let last = Failed { reason: "unreachable", message: "" }
+    for round in 0..2 {
+        let left = limit.to_i64() * 1000 - (t3.core.now_ms() - start) - if round > 0 { 1000 } else { 0 }
+        if left <= 0 { fail late(at, limit) }
+        if round > 0 { std.time.sleep(std.time.millis(1000)) }
+        let got = try t3.web.attempt(.Get, "$at/.well-known/t3/environment", [], "", (left.to_u64() + 999) / 1000, 1 << 20)
+        match got {
+            .Ok(a) => {
+                let v = t3.js_bytes(a.body.view_of())
+                if a.status == 200 && v.str("environmentId").trim().len > 0 && v.str("label").trim().len > 0 && v.get("capabilities").raw is .Object { .. } { return v }
+                last = Failed { reason: "not_a_t3_environment", message: "$at answered, but not as a T3 Code environment this version understands." }
+            }
+            .Err(e) => {
+                last = match e {
+                    .Request { kind, .. } => match kind {
+                        .Tls { kind: why, .. } => match why {
+                            .BadCert | .UnknownCa | .HostnameMismatch | .Expired => fail Failed { reason: "unreachable", message: "$at presented a certificate this machine rejected (${certificate(why)})." }
+                            _ => none(at, "")
+                        }
+                        .Timeout { .. } => fail late(at, limit)
+                        .Dns { .. } => none(at, "ENOTFOUND")
+                        .Connect { detail } | .Transport { detail } | .BodyRead { detail } => none(at, code(detail))
+                        _ => none(at, "")
+                    }
+                    .Response { .. } => Failed { reason: "not_a_t3_environment", message: "$at answered, but not as a T3 Code environment this version understands." }
+                }
+            }
+        }
+    }
+    fail last
+}
+
+priv fn late(at: str, limit: u64) -> Failed { Failed { reason: "unreachable", message: "$at did not answer within $limit seconds." } }
+priv fn none(at: str, why: str) -> Failed { Failed { reason: "unreachable", message: if why.len > 0 { "$at did not answer ($why)." } else { "$at did not answer." } } }
+priv fn certificate(k: http.TlsErrorKind) -> str {
+    match k { .Expired => "CERT_HAS_EXPIRED", .HostnameMismatch => "ERR_TLS_CERT_ALTNAME_INVALID", .UnknownCa => "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", _ => "CERT_REJECTED" }
+}
+
+/// The first of `urls` that answers as `id`, with what it said. They race, so a silent one never delays another.
+fn race(urls: t3.V, id: str, ms: i64) -> Option<(str, t3.V)> needs { t3.World } {
+    if urls.len() == 0 { return .None }
+    let box = "peers:probe:${t3.core.uuid()}"
+    if !t3.jobs.Jobs.open(box) { return .None }
+    for i in 0..urls.len() {
+        let a = t3.js("{}")
+        a.sets("box", box)
+        a.sets("url", urls.item(i).text())
+        t3.jobs.Jobs.start("peers:probe", a.json())
+    }
+    let until = t3.core.now_ms() + ms
+    let got: Option<(str, t3.V)> = .None
+    for _ in 0..urls.len() {
+        let left = until - t3.core.now_ms()
+        if left <= 0 { break }
+        let b = t3.jobs.Jobs.take_for(box, left.to_u64()) ?? break
+        let v = t3.js_bytes(b.view_of())
+        if v.str("peer.environmentId") == id { got = .Some((v.str("url"), v.get("peer"))); break }
+    }
+    t3.jobs.Jobs.close(box)
+    got
+}
+
+/// One address of a `race`.
+pub fn answer_probe(arg: str) needs { t3.World } {
+    let a = t3.js(arg)
+    a.set("peer", (try probe(a.str("url"))).ok() ?? t3.js_null())
+    let _ = t3.jobs.Jobs.post(a.str("box"), a.bytes().view_of())
+}
+
+fn keeps_limits(capabilities: t3.V) -> bool { capabilities.bool("mcpModeLimitHeader") && capabilities.bool("linkFence") }
+
+// The stored links
+
+priv const ROW: str = "select json_object('environmentId', environment_id, 'label', label, 'urls', json(urls_json), 'access', access, 'linkedAt', linked_at, 'expiresAt', iif(fenced = 1, expires_at, linked_at), 'lastReachedAt', last_reached_at, 'lastError', last_error, 'secret', secret_name) from peer_environment_links"
+
+/// The stored links, in name order. `secret` beside each is only for this file.
+priv fn rows() -> Vec<t3.V> needs { t3.World } fails { Failed } {
+    t3.orch.rows("$ROW order by label, environment_id", []) catch { t3.sqlite.SqlError { message, .. } => fail storage(message) }
+}
+
+priv fn row(id: str) -> t3.V needs { t3.World } fails { Failed } {
+    t3.orch.row("$ROW where environment_id = ?", [.Text(id.clone())]) catch { t3.sqlite.SqlError { message, .. } => fail storage(message) }
+}
+
+/// The stored link, `null` when there is none, without asking the peer.
+pub fn get(id: str) -> t3.V needs { t3.World } fails { Failed } {
+    let v = row(id)?
+    if !v.is_null() { v.del("secret") }
+    v
+}
+
+pub fn expired(link: t3.V) -> bool needs { std.sys.Clock } { t3.core.parse_iso(link.str("expiresAt")) <= t3.core.now_ms() }
+
+/// The unexpired links' ids and names.
+pub fn names() -> t3.V needs { t3.World } fails { Failed } {
+    let out = t3.js("[]")
+    for r in rows()? {
+        if expired(r) { continue }
+        let v = t3.js("{}")
+        v.sets("environmentId", r.str("environmentId"))
+        v.sets("label", r.str("label"))
+        out.push(v)
+    }
+    out
+}
+
+/// Every link with whether its peer answers now.
+pub fn list() -> t3.V needs { t3.World } fails { Failed } {
+    let all = rows()?
+    let out = t3.js("[]")
+    let off = disabled()
+    let box = "peers:list:${t3.core.uuid()}"
+    let asked: u64 = 0
+    let open = t3.jobs.Jobs.open(box)
+    let states = t3.js("{}")
+    if off.len == 0 && open {
+        for r in all {
+            if expired(r) { continue }
+            let a = t3.js("{}")
+            a.sets("box", box)
+            a.sets("id", r.str("environmentId"))
+            a.set("urls", r.get("urls"))
+            t3.jobs.Jobs.start("peers:state", a.json())
+            asked += 1
+        }
+        for _ in 0..asked {
+            let b = t3.jobs.Jobs.take_for(box, 4000) ?? break
+            let v = t3.js_bytes(b.view_of())
+            states.set(v.str("id"), v.get("label"))
+        }
+    }
+    if open { t3.jobs.Jobs.close(box) }
+    for r in all {
+        let v = r.clone()
+        v.del("secret")
+        let name = states.get_key(r.str("environmentId")).text()
+        if off.len > 0 { v.sets("lastError", off) }
+        if name.len > 0 { relabel(mut v, name) }
+        v.sets("status", if expired(r) { "expired" } else if name.len > 0 { "reachable" } else { "unreachable" })
+        out.push(v)
+    }
+    out
+}
+
+/// One link of a `list`.
+pub fn answer_state(arg: str) needs { t3.World } {
+    let a = t3.js(arg)
+    a.sets("label", if race(a.get("urls"), a.str("id"), 3000) is .Some((_, peer)) { peer.str("label") } else { "" })
+    a.del("urls")
+    let _ = t3.jobs.Jobs.post(a.str("box"), a.bytes().view_of())
+}
+
+/// A peer's name follows its machine, so the link takes the one its own address answers with.
+priv fn relabel(mut link: t3.V, name: str) needs { t3.World } {
+    if name == link.str("label") { return }
+    link.sets("label", name)
+    write("update peer_environment_links set label = ?2 where environment_id = ?1", link.str("environmentId"), name)
+}
+
+priv fn write(sql: str, id: str, value: str) needs { t3.World } {
+    let _ = t3.store.tx { db => let _ = db.exec(sql, [.Text(id.clone()), .Text(value.clone())])? } catch { t3.sqlite.SqlError { message, .. } => std.sys.Stdio.eprintln("linked environments: $message") }
+}
+
+/// Records how a call went, so the list shows whether the peer answered last time.
+pub fn outcome(id: str, error: str) needs { t3.World } {
+    if error.len == 0 { write("update peer_environment_links set last_reached_at = ?2, last_error = null where environment_id = ?1", id, t3.core.now_iso()) }
+    else { write("update peer_environment_links set last_error = ?2 where environment_id = ?1", id, error) }
+}
+
+/// Records a later end the peer gives the link: using a link renews it there.
+pub fn renewed(id: str, until: str) needs { t3.World } {
+    let ms = t3.core.parse_iso(until)
+    if ms > 0 { write("update peer_environment_links set expires_at = ?2 where environment_id = ?1 and expires_at < ?2", id, t3.core.iso(ms)) }
+}
+
+/// An address that answers as the linked peer, with its token, ready to call.
+pub fn resolve(id: str) -> Resolved needs { t3.World } fails { Failed } {
+    let off = disabled()
+    if off.len > 0 { fail Failed { reason: "disabled", message: off } }
+    let unknown = Failed { reason: "unknown_link", message: "This environment is not linked to $id. t3_environment_links lists the linked ones." }
+    let link = row(id)?
+    if link.is_null() { fail unknown }
+    let token: Option<str> = .None
+    for _ in 0..2 {
+        if expired(link) { fail Failed { reason: "expired", message: "The link to ${link.str("label")} expired. Link it again with a new pairing code from ${link.str("label")}." } }
+        token = t3.settings.read_secret(link.str("secret"))
+        if token is .Some(_) { break }
+        // An unlink removes the row before its secret; a new link replaces both.
+        let latest = row(id)?
+        if latest.is_null() { fail unknown }
+        if latest.str("secret") == link.str("secret") { break }
+        link = latest
+    }
+    let given = token ?? fail Failed { reason: "unknown_link", message: "The link to ${link.str("label")} lost its credential. Link it again." }
+    // The token goes only to an address that still answers as this peer.
+    let urls = link.get("urls")
+    let (url, peer) = race(urls, id, 11_000) ?? {
+        let all = ""
+        for i in 0..urls.len() { if i > 0 { all.push(", ") }; all.push(urls.item(i).text()) }
+        fail Failed { reason: "unreachable", message: "${link.str("label")} did not answer at $all." }
+    }
+    let capabilities = peer.get("capabilities")
+    if !keeps_limits(capabilities) { fail Failed { reason: "incompatible", message: "${link.str("label")} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again." } }
+    relabel(mut link, peer.str("label"))
+    link.del("secret")
+    Resolved { link, url, token: given, capabilities }
+}
+
+// Linking
+
+/// Links to the peer in `input` (`PeerLinkCreateInput`). With `keep`, a machine whose link has not
+/// expired stays as it is and its code unused. The second value is whether it was linked already.
+pub fn link(input: t3.V, keep: bool) -> (t3.V, bool) needs { t3.World } fails { Failed } {
+    let off = disabled()
+    if off.len > 0 { fail Failed { reason: "disabled", message: off } }
+    let urls = t3.js("[]")
+    urls.push(input.get("url"))
+    let more = input.get("alternateUrls")
+    for i in 0..more.len() { urls.push(more.item(i)) }
+    let want = input.str("expectedEnvironmentId")
+    let (primary, peer, origins) = if want.len == 0 { answering_at(urls)? } else { answering_as(urls, want, if input.has("expectedLabel") { input.str("expectedLabel") } else { want })? }
+    let id = peer.str("environmentId")
+    let now = row(id)?
+    let live = !now.is_null() && !expired(now)
+    if keep && live { now.del("secret"); return (now, true) }
+    // Anything can answer as a linked machine, so an address alone never moves its link.
+    if want.len == 0 && live && !now.get("urls").holds(primary) {
+        let name = now.str("label")
+        fail Failed { reason: "pairing_rejected", message: "$primary answers as $name, which is already linked at another address. If $name moved, forget that link first." }
+    }
+    if id == t3.core.Cfg.get().environment_id { fail Failed { reason: "self", message: "That address is this environment." } }
+    if !keeps_limits(peer.get("capabilities")) { fail Failed { reason: "incompatible", message: "${peer.str("label")} runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again." } }
+    let issued = sign_in(primary, input.str("pairingCode"), input.str("access"))?
+    let at = t3.core.now_ms()
+    let made = t3.js("{}")
+    made.sets("environmentId", id)
+    made.sets("label", peer.str("label"))
+    made.set("urls", origins)
+    made.sets("access", input.str("access"))
+    made.sets("linkedAt", t3.core.iso(at))
+    made.sets("expiresAt", t3.core.iso(at + issued.int("expires_in") * 1000))
+    made.sets("lastReachedAt", t3.core.iso(at))
+    made.setn("lastError")
+    // The token gets a name of its own before the row points at it, so both are replaced together.
+    let secret = "peer-link-${std.enc.hex_str(random(16)?.view_of())}"
+    t3.settings.write_secret(secret, .Some(issued.str("access_token"))) catch { std.sys.IoError { .. } => fail storage("the token could not be written") }
+    let old = replace_row(made, secret) catch { Failed { reason, message, answered_as } => { let _ = try t3.settings.write_secret(secret, .None); fail Failed { reason, message, answered_as } } }
+    if !old.is_null() && old.str("secret") != secret { end_there(old) }
+    (made, false)
+}
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Failed } {
+    std.sys.Random.bytes(n) catch { std.os.Errno { .. } => fail Failed { reason: "storage", message: STORAGE } }
+}
+
+priv fn replace_row(link: t3.V, secret: str) -> t3.V needs { t3.World } fails { Failed } {
+    let old = row(link.str("environmentId"))?
+    let args: Vec<t3.sqlite.Val> = [.Text(link.str("environmentId")), .Text(secret.clone()), .Text(link.str("label")), .Text(link.get("urls").json()), .Text(link.str("access")), .Text(link.str("linkedAt")), .Text(link.str("expiresAt"))]
+    t3.store.tx { db =>
+        let _ = db.exec("insert into peer_environment_links (environment_id, secret_name, label, urls_json, access, linked_at, expires_at, last_reached_at, last_error, fenced) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, null, 1) on conflict (environment_id) do update set secret_name = excluded.secret_name, fenced = excluded.fenced, label = excluded.label, urls_json = excluded.urls_json, access = excluded.access, linked_at = excluded.linked_at, expires_at = excluded.expires_at, last_reached_at = excluded.last_reached_at, last_error = null", args)?
+    } catch { t3.sqlite.SqlError { message, .. } => fail storage(message) }
+    old
+}
+
+/// The peer at the first address, every address checked for credentials first.
+priv fn answering_at(urls: t3.V) -> (str, t3.V, t3.V) needs { t3.World } fails { Failed } {
+    let origins = t3.js("[]")
+    for i in 0..urls.len() { origins.push(t3.js_str(origin(urls.item(i).text())?)) }
+    let first = origins.item(0).text()
+    (first, probe(first)?, origins)
+}
+
+/// The addresses that answer as the machine the user picked, so another one never gets the code.
+priv fn answering_as(urls: t3.V, id: str, name: str) -> (str, t3.V, t3.V) needs { t3.World } fails { Failed } {
+    // ponytail: one after another; a job each, like `race`, if a machine with several dead addresses links too slowly.
+    let origins = t3.js("[]")
+    let peer = t3.js_null()
+    let why = ""
+    let other = ""
+    for i in 0..urls.len() {
+        let one: Result<(str, t3.V), Failed> = try {
+            let at = origin(urls.item(i).text())?
+            let u = std.url.parse(at) catch { std.Malformed { .. } => fail Failed { reason: "unreachable", message: "" } }
+            // Loopback is this machine, where anything may answer as the one picked.
+            if t3.hosts.loopback(u.host) is .Some(_) { fail Failed { reason: "unreachable", message: "$at is this machine, not $name." } }
+            let found = probe(at)?
+            if found.str("environmentId") != id { fail Failed { reason: "unreachable", message: "$at answered as another environment, ${found.str("label")}.", answered_as: found.str("label") } }
+            (at, found)
+        }
+        match one {
+            .Ok((at, found)) => {
+                if peer.is_null() { peer = found }
+                if !origins.holds(at) { origins.push(t3.js_str(at)) }
+            }
+            .Err(f) => {
+                why.push(" ${f.message}")
+                if other.len == 0 { other = f.answered_as.clone() }
+            }
+        }
+    }
+    if peer.is_null() { fail Failed { reason: "unreachable", message: "This environment could not reach $name:$why", answered_as: other } }
+    (origins.item(0).text(), peer, origins)
+}
+
+/// One call of the sign-in: its JSON answer, or what the peer said against it after `said`.
+priv fn step(at: str, path: str, kind: str, body: str, said: str) -> t3.V needs { t3.World } fails { Failed } {
+    // ponytail: the original sets no limit of its own here; a minute ends a call to a peer that hangs.
+    let a = t3.web.ask(.Post, "$at$path", [("content-type", kind.clone()), ("accept", "application/json")], body, 60, 1 << 20) ?? fail Failed { reason: "unreachable", message: "$at stopped answering while linking." }
+    let v = t3.js_bytes(a.body.view_of())
+    if a.status == (if path == "/oauth/mcp/register" { 201 } else { 200 }) { if v.raw is .Object { .. } { return v }; fail unreadable(at) }
+    let text = if v.has("error_description") { v.str("error_description") } else if v.str("_tag") == "AuthMcpApprovalError" { v.str("message") } else { "" }
+    if text.len > 0 { fail Failed { reason: "pairing_rejected", message: "$said$text" } }
+    // Not that environment's own answer: something in front of it spoke.
+    fail Failed { reason: "unreachable", message: "$at stopped answering while linking." }
+}
+
+priv fn unreadable(at: str) -> Failed { Failed { reason: "incompatible", message: "$at answered in a shape this version does not understand. Update both environments." } }
+
+/// Signs in to the peer's `/mcp`: register, decide with the code, exchange.
+priv fn sign_in(at: str, pairing: str, access: str) -> t3.V needs { t3.World } fails { Failed } {
+    let json = "application/json"
+    let r = t3.js("{}")
+    r.sets("client_name", "$PREFIX${t3.environment.label()}")
+    r.set("redirect_uris", t3.js("[${t3.q(REDIRECT)}]"))
+    r.sets("software_id", "t3code-peer-link")
+    let client = step(at, "/oauth/mcp/register", json, r.json(), "The peer refused to register this environment: ")?.str("client_id")
+    if client.len == 0 { fail unreadable(at) }
+    let verifier = std.enc.base64_str(random(32)?.view_of(), .UrlNoPad)
+    let state = std.enc.base64_str(random(16)?.view_of(), .UrlNoPad)
+    let ask = t3.js("{\"response_type\":\"code\",\"code_challenge_method\":\"S256\"}")
+    ask.sets("client_id", client)
+    ask.sets("redirect_uri", REDIRECT)
+    ask.sets("code_challenge", std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad))
+    ask.sets("state", state)
+    ask.sets("resource", "$at/mcp")
+    let decision = t3.js("{\"_tag\":\"pairing-code\"}")
+    decision.sets("access", access)
+    decision.sets("code", pairing)
+    let whole = t3.js("{}")
+    whole.set("authorization", ask)
+    whole.set("decision", decision)
+    let to = step(at, "/oauth/mcp/decision", json, whole.json(), "")?.str("redirectTo")
+    if to.len == 0 { fail unreadable(at) }
+    let u = std.url.parse(to) catch { std.Malformed { .. } => fail Failed { reason: "incompatible", message: "$at answered the sign-in with an address this version cannot read. Update both environments." } }
+    let query = u.query ?? ""
+    let code = t3.core.query(query, "code") ?? ""
+    if code.len == 0 || (t3.core.query(query, "state") ?? "") != state {
+        fail Failed { reason: "pairing_rejected", message: t3.core.query(query, "error_description") ?? "The peer did not approve the link. Check the pairing code and try again." }
+    }
+    let form = ""
+    for (k, v) in [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", REDIRECT), ("client_id", client), ("code_verifier", verifier), ("resource", "$at/mcp")] {
+        if form.len > 0 { form.push("&") }
+        std.url.push_query(mut form, k, v)
+    }
+    let got = step(at, "/oauth/mcp/token", "application/x-www-form-urlencoded", form, "The peer refused the sign-in: ")?
+    // A link that would end after the last date there is fails in the original too.
+    if got.str("access_token").len == 0 || got.int("expires_in") <= 0 || got.int("expires_in") > 8_600_000_000_000 { fail unreadable(at) }
+    got
+}
+
+// Unlinking
+
+/// Best effort: asks the peer to end the session of a link that is gone here, and forgets its token.
+priv fn end_there(old: t3.V) -> bool needs { t3.World } {
+    let secret = old.str("secret")
+    let token = t3.settings.read_secret(secret)
+    let _ = try t3.settings.write_secret(secret, .None)
+    let given = token ?? return false
+    // An address can change hands after linking; only the linked peer may see the token.
+    let (url, _) = race(old.get("urls"), old.str("environmentId"), 11_000) ?? return false
+    let form = ""
+    std.url.push_query(mut form, "token", given)
+    let a = t3.web.ask(.Post, "$url/oauth/mcp/revoke", [("content-type", "application/x-www-form-urlencoded")], form, patience(url), 1 << 20) ?? return false
+    a.status == 200 || a.status == 204
+}
+
+/// Forgets a link here, then asks the peer to end its session.
+pub fn unlink(id: str) -> t3.V needs { t3.World } fails { Failed } {
+    // Read and deleted in one step: of two unlinks at once, one removes it.
+    let old = t3.js(t3.store.tx { db => t3.store.text(db, "delete from peer_environment_links where environment_id = ? returning json_object('environmentId', environment_id, 'urls', json(urls_json), 'secret', secret_name)", [.Text(id.clone())])? } catch { t3.sqlite.SqlError { message, .. } => fail storage(message) } ?? "null")
+    let v = t3.js("{}")
+    v.setb("removed", !old.is_null())
+    v.setb("endedThere", !old.is_null() && end_there(old))
+    v
+}
+
+priv fn at(url: str) -> str { (try origin(url)).ok() ?? "" }
+
+test "an address is reduced to an origin that credentials may go to" {
+    assert at("https://Box.Example:443/x?y#z") == "https://box.example"
+    assert at("http://127.0.0.1:3773/") == "http://127.0.0.1:3773"
+    assert at("http://box.tail1.ts.net:3773") == "http://box.tail1.ts.net:3773"
+    assert at("http://192.168.1.4:3773") == ""
+    assert at("ftp://box.example") == ""
+}

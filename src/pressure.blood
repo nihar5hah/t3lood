@@ -1,0 +1,324 @@
+/// How hard this machine is working: memory, processor and disk, each `none`, `elevated` or
+/// `severe`. Sampled every five seconds while a client watches.
+// ponytail: Apple silicon and Linux only.
+namespace t3.pressure
+
+pub shareable extern service Mac {
+    fn getloadavg(@ptr mut out: [f64], n: i32) -> i32 = "getloadavg";
+    fn gethostname(@ptr mut out: [u8], len: u64) -> i32 = "gethostname";
+    fn mach_host_self() -> u32 = "mach_host_self";
+    fn host_statistics(host: u32, flavor: i32, @ptr mut out: [u32], mut count: u32) -> i32 = "host_statistics";
+    fn sysctlbyname(@ptr name: [u8], mut out: i32, mut len: u64, new: u64, new_len: u64) -> i32 = "sysctlbyname";
+}
+
+pub struct Levels {
+    memory: i64 = 0,
+    cpu: i64 = 0,
+    disk: i64 = 0,
+    io: i64 = 0,
+}
+
+pub struct Sample {
+    /// What the kernel says: 1 is fine, 2 a warning, 4 critical.
+    memory: i64,
+    /// Processes waiting to run per processor, over a minute.
+    load: f64,
+    /// The share of processor time spent idle since the last sample; `None` on the first.
+    idle: Option<f64>,
+    free: f64,
+    total: f64,
+    /// Linux only.
+    waits: t3.host_linux.Waits = t3.host_linux.Waits {},
+}
+
+/// This computer's network name.
+pub fn hostname() -> str needs { Mac } {
+    let n: [u8; 256] = [0; 256]
+    let _ = Mac.gethostname(mut n[0..256], 255)
+    let out = std.bytes.Bytes.new()
+    for i in 0..255 { if n[i] == 0 { break }; out.push_byte(n[i]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn number(name: str) -> i64 needs { Mac } {
+    let n: i32 = 0
+    let len: u64 = 4
+    if Mac.sysctlbyname(std.bytes.of_str("$name\0"), mut n, mut len, 0, 0) != 0 { return 0 }
+    n.to_i64()
+}
+
+const GIB: f64 = 1073741824.0
+
+/// A level is left only once the number falls well below where it began.
+pub fn disk_level(before: i64, free: f64, total: f64) -> i64 {
+    let severe = if 5.0 * GIB < total * 0.05 { 5.0 * GIB } else { total * 0.05 }
+    let elevated = if 20.0 * GIB < total * 0.15 { 20.0 * GIB } else { total * 0.15 }
+    if free < (if before >= 2 { severe * 1.25 } else { severe }) { return 2 }
+    if free < (if before >= 1 { elevated * 1.25 } else { elevated }) { 1 } else { 0 }
+}
+
+priv fn load_level(before: i64, load: f64) -> i64 {
+    if load >= (if before >= 2 { 1.2 } else { 3.0 }) { return 2 }
+    if load >= (if before >= 1 { 0.6 } else { 1.5 }) { 1 } else { 0 }
+}
+
+pub fn next(before: Levels, s: Sample) -> Levels {
+    let memory = if std.os.linux() { t3.host_linux.memory_level(before.memory, s.waits) } else if s.memory >= 4 { 2 } else if s.memory >= 2 { 1 } else { 0 }
+    let cpu = match s.idle {
+        .None => before.cpu
+        .Some(idle) => {
+            let level = if s.waits.cpu >= 0.0 { t3.host_linux.grade(before.cpu, s.waits.cpu, 25.0, 60.0) } else { load_level(before.cpu, s.load) }
+            // A long queue only counts while the processors are really busy.
+            if level == 2 && idle < (if before.cpu >= 2 { 0.25 } else { 0.1 }) { 2 }
+            else if level > 0 && idle < (if before.cpu >= 1 { 0.25 } else { 0.1 }) { 1 }
+            else { 0 }
+        }
+    }
+    Levels { memory, cpu, disk: if s.total > 0.0 { disk_level(before.disk, s.free, s.total) } else { before.disk }, io: t3.host_linux.grade(before.io, s.waits.io, 10.0, 30.0) }
+}
+
+/// Rounded up to four significant bits, so small changes are not sent.
+pub fn coarse(bytes: f64) -> i64 {
+    if bytes <= 0.0 { return 0 }
+    let step: i64 = 1_048_576
+    let n = bytes.to_i64()
+    while step * 16 <= n { step *= 2 }
+    (n + step - 1) / step * step
+}
+
+priv fn name(level: i64) -> str { if level == 2 { "severe" } else if level == 1 { "elevated" } else { "none" } }
+
+/// What was last sampled, as clients see it.
+pub fn now() -> str needs { t3.memory.Memory } {
+    let b = t3.memory.Memory.get("pressure:now") ?? return "{\"memory\":\"none\",\"cpu\":\"none\",\"io\":\"none\",\"disk\":\"none\",\"diskFreeBytes\":null,\"heaviestAgents\":[],\"severeSince\":{}}"
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// The load of the last minute, and the number of cores.
+pub fn load() -> (f64, i64) needs { Mac } {
+    let loads: [f64; 3] = [0.0; 3]
+    let _ = Mac.getloadavg(mut loads[0..3], 3)
+    (loads[0], number("hw.ncpu"))
+}
+
+/// How many processors this computer has: `std.os.cpu_count` says 64 on a Mac (`threads.c`).
+pub fn cores() -> u64 needs { Mac, std.os.Libc } {
+    let n = number("hw.ncpu")
+    if n > 0 { n.to_u64() } else { std.os.cpu_count() }
+}
+
+/// Notes a process some agent runs in, with its thread; "" when several threads share it.
+pub fn track(pid: i32, agent: str, thread: str) needs { t3.memory.Memory, std.sys.Clock } {
+    t3.memory.Memory.put("agent:root:$pid", std.bytes.of_str("${t3.core.now_ms()}\t$agent\t$thread"))
+}
+
+/// An agent's first process, and when it was noted.
+pub struct Root {
+    at: i64,
+    agent: str,
+    thread: str,
+}
+
+pub struct Agent {
+    thread: str,
+    agent: str,
+    bytes: i64,
+}
+
+/// What each agent's processes hold, of the processes in `table` picked by `mine`. A tracked process
+/// inside another agent's tree counts for its own agent only.
+pub fn agents(table: Vec<t3.procs.Proc>, mine: Vec<u64>, bytes: Vec<i64>, roots: Map<str, Root>) -> Vec<Agent> {
+    let owner: Vec<i64> = []
+    let out: Vec<Agent> = []
+    // Parents come first, so a parent's agent is known by the time its children are looked at.
+    for k in 0..mine.len() {
+        let p = table[mine[k]]
+        let own: i64 = -1
+        // A number used again may now be a tool of another agent.
+        if roots.get_view_str("${p.pid}") is .Some(r) {
+            if p.started <= r.at {
+                for i in 0..out.len() { if out[i].thread == r.thread && (r.thread.len > 0 || out[i].agent == r.agent) { own = i.to_i64() } }
+                if own < 0 { own = out.len().to_i64(); out.push(Agent { thread: r.thread.clone(), agent: r.agent.clone(), bytes: 0 }) }
+            }
+        }
+        if own < 0 { for j in 0..k { if table[mine[j]].pid == p.ppid { own = owner[j] } } }
+        owner.push(own)
+        if own >= 0 { out[own.to_u64()].bytes += bytes[k] }
+    }
+    out.retain { a => a.bytes > 0 }
+    out.sort_by { a, b => b.bytes.cmp(a.bytes) }
+    out
+}
+
+const WARN: i64 = 8_589_934_592
+
+/// `macOSMemory` and `heaviestAgents` while macOS is short of memory: null and none as long as
+/// T3 and what it started stay below 8 GiB.
+priv fn memory(level: i64, at: i64) -> (str, str) needs { t3.World } {
+    let table = t3.procs.table()
+    let mine = t3.procs.tree(table, std.sys.Process.pid().to_i32())
+    let bytes: Vec<i64> = []
+    let all: i64 = 0
+    for i in mine { let n = t3.procs.footprint(table[i].pid); all += n; bytes.push(n) }
+    if all <= WARN { return ("null", "[]") }
+    let roots: Map<str, Root> = Map.new()
+    for k in t3.memory.Memory.keys("agent:root:") {
+        let v = std.text.from_utf8_lossy((t3.memory.Memory.get(k) ?? continue).view_of())
+        let part: Vec<str> = v.split("\t")
+        let pid = k[t3.cut.at(k, 11)..k.len].clone()
+        let alive = false
+        for p in table { if "${p.pid}" == pid { alive = true } }
+        if alive && part.len() == 3 { roots.insert(pid, Root { at: std.text.parse_i64(part[0]) ?? 0, agent: part[1].clone(), thread: part[2].clone() }) } else { let _ = t3.memory.Memory.remove(k) }
+    }
+    let list = agents(table, mine, bytes, roots)
+    // A new warning after half a minute's silence, or when it turned critical.
+    let seen = t3.memory.Memory.add("pressure:mac:seen", 0)
+    let since = t3.memory.Memory.add("pressure:mac:since", 0)
+    let critical = t3.memory.Memory.add("pressure:mac:critical", 0)
+    let hard: i64 = if level == 2 { 1 } else { 0 }
+    let from = if since == 0 || at - seen > 30_000 || hard > critical { at } else { since }
+    let _ = t3.memory.Memory.add("pressure:mac:seen", at - seen)
+    let _ = t3.memory.Memory.add("pressure:mac:since", from - since)
+    let _ = t3.memory.Memory.add("pressure:mac:critical", hard - critical)
+    let sum: i64 = 0
+    let b = std.bytes.Bytes.new()
+    t3.json.arr(mut b)
+    for i in 0..list.len() {
+        sum += list[i].bytes
+        if i > 2 { continue }
+        t3.json.obj(mut b)
+        if list[i].thread.len > 0 { t3.json.kstr(mut b, "threadId", list[i].thread) } else { t3.json.key(mut b, "threadId"); t3.json.null(mut b) }
+        t3.json.kstr(mut b, "agent", list[i].agent)
+        t3.json.kint(mut b, "memoryBytes", coarse(list[i].bytes.to_f64()))
+        t3.json.key(mut b, "cpuCores")
+        t3.json.null(mut b)
+        t3.json.end_obj(mut b)
+    }
+    t3.json.end_arr(mut b)
+    ("{\"since\":$from,\"agentBytes\":${if list.len() > 0 { "${coarse(sum.to_f64())}" } else { "null" }}}", std.text.from_utf8_lossy(b.view_of()))
+}
+
+/// `heaviestAgents` on Linux: the three that hold most, of memory or of the processors, whichever is shorter.
+priv fn busiest(scopes: Vec<t3.agent_scopes.Group>, at: i64, now: Levels) -> str needs { t3.World } {
+    if scopes.len() == 0 { return "[]" }
+    // What each had used when last looked at, the time first.
+    let was = std.text.split(std.text.from_utf8_lossy((t3.memory.Memory.get("pressure:agents") ?? std.bytes.Bytes.new()).view_of()), "\n")
+    let since = std.text.parse_i64(was[0]) ?? 0
+    let kept = "$at"
+    let all: Vec<Load> = []
+    for g in scopes {
+        let used = t3.host_linux.word(t3.here.text("${g.path}/cpu.stat"), "usage_usec")
+        let cores = -1.0
+        if used >= 0 {
+            kept.push("\n${g.path} $used")
+            let before = t3.host_linux.word(std.text.join(was, "\n"), g.path)
+            if before >= 0 && at > since && at - since <= 30_000 { cores = std.num.max(used - before, 0).to_f64() / ((at - since) * 1000).to_f64() }
+        }
+        all.push(Load { thread: g.thread.clone(), agent: g.agent.clone(), bytes: std.text.parse_i64(t3.here.text("${g.path}/memory.current").trim()) ?? 0, cores })
+    }
+    t3.memory.Memory.put("pressure:agents", std.bytes.of_str(kept))
+    if now.memory == 0 && now.cpu == 0 { "[]" } else { heaviest(all, now.cpu > now.memory) }
+}
+
+priv struct Load {
+    /// "" when several threads share it.
+    thread: str,
+    agent: str,
+    bytes: i64,
+    /// Processors kept busy; below 0 is not known.
+    cores: f64,
+}
+
+priv fn heaviest(all: Vec<Load>, by_cores: bool) -> str {
+    let list = all.clone()
+    list.retain { a => if by_cores { a.cores >= 0.25 } else { a.bytes > 0 } }
+    list.sort_by { a, b => if !by_cores { b.bytes.cmp(a.bytes) } else if a.cores > b.cores { Ordering.Less } else if a.cores < b.cores { Ordering.Greater } else { Ordering.Equal } }
+    let out = ""
+    for i in 0..std.num.min(list.len(), 3) {
+        let a = list[i]
+        // Halves below two; less than a quarter is an agent at rest.
+        let cores = if a.cores < 0.0 { "null" } else if a.cores < 0.25 { "0" } else if a.cores < 2.0 { "${(a.cores * 2.0 + 0.5).to_i64().to_f64() / 2.0}" } else { "${(a.cores + 0.5).to_i64()}" }
+        out.push("${if i > 0 { "," } else { "" }}{\"threadId\":${if a.thread.len > 0 { std.json.encode(a.thread) } else { "null" }},\"agent\":${std.json.encode(a.agent)},\"memoryBytes\":${coarse(a.bytes.to_f64())},\"cpuCores\":$cores}")
+    }
+    "[$out]"
+}
+
+test "the agents that hold most are told, in round numbers" {
+    let mb: i64 = 1_048_576
+    let all: Vec<Load> = [Load { thread: "a", agent: "claude", bytes: 100 * mb, cores: 0.1 }, Load { thread: "", agent: "codex", bytes: 900 * mb, cores: 1.3 }, Load { thread: "c", agent: "pi", bytes: 0, cores: 2.6 }, Load { thread: "d", agent: "acp", bytes: 5, cores: -1.0 }]
+    assert heaviest(all, false) == "[{\"threadId\":null,\"agent\":\"codex\",\"memoryBytes\":${960 * mb},\"cpuCores\":1.5},{\"threadId\":\"a\",\"agent\":\"claude\",\"memoryBytes\":${104 * mb},\"cpuCores\":0},{\"threadId\":\"d\",\"agent\":\"acp\",\"memoryBytes\":$mb,\"cpuCores\":null}]"
+    assert heaviest(all, true).starts_with("[{\"threadId\":\"c\",\"agent\":\"pi\",\"memoryBytes\":0,\"cpuCores\":3},{\"threadId\":null,") && !heaviest(all, true).contains("claude")
+}
+
+/// Takes a sample; `true` when what clients see changed.
+pub fn sample() -> bool needs { t3.World } {
+    let at = t3.core.now_ms()
+    let before = Levels { memory: t3.memory.Memory.add("pressure:memory", 0), cpu: t3.memory.Memory.add("pressure:cpu", 0), disk: t3.memory.Memory.add("pressure:disk", 0), io: t3.memory.Memory.add("pressure:io", 0) }
+    let last_total = t3.memory.Memory.add("pressure:ticks", 0)
+    let last_idle = t3.memory.Memory.add("pressure:idle", 0)
+    let gap = at - t3.memory.Memory.add("pressure:at", 0)
+    let loads: [f64; 3] = [0.0; 3]
+    let _ = Mac.getloadavg(mut loads[0..3], 3)
+    // User, system, idle, nice.
+    let t: [u32; 4] = [0; 4]
+    let count: u32 = 4
+    let _ = Mac.host_statistics(Mac.mach_host_self(), 3, mut t[0..4], mut count)
+    let total: i64 = 0
+    for i in 0..4 { total += t[i].to_i64() }
+    let _ = t3.memory.Memory.add("pressure:ticks", total - last_total)
+    let _ = t3.memory.Memory.add("pressure:idle", t[2].to_i64() - last_idle)
+    let free = 0.0
+    let size = 0.0
+    for d in [t3.core.Cfg.get().base, t3.settings.worktrees()] {
+        if t3.procs.space(d) is .Some((fi, ni)) {
+            let (f, n) = (fi.to_f64(), ni.to_f64())
+            let worse = disk_level(before.disk, f, n) - (if size > 0.0 { disk_level(before.disk, free, size) } else { 0 })
+            if size == 0.0 || worse > 0 || (worse == 0 && f < free) { free = f; size = n }
+        }
+    }
+    let cpus = number("hw.ncpu")
+    let (slice, scopes) = t3.agent_scopes.groups()
+    let s = Sample {
+        memory: number("kern.memorystatus_vm_pressure_level"),
+        load: loads[0] / (if cpus > 0 { cpus } else { 1 }).to_f64(),
+        idle: if last_total > 0 && total > last_total { Option.Some((t[2].to_i64() - last_idle).to_f64() / (total - last_total).to_f64()) } else { Option.None },
+        free, total: size,
+        waits: if std.os.linux() { t3.host_linux.waits(slice) } else { t3.host_linux.Waits {} },
+    }
+    // Processors at rest are no use to a server held at its control group's limit.
+    if s.waits.cpu >= 10.0 && s.idle is .Some(idle) {
+        let spare = t3.host_linux.spare(cpus)
+        if spare < idle { s.idle = .Some(spare) }
+    }
+    let after = next(before, s)
+    let since = std.bytes.Bytes.new()
+    t3.json.obj(mut since)
+    for (kind, was, is_now) in [("memory", before.memory, after.memory), ("cpu", before.cpu, after.cpu), ("disk", before.disk, after.disk), ("io", before.io, after.io)] {
+        let _ = t3.memory.Memory.add("pressure:$kind", is_now - was)
+        let held = t3.memory.Memory.add("pressure:since:$kind", 0)
+        // After half a minute without samples an old episode is over.
+        let from = if is_now != 2 { 0 } else if held > 0 && gap <= 30_000 { held } else { at }
+        let _ = t3.memory.Memory.add("pressure:since:$kind", from - held)
+        if from > 0 { t3.json.kint(mut since, kind, from) }
+    }
+    t3.json.end_obj(mut since)
+    let _ = t3.memory.Memory.add("pressure:at", gap)
+    let b = std.bytes.Bytes.new()
+    t3.json.obj(mut b)
+    t3.json.kstr(mut b, "memory", name(after.memory))
+    t3.json.kstr(mut b, "cpu", name(after.cpu))
+    t3.json.kstr(mut b, "io", name(after.io))
+    t3.json.kstr(mut b, "disk", name(after.disk))
+    let (mac, heavy) = if after.memory > 0 && !std.os.linux() { memory(after.memory, at) } else { ("", busiest(scopes, at, after)) }
+    if mac.len > 0 { t3.json.kraw(mut b, "macOSMemory", std.bytes.of_str(mac)) }
+    // One calm look can be a blip; two end the warning.
+    if before.memory == 0 && after.memory == 0 { let _ = t3.memory.Memory.add("pressure:mac:since", 0 - t3.memory.Memory.add("pressure:mac:since", 0)) }
+    t3.json.key(mut b, "diskFreeBytes")
+    if after.disk > 0 { t3.json.int(mut b, coarse(s.free)) } else { t3.json.null(mut b) }
+    t3.json.kraw(mut b, "severeSince", since.view_of())
+    t3.json.kraw(mut b, "heaviestAgents", std.bytes.of_str(heavy))
+    t3.json.end_obj(mut b)
+    if b.view_of() == std.bytes.of_str(now()) { return false }
+    t3.memory.Memory.put("pressure:now", b.view_of())
+    true
+}

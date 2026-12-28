@@ -1,0 +1,396 @@
+/// Jira Cloud as an issue tracker of its own: the original's `packages/issue-tracker-jira`. A scope is a project's key (`ENG`), an
+/// issue's key its own (`ENG-123`). A status is closed when its category is Done; an issue moves only along the transitions its
+/// workflow offers from where it stands, so those are the states a detail lists. Jira writes its refusals for people: they pass through.
+namespace t3.tracker_jira
+
+pub const ISSUES: str = r#"{"create":true,"edit":true,"comment":true,"labels":true,"assignees":true,"reactions":false,"templates":false,"linkedPullRequests":false,"events":true,"search":true,"internalComments":true}"#
+
+priv const FIELDS: str = "summary,status,project,reporter,assignee,labels,created,updated,resolutiondate"
+/// The entries of one page, and how many pages are read of a list that only feeds a picker.
+priv const PAGE: u64 = 100
+priv const PAGES: u64 = 5
+priv const COMMENTS: i64 = 50
+/// JavaScript's largest exact whole number: what a header or a client counts beyond it is no count.
+priv const SAFE: u64 = 9007199254740991
+priv const HELD: [str; 4] = ["TRANSITION_ISSUES", "ADD_COMMENTS", "EDIT_ISSUES", "ASSIGN_ISSUES"]
+
+priv fn no(op: str, detail: str, kind: str = "failed") -> t3.trackers.Failed { t3.trackers.Failed { tracker: "jira", op: op.clone(), kind: kind.clone(), detail: detail.clone() } }
+
+/// Where requests go: the site, whose the token is, and the token.
+priv struct Site { host: str, email: str, token: str }
+/// `acme`, `acme.atlassian.net` or any page of the site. Https only: the email and token ride on every request.
+priv fn site(op: str, token: str, fields: t3.V) -> Site fails { t3.trackers.Failed } {
+    let named = fields.str("site").trim().clone()
+    if named != "" && t3.schemas.all(named, { c => std.text.is_ascii_alnum(c) || c == '-' }) { named.push(".atlassian.net") }
+    let scheme = t3.preview_url.scheme(named)
+    named = if scheme != "" && named[t3.cut.at(named, scheme.len)..named.len].starts_with("//") { "$scheme${named[t3.cut.at(named, scheme.len)..named.len]}" } else { "https://$named" }
+    let parsed: Option<http.Url> = try { let text = std.url.parse(named)?.text; http.parse_url(text)? }
+    let host = if parsed is .Some(u) && named.starts_with("https://") && u.host.contains(".") { "${std.text.lower(u.host)}${if u.port == 443 { "" } else { ":${u.port}" }}" } else { "" }
+    if host == "" { fail no(op, "Enter the Jira site as yourteam.atlassian.net.", "unauthenticated") }
+    let email = fields.str("email").trim().clone()
+    if email == "" { fail no(op, "Enter the Jira account's email.", "unauthenticated") }
+    Site { host, email, token: token.clone() }
+}
+priv fn stored(at: t3.trackers.At, op: str) -> Site needs { t3.World } fails { t3.trackers.Failed } { let (token, fields) = t3.issue_trackers.credential(at, op)?; site(op, token, fields)? }
+
+/// What Jira says went wrong, "" when it says nothing for people.
+priv fn said(body: t3.V) -> str {
+    let (first, all) = (body.get("errorMessages"), body.get("errors"))
+    let words = t3.tracker_linear.all(first)
+    for k in all.keys() { words.push(all.get_key(k)) }
+    if body.has("message") { words.push(body.get("message")) }
+    if words.any({ w => w.raw.as_str() is .None }) { return "" }
+    for w in words { let t = t3.doc_xml.trim(w.text()); if t != "" { return t } }
+    ""
+}
+/// One request. `needs` names a field without which the answer is none, "" for a write or a list.
+priv fn sent(s: Site, op: str, method: http.Method, path: str, query: Vec<(str, str)>, body: str, needs: str) -> t3.V needs { t3.World } fails { t3.trackers.Failed } {
+    let url = "https://${s.host}/rest/api/3/$path"
+    for i in 0..query.len() { url.push(if i == 0 { "?" } else { "&" }); url.push(query[i].0); url.push("="); std.enc.push_percent(mut url, query[i].1, .Component) }
+    let headers: Vec<(str, str)> = [("Accept", "application/json")]
+    if body != "" { headers.push(("Content-Type", "application/json")) }
+    let basic = std.enc.base64_str(std.bytes.of_str("${s.email}:${s.token}"), .Standard)
+    let r = try t3.forge.fetch(t3.forge.Sent { method, url, headers, secrets: [("Authorization", "Basic $basic")], body: body.clone(), graphql: true, unreached: t3.forge.Failed {} })
+    let a = match move r { .Ok(a) => a, .Err(e) => { let f = no(op, "Jira could not be reached."); f.cause = e.cause.clone(); fail f } }
+    let n = a.status.to_i64()
+    if n == 204 { return t3.js_null() }
+    let v = t3.js_bytes(a.body.view_of())
+    if n >= 200 && n < 300 {
+        // ponytail: the original checks every field of an answer, this only the one it cannot do without; check more when Jira is seen to leave fields out.
+        if needs == "[" { if !v.raw.is_array() { fail no(op, "Jira returned an unexpected body.") } } else if needs != "" && !v.has(needs) { fail no(op, "Jira returned an unexpected body.") }
+        return v
+    }
+    if n == 429 {
+        let f = no(op, "Jira's rate limit was reached.", "rate-limited")
+        let wait: Option<u64> = try std.text.parse_u64((a.headers.get("retry-after") ?? "").trim())
+        if wait is .Some(n) && n <= SAFE { f.retry_at = t3.core.now_ms() + n.to_i64() * 1000 }
+        fail f
+    }
+    if n == 401 { fail no(op, "Jira rejected the email or API token.", "unauthenticated") }
+    let words = said(v)
+    if n == 404 { fail no(op, or(words, "Jira has nothing at that address."), "not-found") }
+    fail no(op, or(words, if n == 403 { "This Jira account is not allowed to do that." } else { "Jira returned HTTP $n." }))
+}
+priv fn or(a: str, b: str) -> str { if a != "" { a.clone() } else { b.clone() } }
+priv fn get(at: t3.trackers.At, op: str, path: str, query: Vec<(str, str)>, needs: str) -> t3.V needs { t3.World } fails { t3.trackers.Failed } { sent(stored(at, op)?, op, .Get, path, query, "", needs)? }
+priv fn part(key: str) -> str { let out = ""; std.enc.push_percent(mut out, key, .Component); out }
+
+/// Pages until Jira has no more, and whether there were more than are read. A list of people loses some after paging, so only an empty page ends it.
+priv fn paged(s: Site, op: str, path: str, query: Vec<(str, str)>, field: str) -> (Vec<t3.V>, bool) needs { t3.World } fails { t3.trackers.Failed } {
+    let out: Vec<t3.V> = []
+    for i in 0..PAGES {
+        let q: Vec<(str, str)> = [("startAt", "${i * PAGE}"), ("maxResults", "$PAGE")]
+        for x in query { q.push(x.clone()) }
+        let v = sent(s, op, .Get, path, q, "", or(field, "["))?
+        let batch = t3.tracker_linear.all(if field == "" { v } else { v.get(field) })
+        for b in batch { out.push(b.clone()) }
+        if batch.len() == 0 || (field != "" && batch.len() < PAGE) { return (out, false) }
+    }
+    (out, true)
+}
+
+/// Asks Jira whether it takes a credential, and which projects it reaches.
+pub fn probe(token: str, fields: t3.V) -> t3.trackers.Probed needs { t3.World } fails { t3.trackers.Failed } {
+    let s = site("myself", token, fields)?
+    let me = sent(s, "myself", .Get, "myself", [], "", "accountId")?
+    let scopes = t3.js("[]")
+    for p in paged(s, "projects", "project/search", [("orderBy", "name")], "values")?.0 { if !t3.doc_xml.blank(p.str("key")) && !t3.doc_xml.blank(p.str("name")) { scopes.push(t3.js("{\"key\":${t3.q(p.str("key"))},\"name\":${t3.q(p.str("name"))}}")) } }
+    t3.trackers.Probed { account: or(t3.doc_xml.trim(me.str("displayName")), or(t3.doc_xml.trim(me.str("emailAddress")), me.str("accountId"))), workspace: s.host[0..t3.cut.at(s.host, s.host.find(":") ?? s.host.len)].clone(), scopes }
+}
+
+/// The issue of an address such as `https://acme.atlassian.net/browse/ENG-1`, the site as its workspace.
+pub fn parse_url(url: str) -> Option<t3.trackers.Named> {
+    let (host, parts) = t3.tracker_linear.page(url) ?? return .None
+    if !host.ends_with(".atlassian.net") || parts.len() < 2 || parts[0] != "browse" { return .None }
+    let (scope, _) = t3.tracker_linear.numbered(parts[1], true) ?? return .None
+    if std.text.upper(scope) != scope { return .None }
+    .Some(t3.trackers.Named { tracker: "jira", host: "atlassian.net", scope, key: parts[1].clone(), workspace: host })
+}
+
+priv fn identifier(op: str, key: str) -> str fails { t3.trackers.Failed } {
+    let k = std.text.upper(key.trim())
+    if t3.tracker_linear.numbered(k, true) is .None { fail no(op, "Jira has no issue by that key, or this account cannot see it.", "not-found") }
+    k
+}
+priv fn project_of(at: t3.trackers.At) -> str { std.text.upper(at.scope.trim()) }
+/// The key a change names, refused unless it is one of the bound project's.
+priv fn own(at: t3.trackers.At, op: str, key: str) -> str fails { t3.trackers.Failed } {
+    let k = identifier(op, key)?
+    let project = project_of(at)
+    if !k.starts_with("$project-") { fail no(op, "$k does not belong to Jira project $project.") }
+    k
+}
+
+pub fn issue_viewer(at: t3.trackers.At) -> str needs { t3.World } fails { t3.trackers.Failed } { login(get(at, "myself", "myself", [], "accountId")?) }
+
+priv fn quoted(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+priv fn same(a: str, b: str) -> bool { a != "" && std.text.lower(t3.doc_xml.trim(a)) == std.text.lower(t3.doc_xml.trim(b)) }
+priv fn is_user(u: t3.V, named: str) -> bool { u.str("accountId") == named || same(u.str("displayName"), named) || same(u.str("emailAddress"), named) }
+/// People matching a name or an email.
+priv fn people(at: t3.trackers.At, query: str) -> Vec<t3.V> needs { t3.World } fails { t3.trackers.Failed } { t3.tracker_linear.all(get(at, "findUsers", "user/search", [("query", query.clone()), ("maxResults", "20")], "[")?) }
+
+pub fn issues(at: t3.trackers.At, f: t3.trackers.Filter) -> t3.trackers.Page needs { t3.World } fails { t3.trackers.Failed } {
+    let project = project_of(at)
+    let s = stored(at, "origin")?
+    let clauses: Vec<str> = ["project = ${quoted(project)}"]
+    if f.state != "all" { clauses.push("statusCategory ${if f.state == "closed" { "=" } else { "!=" }} Done") }
+    // Jira cannot search for mentions of a person; watching is the nearest it keeps.
+    match f.involvement { "assigned" => clauses.push("assignee = currentUser()"), "authored" => clauses.push("reporter = currentUser()"), "mentioned" => clauses.push("watcher = currentUser()"), _ => {} }
+    // The filter names a person as issues do; JQL is only exact about an account's id.
+    if f.assignee is .Some(a) {
+        let id = a.clone()
+        for u in people(at, a)? { if same(u.str("displayName"), a) { id = u.str("accountId"); break } }
+        clauses.push("assignee = ${quoted(id)}")
+    }
+    for l in f.labels { clauses.push("labels = ${quoted(l)}") }
+    let one = reference(f.query, project)
+    if f.query != "" { clauses.push("text ~ ${quoted(f.query)}") }
+    let r = try search(s, f, clauses, if one != "" { quoted("$project-$one") } else { "" })
+    // Jira refuses the whole query over a key that names no issue.
+    if r is .Err(e) && one != "" && e.kind == "failed" { r = try search(s, f, clauses, "") }
+    let v = r?
+    let out = t3.trackers.Page { next: v.str("nextPageToken") }
+    for i in t3.tracker_linear.all(v.get("issues")) { out.items.push(t3.trackers.Item { json: summary(i, s, 0), created: iso(i.str("fields.created")), updated: iso(i.str("fields.updated")) }) }
+    out
+}
+/// `key` is an issue asked for beside the text, the last of the clauses.
+priv fn search(s: Site, f: t3.trackers.Filter, clauses: Vec<str>, key: str) -> t3.V needs { t3.World } fails { t3.trackers.Failed } {
+    let all = clauses.clone()
+    if key != "" { let last = all.len() - 1; all[last] = "(${all[last]} OR key = $key)" }
+    let q = t3.js("{\"maxResults\":${f.limit},\"fields\":[\"${FIELDS.replace(",", "\",\"")}\"]}")
+    q.sets("jql", "${std.text.join(all, " AND ")} ORDER BY ${if f.sort == "created" { "created" } else { "updated" }} DESC")
+    if f.cursor != "" { q.sets("nextPageToken", f.cursor) }
+    sent(s, "search", .Post, "search/jql", [], q.json(), "issues")?
+}
+/// The number a search names: `12`, `#12` or `ENG-12`; "" for none.
+priv fn reference(query: str, project: str) -> str {
+    let q = std.text.upper(query.trim())
+    for p in ["#", "$project-"] { if q.starts_with(p) { q = q[t3.cut.at(q, p.len)..q.len].clone(); break } }
+    if t3.tracker_linear.numbered("X-$q", false) is .Some(_) && !q.contains("-") { q } else { "" }
+}
+
+priv fn read(at: t3.trackers.At, key: str) -> t3.V needs { t3.World } fails { t3.trackers.Failed } { get(at, "getIssue", "issue/${part(key)}", [("fields", "$FIELDS,description"), ("expand", "transitions,changelog")], "fields")? }
+priv fn said_in(at: t3.trackers.At, key: str, from: i64) -> t3.V needs { t3.World } fails { t3.trackers.Failed } { get(at, "getComments", "issue/${part(key)}/comment", [("startAt", "$from"), ("maxResults", "$COMMENTS"), ("orderBy", "-created")], "comments")? }
+
+pub fn issue(at: t3.trackers.At, key: str) -> t3.trackers.Detail needs { t3.World } fails { t3.trackers.Failed } {
+    let k = identifier("getIssue", key)?
+    let s = stored(at, "origin")?
+    let r: Result<t3.V, t3.trackers.Failed> = .Err(no("getIssue", ""))
+    let c: Result<t3.V, t3.trackers.Failed> = .Err(no("getIssue", ""))
+    let (viewer, held) = ("", "")
+    scope {
+        let page = fork { try said_in(at, k, 0) }
+        let me = fork { match (try issue_viewer(at)) { .Ok(x) => x.clone(), .Err(_) => "" } }
+        // What the account may do. Without an answer it may try everything.
+        let may = fork { match (try get(at, "permissions", "mypermissions", [("issueKey", k.clone()), ("permissions", "TRANSITION_ISSUES,ADD_COMMENTS,EDIT_ISSUES,ASSIGN_ISSUES")], "permissions")) { .Ok(v) => v.get("permissions").json(), .Err(_) => "" } }
+        r = try read(at, k)
+        c = std.tasks.Task.join_ok(move page)
+        viewer = std.tasks.Task.join_ok(move me)
+        held = std.tasks.Task.join_ok(move may)
+    }
+    let v = r?
+    let said = c?
+    let may: Vec<bool> = []
+    for name in HELD { may.push(held == "" || t3.js(held).bool("$name.havePermission")) }
+    let total = said.int("total")
+    let read = said.get("comments").len()
+    let desk = v.str("fields.project.projectTypeKey") == "service_desk"
+    let tail = "\"body\":${t3.q(t3.jira_adf.to_markdown(v.get("fields.description")))},\"viewer\":${t3.qn(viewer)},\"viewerPermissions\":{\"setState\":${may[0]},\"comment\":${may[1]},\"edit\":${may[2]},\"labels\":${may[2]},\"assignees\":${may[3]}},\"states\":[${states(v)}],\"comments\":${comments(said.get("comments"), s, v.str("key"))}${if desk { ",\"commentAudiences\":true" } else { "" }},\"commentsCursor\":${if total > read.to_i64() { "\"$read\"" } else { "null" }},\"events\":[${events(v.get("changelog.histories"))}],\"linkedPullRequests\":[]"
+    t3.trackers.Detail { head: summary(v, s, total), tail, link: t3.trackers.Link { display: v.str("key"), title: v.str("fields.summary"), url: address(s, v.str("key")) } }
+}
+
+pub fn issue_comments(at: t3.trackers.At, key: str, cursor: str) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let k = identifier("getComments", key)?
+    let from = std.num.min(std.text.parse_u64(cursor) ?? 0, SAFE)
+    let s = stored(at, "origin")?
+    let v = said_in(at, k, from.to_i64())?
+    let n = v.get("comments").len()
+    let next = (from + n).to_i64()
+    "{\"comments\":${comments(v.get("comments"), s, k)},\"nextCursor\":${if n > 0 && next < v.int("total") { "\"$next\"" } else { "null" }}}"
+}
+
+priv fn labels_of(op: str, labels: t3.V) -> t3.V fails { t3.trackers.Failed } {
+    let out = t3.js("[]")
+    for l in t3.tracker_linear.all(labels) {
+        let t = t3.doc_xml.trim(l.text())
+        for c in t.chars() { let x: u32 = c; if t3.doc_xml.space(x) { fail no(op, "A Jira label has no spaces: \"${l.text()}\".") } }
+        out.push(t3.js_str(t))
+    }
+    out
+}
+/// The account a client named by display name, email or id, among those the project assigns: `null` or `{accountId}`.
+priv fn assignee(at: t3.trackers.At, op: str, names: t3.V) -> t3.V needs { t3.World } fails { t3.trackers.Failed } {
+    if names.len() == 0 { return t3.js_null() }
+    if names.len() > 1 { fail no(op, "A Jira issue has one assignee at most.") }
+    let named = names.item(0).text()
+    let found: Vec<t3.V> = []
+    for u in assignable(at, [])?.0 { if is_user(u, named) { found.push(u.clone()) } }
+    // Jira hides people after paging, so the pages read never prove that somebody is missing.
+    if found.len() == 0 { for u in people(at, named)? { if is_user(u, named) { found.push(u.clone()) } } }
+    // A picker's search past those pages sends an account's id, which that search does not match.
+    if found.len() == 0 && !named.contains("@") && !named.contains(" ") { for u in assignable(at, [("accountId", named.clone())])?.0 { if u.str("accountId") == named { found.push(u.clone()) } } }
+    if found.len() == 0 { fail no(op, "\"$named\" cannot be assigned issues in this Jira project.") }
+    t3.js("{\"accountId\":${t3.q(found[0].str("accountId"))}}")
+}
+priv fn assignable(at: t3.trackers.At, more: Vec<(str, str)>) -> (Vec<t3.V>, bool) needs { t3.World } fails { t3.trackers.Failed } {
+    let q: Vec<(str, str)> = [("project", project_of(at))]
+    for m in more { q.push(m.clone()) }
+    paged(stored(at, "assignable")?, "assignable", "user/assignable/search", q, "")?
+}
+
+pub fn issue_create(at: t3.trackers.At, title: str, body: str, labels: t3.V, assignees: t3.V) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let project = project_of(at)
+    let s = stored(at, "origin")?
+    let types = t3.tracker_linear.all(get(at, "issueTypes", "issue/createmeta/${part(project)}/issuetypes", [("maxResults", "$PAGE")], "issueTypes")?.get("issueTypes"))
+    let tags = labels_of("create", labels)?
+    let who = assignee(at, "create", assignees)?
+    // Jira files nothing without a type; a Task is the one nearly every project has.
+    let i = types.find_index({ t => t.str("name") == "Task" }) ?? types.find_index({ t => !t.bool("subtask") }) ?? fail no("create", "Jira project $project has no issue type this account can create.")
+    let f = t3.js("{\"project\":{\"key\":${t3.q(project)}},\"issuetype\":{\"id\":${t3.q(types[i].str("id"))}},\"summary\":${t3.q(title)}}")
+    if !t3.doc_xml.blank(body) { f.set("description", t3.jira_adf.of_markdown(body)) }
+    if tags.len() > 0 { f.set("labels", tags) }
+    if !who.is_null() { f.set("assignee", who) }
+    let key = sent(s, "createIssue", .Post, "issue", [], "{\"fields\":${f.json()}}", "key")?.str("key")
+    "{\"key\":${t3.q(key)},\"displayKey\":${t3.q(key)},\"url\":${t3.q(address(s, key))}}"
+}
+
+/// `audience` is `internal`, `public` or "". On a service desk's issue a comment is an answer the customer sees unless marked internal, so it is marked unless `public`.
+pub fn issue_comment(at: t3.trackers.At, key: str, body: str, audience: str) needs { t3.World } fails { t3.trackers.Failed } {
+    let k = own(at, "comment", key)?
+    let desk = get(at, "addComment", "issue/${part(k)}", [("fields", "project")], "fields")?.str("fields.project.projectTypeKey") == "service_desk"
+    if !desk && audience == "internal" { fail no("addComment", "$k is not in a Service Management project, so it has no internal notes.") }
+    let marks = if desk { ",\"properties\":[{\"key\":\"sd.public.comment\",\"value\":{\"internal\":${audience != "public"}}}]" } else { "" }
+    let _ = sent(stored(at, "addComment")?, "addComment", .Post, "issue/${part(k)}/comment", [], "{\"body\":${t3.jira_adf.of_markdown(body).json()}$marks}", "")?
+}
+
+/// `to` holds any of `title`, `body`, `labels` and `assignees`.
+pub fn issue_update(at: t3.trackers.At, key: str, to: t3.V) needs { t3.World } fails { t3.trackers.Failed } {
+    let k = own(at, "update", key)?
+    if to.has("body") && t3.jira_adf.holds_more(read(at, k)?.get("fields.description")) { fail no("update", "This description holds formatting Markdown cannot keep, such as attachments, mentions, panels or colored text. Edit it in Jira.") }
+    let f = t3.js("{}")
+    if to.has("title") { f.set("summary", to.get("title")) }
+    if to.has("body") { f.set("description", t3.jira_adf.of_markdown(to.str("body"))) }
+    if to.has("labels") { f.set("labels", labels_of("update", to.get("labels"))?) }
+    if to.has("assignees") { f.set("assignee", assignee(at, "update", to.get("assignees"))?) }
+    let _ = sent(stored(at, "updateIssue")?, "updateIssue", .Put, "issue/${part(k)}", [], "{\"fields\":${f.json()}}", "")?
+}
+
+/// `to` is a status, or a move's own name where several reach one (Resolve, Cancel).
+pub fn issue_state(at: t3.trackers.At, key: str, to: str) needs { t3.World } fails { t3.trackers.Failed } {
+    let k = own(at, "setState", key)?
+    let v = read(at, k)?
+    let now = v.str("fields.status.name")
+    if now == to { return }
+    let moves = t3.tracker_linear.all(v.get("transitions"))
+    let (reaching, names): (Vec<str>, Vec<str>) = ([], [])
+    for m in moves { if m.str("to.name") == to { reaching.push(m.str("id")); names.push("\"${m.str("name")}\"") } }
+    let named = moves.find_index({ m => m.str("name") == to })
+    if named is .None && reaching.len() > 1 { fail no("setState", "Several moves reach \"$to\": ${std.text.join(names, ", ")}. Name the move to make.") }
+    let id = if named is .Some(i) { moves[i].str("id") } else if reaching.len() == 1 { reaching[0].clone() } else { fail no("setState", "This issue's workflow has no move to \"$to\" from \"$now\".") }
+    let _ = sent(stored(at, "transition")?, "transition", .Post, "issue/${part(k)}/transitions", [], "{\"transition\":{\"id\":${t3.q(id)}}}", "")?
+}
+
+/// Nobody can say that the people listed are all, so clients search for more; such a search needs no labels.
+pub fn issue_candidates(at: t3.trackers.At, query: str) -> str needs { t3.World } fails { t3.trackers.Failed } {
+    let (names, more): (Vec<t3.V>, bool) = if query == "" { paged(stored(at, "labels")?, "labels", "label", [], "values")? } else { ([], false) }
+    let (users, rest) = assignable(at, if query == "" { [] } else { [("query", query.clone())] })?
+    let (labels, people): (Vec<str>, Vec<str>) = ([], [])
+    for n in names { if !t3.doc_xml.blank(n.text()) { labels.push("{\"name\":${n.json()},\"color\":null,\"description\":null}") } }
+    for u in users { let a = person(u); people.push("${a[0..t3.cut.at(a, t3.cut.less(a.len, 1))]},\"id\":${t3.q(u.str("accountId"))}}") }
+    "{\"labels\":[${std.text.join(labels, ",")}],\"assignees\":[${std.text.join(people, ",")}],\"assigneeSearch\":true,\"truncated\":${more || rest}}"
+}
+
+// ---- Jira's answers in our words
+
+priv fn address(s: Site, key: str) -> str { "https://${s.host}/browse/$key" }
+/// Jira writes `+0000` where ISO 8601 has `+00:00`.
+priv fn iso(s: str) -> str {
+    let sign = if s.len > 5 { s.byte(s.len - 5) } else { 0 }
+    let spelled = if (sign == '+' || sign == '-') && t3.schemas.all(s[t3.cut.at(s, t3.cut.less(s.len, 4))..s.len], { c => std.text.is_ascii_digit(c) }) { "${s[0..t3.cut.at(s, t3.cut.less(s.len, 2))]}:${s[t3.cut.at(s, t3.cut.less(s.len, 2))..s.len]}" } else { s.clone() }
+    let ms = t3.core.parse_iso(spelled)
+    if ms == 0 { s.clone() } else { t3.core.iso(ms) }
+}
+/// The login is the display name, all that Jira shows of a person; the account's id that filters and writes need is looked up from it.
+priv fn login(u: t3.V) -> str { or(t3.doc_xml.trim(u.str("displayName")), u.str("accountId")) }
+priv fn person(u: t3.V) -> str { if u.is_null() { return "null" }; "{${if u.str("accountType") == "app" { "\"isBot\":true," } else { "" }}\"login\":${t3.q(login(u))},\"name\":${u.get("displayName").json()},\"avatarUrl\":${u.get("avatarUrls").get_key("48x48").json()}}" }
+priv fn closed(status: t3.V) -> bool { status.str("statusCategory.key") == "done" }
+priv fn state(status: t3.V) -> str { "{\"category\":\"${if closed(status) { "closed" } else { "open" }}\",\"name\":${t3.q(status.str("name"))}}" }
+
+priv fn summary(i: t3.V, s: Site, count: i64) -> str {
+    let f = i.get("fields")
+    let labels: Vec<str> = []
+    for l in t3.tracker_linear.all(f.get("labels")) { labels.push("{\"name\":${l.json()},\"color\":null}") }
+    let id = t3.q(i.str("key"))
+    "\"key\":$id,\"displayKey\":$id,\"title\":${t3.q(f.str("summary"))},\"url\":${t3.q(address(s, i.str("key")))},\"author\":${person(f.get("reporter"))},\"state\":${state(f.get("status"))},\"createdAt\":${t3.q(iso(f.str("created")))},\"updatedAt\":${t3.q(iso(f.str("updated")))},\"closedAt\":${if closed(f.get("status")) { t3.qn(iso(f.str("resolutiondate"))) } else { "null" }},\"assignees\":[${if f.has("assignee") { person(f.get("assignee")) } else { "" }}],\"labels\":[${std.text.join(labels, ",")}],\"commentCount\":$count"
+}
+
+/// Where the issue stands and everywhere its workflow lets this account move it, in the order of a board.
+priv fn states(i: t3.V) -> str {
+    let all: Vec<t3.V> = [i.get("fields.status")]
+    for t in t3.tracker_linear.all(i.get("transitions")) {
+        let to = t.get("to")
+        if all.find_index({ s => s.str("name") == to.str("name") }) is .Some(j) { all[j] = to } else { all.push(to) }
+    }
+    if i.get("transitions").len() == 0 { return "" }
+    let out: Vec<str> = []
+    for rank in ["new", "", "done"] { for s in all { let k = s.str("statusCategory.key"); if k == rank || (rank == "" && k != "new" && k != "done") { out.push(state(s)) } } }
+    std.text.join(out, ",")
+}
+
+priv fn comments(list: t3.V, s: Site, key: str) -> str {
+    let out: Vec<str> = []
+    for c in t3.tracker_linear.all(list) {
+        let hidden = c.get("jsdPublic").raw.as_bool() == .Some(false)
+        out.push("{\"id\":${t3.q(c.str("id"))},\"author\":${person(c.get("author"))},\"body\":${t3.q(t3.jira_adf.to_markdown(c.get("body")))},\"createdAt\":${t3.q(iso(c.str("created")))},\"url\":${t3.q("${address(s, key)}?focusedCommentId=${c.str("id")}")}${if hidden { ",\"internal\":true" } else { "" }}}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = [""]
+    for c in s.chars() { let x: u32 = c; if t3.doc_xml.space(x) { if out[out.len() - 1] != "" { out.push("") } } else { let last = out.len() - 1; out[last].push_char(c) } }
+    let kept: Vec<str> = []
+    for w in out { if w != "" && !kept.contains(w) { kept.push(w.clone()) } }
+    kept
+}
+priv fn event(h: t3.V, kind: str, detail: str, suffix: str) -> str { "{\"id\":${t3.q("${h.str("id")}:$suffix")},\"kind\":\"$kind\",\"actor\":${person(h.get("author"))},\"createdAt\":${t3.q(iso(h.str("created")))},\"detail\":${t3.qn(t3.doc_xml.trim(detail))}}" }
+/// Jira records a resolution beside the change of status that closes or reopens an issue.
+priv fn events(histories: t3.V) -> str {
+    let out: Vec<str> = []
+    for h in t3.tracker_linear.all(histories) {
+        let items = t3.tracker_linear.all(h.get("items"))
+        let turned = match items.find_index({ i => i.str("field") == "resolution" }) { .None => "state-changed", .Some(i) => if items[i].has("toString") { "closed" } else { "reopened" } }
+        for n in 0..items.len() {
+            let i = items[n].clone()
+            let (from, to) = (i.str("fromString"), i.str("toString"))
+            match i.str("field") {
+                "status" => out.push(event(h, turned, to, "status$n"))
+                "labels" => {
+                    let (before, after) = (words(from), words(to))
+                    for l in after { if !before.contains(l) { out.push(event(h, "labeled", l, "label+$l")) } }
+                    for l in before { if !after.contains(l) { out.push(event(h, "unlabeled", l, "label-$l")) } }
+                }
+                "assignee" => { if i.has("fromString") { out.push(event(h, "unassigned", from, "unassigned$n")) }; if i.has("toString") { out.push(event(h, "assigned", to, "assigned$n")) } }
+                "summary" => if i.has("toString") { out.push(event(h, "renamed", to, "summary$n")) }
+                _ => {}
+            }
+        }
+    }
+    std.text.join(out, ",")
+}
+
+priv fn at(named: str) -> str { match (try site("t", "x", t3.js("{\"site\":${t3.q(named)},\"email\":\"a@b.invalid\"}"))) { .Ok(s) => s.host, .Err(_) => "" } }
+test "the site a token goes to" {
+    assert at("acme") == "acme.atlassian.net" && at(" https://Acme.atlassian.net/jira ") == "acme.atlassian.net" && at("HTTPS://acme.atlassian.net:8443") == "acme.atlassian.net:8443"
+    assert at("acme.atlassian.net/login?to=https://b.invalid") == "acme.atlassian.net"
+    assert at("http://acme.atlassian.net") == "" && at("localhost") == "localhost.atlassian.net" && at("a b") == ""
+    assert at("https://acme.atlassian.net@b.invalid/x") == ""
+}
+
+test "what a search names, and Jira's times" {
+    assert reference("eng-12", "ENG") == "12" && reference(" #7 ", "ENG") == "7" && reference("12", "ENG") == "12"
+    assert reference("OPS-12", "ENG") == "" && reference("012", "ENG") == "" && reference("12 pears", "ENG") == ""
+    assert iso("2026-12-01T10:00:00.000+0100") == "2026-12-01T09:00:00.000Z" && iso("soon") == "soon"
+    assert parse_url("https://Acme.atlassian.net/browse/E_1-2?focusedCommentId=1").map({ move n => n.key == "E_1-2" && n.workspace == "acme.atlassian.net" }) == .Some(true)
+    assert parse_url("https://acme.atlassian.net/browse/eng-2") is .None && parse_url("https://acme.example/browse/ENG-2") is .None
+}

@@ -1,0 +1,778 @@
+/// The boot service (`cloud/bootService.ts`): the file that starts this server when the computer starts,
+/// a launch agent on macOS and a systemd user unit on Linux, and what installs, restarts and removes it.
+/// The program it starts is a copy of this one, kept with its web client in the T3 home.
+namespace t3.service
+
+/// Why an operation stopped; `message` is for the person who asked.
+pub struct Trouble { message: str }
+
+pub struct Status {
+    supported: bool = true,
+    installed: bool = false,
+    current: bool = false,
+    version: Option<str> = .None,
+    base: Option<str> = .None,
+    /// The T3 home the installed service serves when that is not this one.
+    other: Option<str> = .None,
+    problems: Vec<str>,
+    unit: str,
+    log: str,
+}
+
+pub struct Plan {
+    log: str,
+    unit: str,
+    /// The service manager does the rest: this process ends with the service it runs inside.
+    handed: bool = false,
+}
+
+pub enum Restart { Restarted, Queued, Skipped }
+
+/// The commands a message tells the person to run.
+pub struct Commands {
+    install: str = "t3 service install",
+    restart: str = "t3 service restart",
+    update: str = "t3 update",
+    up: str = "t3 up",
+}
+
+priv struct Step { what: str, argv: Vec<str>, optional: bool = false, seconds: u64 = 60 }
+
+priv const LABEL: str = "com.t3tools.t3code.service"
+priv const UNIT: str = "t3code.service"
+priv const SETUP: str = "Could not set up the T3 Code background service."
+priv const FREE_OOMD: str = r#"unit=$(systemctl --user show --property=ControlGroup --value -- -.slice) || exit 0
+unit=${unit##*/}
+case $unit in user@*.service) ;; *) exit 0 ;; esac
+show() { systemctl show --property="$1" --value "$unit"; }
+[ "$(show ManagedOOMMemoryPressure)" = kill ] || exit 0
+limit=$(show ManagedOOMMemoryPressureLimit)
+case $limit in '' | *[!0-9]*) exit 0 ;; esac
+p=$(( (limit * 10000 + 2147483648) / 4294967296 ))
+set -- ManagedOOMMemoryPressure=kill "ManagedOOMMemoryPressureLimit=$((p / 100)).$(printf %02d $((p % 100)))%"
+duration=$(show ManagedOOMMemoryPressureDurationUSec)
+case $duration in "" | infinity | "[not set]") ;; *) set -- "$@" "ManagedOOMMemoryPressureDurationSec=$duration" ;; esac
+exec systemctl --user set-property --runtime -- -.slice "$@"
+"#
+
+/// A lab may ask for the Linux side on a Mac: only the commands and files differ.
+priv fn linux() -> bool needs { t3.core.Cfg } { std.os.linux() || var("T3_LAB_PLATFORM") == "linux" }
+priv fn var(name: str) -> str needs { t3.core.Cfg } { t3.core.env(name) ?? "" }
+priv fn base() -> str needs { t3.core.Cfg } { t3.core.Cfg.get().base }
+priv fn no(message: str) -> Trouble { Trouble { message: message.clone() } }
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+priv fn text_of(path: str) -> Option<str> needs { std.sys.Fs } { let t: Option<str> = try std.sys.Fs.read_text(path); t }
+priv fn runtime(version: str) -> str needs { t3.core.Cfg } { "${base()}/runtime/versions/$version" }
+priv fn pending() -> str needs { t3.core.Cfg } { "${base()}/runtime/.restart-pending" }
+priv fn state_file() -> str needs { t3.core.Cfg } { "${base()}/runtime/service-state.json" }
+
+/// Where a path really is, or the path itself when nothing is there.
+priv fn real(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? t3.paths.resolve("/", path) }
+priv fn below(root: str, path: str) -> bool { path == root || root == "/" || path.starts_with("$root/") }
+
+/// Runs a command as the user manager expects it: without a login session nothing says where its bus is.
+priv fn run(argv: Vec<str>, seconds: u64) -> t3.instances.Ran needs { t3.World } {
+    let env = t3.child.environment([])
+    let me = uid()
+    if linux() && var("XDG_RUNTIME_DIR").len == 0 && !(me == "0" && var("SUDO_USER").len > 0) { t3.instances.put(mut env, "XDG_RUNTIME_DIR", "/run/user/$me") }
+    t3.instances.run(argv, "/", env, seconds)
+}
+
+/// What a command printed when it succeeded within five seconds.
+priv fn probe(argv: Vec<str>) -> Option<str> needs { t3.World } { if run(argv, 5) is .Done { code, out, .. } && code == 0 { .Some(out) } else { .None } }
+
+priv fn uid() -> str needs { t3.World } {
+    if t3.instances.run(["/usr/bin/id", "-u"], "/", t3.child.environment([]), 5) is .Done { out, .. } { out.trim().clone() } else { "0" }
+}
+
+/// Where the service manager reads the unit from, whether or not one is there. Empty when this machine has no such place.
+pub fn unit_path() -> str needs { t3.World } {
+    let home = var("HOME")
+    if home.len == 0 { return "" }
+    if !linux() { return "$home/Library/LaunchAgents/$LABEL.plist" }
+    let said = probe(["busctl", "--user", "--json=short", "get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "UnitPath"]) ?? ""
+    let paths: Vec<str> = []
+    for raw in t3.doc.items(t3.doc.raw(said, "data")) { paths.push(t3.doc.unquote(raw)) }
+    for p in paths {
+        if !p.starts_with("/") || !p.ends_with("/systemd/user.control") { continue }
+        let dir = p[0..t3.cut.at(p, t3.cut.less(p.len, 8))].clone()
+        if paths.contains(dir) { return "$dir/$UNIT" }
+    }
+    let config = var("XDG_CONFIG_HOME")
+    "${if config.starts_with("/") { config } else { "$home/.config" }}/systemd/user/$UNIT"
+}
+
+priv fn log_path() -> str needs { t3.core.Cfg } { "${t3.core.Cfg.get().state}/logs/boot-service.log" }
+priv fn launcher() -> str needs { t3.core.Cfg } { "${base()}/runtime/launcher" }
+
+priv fn quoted(v: str) -> str {
+    let s = std.text.replace(v, "%", "%%")
+    let odd = false
+    for c in std.bytes.of_str(s).view_of() { if c == 32 || (c >= 9 && c <= 13) || c == 34 || c == 39 || c == 92 { odd = true } }
+    if odd { "\"${std.text.replace(std.text.replace(s, "\\", "\\\\"), "\"", "\\\"")}\"" } else { s }
+}
+
+priv fn unquoted(raw: str) -> str {
+    let v = if raw.len > 1 && raw.starts_with("\"") && raw.ends_with("\"") { std.text.replace(std.text.replace(raw[t3.cut.from(raw, 1, t3.cut.less(raw.len, 1))..t3.cut.at(raw, t3.cut.less(raw.len, 1))].clone(), "\\\"", "\""), "\\\\", "\\") } else { raw.clone() }
+    std.text.replace(v, "%%", "%")
+}
+
+priv fn xml(v: str) -> str { std.text.replace(std.text.replace(std.text.replace(v, "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }
+priv fn unxml(v: str) -> str { std.text.replace(std.text.replace(std.text.replace(v, "&lt;", "<"), "&gt;", ">"), "&amp;", "&") }
+
+/// systemd refuses a program with a quote, a backslash or a control character, even a quoted one.
+priv fn unsafe(program: str) -> bool {
+    for c in std.bytes.of_str(program).view_of() { if c < 32 || c == 127 || c == 34 || c == 39 || c == 92 { return true } }
+    false
+}
+
+/// The systemd unit.
+pub fn unit_text(program: str, home: str, log: str, bin: str) -> str {
+    let own = if bin.len == 0 { "" } else { "Environment=T3CODE_INSTALL_BIN_DIR=${quoted(bin)}\n" }
+    let out = std.text.replace(log, "%", "%%")
+    "[Unit]
+Description=T3 Code server
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=T3CODE_HOME=${quoted(home)}
+${own}Environment=T3_BOOT_SERVICE_UNIT=$UNIT
+ExecStart=${quoted(program)} __service-launcher
+KillMode=mixed
+OOMPolicy=continue
+Restart=always
+RestartSec=5
+CPUWeight=1000
+IOWeight=1000
+MemoryLow=1536M
+OOMScoreAdjust=100
+StandardOutput=append:$out
+StandardError=append:$out
+
+[Install]
+WantedBy=default.target
+"
+}
+
+/// The launch agent.
+pub fn agent_text(program: str, base: str, log: str, bin: str, home: str, path: str) -> str {
+    let own = if bin.len == 0 { "" } else { "    <key>T3CODE_INSTALL_BIN_DIR</key>\n    <string>${xml(bin)}</string>\n" }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+  <key>Label</key>
+  <string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${xml(program)}</string>
+    <string>__service-launcher</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${xml(path)}</string>
+    <key>T3CODE_HOME</key>
+    <string>${xml(base)}</string>
+${own}    <key>T3_BOOT_SERVICE_UNIT</key>
+    <string>$LABEL.plist</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>${xml(home)}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ExitTimeOut</key>
+  <integer>90</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>${xml(log)}</string>
+  <key>StandardErrorPath</key>
+  <string>${xml(log)}</string>
+</dict>
+</plist>
+"
+}
+
+/// What follows `<key>KEY</key>` in a launch agent.
+priv fn plist_value(text: str, key: str) -> Option<str> {
+    let tag = "<key>$key</key>"
+    let rest = text[t3.cut.at(text, (text.find(tag) ?? return .None) + tag.len)..text.len].trim_start()
+    if !rest.starts_with("<string>") { return .None }
+    .Some(unxml(rest[t3.cut.from(rest, 8, rest.find_from("<", 8) ?? 8)..t3.cut.at(rest, rest.find_from("<", 8) ?? 8)].clone())) 
+}
+
+/// What follows `NAME=` or `NAME=append:` on a line of a systemd unit.
+priv fn line_value(text: str, start: str) -> Option<str> {
+    for l in std.text.split(text, "\n") { if l.starts_with(start) { return .Some(unquoted(l[t3.cut.at(l, start.len)..l.len].trim())) } }
+    .None
+}
+
+/// A variable the unit in `text` sets for its program.
+pub fn set_in(text: str, name: str) -> Option<str> { if line_value(text, "Environment=$name=") is .Some(v) { .Some(v) } else { plist_value(text, name) } }
+
+/// The file the unit in `text` sends its output to.
+pub fn log_in(text: str) -> Option<str> { if line_value(text, "StandardOutput=append:") is .Some(v) { .Some(v) } else { plist_value(text, "StandardOutPath") } }
+
+/// The repository `dir` is in, below the home folder, or the folder itself.
+priv fn project(dir: str) -> str needs { t3.World } {
+    let home = var("HOME")
+    if !dir.starts_with("/") || (home.len > 0 && below(dir, home)) { return "" }
+    let at = dir.clone()
+    loop {
+        if exists("$at/.git") { return at }
+        let up = t3.paths.dir(at)
+        if up == at || (home.len > 0 && below(up, home)) { return dir.clone() }
+        at = up
+    }
+}
+
+/// The service's PATH: the installer's, without what a project put there, and with the runtime it starts.
+priv fn search_path() -> str needs { t3.World } {
+    let mine = runtime(t3.core.VERSION)
+    let versions = t3.paths.dir(mine)
+    let truly = real(versions)
+    let projects = [project(here()), project(var("PWD"))]
+    let dirs: Vec<str> = []
+    for d in std.text.split(var("PATH"), ":") {
+        if !d.starts_with("/") || d.contains("/node_modules/.bin/") || d.ends_with("/node_modules/.bin") { continue }
+        let fine = true
+        for p in projects { if p.len > 0 && below(p, d) { fine = false } }
+        for c in std.bytes.of_str(d).view_of() { if c < 32 && c != 9 && c != 10 && c != 13 { fine = false } }
+        if fine { dirs.push(d.clone()) }
+    }
+    dirs.push(t3.paths.dir(program()))
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] { dirs.push(d.clone()) }
+    let out: Vec<str> = []
+    for d in dirs {
+        let at = real(d)
+        let to = if (below(versions, d) && d != versions) || (below(truly, at) && at != truly) { mine.clone() } else { d.clone() }
+        if !out.contains(to) { out.push(to) }
+    }
+    std.text.join(out, ":")
+}
+
+priv fn here() -> str needs { t3.World } { std.sys.Fs.resolve(".") ?? "" }
+priv fn program() -> str needs { t3.World } { std.os.self_path() ?? "" }
+
+priv fn program_path() -> str needs { t3.core.Cfg } { "${if linux() { runtime(t3.core.VERSION) } else { launcher() }}/t3" }
+
+/// The unit's text for this T3 home, keeping the bin folder the one before (`old`) named.
+priv fn render(old: str) -> str needs { t3.World } {
+    let given = var("T3CODE_INSTALL_BIN_DIR")
+    let bin = if given.len > 0 { given } else { set_in(old, "T3CODE_INSTALL_BIN_DIR") ?? "" }
+    if linux() { unit_text(program_path(), base(), log_path(), bin) } else { agent_text(program_path(), base(), log_path(), bin, var("HOME"), search_path()) }
+}
+
+/// The T3 home a unit serves when it is another one.
+priv fn other_base(text: str) -> Option<str> needs { t3.World } {
+    let there = set_in(text, "T3CODE_HOME") ?? return .None
+    if real(there) == real(base()) { .None } else { .Some(there) }
+}
+
+priv fn note(message: str) needs { t3.World } {
+    let fd = std.sys.Fs.open(log_path(), .Append) catch { std.sys.IoError { .. } => return }
+    let _ = try std.sys.Fs.write_all(fd, "${t3.core.now_iso()} $message\n")
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn step(s: Step) needs { t3.World } fails { Trouble } {
+    let r = run(s.argv, s.seconds)
+    if r is .Done { code, .. } && code == 0 { return }
+    let end = if r is .Done { code, .. } { " (exit code $code)" } else { "" }
+    let message = "Background setup failed while ${s.what}$end."
+    note(message)
+    if !s.optional { fail no(message) }
+}
+
+priv fn steps(all: Vec<Step>) needs { t3.World } fails { Trouble } { for s in all { step(s)? } }
+
+priv fn systemctl(what: str, words: str, optional: bool, seconds: u64) -> Step {
+    let argv: Vec<str> = ["systemctl", "--user"]
+    for w in std.text.split(words, " ") { argv.push(w.clone()) }
+    Step { what: what.clone(), argv, optional, seconds }
+}
+
+priv fn agent(what: str, words: Vec<str>, optional: bool, seconds: u64) -> Step {
+    let argv: Vec<str> = ["launchctl"]
+    for w in words { argv.push(w.clone()) }
+    Step { what: what.clone(), argv, optional, seconds }
+}
+
+priv fn domain() -> str needs { t3.World } { "gui/${uid()}" }
+
+/// Both managers may take 90 seconds to stop the service.
+priv fn stopping(removing: bool) -> Vec<Step> needs { t3.World } {
+    if !linux() { return [agent(if removing { "stopping the service" } else { "stopping the installed launch agent" }, ["bootout", "--wait", "${domain()}/$LABEL"], true, 120)] }
+    if removing { [systemctl("stopping the service", "disable --now $UNIT", false, 120)] } else { [systemctl("stopping the installed service", "stop $UNIT", false, 120)] }
+}
+
+priv fn reloading() -> Vec<Step> {
+    [systemctl("reloading systemd user units", "daemon-reload", false, 60), Step { what: "restoring systemd-oomd's watch on the user manager", argv: ["/bin/sh", "-c", FREE_OOMD], optional: true }]
+}
+
+priv fn cleared() -> Step { systemctl("clearing the service's failed state", "reset-failed $UNIT", true, 60) }
+
+priv fn preparing() -> Vec<Step> {
+    let v = reloading()
+    v.push(systemctl("enabling the service", "enable $UNIT", false, 60))
+    v.push(cleared())
+    v
+}
+
+priv fn activating(unit: str) -> Vec<Step> needs { t3.World } {
+    if !linux() { return [agent("enabling the launch agent", ["enable", "${domain()}/$LABEL"], true, 60), agent("starting the service", ["bootstrap", domain(), unit.clone()], false, 60)] }
+    let v = preparing()
+    v.push(systemctl("starting the service", "restart $UNIT", false, 60))
+    v
+}
+
+priv fn restarting(unit: str) -> Vec<Step> needs { t3.World } {
+    let what = "restarting the service after a failed update"
+    if linux() { [cleared(), systemctl(what, "restart $UNIT", false, 60)] } else { [agent(what, ["bootstrap", domain(), unit.clone()], false, 60)] }
+}
+
+/// Stops the service so that its server keeps its tunnel: it comes right back.
+priv fn stop_briefly(all: Vec<Step>, queued: bool) needs { t3.World } fails { Trouble } {
+    let mark = "${base()}/runtime/desktop-update-restart"
+    let _ = try t3.settings.replace_file(mark, "", 0o600)
+    let r = try steps(all)
+    // A queued restart has yet to happen: the server still needs to read the note.
+    if !queued || r is .Err(_) { let _ = try std.sys.Fs.remove(mark) }
+    r?
+}
+
+priv fn loaded() -> bool needs { t3.World } { probe(["launchctl", "print", "${domain()}/$LABEL"]) is .Some(_) }
+
+priv fn agent_problems() -> Vec<str> needs { t3.World } {
+    let v: Vec<str> = []
+    let off = probe(["launchctl", "print-disabled", domain()]) ?? ""
+    if off.contains("\"$LABEL\" => disabled") || off.contains("\"$LABEL\" => true") { v.push("service-disabled") }
+    if !loaded() { v.push("service-stopped") }
+    v
+}
+
+priv fn systemd_problems(service: bool) -> Vec<str> needs { t3.World } {
+    let v: Vec<str> = []
+    let manager = probe(["systemctl", "--user", "show-environment"]) is .Some(_)
+    if !manager { v.push("user-manager-unavailable") }
+    let stays = (probe(["loginctl", "show-user", uid(), "--property=Linger", "--value"]) ?? "").trim().clone()
+    if stays != "yes" { v.push(if stays == "no" { "linger-disabled" } else { "linger-unavailable" }) }
+    if service && manager {
+        if (probe(["systemctl", "--user", "is-enabled", UNIT]) ?? "").trim() != "enabled" { v.push("service-disabled") }
+        if probe(["systemctl", "--user", "is-active", UNIT]) is .None { v.push("service-stopped") }
+    }
+    v
+}
+
+/// Makes sure the user's services run without a login, turning that on when they do not.
+priv fn prerequisites() needs { t3.World } fails { Trouble } {
+    let v = systemd_problems(false)
+    if v.len() == 0 { return }
+    let off = v.contains("linger-disabled")
+    let nobody = v.contains("linger-unavailable") && v.contains("user-manager-unavailable")
+    if (uid() == "0" && var("SUDO_USER").len > 0) || (!off && !nobody) { fail lacking(v[0]) }
+    let on = try step(Step { what: "enabling lingering for this user", argv: ["loginctl", "enable-linger", "--no-ask-password", uid()] })
+    if on is .Err(_) { fail lacking(if off { "linger-disabled" } else { v[0].clone() }) }
+    let left = systemd_problems(false)
+    for _ in 0..10 {
+        if !left.contains("user-manager-unavailable") { break }
+        std.sys.Clock.sleep(std.time.millis(500))
+        left = systemd_problems(false)
+    }
+    if left.len() > 0 { fail lacking(left[0]) }
+}
+
+priv fn lacking(problem: str) -> Trouble { no("[$problem] ${explained(problem, Commands {})}") }
+
+/// What a problem means and what to do about it.
+pub fn explained(problem: str, c: Commands) -> str {
+    match problem {
+        "user-manager-unavailable" => "Cannot reach the systemd user manager. Run `systemctl --user status` in a login session for the service user. Install your distribution's systemd user-session support if it is missing; do not run T3 with sudo."
+        "linger-unavailable" => "Cannot check whether this user can run services after logout. Run `loginctl show-user \"$$(id -un)\" --property=Linger` and check that systemd-logind is available."
+        "linger-disabled" => "Lingering is disabled. T3 Code will stop when your last login session ends and will not start at boot. Run `sudo loginctl enable-linger \"$$(id -un)\"` on this machine, then retry the service command as your normal user."
+        "service-disabled" => "The service is not enabled to start automatically. Run `${c.install}` to repair it."
+        "service-stopped" => "The service is not running. Check the service log (on Linux, also `systemctl --user status t3code.service`), then run `${c.install}`."
+        _ => "A newer version is installed but the service is still running the previous one. Run `${c.restart}` to switch."
+    }
+}
+
+/// Whether two files are copies of each other, going by what `cp -p` keeps.
+priv fn alike(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x: Option<std.sys.Stat> = try std.sys.Fs.stat(a)
+    let y: Option<std.sys.Stat> = try std.sys.Fs.stat(b)
+    if x is .Some(p) && y is .Some(q) { p.len == q.len && p.modified.ns / 1_000_000_000 == q.modified.ns / 1_000_000_000 } else { false }
+}
+
+/// Whether `dir` holds this very program, whole.
+priv fn kept(dir: str) -> bool needs { t3.World } {
+    alike(program(), "$dir/t3") && (text_of("$dir/.install-complete") ?? "").trim() == t3.core.VERSION
+}
+
+priv fn copy(from: str, to: str) needs { t3.World } fails { Trouble } {
+    // `-c` shares the blocks where the disk can and copies where it cannot.
+    let argv: Vec<str> = if std.os.linux() { ["cp", "--reflink=auto", "-R", "-p", from.clone(), to.clone()] } else { ["/bin/cp", "-c", "-R", "-p", from.clone(), to.clone()] }
+    step(Step { what: "copying the T3 Code server", argv, seconds: 600 })?
+}
+
+/// Keeps this program and its web client where the service starts them from.
+// The original downloads its release here instead; ours is the one that runs.
+priv fn pin(client: str) needs { t3.World } fails { Trouble } {
+    let dir = runtime(t3.core.VERSION)
+    let own = real(program()) == real("$dir/t3")
+    if own || (kept(dir) && exists("$dir/client")) { return }
+    if client.len == 0 { fail no("Pass --client DIR, the built web client.") }
+    let next = "${t3.paths.dir(dir)}/.staging-${t3.core.uuid()}"
+    try { std.sys.Fs.make_dir_all(next)? } catch { std.sys.IoError { .. } => fail no(SETUP) }
+    defer t3.service.sweep(next)
+    copy(program(), "$next/t3")?
+    copy(client, "$next/client")?
+    // What `build.sh` puts beside the client.
+    let beside = t3.paths.dir(client)
+    for e in std.sys.Fs.list(beside) ?? [] { if e.name is "node_modules" | "cursor" | "bin.mjs" || (e.name.starts_with("katex-") && e.name.ends_with(".mjs")) { copy("$beside/${e.name}", "$next/${e.name}")? } }
+    try {
+        std.sys.Fs.write_atomic("$next/.install-complete", "${t3.core.VERSION}\n")?
+        if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+        std.sys.Fs.rename(next, dir)?
+    } catch { std.sys.IoError { .. } => fail no(SETUP) }
+}
+
+/// Puts the launch agent's program at its own place, whose path never changes: macOS ties its permissions to it.
+priv fn publish() needs { t3.World } fails { Trouble, std.sys.IoError } {
+    let dir = launcher()
+    let next = "$dir/.staging-${t3.core.uuid()}"
+    std.sys.Fs.make_dir_all(next)?
+    defer t3.service.sweep(next)
+    copy("${runtime(t3.core.VERSION)}/t3", "$next/t3")?
+    std.sys.Fs.write_atomic("$next/.install-complete", "${t3.core.VERSION}\n")?
+    std.sys.Fs.rename("$next/t3", "$dir/t3")?
+    std.sys.Fs.rename("$next/.install-complete", "$dir/.install-complete")?
+}
+
+/// How a T3 home is named on a command line.
+pub fn base_option(dir: str) -> str { "--base-dir '${std.text.replace(dir, "'", "'\"'\"'")}'" }
+
+priv fn elsewhere(there: str) -> Trouble needs { t3.core.Cfg } {
+    let o = base_option(there)
+    no("The T3 Code service on this machine serves $there, not ${base()}. Pass $o to manage it, or run `t3 service uninstall $o` first to move it; both data directories are kept.")
+}
+
+priv fn inside() -> bool needs { t3.core.Cfg } { var("T3_BOOT_SERVICE_UNIT") == UNIT }
+
+/// Installs the service or repairs it, and starts it unless `start` is off. `client` is the folder with the web client.
+pub fn install(client: str, allow_downgrade: bool, start: bool) -> Plan needs { t3.World } fails { Trouble } {
+    let unit = unit_path()
+    if unit.len == 0 { fail unsupported() }
+    if linux() && unsafe(program_path()) { fail no("systemd cannot run T3 Code from ${std.json.encode(base())}: the path contains a quote, backslash or control character. Choose another T3 home with --base-dir.") }
+    if other_base(text_of(unit) ?? "") is .Some(b) { fail elsewhere(b) }
+    try { std.sys.Fs.make_dir_all(t3.paths.dir(log_path()))? } catch { std.sys.IoError { .. } => fail no(SETUP) }
+    if linux() {
+        let ready = try prerequisites()
+        if ready is .Err(e) { note(e.message) }
+        ready?
+        // Turning lingering on started the manager, which may read another folder.
+        unit = unit_path()
+        if other_base(text_of(unit) ?? "") is .Some(b) { fail elsewhere(b) }
+    }
+    pin(client)?
+    let installed = exists(unit)
+    let plan = Plan { log: log_path(), unit: unit.clone() }
+    if installed && start && inside() {
+        let argv: Vec<str> = ["systemd-run", "--user", "--collect", "--quiet", "--property=StandardOutput=append:${plan.log}", "--property=StandardError=append:${plan.log}", "--setenv=T3_BOOT_SERVICE_UNIT=", "${runtime(t3.core.VERSION)}/t3", "service", "install", "--base-dir", std.text.replace(base(), "$$", "$$$$")]
+        if allow_downgrade { argv.push("--allow-downgrade") }
+        step(Step { what: "handing the install to a transient unit", argv })?
+        plan.handed = true
+        return plan
+    }
+    if installed && start { stop_briefly(stopping(false), false)? }
+    let done = try {
+        select(unit, allow_downgrade, start)?
+        if start {
+            steps(activating(unit))?
+            let held = hold(state_file())?
+            defer release(held)
+            if state_of(text_of(state_file()) ?? "") is .Some(s) && s.active == t3.core.VERSION && s.update.len == 0 { let _ = try std.sys.Fs.remove(pending()) }
+        }
+    } catch {
+        std.sys.IoError { .. } => { back(installed && start, unit); fail no(SETUP) }
+        Trouble { message } => { back(installed && start, unit); fail no(message) }
+    }
+    plan
+}
+
+priv fn back(stopped: bool, unit: str) needs { t3.World } { if stopped { let _ = try steps(restarting(unit)) } }
+priv fn unsupported() -> Trouble { no("Background setup supports Linux with systemd, macOS with launchd, and Windows with Task Scheduler; this machine reports '${if std.os.linux() { "linux" } else { "darwin" }}'.") }
+
+/// Writes which version the service runs, then its unit, while no one else may.
+priv fn select(unit: str, allow_downgrade: bool, start: bool) needs { t3.World } fails { Trouble, std.sys.IoError } {
+    let file = state_file()
+    let a = hold(file)?
+    defer release(a)
+    let b = hold(unit)?
+    defer release(b)
+    let was = text_of(file)
+    let old = text_of(unit)
+    if was is .Some(text) {
+        let version = active_in(text)
+        if t3.doc.text(t3.doc.raw(text, "update"), "status") == "pending" {
+            let id = if state_of(text) is .Some(s) { t3.doc.text(s.update, "id") } else { "" }
+            if old is .Some(_) || id.len == 0 || exists("${base()}/runtime/db-backup/$id/.restore-pending") {
+                if old is .None && version is .Some(v) {
+                    fail no("A remote server update is still pending, but its service definition is missing. With the service stopped, run this on the server machine: T3CODE_HOME=${word(base())} ${word("${runtime(v)}/t3")} __service-launcher\nWait for the update to finish or roll back, stop the foreground launcher with Ctrl-C, then retry the install.")
+                }
+                fail no("A remote server update is still pending. Wait for it to finish, then retry.")
+            }
+        }
+        if old is .Some(_) && version is .Some(v) && !allow_downgrade && t3.semver.compare(t3.core.VERSION, v) < 0 { fail downgrade(v) }
+    }
+    std.sys.Fs.make_dir_all(t3.paths.dir(unit))?
+    t3.settings.replace_file(pending(), "${t3.core.VERSION}\n", 0o600)?
+    t3.settings.replace_file(file, "{\n  \"protocol\": 4,\n  \"activeVersion\": \"${t3.core.VERSION}\"\n}\n", 0o600)?
+    if !linux() { publish()? }
+    t3.settings.replace_file(unit, render(old ?? ""), 0o600)?
+}
+
+priv fn word(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
+
+pub fn downgrade(from: str) -> Trouble { no("Refusing to replace t3@$from with older t3@${t3.core.VERSION}. Run the command again with --allow-downgrade to continue.") }
+
+/// Whether the unit serves this T3 home.
+priv fn ours(text: str) -> bool { set_in(text, "T3CODE_HOME") is .Some(_) }
+
+/// Restarts the service, if it serves this T3 home.
+pub fn restart() -> Restart needs { t3.World } fails { Trouble } {
+    let unit = unit_path()
+    if unit.len == 0 { fail unsupported() }
+    let text = text_of(unit) ?? return .Skipped
+    if !ours(text) || other_base(text) is .Some(_) { return .Skipped }
+    if inside() {
+        steps(preparing())?
+        stop_briefly([systemctl("restarting the service", "restart --no-block $UNIT", false, 60)], true)?
+        return .Queued
+    }
+    stop_briefly(stopping(false), false)?
+    let r = try steps(activating(unit))
+    if r is .Err(_) { let _ = try steps(restarting(unit)) }
+    r?
+    let _ = try std.sys.Fs.remove(pending())
+    .Restarted
+}
+
+/// Stops this home's service for work on its database. Give the answer to `resume` afterwards, whatever happened.
+pub fn pause() -> bool needs { t3.World } fails { Trouble } {
+    let unit = unit_path()
+    let text = if unit.len == 0 { "" } else { text_of(unit) ?? "" }
+    if !ours(text) || other_base(text) is .Some(_) { return false }
+    // `is-active` misses a unit between two crashes, so a unit that starts by itself counts too.
+    let on = if linux() { probe(["systemctl", "--user", "is-enabled", UNIT]) is .Some(_) || probe(["systemctl", "--user", "is-active", UNIT]) is .Some(_) } else { loaded() }
+    for s in stopping(false) {
+        let r = try step(Step { what: s.what.clone(), argv: s.argv.clone(), optional: !on, seconds: s.seconds })
+        if r is .Err(_) { let _ = try resume(on) }
+        r?
+    }
+    on
+}
+
+pub fn resume(on: bool) needs { t3.World } fails { Trouble } { if on { steps(restarting(unit_path()))? } }
+
+/// Stops the service and removes it. `false` when there is none.
+pub fn uninstall() -> bool needs { t3.World } fails { Trouble } {
+    let unit = unit_path()
+    if unit.len == 0 { fail unsupported() }
+    if !exists(unit) { return false }
+    steps(stopping(true))?
+    try {
+        std.sys.Fs.remove(unit)?
+        if !linux() && std.sys.Fs.exists(launcher())? { std.sys.Fs.remove_tree(launcher())? }
+    } catch { std.sys.IoError { .. } => fail no(SETUP) }
+    if linux() { steps(reloading())? }
+    true
+}
+
+/// The unit without what may differ in one that is still right.
+priv fn plain(text: str) -> str {
+    let key = "<key>PATH</key>"
+    let from = text.find_from("<string>", text.find(key) ?? return text.clone()) ?? return text.clone()
+    let to = text.find_from("</string>", from) ?? return text.clone()
+    "${text[0..t3.cut.at(text, from)]}${text[t3.cut.at(text, to)..text.len]}"
+}
+
+pub fn status() -> Status needs { t3.World } {
+    let unit = unit_path()
+    let s = Status { problems: [], unit: unit.clone(), log: log_path() }
+    if unit.len == 0 { s.supported = false; return s }
+    let text = text_of(unit) ?? return s
+    s.installed = true
+    let state = text_of(state_file()) ?? ""
+    s.version = active_in(state)
+    s.base = set_in(text, "T3CODE_HOME")
+    s.other = other_base(text)
+    s.problems = if linux() { systemd_problems(true) } else { agent_problems() }
+    if exists(pending()) { s.problems.push("restart-pending") }
+    // Another spelling of this home is fine; repairing it would flip the unit between the two.
+    let mine = if s.base is .Some(b) && s.other is .None { std.text.replace(text, b, base()) } else { text.clone() }
+    let selected = if state_of(state) is .Some(p) { p.active == t3.core.VERSION && t3.doc.text(p.update, "status") != "pending" } else { false }
+    s.current = s.problems.len() == 0 && !(linux() && unsafe(program_path())) && plain(mine) == plain(render(text)) && kept(runtime(t3.core.VERSION)) && kept(t3.paths.dir(program_path())) && selected
+    s
+}
+
+/// What the kernel grants the running service on Linux, as lines for `describe`.
+priv fn protection() -> Vec<str> needs { t3.World } {
+    let shown = probe(["systemctl", "--user", "show", UNIT, "--property=ControlGroup,MainPID"]) ?? return []
+    let (group, pid) = (line_value(shown, "ControlGroup=") ?? "", line_value(shown, "MainPID=") ?? "0")
+    let parts: Vec<str> = []
+    for p in std.text.split(group, "/") { if p.len > 0 { parts.push(p.clone()) } }
+    if parts.len() == 0 { return [] }
+    let known = text_of("/sys/fs/cgroup/cgroup.controllers")
+    let able = if known is .Some(k) { " ${std.text.replace(k, "\n", " ")} ".contains(" memory ") } else { true }
+    let bare = ""
+    let at = "/sys/fs/cgroup"
+    for p in parts {
+        at = "$at/$p"
+        let given = false
+        for f in ["low", "min"] { let v = (text_of("$at/memory.$f") ?? "").trim().clone(); if v.len > 0 && v != "0" { given = true } }
+        if able && !given && bare.len == 0 { bare = p.clone() }
+    }
+    let own = exists("${t3.paths.dir(unit_path())}/$UNIT.d/90-t3code-protect.conf")
+    let out: Vec<str> = [if !able { "  Memory protection: unavailable, the kernel's memory cgroup controller is disabled. Add `cgroup_enable=memory` to the kernel command line and reboot." }
+        else if bare.len == 0 { "  Memory protection: on${if own { " (t3 service protect)" } else { "" }}" } else { "  Memory protection: off, $bare grants none. Run `t3 service protect`." }]
+    let score = if pid == "0" { "" } else { (text_of("/proc/$pid/oom_score_adj") ?? "").trim().clone() }
+    if score.len > 0 { out.push("  OOM score: $score") }
+    out
+}
+
+/// `t3 service status`.
+pub fn describe(s: Status, c: Commands) -> str needs { t3.World } {
+    let granted = if s.installed && linux() { protection() } else { [] }
+    if !s.supported { return "T3 Code service\n  Status: unavailable on this machine\n  Supported on: Linux with systemd, macOS with launchd, Windows with Task Scheduler" }
+    if !s.installed { return "T3 Code service\n  Status: not installed\n  Next: Run `${c.install}`." }
+    if s.other is .Some(o) { return "T3 Code service\n  Status: installed for another T3 home\n  Base dir: $o\n  Next: Pass `${base_option(o)}` to manage it." }
+    let version = s.version ?? t3.core.VERSION.clone()
+    let newer = !s.current && t3.semver.compare(version, t3.core.VERSION) > 0
+    let out: Vec<str> = ["T3 Code service"]
+    out.push(if newer { "  Status: installed · t3@$version (newer than this t3@${t3.core.VERSION} CLI)" } else if s.current { "  Status: installed · t3@$version" } else { "  Status: needs an update or repair" })
+    out.push("  Unit: ${s.unit}")
+    out.push("  Logs: ${s.log}")
+    for l in granted { out.push(l.clone()) }
+    for p in s.problems { out.push("  [$p] ${explained(p, c)}") }
+    if newer { out.push("  Next: Run `${c.update}` to match it, or pass `--allow-downgrade` to `${c.install}` explicitly.") } else if !s.current { out.push("  Next: Run `${c.install}` to repair it.") }
+    std.text.join(out, "\n")
+}
+
+/// `t3 service install`: does nothing when the service is as it should be. What it prints.
+pub fn reconcile(client: str, allow_downgrade: bool, start: bool, c: Commands) -> str needs { t3.World } fails { Trouble } {
+    let s = status()
+    if s.other is .Some(o) { fail elsewhere(o) }
+    if s.installed && s.current { return "T3 Code service is already installed with t3@${t3.core.VERSION} (${program()})." }
+    if s.supported && !s.installed {
+        // A new service listens on this machine only, until someone opens it to the network.
+        let env = t3.service_env.read(base())
+        if t3.instances.get(env, "T3CODE_LAN") is .None && t3.instances.get(env, "T3CODE_HOST") is .None {
+            try { t3.service_env.write(base(), [("T3CODE_LAN", .Some("false"))])? } catch { std.sys.IoError { .. } => fail no(SETUP) }
+        }
+    }
+    if s.version is .Some(v) && !allow_downgrade && t3.semver.compare(t3.core.VERSION, v) < 0 { fail downgrade(v) }
+    let p = install(client, allow_downgrade, start)?
+    if p.handed { return "Service update to t3@${t3.core.VERSION} queued. This session will disconnect.\nLog: ${p.log}" }
+    let next = if s.installed { "" } else { "\nRun `${c.up}` to choose how your other devices reach it." }
+    "Service ${if s.installed { "updated" } else { "installed" }} · t3@${t3.core.VERSION}\nLog: ${p.log}$next"
+}
+
+/// `t3 service restart`: what it prints.
+pub fn restarted() -> str needs { t3.World } fails { Trouble } {
+    let s = status()
+    let on = if s.version is .Some(v) { " on t3@$v" } else { "" }
+    match restart()? {
+        .Restarted => "Restarted the T3 Code service$on."
+        .Queued => "Queued a restart of the T3 Code service$on. This session runs inside the service and disconnects when it goes down.\nLogs: ${s.log}"
+        .Skipped => if s.other is .Some(o) { "The T3 Code service serves $o, so it was not restarted. Pass `${base_option(o)}` to restart it." }
+            else if s.installed { "A T3 Code service definition was found, but its T3 home could not be determined, so it was not restarted. Check ${s.unit}." }
+            else { "T3 Code service is not installed." }
+    }
+}
+
+/// `t3 service uninstall`: what it prints.
+pub fn removed() -> str needs { t3.World } fails { Trouble } {
+    if status().other is .Some(o) { return "The T3 Code service serves $o, so it was not removed. Pass `${base_option(o)}` to remove it." }
+    if uninstall()? { "Removed the T3 Code service." } else { "T3 Code service is not installed." }
+}
+
+/// What `service-state.json` says. `update` is the record of the last update as JSON, empty without one.
+pub struct Chosen { active: str, update: str }
+
+priv fn exact(v: str) -> bool { v.len > 0 && t3.semver.parse(v) is .Some(_) }
+
+pub fn active_in(text: str) -> Option<str> {
+    let v = t3.doc.text(text, "activeVersion")
+    if exact(v) { .Some(v) } else { .None }
+}
+
+/// `None` for a file no launcher would accept.
+pub fn state_of(text: str) -> Option<Chosen> {
+    let active = active_in(text) ?? return .None
+    let protocol = t3.doc.int(text, "protocol")
+    let update = t3.doc.raw(text, "update")
+    if protocol == 2 && t3.doc.fields(text).len() == 2 { return .Some(Chosen { active, update: "" }) }
+    if protocol != 3 && protocol != 4 { return .None }
+    if update.len > 0 {
+        let (from, to, status) = (t3.doc.text(update, "fromVersion"), t3.doc.text(update, "targetVersion"), t3.doc.text(update, "status"))
+        if t3.doc.text(update, "id").trim().len == 0 || !exact(from) || !exact(to) || t3.semver.compare(to, from) <= 0 { return .None }
+        if status == "pending" && t3.doc.text(update, "dbPath").trim().len == 0 { return .None }
+        if !" pending committed rolled-back failed ".contains(" $status ") || active != (if status == "committed" { to } else { from }) { return .None }
+    }
+    .Some(Chosen { active, update })
+}
+
+/// Seconds since 1970 when this computer started; a lock from before then has no owner.
+priv fn booted() -> i64 needs { t3.procs.Kernel } {
+    // kern.boottime, a `struct timeval`.
+    let v: [u8; 16] = [0; 16]
+    let len: u64 = 16
+    if t3.procs.Kernel.sysctl([1i32, 21], 2, mut v[0..16], mut len, 0, 0) != 0 { return 0 }
+    std.bytes.load_i64_le(v[0..16], 0)
+}
+
+/// Takes the lock beside `path` that the original's processes respect too: a folder with its owner's name.
+/// Gives what `release` needs.
+pub fn hold(path: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.ProcSys, t3.procs.Kernel } fails { std.sys.IoError } {
+    let lock = "$path.selection-lock"
+    let boot = booted()
+    let owner = "${std.sys.Process.pid()}.$boot.${t3.core.uuid()}"
+    let mine = "$lock.$owner"
+    if (try std.path.parent_in(.Posix, path)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.create_dir(mine)?
+    defer t3.service.sweep(mine)
+    std.sys.Fs.write_atomic("$mine/$owner", "")?
+    let end = t3.core.now_ms() + 30_000
+    loop {
+        if (try std.sys.Fs.rename(mine, lock)) is .Ok(_) { return "$lock/$owner" }
+        let names: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(lock)
+        let all = names ?? []
+        if all.len() == 1 {
+            let p = std.text.split(all[0].name, ".")
+            let pid: Option<i64> = try std.text.parse_i64(p[0])
+            let then: Option<i64> = if p.len() > 1 { try std.text.parse_i64(p[1]) } else { .None }
+            let old = if then is .Some(t) { t - boot > 60 || boot - t > 60 } else { false }
+            // 3: no such process.
+            let gone = if pid is .Some(n) && n > 0 { std.sys.ProcSys.kill(n.to_i32(), 0) == -3 } else { fail std.sys.IoError { kind: .Invalid, path: lock.clone() } }
+            if old || gone { let _ = try std.sys.Fs.remove("$lock/${all[0].name}") }
+        }
+        let _ = try std.sys.Fs.remove(lock)
+        if t3.core.now_ms() >= end { fail std.sys.IoError { kind: .Denied, path: lock.clone() } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+pub fn release(held: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(held)
+    let _ = try std.sys.Fs.remove(held[0..t3.cut.at(held, held.rfind("/") ?? 0)])
+}
+
+pub fn sweep(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }

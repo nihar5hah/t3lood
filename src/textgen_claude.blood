@@ -1,0 +1,133 @@
+/// One text from `claude -p`, without tools, hooks or a stored session; a review guide may read the checkout (`ClaudeTextGeneration.ts`).
+namespace t3.textgen_claude
+
+priv const TOOLS: str = "Read,Grep,Glob,Bash"
+priv const ALLOWED: str = "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
+/// `--output` would write anywhere.
+priv const DENIED: str = "Bash(git * --output*),Bash(git * -o *)"
+
+pub fn run(j: t3.textgen.Job, i: t3.instances.Instance) -> Result<std.json.Value, str> needs { t3.World } {
+    // Claude Code keeps an entry for every folder it runs in; titles share one.
+    let cwd = j.cwd.clone()
+    if j.op == "generateThreadTitle" {
+        cwd = "${t3.core.Cfg.get().base}/caches/claude-title"
+        if (try std.sys.Fs.make_dir_all(cwd)) is .Err(_) { return .Err("Failed to create title directory") }
+    }
+    let entries = t3.claude_routes.entries(i, cwd, .Null)
+    let known = t3.models.entry(entries, t3.dom.text(j.selection, "model")) is .Some(_)
+    let c = t3.models.compile_claude(entries, j.selection)
+    let settings = t3.dom.parse("{}")
+    for (key, value) in t3.cli_args.flags(t3.cli_args.split(t3.dom.text(i.config, "launchArgs"))) {
+        // The user's paths do not start in the checkout under review.
+        if key == "settings" { settings = t3.agent_launch.given_settings((value ?? "").trim().clone(), if j.guide { j.project_cwd } else { j.cwd })? }
+    }
+    if j.guide { settings = investigating(t3.dom.parse((try std.sys.Fs.read_text("${i.home}/settings.json")).ok() ?? ""), settings) }
+    t3.dom.set(mut settings, "disableAllHooks", t3.dom.of_bool(true))
+    let own = t3.dom.get(c, "settings")
+    for key in t3.dom.keys(own) {
+        // Only what was chosen; Claude Code's own default holds otherwise.
+        if (key == "alwaysThinkingEnabled" && !known) || (key == "fastMode" && !t3.dom.flag(own, key)) { continue }
+        t3.dom.set(mut settings, key, t3.dom.get(own, key))
+    }
+    let given = settings.encode()
+    let dir = ""
+    defer { if dir.len > 0 { let _ = try std.sys.Fs.remove_tree(dir) } }
+    if j.guide {
+        // The user's settings may hold secrets, which other programs could read in an argument.
+        dir = t3.git.scratch("t3code-claude-settings-") catch { std.sys.IoError { .. } => return .Err("Failed to write Claude CLI settings") }
+        t3.settings.replace_file("$dir/settings.json", given, 0o600) catch { std.sys.IoError { .. } => return .Err("Failed to write Claude CLI settings") }
+        given = "$dir/settings.json"
+    }
+    let model = t3.dom.text(c, "apiModelId")
+    let blind = "textgen:no-images:$model"
+    let pictures = if t3.memory.Memory.get(blind) is .Some(_) { "" } else { with_images(j) }
+    let stored = true
+    let images = pictures.len > 0
+    let refusal = ""
+    let o = t3.git.Out { code: 1, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+    loop {
+        let argv: Vec<str> = [i.binary.clone(), "-p"]
+        for a in std.text.split(if images { "--input-format stream-json --output-format stream-json --verbose" } else { "--output-format json" }, " ") { argv.push(a.clone()) }
+        for a in ["--json-schema", j.schema.clone(), "--model", model.clone()] { argv.push(a.clone()) }
+        if t3.dom.opt(c, "effort") is .Some(e) { argv.push("--effort"); argv.push(e) }
+        for a in ["--settings", given.clone(), "--tools", if j.guide { TOOLS } else { "" }] { argv.push(a.clone()) }
+        if j.guide { for a in ["--allowedTools", ALLOWED, "--disallowedTools", DENIED, "--setting-sources", ""] { argv.push(a.clone()) } }
+        argv.push("--disable-slash-commands")
+        if stored { argv.push("--no-session-persistence") }
+        if !(std.sys.Fs.exists("${t3.here.CLAUDE}/managed-mcp.json") ?? false) { argv.push("--strict-mcp-config") }
+        argv.push("--permission-mode")
+        argv.push("dontAsk")
+        o = match t3.textgen.program(j, "Claude", "claude", argv, cwd, i.env, if images { pictures } else { j.prompt }, j.until) { .Ok(x) => t3.git.Out { code: x.code, out: x.out.clone(), err: x.err.clone() }, .Err(e) => return .Err(e.clone()) }
+        if o.code == 0 { break }
+        let said = std.text.from_utf8_lossy(o.err.view_of())
+        // Before 2.0.63 the flag is unknown; some models read no images.
+        if stored && said.contains("error: unknown option '--no-session-persistence'") { stored = false } else if images { images = false; stored = true; refusal = "${t3.git.text(o)}\n$said" } else { break }
+    }
+    if o.code == 0 && no_images(refusal) { t3.memory.Memory.put(blind, "1") }
+    let text = t3.git.text(o)
+    if images { let l = std.text.split(text.trim(), "\n"); text = l[l.len() - 1].clone() }
+    if o.code != 0 {
+        let said = complaint(text.trim())
+        if said.len == 0 { said = std.text.from_utf8_lossy(o.err.view_of()).trim() }
+        return .Err(t3.textgen.refused("Claude", if said.len > 0 { said } else { text.trim() }, o.code))
+    }
+    let v = t3.dom.parse(text)
+    if t3.dom.has(v, "structured_output") { return .Ok(t3.dom.get(v, "structured_output")) }
+    if !v.is_array() { return .Err("Claude CLI returned unexpected output format.") }
+    let found: std.json.Value = .Null
+    for m in t3.dom.list(v) { if t3.dom.text(m, "type") == "result" { found = t3.dom.get(m, "structured_output") } }
+    .Ok(found)
+}
+
+/// The user's settings for a run that ignores their files: of the permissions only what they forbid.
+priv fn investigating(user: std.json.Value, given: std.json.Value) -> std.json.Value {
+    let out = t3.dom.merge(user, given)
+    if !out.is_object() { out = t3.dom.parse("{}") }
+    t3.dom.remove(mut out, "permissions")
+    let deny: Vec<str> = []
+    for s in [user.clone(), given.clone()] { for d in t3.dom.items(t3.dom.get(s, "permissions"), "deny") { let x = d.as_str() ?? continue; if !deny.contains(x) { deny.push(x) } } }
+    if deny.len() > 0 { t3.dom.set(mut out, "permissions", t3.dom.of([("deny", .Some(t3.agent_launch.strings(deny)))])) }
+    out
+}
+
+/// Whether a refusal is about images as such, not their size or number.
+priv fn no_images(said: str) -> bool {
+    for l in std.text.split(std.text.ascii_lower_str(said), "\n") { if l.contains("image") && (l.contains("not support") || l.contains("unsupported")) { return true } }
+    false
+}
+
+/// The error Claude Code reports in its JSON output; "" when there is none.
+priv fn complaint(text: str) -> str {
+    let v = t3.dom.parse(text)
+    let last = ""
+    let all: Vec<std.json.Value> = if v.is_array() { t3.dom.list(v) } else { [v.clone()] }
+    for m in all {
+        if !t3.dom.flag(m, "is_error") { continue }
+        let said = t3.dom.opt(m, "result") ?? {
+            let parts: Vec<str> = []
+            for e in t3.dom.items(m, "errors") { let s = e.as_str() ?? continue; if !s.starts_with("[ede_diagnostic]") { parts.push(s) } }
+            std.text.join(parts, "\n")
+        }
+        if said.trim().len > 0 { last = said.trim() }
+    }
+    last
+}
+
+/// The prompt and its pictures as the one line `claude -p` reads, "" without pictures.
+priv fn with_images(j: t3.textgen.Job) -> str needs { t3.World } {
+    let blocks: Vec<std.json.Value> = [t3.dom.of([("type", .Some(t3.dom.of_str("text"))), ("text", .Some(t3.dom.of_str(j.prompt)))])]
+    for f in j.images {
+        let data = (try std.sys.Fs.read(f.path)).ok() ?? continue
+        let kind = t3.sniff.image(data)
+        let source = t3.dom.of([("type", .Some(t3.dom.of_str("base64"))), ("media_type", .Some(t3.dom.of_str(if kind.len > 0 { kind } else { f.mime }))), ("data", .Some(t3.dom.of_str(std.enc.base64_str(data, .Standard))))])
+        blocks.push(t3.dom.of([("type", .Some(t3.dom.of_str("image"))), ("source", .Some(source))]))
+    }
+    if blocks.len() == 1 { return "" }
+    let message = t3.dom.of([("role", .Some(t3.dom.of_str("user"))), ("content", .Some(t3.dom.of_list(blocks)))])
+    "${t3.dom.of([("type", .Some(t3.dom.of_str("user"))), ("message", .Some(message))]).encode()}\n"
+}
+
+test "an investigation keeps only what the user forbids" {
+    let v = investigating(t3.dom.parse("{\"model\":\"x\",\"permissions\":{\"allow\":[\"Bash\"],\"deny\":[\"A\"]}}"), t3.dom.parse("{\"permissions\":{\"deny\":[\"A\",\"B\"]}}"))
+    assert v.encode() == "{\"model\":\"x\",\"permissions\":{\"deny\":[\"A\",\"B\"]}}"
+}
