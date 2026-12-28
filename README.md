@@ -2,9 +2,10 @@
 
 <img src="docs/media/film.webp" width="760" alt="The word BLOOD drops in letter by letter over its own reflection. Then blood runs down over the numbers of the Node server and leaves those of the Blood server: 638 to 136 ms to start, 267 to 36 MB of memory, 8,246 to 68,698 requests a second.">
 
-# Transfusion
+# T3lood
 
-**Same apps. New heart.**
+**Same apps. New heart.**<br>
+<sub>T3 + Blood. The 3 is also the B.</sub>
 
 An unofficial rewrite of T3 Code's server, from TypeScript to [Blood](https://blood-lang.org).<br>
 The original web client runs on it, unchanged.
@@ -37,7 +38,7 @@ Your agent doesn't think any faster. An answer takes as long as before; what got
 <details>
 <summary>The same as a table, and how it was measured</summary>
 
-| | Original, on Node | Transfusion | |
+| | Original, on Node | T3lood | |
 |---|--:|--:|--:|
 | Start the server | 638 ms | 136 ms | 4.7× |
 | Memory at rest | 267 MB | 36 MB | 7.4× |
@@ -73,8 +74,8 @@ V=0.1.18-nightly.20261221.6559
 curl -fLO https://github.com/pingdotgg/t3code/releases/download/v$V/t3-$V-darwin-arm64.tar.gz
 tar xzf t3-$V-darwin-arm64.tar.gz
 
-git clone https://github.com/nihar5hah/transfusion
-cd transfusion
+git clone https://github.com/nihar5hah/t3lood
+cd t3lood
 ./build.sh ../t3-$V-darwin-arm64 ~/t3b     # under a minute on an M4 Pro
 ~/t3b/t3b serve                            # prints a pairing link: open it
 ```
@@ -128,7 +129,7 @@ compares every answer, every stored event, and every request that leaves for the
 ```
         the same request
         ┌──────┴──────┐
-   the original   Transfusion
+   the original     T3lood
      (Node)         (Blood)
         └──────┬──────┘
      answers, events, rows,

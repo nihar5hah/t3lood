@@ -4,7 +4,7 @@
 
 ## What the script changes
 - **The server.** `main.cjs` started `process.execPath … bin.mjs --bootstrap-fd 3`; it starts `Contents/Resources/t3b/t3b --bootstrap-fd 3` directly. A shim in `bin.mjs` could not do it: Node marks the pipes it inherits close-on-exec. `bin.mjs` is a shim all the same, for the app's `t3` command, which needs no pipes.
-- **Apart from the real app.** Name "Transfusion" and id `dev.transfusion.desktop` (app and helpers), data in `~/.t3-blood`, browser profile `t3code-bl` (which also holds the single-instance lock). Port 3773 is only the first one tried.
+- **Apart from the real app.** Name "T3lood" and id `dev.t3lood.desktop` (app and helpers), data in `~/.t3-blood`, browser profile `t3code-bl` (which also holds the single-instance lock). Port 3773 is only the first one tried.
 - **Harmless.** No link types or document types in Info.plist, and `setAsDefaultProtocolClient` is out (Electron would take `t3code://` even without them). `app-update.yml` is gone, so there is no update feed. The `t3` link into `~/.local/bin` at the first start is out. Usage data is off through `LSEnvironment`, which counts only when macOS launches the app, not when its program is run from a shell.
 - Every change in `app.asar` is as long as what it replaces, so nothing moves; the file's hashes and the one in Info.plist are written anew (the fuse that checks them is off in this release). A text that is not found exactly once stops the script: that is what a new version of the app looks like.
 - **Signature:** the download's is checked first; the copy's is ad hoc, and the download mark is removed because macOS refuses such an app with it. It comes without the four rights that need the developer's account. So no passkeys and no shared keychain group.

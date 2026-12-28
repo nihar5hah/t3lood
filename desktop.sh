@@ -1,13 +1,13 @@
 #!/bin/sh
 # Makes a copy of T3 Code's own desktop app (macOS) that runs this server: ./desktop.sh APP OUT
-# APP is a downloaded "T3 Code (Nightly).app" of this server's version, OUT the app to make, such as "Transfusion.app".
+# APP is a downloaded "T3 Code (Nightly).app" of this server's version, OUT the app to make, such as "T3lood.app".
 # ./build.sh has to be run first: the server comes from build/t3b-app, or from the folder T3B names. T3B=none keeps the
 # app's own server, to compare with. The copy has a name, data (~/.t3-blood) and browser profile apart from the
 # real app's, takes no links, does not update itself and sends no usage data, so both can run at once. See docs/notes/desktop.md.
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 APP=$1; OUT=$2; T3B=${T3B:-$HERE/build/t3b-app}
-NAME="Transfusion"; ID=dev.transfusion.desktop
+NAME="T3lood"; ID=dev.t3lood.desktop
 [ -f "$APP/Contents/Resources/app.asar" ] && [ -n "$OUT" ] || { echo "usage: ./desktop.sh APP OUT" >&2; exit 1; }
 [ "$T3B" = none ] || [ -x "$T3B/t3b" ] || { echo "no server in $T3B: run ./build.sh first" >&2; exit 1; }
 [ ! -e "$OUT" ] || { echo "$OUT is there already" >&2; exit 1; }

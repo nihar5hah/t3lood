@@ -26,7 +26,7 @@ On a Mac with Apple silicon, T3 Code's own desktop app can run this server. Down
 (`T3-Code-0.1.18-nightly.20261221.6559-arm64.zip` from the project's releases on GitHub), unpack it, and make a copy:
 
 ```sh
-./desktop.sh ~/Downloads/"T3 Code (Nightly).app" ~/Applications/"Transfusion.app"
+./desktop.sh ~/Downloads/"T3 Code (Nightly).app" ~/Applications/"T3lood.app"
 ```
 
 The copy sits beside the real app and can run at the same time. It keeps its data in `~/.t3-blood`, does not open
